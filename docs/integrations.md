@@ -1,0 +1,82 @@
+# Integrations
+
+## GitHub
+
+Taskfeed uses the authenticated `gh` CLI. It never asks for a separate GitHub token or stores one. All calls use argument arrays and JSON output; untrusted issue text never enters a shell.
+
+### Authentication
+
+```sh
+gh auth login
+gh auth status
+```
+
+Taskfeed checks repository read/write access because it needs labels and comments. If publication is enabled, the existing Git credentials must also allow pushing the Taskfeed branch to the configured remote.
+
+### Discovery
+
+Taskfeed lists only open, non-PR issues carrying all configured trigger labels. It then checks the timeline for the `labeled` event that applied a trigger label. The latest event actor must be in `enqueue_users`; otherwise the issue is skipped and a warning is shown. This prevents a ready label alone from becoming authorization.
+
+Ordering is deterministic by issue creation/number. Pagination is bounded. Issue bodies and a bounded set of recent comments are treated as untrusted execution context.
+
+### Labels
+
+Taskfeed owns only the configured status labels. It removes the ready trigger when work starts, then moves through running/review/blocked/completed. Unrelated labels are never removed. Labels are not distributed locks.
+
+### Comments and gates
+
+Approval requests and results use hidden markers so a restart can find/edit its previous comment instead of duplicating it. A comment command is accepted only if:
+
+- it is a comment on the same issue, created after the gate;
+- the actor is in `authorized_users`;
+- the gate, issue, job and revision match;
+- for native review, the remote PR and exact SHA are present and match the current worktree;
+- the gate is still open;
+- the decision is a declared outcome.
+
+Approval comments older than the gate, edited/replayed decisions, stale revisions and malformed commands are rejected. Natural language is never an approval.
+
+### Rate limits and failures
+
+Rate-limit/auth/network failures are logged, surfaced in the TUI and retried with backoff. Job state is not guessed. A failure does not cause a duplicate execution.
+
+### Linked pull requests
+
+Taskfeed reads issue timeline cross-references and resolves PR head SHAs. For Flowgraph it requires an existing remote PR; it does not create a second one.
+
+## Native OpenCode agents
+
+Taskfeed validates the configured agent, creates a native session at the worktree location, and prompts it with the issue context marked as untrusted. Existing agent/model/tool/permission definitions are authoritative.
+
+Session creation adds scoped deny rules for external directories and `.taskfeed/**`. These are additional restrictions, not a sandbox. Taskfeed never replies to a permission request. A pending permission is a blocker.
+
+Completion uses native session outcome, pending permissions, idle-hook background work, and the worktree state. The agent must commit and leave the worktree clean. Taskfeed does not auto-commit.
+
+Request-changes decisions continue the same session and worktree, bounded by `max_feedback_iterations`.
+
+## Flowgraph
+
+Taskfeed uses Flowgraph's public RPC:
+
+- `capabilities`
+- `listWorkflows` (canonical validation and worktree hash match)
+- `startRun`, `getRun`, `getRunStep`
+- `respondRun`, `pauseRun`, `resumeRun`, `cancelRun`
+
+It does not read Flowgraph storage, inspect internal graph state or interpret routing.
+
+### Worktree location
+
+OpenCode server-plugin RPC is bound to the location where the plugin is loaded. Taskfeed activates the worktree location, then uses a Taskfeed observer at that location as a storage-backed RPC worker for Flowgraph. The canonical Taskfeed instance remains the scheduler owner and verifies:
+
+- the workflow hash at the worktree matches the canonical validated workflow;
+- the Flowgraph run session is at the worktree;
+- every subsequent/parallel step session is at the worktree.
+
+Mismatch cancels the run and blocks the job. An unverifiable session blocks external review. This is fail-closed.
+
+The worktree must be able to load the Taskfeed and Flowgraph plugins. Use a global plugin install or commit the plugin `opencode.jsonc`/workflow files. Otherwise workflow execution fails clearly. Taskfeed does not install Flowgraph or fall back to the canonical checkout.
+
+### Human outcomes
+
+Flowgraph gates expose declared outcomes. `approve` maps to `approved` and `request-changes` maps to `changes_requested` only when declared. Otherwise the external command uses a declared outcome. Taskfeed relays the decision through `respondRun` with the current revision and lets Flowgraph route.

@@ -1,0 +1,140 @@
+import { describe, expect, it } from "vitest"
+import type { CommandOptions, CommandResult, CommandRunner } from "../../src/util/process.js"
+import { GitHubClient } from "../../src/sources/github/client.js"
+import { GitHubSource } from "../../src/sources/github/source.js"
+import { MemoryLogger } from "../../src/util/logger.js"
+
+function result(command: string, args: readonly string[], stdout: unknown, exitCode = 0): CommandResult {
+  return {
+    command,
+    args,
+    exitCode,
+    stdout: typeof stdout === "string" ? stdout : JSON.stringify(stdout),
+    stderr: "",
+  }
+}
+
+class FixtureRunner implements CommandRunner {
+  readonly calls: string[][] = []
+  labeledBy = "alice"
+  issueLabels = ["agent-ready"]
+  async run(command: string, args: readonly string[], _options?: CommandOptions): Promise<CommandResult> {
+    this.calls.push([command, ...args])
+    const endpoint = args.find((arg) => arg.startsWith("repos/")) ?? ""
+    if (args.includes("auth")) return result(command, args, "authenticated")
+    if (args.includes("label") && args.includes("list")) return result(command, args, [{ name: "agent-ready" }, { name: "agent-review" }])
+    if (args.includes("label") && args.includes("create")) return result(command, args, "")
+    if (endpoint.endsWith("/issues/1/timeline?per_page=100&page=1")) {
+      return result(command, args, [
+        {
+          event: "labeled",
+          label: { name: "agent-ready" },
+          actor: { login: this.labeledBy },
+          created_at: "2026-01-01T00:00:00Z",
+        },
+        {
+          event: "cross-referenced",
+          source: {
+            issue: { number: 9, html_url: "https://github.com/owner/repo/pull/9", state: "open", pull_request: {} },
+          },
+        },
+      ])
+    }
+    if (endpoint.endsWith("/issues/1/comments?per_page=100&page=1")) {
+      return result(command, args, [
+        {
+          id: 5,
+          user: { login: "alice" },
+          body: "Please add a test",
+          created_at: "2026-01-01T00:00:00Z",
+          updated_at: "2026-01-01T00:00:00Z",
+        },
+      ])
+    }
+    if (endpoint.endsWith("/issues/1")) {
+      return result(command, args, {
+        number: 1,
+        title: "Fix timeout",
+        html_url: "https://github.com/owner/repo/issues/1",
+        body: "The timeout is wrong.",
+        updated_at: "2026-01-01T00:00:00Z",
+        labels: this.issueLabels.map((name) => ({ name })),
+      })
+    }
+    if (endpoint.startsWith("repos/owner/repo/issues?") || endpoint.startsWith("repos/owner/repo/issues?")) {
+      return result(command, args, [
+        {
+          number: 1,
+          title: "Fix timeout",
+          html_url: "https://github.com/owner/repo/issues/1",
+          updated_at: "2026-01-01T00:00:00Z",
+          labels: this.issueLabels.map((name) => ({ name })),
+        },
+      ])
+    }
+    if (endpoint === "repos/owner/repo") {
+      return result(command, args, {
+        full_name: "owner/repo",
+        default_branch: "main",
+        permissions: { push: true },
+      })
+    }
+    if (endpoint.startsWith("repos/owner/repo/pulls/")) {
+      return result(command, args, { state: "open", head: { sha: "abc123" } })
+    }
+    if (args.includes("POST") || args.includes("PATCH")) {
+      return result(command, args, { id: 42, html_url: "https://github.com/owner/repo/issues/1#issuecomment-42" })
+    }
+    if (args.includes("issue") && args.includes("edit")) return result(command, args, "")
+    return result(command, args, "", 1)
+  }
+}
+
+describe("GitHub source", () => {
+  it("validates, authorizes enqueue actors, loads context and publishes comments", async () => {
+    const runner = new FixtureRunner()
+    const source = new GitHubSource({
+      client: new GitHubClient({ runner, cwd: "/tmp" }),
+      repository: "owner/repo",
+      logger: new MemoryLogger(),
+    })
+    const validation = await source.validate()
+    expect(validation.defaultBranch).toBe("main")
+    const ready = await source.listReady({ triggerLabels: ["agent-ready"], enqueueUsers: ["alice"] })
+    expect(ready.issues).toHaveLength(1)
+    expect(ready.skipped).toHaveLength(0)
+    const issue = await source.loadIssue(ready.issues[0]!)
+    expect(issue.enqueuedBy).toBe("alice")
+    expect(issue.comments[0]?.body).toContain("test")
+    expect(issue.linkedPullRequests[0]?.number).toBe(9)
+    const links = await source.listLinkedPullRequests("owner/repo", 1)
+    expect(links[0]?.headSHA).toBe("abc123")
+    const published = await source.upsertComment({
+      repository: "owner/repo",
+      issueNumber: 1,
+      marker: "<!-- marker -->",
+      body: "hello",
+    })
+    expect(published.commentID).toBe(42)
+    await source.applyLabels({
+      repository: "owner/repo",
+      issueNumber: 1,
+      add: ["agent-running"],
+      remove: ["agent-ready"],
+    })
+    expect(runner.calls.some((call) => call.includes("--add-label") && call.includes("agent-running"))).toBe(true)
+  })
+
+  it("does not enqueue a ready issue labelled by an unauthorized account", async () => {
+    const runner = new FixtureRunner()
+    runner.labeledBy = "mallory"
+    const source = new GitHubSource({
+      client: new GitHubClient({ runner, cwd: "/tmp" }),
+      repository: "owner/repo",
+      logger: new MemoryLogger(),
+    })
+    const ready = await source.listReady({ triggerLabels: ["agent-ready"], enqueueUsers: ["alice"] })
+    expect(ready.issues).toHaveLength(0)
+    expect(ready.skipped[0]?.reason).toMatch(/unauthorized/)
+  })
+})

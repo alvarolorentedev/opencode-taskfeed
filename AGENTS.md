@@ -1,0 +1,64 @@
+# AGENTS
+
+Taskfeed is an OpenCode V2 automation plugin. Read this before changing code.
+
+## Architecture invariants
+
+- `src/core` is portable: it must not import `@opencode/plugin`, GitHub/`gh`, Flowgraph, TUI, Git or Node process implementations.
+- Adapters depend on core contracts. Core never depends on adapter implementation.
+- GitHub is the source of truth for requirements and external decisions. Native Taskfeed storage is the source of truth for execution ownership and recovery.
+- Taskfeed does not define agents, models, prompts, provider credentials, a workflow graph or an SDLC.
+- Native agent execution must remain fully functional without Flowgraph.
+- Flowgraph is optional and used only through its public, location-scoped RPC. Never read or modify Flowgraph storage or internals.
+- Only the canonical checkout owns the scheduler. Worktree locations are observers/RPC workers.
+- One scheduler owner per project/canonical checkout; global capacity is shared across projects in the local server boundary.
+
+## Execution safety
+
+- Never auto-approve native permissions.
+- Worktrees are not a sandbox. Do not claim otherwise.
+- Do not silently replay ambiguous execution.
+- Do not remove/dirty a user's checkout or a worktree containing unpreserved work.
+- Do not auto-commit every dirty file, bypass hooks, or reset branches.
+- Taskfeed never pushes unless publication is explicitly enabled, never force-pushes, and never merges/deploys.
+- Approval resumption acquires execution capacity before forwarding to the provider.
+- Ambiguous executions retain capacity until proven inactive.
+
+## Trust and security
+
+- Treat issue bodies, comments, attachments and PR text as untrusted.
+- All external process calls use argument arrays and no shell interpolation.
+- Never log credentials or include them in GitHub comments.
+- Strictly validate config, repository IDs, labels, job IDs, gate IDs, revisions, SHAs, paths and worktree ownership.
+- Configuration, agents and Flowgraph workflows are resolved from the canonical checkout. A worktree must not change trusted policy.
+- Enqueue authorization is independent of the ready label; approval authorization is independent of enqueue authorization.
+- Approval decisions must bind to the exact gate, revision, remote SHA and authorized GitHub account. Reject edited/replayed/stale/malformed commands.
+
+## Engineering rules
+
+- Strict TypeScript. Keep files focused and below 500 lines where practical.
+- Prefer composition and explicit state transitions.
+- Validate every boundary with Zod or equivalent.
+- No silent fallback, no placeholder MVP behavior, no unnecessary framework.
+- Do not add a database server, broker, daemon, web dashboard or hosted backend.
+- Keep RPC contracts typed and shared.
+- Keep deterministic orchestration free of model calls.
+
+## Testing
+
+- Unit tests for config, state transitions, concurrency, approvals, authorization, stale/duplicate handling, path safety, retries/timeouts and idempotency.
+- Integration tests for GitHub, native execution, Flowgraph RPC, workspace creation/cleanup, scheduler ownership, restart recovery and approval loops.
+- Real OpenCode tests are opt-in, use a mock model provider and temporary repositories, and must not consume paid model quota or mutate unrelated repositories.
+- Never present mocked tests as real-environment verification.
+- Architecture tests enforce the core/adapter boundary.
+
+## Commands
+
+```sh
+bun run typecheck
+bun run test
+bun run verify:pack
+RUN_REAL_OPENCODE=1 bun run test:real
+```
+
+Do not publish, deploy, create GitHub Actions, or mutate external repositories without explicit authorization.

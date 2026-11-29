@@ -1,0 +1,116 @@
+import { Plugin } from "@opencode/plugin"
+import { ConsoleLogger } from "./util/logger.js"
+import { TaskfeedRpc } from "./rpc.js"
+import { TaskfeedService } from "./runtime/service.js"
+import { PLUGIN_NAME, PLUGIN_VERSION } from "./version.js"
+
+function summaryText(snapshot: Awaited<ReturnType<TaskfeedService["snapshot"]>>): string {
+  const active = snapshot.jobs.filter((job) =>
+    ["starting", "running", "awaiting_approval", "blocked", "paused"].includes(job.status),
+  ).length
+  const lines = [
+    `Taskfeed ${PLUGIN_VERSION}`,
+    `Project: ${snapshot.project.canonical}`,
+    `Repository: ${snapshot.config.repository ?? "not configured"}`,
+    `Automation: ${snapshot.scheduler.enabled ? "enabled" : "disabled"} · Scheduler: ${
+      snapshot.scheduler.leader ? "owner" : "standby"
+    }${snapshot.scheduler.paused ? " · paused" : ""}`,
+    `Capacity: project ${snapshot.scheduler.running}/${snapshot.scheduler.concurrency} · global ${snapshot.scheduler.globalUsed}/${snapshot.scheduler.globalLimit}`,
+    `Active jobs: ${active} · Total jobs: ${snapshot.jobs.length}`,
+  ]
+  if (snapshot.config.status !== "valid") lines.push(`Config: ${snapshot.config.error ?? snapshot.config.status}`)
+  if (snapshot.scheduler.lastError) lines.push(`Last error: ${snapshot.scheduler.lastError}`)
+  return lines.join("\n")
+}
+
+export default Plugin.define({
+  id: "taskfeed",
+  async setup(ctx) {
+    const logger = new ConsoleLogger()
+    let emitChanged: ((data: { at: number }) => Promise<void>) | undefined
+    let service: TaskfeedService | undefined
+    let disposeRpc: (() => Promise<void>) | undefined
+
+    service = await TaskfeedService.create({
+      ctx,
+      logger,
+      onChange: async () => {
+        await emitChanged?.({ at: Date.now() })
+      },
+    })
+    const current = service
+
+    const rpcRegistration = await ctx.rpc.register(TaskfeedRpc, {
+      getSnapshot: async () => await current.snapshot(),
+      setAutomation: async (input) => await current.setEnabled(input.enabled),
+      setPaused: async (input) => await current.setPaused(input.paused),
+      refresh: async () => await current.refresh(),
+      dispatch: async (input) => await current.requestControl({ action: "dispatch", jobID: input.jobID }),
+      cancel: async (input) => await current.requestControl({ action: "cancel", jobID: input.jobID }),
+      retry: async (input) => await current.requestControl({ action: "retry", jobID: input.jobID }),
+      cleanupWorkspace: async (input) =>
+        await current.requestControl({ action: "cleanup_workspace", jobID: input.jobID }),
+      pauseWorkflow: async (input) =>
+        await current.requestControl({ action: "pause_workflow", jobID: input.jobID }),
+      resumeWorkflow: async (input) =>
+        await current.requestControl({ action: "resume_workflow", jobID: input.jobID }),
+    })
+    emitChanged = async (data) => {
+      await rpcRegistration.events.emit("changed" as never, data as never)
+    }
+    disposeRpc = async () => {
+      await rpcRegistration.dispose()
+    }
+
+    await ctx.session.hook("experimental.idle", async (event) => {
+      try {
+        current.bridge.recordIdle(
+          event.sessionID,
+          event.background.map((item) => item.kind),
+        )
+      } catch (error) {
+        logger.warn("could not record native idle state", {
+          error: error instanceof Error ? error.message : String(error),
+        })
+      }
+    })
+
+    await ctx.command.transform((editor) => {
+      editor.add({
+        name: "taskfeed",
+        description: "Show the current Taskfeed automation status",
+        execute: async ({ sessionID, delivery }) => {
+          try {
+            const snapshot = await current.snapshot()
+            await ctx.session.synthetic({
+              sessionID,
+              text: summaryText(snapshot),
+              description: "Taskfeed status",
+              delivery,
+              resume: false,
+            })
+          } catch (error) {
+            await ctx.session.synthetic({
+              sessionID,
+              text: `Taskfeed unavailable: ${error instanceof Error ? error.message : String(error)}`,
+              description: "Taskfeed status",
+              delivery,
+              resume: false,
+            })
+          }
+        },
+      })
+    })
+
+    await current.start()
+    logger.info("Taskfeed loaded", { plugin: PLUGIN_NAME, version: PLUGIN_VERSION })
+
+    return async () => {
+      await disposeRpc?.()
+      await current.stop()
+    }
+  },
+})
+
+export { TaskfeedRpc } from "./rpc.js"
+export { TaskfeedService } from "./runtime/service.js"

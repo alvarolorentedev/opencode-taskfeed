@@ -1,0 +1,10 @@
+{
+  "plugins": [
+    {
+      "package": "@alvarolorentedev/opencode-taskfeed",
+      "options": {
+        "globalConcurrency": 1
+      }
+    }
+  ]
+}

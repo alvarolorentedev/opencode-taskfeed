@@ -1,0 +1,21 @@
+version: 1
+source:
+  type: github
+  repository: owner/repository
+  labels:
+    - agent-ready
+execution:
+  type: agent
+  name: build
+scheduler:
+  enabled: false
+  poll_interval_seconds: 60
+  concurrency: 1
+approvals:
+  provider: github
+  authorized_users:
+    - your-login
+  enqueue_users:
+    - your-login
+publication:
+  enabled: false

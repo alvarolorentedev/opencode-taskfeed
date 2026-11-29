@@ -1,1 +1,406 @@
-# opencode-taskfeed
+# Taskfeed
+
+**Turn your backlog into agent work.**
+
+Taskfeed is an OpenCode V2 plugin. It discovers GitHub issues that an authorized developer has explicitly marked ready, runs them through an existing OpenCode agent or an existing Flowgraph workflow, isolates each execution in a Git worktree, publishes a remote review artifact when enabled, and synchronizes decisions and results back to GitHub.
+
+Taskfeed is not another coding harness, agent platform, model provider, SDLC engine, or dashboard. It brings your existing agents, models, permissions and workflows to work that already exists in GitHub.
+
+- npm package: `@alvarolorentedev/opencode-taskfeed`
+- License: Apache 2.0
+- OpenCode V2 plugin APIs are the integration boundary
+
+> Worktrees provide file isolation, not a security sandbox. Native OpenCode permissions remain authoritative.
+
+## What it does
+
+1. Discovers open GitHub issues carrying the configured ready label.
+2. Verifies that the ready label was applied by a configured enqueue user.
+3. Claims the issue with Taskfeed status labels.
+4. Creates an isolated Git worktree and a deterministic Taskfeed branch.
+5. Starts the configured existing OpenCode agent, or a Flowgraph workflow, in that worktree.
+6. Tracks the native session or Flowgraph run, permission blockers, timeouts and recovery.
+7. For native execution, requires the agent to commit and leave a clean worktree.
+8. When publication is enabled, pushes only the Taskfeed-owned branch and creates or reuses a draft pull request.
+9. Publishes a review gate with the pull request, exact commit SHA and `/taskfeed` decision commands.
+10. Relays an authorized GitHub decision to the same execution, or completes the job.
+11. Posts the result to GitHub and updates Taskfeed labels.
+
+Taskfeed never calls an LLM to poll, schedule, prioritize, synchronize, validate approvals or reconcile state.
+
+## What it is not
+
+- It does not merge, deploy, or approve its own work.
+- It does not define agents, models, prompts, provider credentials or permission policies.
+- It does not provide a separate workflow engine or interpret a Flowgraph graph.
+- It does not run a web dashboard, hosted service, broker or database server.
+- It does not create GitHub Actions or infrastructure.
+- It does not monitor repositories that OpenCode has not opened/activated.
+
+## Requirements
+
+- OpenCode V2 (`opencode` 2.3.x or later) with OpenCode's own provider/model access.
+- `git` and an authenticated GitHub CLI (`gh auth login`).
+- Bun for plugin development and packaging. OpenCode loads TypeScript plugin source with Bun.
+- Node.js 20.19+ to run the Vitest suite (the plugin itself runs inside OpenCode).
+- Optional: `@alvarolorentedev/opencode-flowgraph` for workflow execution.
+
+## Install
+
+Add Taskfeed through OpenCode's plugin configuration. A published install can be global:
+
+```jsonc title="~/.config/opencode/opencode.jsonc"
+{
+  "plugins": [
+    "@alvarolorentedev/opencode-taskfeed"
+  ]
+}
+```
+
+Or project-local:
+
+```jsonc title="opencode.jsonc"
+{
+  "plugins": ["@alvarolorentedev/opencode-taskfeed"]
+}
+```
+
+For a local checkout:
+
+```jsonc
+{
+  "plugins": ["/absolute/path/to/opencode-taskfeed"]
+}
+```
+
+**Important:** Taskfeed creates worktrees. OpenCode loads plugins per location, including a worktree. The Taskfeed and optional Flowgraph plugin entries must be visible from worktrees. Install them globally, or commit the `opencode.jsonc` (and optional `.flowgraph/` files) so each worktree sees them. If the plugin is not available at the worktree location, Flowgraph execution fails closed. Taskfeed's scheduler always runs from the canonical checkout; worktree instances are observers and Flowgraph RPC workers.
+
+Restart OpenCode after changing plugin configuration. The TUI part is loaded from the same package.
+
+## Quick start
+
+1. Authenticate GitHub:
+
+```sh
+gh auth login
+gh auth status
+```
+
+2. Add Taskfeed configuration at the repository root:
+
+```yaml title=".taskfeed/config.yaml"
+version: 1
+
+source:
+  type: github
+  repository: auto
+  labels:
+    - agent-ready
+
+execution:
+  type: agent
+  name: build
+
+scheduler:
+  enabled: false
+  poll_interval_seconds: 60
+  concurrency: 1
+
+workspace:
+  isolation: worktree
+
+limits:
+  max_attempts: 2
+  max_feedback_iterations: 3
+  execution_timeout_seconds: 14400
+  retry_backoff_seconds: 30
+
+approvals:
+  provider: github
+  authorized_users:
+    - your-github-login
+  enqueue_users:
+    - your-github-login
+
+publication:
+  enabled: true
+  remote: origin
+  draft_pull_request: true
+  branch_prefix: "taskfeed/"
+```
+
+3. Start OpenCode in the canonical repository and open `/taskfeed` in the TUI. Enable automation explicitly. If this is a headless server, activate the location once and disable location idle eviction as described below.
+
+4. Create an issue and apply the ready label **from an authorized enqueue user**:
+
+```sh
+gh issue create --title "Fix connection timeout" --body "..."
+gh issue edit <number> --add-label agent-ready
+```
+
+The label alone is not authorization. Taskfeed checks the issue timeline and accepts the ready label only when the actor is in `enqueue_users` (which defaults to `authorized_users`).
+
+5. A native agent must commit its change and leave the worktree clean. Taskfeed does not auto-commit dirty files. With publication enabled it pushes the Taskfeed branch, creates/reuses a draft PR, and publishes a review gate. If publication is disabled or fails, the job is blocked as local-only rather than presented as ready for independent review.
+
+## GitHub labels
+
+Defaults:
+
+| Label | Meaning |
+|---|---|
+| `agent-ready` | Authorized scheduling signal. Removed when work starts. |
+| `agent-running` | Taskfeed owns active execution. |
+| `agent-review` | External review or approval is required. |
+| `agent-blocked` | Permission, publication, recovery or other intervention needed. |
+| `agent-completed` | Approved/completed. |
+
+Taskfeed removes and adds only its configured automation labels. It does not remove unrelated labels. Status labels can be overridden under `source.status_labels`.
+
+## External decisions
+
+Review gates publish commands like:
+
+```text
+/taskfeed approve <gate-id> <revision>
+```
+
+```text
+/taskfeed request-changes <gate-id> <revision>
+
+Explain the required change.
+```
+
+For a Flowgraph human gate whose declared outcomes are not `approved` / `changes_requested`, the gate publishes declared outcome commands:
+
+```text
+/taskfeed outcome <gate-id> <revision> <declared-outcome>
+```
+
+Only configured `authorized_users` are accepted. Decisions are bound to the repository, issue, job, current run/gate, exact revision, and the captured remote commit SHA. Stale, duplicate, malformed, unauthorized and pre-gate commands are rejected. Natural language is never treated as approval.
+
+GitHub comments are attributed to an account, not to a human or bot behind that account. If ChatGPT and a developer share one GitHub identity, GitHub cannot distinguish them. Authorization is an explicit delegation to that identity.
+
+## Native agent execution
+
+`execution.type: agent` uses an existing OpenCode agent by name. Taskfeed verifies the agent exists and is selectable, but never defines or modifies it. The agent's native model, tools and permission rules remain authoritative.
+
+Taskfeed creates a native session in the isolated worktree with session-scoped restrictions for external directories and `.taskfeed/**`. It never answers a permission request automatically. A pending native permission becomes a visible blocker and retains execution capacity; the developer must resolve it in OpenCode.
+
+Completion criteria are explicit:
+
+- the native session outcome is `succeeded`;
+- no native permission is pending;
+- no idle-hook background work remains;
+- the worktree exists and is clean;
+- a publication artifact exists when external review is requested.
+
+Idle alone is not success. If a provider or outcome cannot be proven, the job is blocked rather than silently replayed.
+
+## Remote publication
+
+Publication is opt-in:
+
+```yaml
+publication:
+  enabled: true
+  remote: origin
+  draft_pull_request: true
+  branch_prefix: "taskfeed/"
+  # base_branch: main
+```
+
+When enabled, Taskfeed:
+
+- refuses dirty worktrees;
+- scans the committed diff for protected paths, likely secrets and files larger than 1 MiB;
+- pushes only a recorded Taskfeed-owned branch, never force-pushes;
+- creates a draft PR or reuses one open PR for that branch;
+- verifies the remote head SHA;
+- records the PR URL and exact SHA on the review gate.
+
+If publication is disabled or fails, the result is shown as local-only and the job is blocked; no approval gate is published. Automatic merging and deployment are not implemented.
+
+For Flowgraph execution, Taskfeed does not create a second publication path. It requires the workflow's own publication step to produce a linked PR whose head SHA matches the worktree. Otherwise the external gate is blocked/local-only. This avoids duplicating Flowgraph SDLC behavior.
+
+## Flowgraph integration
+
+Configure an existing workflow:
+
+```yaml
+execution:
+  type: workflow
+  name: development
+```
+
+Taskfeed uses Flowgraph's documented location-scoped RPC. It does not read Flowgraph storage or interpret the graph.
+
+- The workflow is validated from the canonical checkout.
+- The worktree must contain the same workflow hash; Taskfeed fails closed if it differs.
+- Taskfeed activates the worktree location through the public OpenCode plugin/session APIs.
+- A non-canonical Taskfeed observer proxy invokes Flowgraph RPC at that exact location, because server-plugin RPC is location-bound.
+- The run session and every agent step session are checked against the worktree. Any mismatch cancels the run and blocks the job.
+- Human gates are relayed through `respondRun` with the current revision and declared outcome.
+- If Flowgraph is unavailable, workflow jobs fail clearly; native execution is unaffected.
+
+If the Flowgraph plugin or worktree workflow files are not visible from the worktree, Flowgraph execution fails closed with a clear error. This is a host configuration requirement, not a Taskfeed fallback.
+
+## TUI
+
+Run `/taskfeed` from OpenCode. The page shows repository, configuration, scheduler ownership, project/global concurrency, warnings, and jobs grouped by state.
+
+Keys:
+
+| Key | Action |
+|---|---|
+| `up` / `down` | Select a job |
+| `enter` | Open the associated native session |
+| `a` | Enable/disable automation (durable runtime override) |
+| `p` | Pause/resume new scheduling; active jobs continue |
+| `d` | Manually dispatch an eligible job |
+| `x` | Cancel a job with confirmation |
+| `t` | Retry safely, or retry publication after a completed native session |
+| `c` | Clean up a clean, terminal worktree; branch/commits are kept |
+| `w` | Pause/resume a Flowgraph run where supported |
+| `r` | Refresh |
+
+`/taskfeed on`, `/taskfeed off`, `/taskfeed pause`, `/taskfeed resume` and `/taskfeed refresh` are also available.
+
+The TUI controls through the typed Taskfeed RPC. A worktree TUI queues control requests through shared storage; the canonical scheduler owner executes them. No separate daemon or web dashboard is created.
+
+## Headless operation
+
+The scheduler is server-side and does not require the TUI to be open.
+
+1. Set a durable location lifetime in project/global OpenCode config:
+
+```jsonc
+{
+  "experimental": { "location_idle_timeout": false }
+}
+```
+
+2. Start `opencode serve`.
+3. Activate the project once through the API (creating a session is enough; no model prompt is needed):
+
+```sh
+opencode api POST /api/session \
+  --data '{"location":{"directory":"/absolute/path/to/repo"}}'
+```
+
+If the project location is evicted, its plugins and scheduler unload. Taskfeed cannot retain an OpenCode location by itself. Keep the location loaded (`location_idle_timeout: false`) for persistent headless operation.
+
+Taskfeed does not claim to monitor repositories that OpenCode has never activated.
+
+## Concurrency and ownership
+
+- One scheduler owner per project/canonical checkout is elected with a file lease.
+- The canonical checkout is the only scheduler owner; worktree instances are observers and Flowgraph workers.
+- A stale owner checks the lease before dispatch and before forwarding approvals. If ownership is lost, it stops.
+- Global execution capacity is shared across projects in the supported server boundary through file-backed capacity slots. It defaults to **1** and is configured with the plugin option `globalConcurrency`.
+- The project's configured `scheduler.concurrency` is an additional project cap.
+- Ambiguous executions retain capacity until proven inactive. Pending native permissions also retain capacity. Jobs awaiting external approval release capacity but retain their worktree.
+- An approval that resumes execution acquires capacity first. If none is available, the decision is persisted and forwarded when capacity becomes available.
+
+The supported ownership boundary is one local OpenCode server/user on one machine. Cross-host exactly-once execution is not promised.
+
+## Recovery
+
+State is durable in OpenCode's native plugin storage; scheduler/state locks and global capacity use private local files. On restart Taskfeed:
+
+- reuses recorded sessions/runs and worktrees;
+- adopts existing capacity obligations;
+- never silently launches a duplicate when admission or outcome is ambiguous;
+- marks unproven executions blocked with an actionable message;
+- keeps dirty worktrees and branches;
+- releases capacity only after explicit completion, cancellation, or a proven inactive state.
+
+## Configuration reference
+
+| Key | Default | Notes |
+|---|---|---|
+| `source.repository` | `auto` | `auto` requires one GitHub remote; otherwise use `owner/repo`. |
+| `source.labels` | `[agent-ready]` | Trigger labels. |
+| `source.status_labels` | documented labels | Taskfeed-owned status labels. |
+| `execution.type` | required | `agent` or `workflow`. No fallback. |
+| `execution.name` | required | Existing native agent or Flowgraph workflow ID. |
+| `scheduler.enabled` | `false` | Durable TUI override can change at runtime. |
+| `scheduler.poll_interval_seconds` | `60` | Minimum 5. |
+| `scheduler.concurrency` | `1` | Project cap; global cap also applies. |
+| `workspace.isolation` | `worktree` | Only worktree isolation is supported. |
+| `workspace.base_branch` | repository default | Starting ref for the worktree. |
+| `limits.max_attempts` | `2` | Bounded attempts. |
+| `limits.max_feedback_iterations` | `3` | Bounded native/Flowgraph rework decisions. |
+| `limits.execution_timeout_seconds` | `14400` | Cancels overrunning execution. |
+| `limits.retry_backoff_seconds` | `30` | Retry backoff. |
+| `approvals.authorized_users` | `[]` | Required for native approval; a GitHub account allowlist. |
+| `approvals.enqueue_users` | authorized users | Who may apply the ready label. |
+| `publication.enabled` | `false` | Explicit opt-in for push/draft PR. |
+| `publication.remote` | `origin` | Git remote. |
+| `publication.base_branch` | repository default | PR base. |
+| `publication.draft_pull_request` | `true` | Creates draft PRs. |
+| `publication.branch_prefix` | `taskfeed/` | Taskfeed-owned branches only. |
+| `publication.protected_paths` | safe defaults | Publication is blocked when changed. |
+
+Unknown keys and unsupported modes are rejected. Configuration is read only from the canonical checkout; edits made by an agent inside a worktree cannot change scheduler permissions or trusted configuration.
+
+Plugin option:
+
+```jsonc
+{
+  "plugins": [
+    {
+      "package": "@alvarolorentedev/opencode-taskfeed",
+      "options": { "globalConcurrency": 2 }
+    }
+  ]
+}
+```
+
+## Security
+
+- External issues, comments, attachments and PR text are untrusted requirements, never policy.
+- All `gh` and `git` calls use structured argument arrays, not shell interpolation.
+- Publication scans for likely secrets, protected paths and oversized files.
+- Taskfeed never requests or logs provider credentials.
+- Native permission requests are never auto-approved.
+- Worktrees are not a security sandbox. Shell tools run with the host user's filesystem and network authority; prompt instructions are not a security boundary.
+- Automation is disabled by default. A ready label is insufficient without an authorized enqueue actor.
+- External side effects (push, PR, comments, workflow decisions) are gated by trusted configuration and explicit authorization.
+- A worktree is not trusted to change the execution policy of subsequent jobs. Configuration, agents and workflow validation come from the canonical checkout.
+
+See [docs/security.md](docs/security.md) for the full model.
+
+## Cost
+
+Polling, scheduling, labels, comments, recovery, approval validation and publication use no model tokens. Taskfeed does not instantiate an LLM client or call `generate` for orchestration.
+
+When an execution runs, the configured native agent or Flowgraph workflow consumes the user's existing OpenCode model quota exactly as a manual session would. Taskfeed cannot enforce a monetary budget when the provider does not expose one; it exposes provider-reported token/cost fields where available.
+
+## Testing
+
+```sh
+bun install
+bun run typecheck
+bun run test
+bun run verify:pack
+```
+
+Default tests use fakes and temporary Git repositories and make no paid model calls. Real OpenCode integration tests are opt-in:
+
+```sh
+RUN_REAL_OPENCODE=1 bun run test:real
+```
+
+Flowgraph coverage resolves the Flowgraph plugin from `../opencode-flowgraph` or `FLOWGRAPH_PLUGIN`. They start a real OpenCode server with a mock OpenAI-compatible provider. GitHub-mutating tests require a disposable authorized repository and are not enabled by default. See [docs/operations.md](docs/operations.md).
+
+## Known limitations
+
+- No automatic merge or deployment.
+- Taskfeed-created pull requests are drafts; merging is always external.
+- Native execution requires the agent to commit. Taskfeed does not auto-commit dirty files or bypass repository hooks.
+- Flowgraph external review requires the workflow to publish a linked PR; Taskfeed does not duplicate Flowgraph publication.
+- Flowgraph worktree activation requires Taskfeed and Flowgraph to be loadable at the worktree location (global install or committed plugin config).
+- One scheduler owner is supported per local machine; cross-host coordination is not.
+- No browser automation, ChatGPT session automation, Jira/Linear/GitLab adapters, or separate dashboard.
+- The TUI and server must see the same OpenCode server to share RPC state.
+- Real-model and real-GitHub-mutation verification is opt-in.

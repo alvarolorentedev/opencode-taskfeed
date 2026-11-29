@@ -1,0 +1,120 @@
+import type { BackendsProvider, BackendsResult, ReadyBackends } from "./backends.js"
+import { loadConfig, type ConfigState } from "../config/load.js"
+import type { Logger } from "../util/logger.js"
+import type { CommandRunner } from "../util/process.js"
+import type { OpenCodePluginContext, NativeBridge } from "../executors/native/bridge.js"
+import { NativeExecutor } from "../executors/native/executor.js"
+import { LazyFlowgraphExecutor } from "../executors/flowgraph/lazy.js"
+import { WorkerFlowgraphClient } from "../executors/flowgraph/worker.js"
+import { FlowgraphRpc } from "../executors/flowgraph/rpc.js"
+import type { FlowgraphClient } from "../executors/flowgraph/client.js"
+import type { KVPort } from "../storage/jobs.js"
+import { GitHubClient } from "../sources/github/client.js"
+import { GitHubSource } from "../sources/github/source.js"
+import { GitHubPublisher } from "../workspaces/publication.js"
+import { NativeWorkspaceProvider } from "../workspaces/native.js"
+
+export interface ServerBackendsOptions {
+  readonly ctx: OpenCodePluginContext
+  readonly bridge: NativeBridge
+  readonly runner: CommandRunner
+  readonly logger: Logger
+  readonly projectID: string
+  readonly projectKey: string
+  readonly canonicalDirectory: string
+  readonly kv: KVPort
+}
+
+export class ServerBackendsProvider implements BackendsProvider {
+  private cachedHash: string | undefined
+  private cached?: { state: ConfigState; backends?: ReadyBackends }
+
+  constructor(private readonly options: ServerBackendsOptions) {}
+
+  async get(): Promise<BackendsResult> {
+    const state = await loadConfig({
+      canonicalDirectory: this.options.canonicalDirectory,
+      runner: this.options.runner,
+    })
+    if (state.status !== "valid") {
+      this.cachedHash = undefined
+      this.cached = undefined
+      return { kind: "unavailable", configState: state }
+    }
+    if (this.cachedHash === state.contentHash && this.cached?.backends) {
+      return { kind: "ready", configState: state, backends: this.cached.backends }
+    }
+    try {
+      const backends = await this.build(state)
+      this.cachedHash = state.contentHash
+      this.cached = { state, backends }
+      return { kind: "ready", configState: state, backends }
+    } catch (error) {
+      this.cachedHash = undefined
+      this.cached = undefined
+      return {
+        kind: "unavailable",
+        configState: state,
+        error: error instanceof Error ? error.message : String(error),
+      }
+    }
+  }
+
+  private async build(state: Extract<ConfigState, { status: "valid" }>): Promise<ReadyBackends> {
+    const config = state.config
+    const client = new GitHubClient({
+      runner: this.options.runner,
+      cwd: this.options.canonicalDirectory,
+    })
+    const source = new GitHubSource({
+      client,
+      repository: state.repository,
+      logger: this.options.logger,
+    })
+    const workspace = new NativeWorkspaceProvider({
+      worktree: this.options.ctx.worktree,
+      runner: this.options.runner,
+      logger: this.options.logger,
+      projectID: this.options.projectID,
+      canonicalDirectory: this.options.canonicalDirectory,
+      branchPrefix: config.publication.branch_prefix,
+    })
+    const publisher = new GitHubPublisher({
+      enabled: config.publication.enabled,
+      runner: this.options.runner,
+      client,
+      logger: this.options.logger,
+      repository: state.repository,
+      canonicalDirectory: this.options.canonicalDirectory,
+      ...(config.publication.base_branch === undefined ? {} : { baseBranch: config.publication.base_branch }),
+      remote: config.publication.remote,
+      branchPrefix: config.publication.branch_prefix,
+      draft: config.publication.draft_pull_request,
+      protectedPaths: config.publication.protected_paths,
+    })
+    const localFlowgraph = this.options.ctx.rpc(FlowgraphRpc) as never
+    const workerFlowgraph = new WorkerFlowgraphClient({
+      kv: this.options.kv,
+      projectKey: this.options.projectKey,
+      canonicalDirectory: this.options.canonicalDirectory,
+      localClient: localFlowgraph,
+      logger: this.options.logger,
+    }) as unknown as FlowgraphClient
+    const executors = {
+      agent: new NativeExecutor(this.options.bridge, this.options.logger),
+      workflow: new LazyFlowgraphExecutor(
+        async () => workerFlowgraph,
+        this.options.bridge,
+        this.options.logger,
+      ),
+    } as const
+    return {
+      config: state,
+      source,
+      executors,
+      workspace,
+      publisher,
+      defaultBranch: config.workspace.base_branch ?? config.publication.base_branch ?? "main",
+    }
+  }
+}

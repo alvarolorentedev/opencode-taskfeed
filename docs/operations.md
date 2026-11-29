@@ -1,0 +1,113 @@
+# Operations and recovery
+
+## Startup
+
+- Taskfeed loads as an OpenCode server plugin at each location.
+- Only the canonical checkout attempts scheduler ownership.
+- Multiple sessions, clients or worktrees therefore converge on one owner.
+- Worktree locations run an observer and, when Flowgraph is present, a location RPC worker.
+- Nothing runs when automation is disabled, but durable job state remains.
+
+## Headless operation
+
+OpenCode unloads idle locations by default. A plugin cannot retain a location by itself. For persistent headless operation:
+
+```jsonc
+{
+  "experimental": { "location_idle_timeout": false }
+}
+```
+
+Start the server and activate the repository location once:
+
+```sh
+opencode serve
+opencode api POST /api/session \
+  --data '{"location":{"directory":"/absolute/path/to/repo"}}'
+```
+
+A session is only used to activate the location; it does not need a prompt or a model call. If the location is evicted, the scheduler stops. Taskfeed does not claim to monitor unactivated repositories.
+
+## Scheduler ownership
+
+A local lease keyed by project ID + canonical checkout is stored outside the checkout (runtime/temp directory). Heartbeats are frequent; stale leases are taken with an atomic rename. A former owner checks the lease before dispatching and before forwarding approvals. On loss it stops.
+
+Supported boundary: one local OpenCode server/user on one machine. Cross-host exactly-once execution is not supported. Local state is source of truth for execution ownership; GitHub is source of truth for requirements and decisions.
+
+## Global capacity
+
+Capacity slots are file-backed and shared across projects in the local server boundary. A slot is created before workspace/session admission and released only when execution is complete, cancelled, or proven inactive.
+
+- Awaiting external approval: capacity released, workspace retained.
+- Native permission pending: capacity retained.
+- Ambiguous session/run admission or provider outage: capacity retained in `ambiguous` state; do not expect timeout-based release.
+- Approval that resumes execution: capacity acquired first; otherwise the decision is persisted and forwarded later.
+
+`globalConcurrency` defaults to 1.
+
+## Restart behavior
+
+On restart Taskfeed observes rather than replays:
+
+- Existing worktrees and branches are never reset.
+- Recorded native sessions/Flowgraph runs are reused.
+- A starting job with no execution reference tries provider recovery; if it cannot prove admission, it blocks.
+- A running job with an unprovable outcome blocks instead of launching a duplicate.
+- Existing capacity obligations are adopted.
+- Dirty worktrees are preserved and block publication/cleanup.
+
+A blocked job exposes the recovery action in the TUI. Use retry only when the blocker says it is safe, or cancel and inspect the worktree.
+
+## Failure recovery actions
+
+| Blocker | Action |
+|---|---|
+| `permission_pending` | Resolve the native permission in the session; Taskfeed resumes observation. |
+| `publication_disabled` | Enable publication and retry; or accept local-only. |
+| `publication_failed` | Fix remote/auth/scan failure and use retry to publish the existing completed session. |
+| `dirty_worktree` | Review/commit manually; retry publication. |
+| `remote_artifact_missing` (Flowgraph) | Publish the workflow PR through the workflow's own publication step; Taskfeed rechecks. |
+| `remote_sha_mismatch` | Update the PR or rerun explicitly. |
+| `decision_stale` | Wait for a fresh gate and decide the new revision. |
+| `execution_ambiguous` / `provider_error` | Inspect the native session/run; cancel or explicitly retry only after proving state. |
+| `workspace_isolation_failed` | The run was cancelled; inspect Flowgraph and fix location/plugin configuration. |
+
+## Cleanup
+
+Workspace cleanup is explicit and only for completed/cancelled/failed jobs. Taskfeed checks:
+
+- the directory is in OpenCode's worktree inventory;
+- it is not the canonical checkout;
+- it is clean (no uncommitted/untracked work);
+- the branch is Taskfeed-owned.
+
+It removes the worktree with `force: false` and retains the branch/commits. Dirty or user-managed worktrees are never deleted.
+
+## Logs
+
+Taskfeed logs structured events to the OpenCode server console with `taskfeed:` prefixes. Secrets and credential-like values are redacted. TUI warnings expose the latest actionable failures. Stable job IDs and issue numbers correlate events.
+
+## Verification
+
+```sh
+bun run typecheck
+bun run test
+bun run verify:pack
+```
+
+Opt-in real tests:
+
+```sh
+RUN_REAL_OPENCODE=1 bun run test:real
+```
+
+Flowgraph coverage resolves the Flowgraph plugin from `../opencode-flowgraph` or `FLOWGRAPH_PLUGIN`. They start a real OpenCode service with controlled temporary repositories and a mock OpenAI-compatible model endpoint. Real GitHub mutation tests are not enabled by default. The test report distinguishes unit/fake, real-runtime, and opt-in real-provider verification.
+
+## Troubleshooting
+
+- **RPC unavailable after install:** restart OpenCode; verify the plugin entry is visible from the canonical and worktree locations.
+- **Scheduler leader false:** another OpenCode instance owns the project or a stale lease is still within its expiry; inspect the TUI warning/log.
+- **Flowgraph unavailable:** ensure Flowgraph is configured and visible in the worktree, not only the canonical checkout.
+- **Flowgraph worker inactive:** commit plugin config/workflow files and/or install plugins globally. Taskfeed fails closed.
+- **Publication blocked:** check remote credentials, branch fast-forward state, clean worktree, protected paths/secrets and PR head SHA.
+- **No jobs:** automation disabled, config invalid, GitHub auth/permission failure, no ready label, or ready label applied by an unauthorized account.

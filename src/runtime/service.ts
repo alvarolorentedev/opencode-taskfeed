@@ -1,0 +1,225 @@
+import path from "node:path"
+import type { TaskfeedSnapshot } from "../core/types.js"
+import type { Logger } from "../util/logger.js"
+import type { OpenCodePluginContext } from "../executors/native/bridge.js"
+import { OpenCodeNativeBridge } from "../executors/native/bridge.js"
+import { CapacityManager } from "../storage/capacity.js"
+import { ProjectStore, projectKeyFor } from "../storage/jobs.js"
+import { FileLease, FileMutex, projectLockPath } from "../storage/locks.js"
+import { NodeCommandRunner } from "../util/process.js"
+import { TaskfeedEngine } from "./engine.js"
+import { ServerBackendsProvider } from "./server-backends.js"
+import { PLUGIN_NAME, PLUGIN_VERSION } from "../version.js"
+import { FlowgraphRpc } from "../executors/flowgraph/rpc.js"
+import { FlowgraphWorker } from "../executors/flowgraph/worker.js"
+
+export interface TaskfeedServiceOptions {
+  readonly ctx: OpenCodePluginContext
+  readonly logger: Logger
+  readonly onChange?: (snapshot: TaskfeedSnapshot) => void | Promise<void>
+}
+
+export class TaskfeedService {
+  readonly engine: TaskfeedEngine
+  readonly bridge: OpenCodeNativeBridge
+  private readonly lease: FileLease
+  private readonly logger: Logger
+  private readonly onChange?: (snapshot: TaskfeedSnapshot) => void | Promise<void>
+  private timer?: ReturnType<typeof setInterval>
+  private lastHeartbeat = 0
+  private lastAttempt = 0
+  private lastSnapshot = ""
+  private closed = false
+  private readonly canLead: boolean
+  private readonly worker?: FlowgraphWorker
+
+  static async create(options: TaskfeedServiceOptions): Promise<TaskfeedService> {
+    const projectID = options.ctx.location.project.id
+    const canonical = options.ctx.location.project.canonical
+    const projectKey = projectKeyFor(projectID, canonical)
+    const runner = new NodeCommandRunner()
+    const lock = new FileMutex(await projectLockPath(projectKey, "state"), {
+      staleMs: 30_000,
+      waitMs: 10_000,
+    })
+    const kv = {
+      get: (key: string) => options.ctx.storage.get(key),
+      set: (key: string, value: never) => options.ctx.storage.set(key, value),
+      remove: (key: string) => options.ctx.storage.remove(key),
+      scan: (input: { prefix: string; after?: string; limit?: number }) => options.ctx.storage.scan(input),
+    }
+    const store = new ProjectStore({
+      kv,
+      projectKey,
+      lock,
+    })
+    const rawLimit = options.ctx.options.globalConcurrency
+    const limit =
+      typeof rawLimit === "number" && Number.isInteger(rawLimit) && rawLimit >= 1 && rawLimit <= 64 ? rawLimit : 1
+    const capacity = new CapacityManager(limit)
+    const lease = new FileLease(await projectLockPath(projectKey, "scheduler"), 30_000)
+    const leader = {
+      isLeader: () => lease.isLeader(),
+      heartbeat: () => lease.heartbeat(),
+    }
+    const bridge = new OpenCodeNativeBridge(options.ctx, options.logger)
+    const provider = new ServerBackendsProvider({
+      ctx: options.ctx,
+      bridge,
+      runner,
+      logger: options.logger,
+      projectID,
+      projectKey,
+      canonicalDirectory: canonical,
+      kv,
+    })
+    const engine = new TaskfeedEngine({
+      projectID,
+      canonicalDirectory: canonical,
+      projectKey,
+      store,
+      capacity,
+      leader,
+      provider,
+      logger: options.logger,
+    })
+    const canLead = path.resolve(options.ctx.location.directory) === path.resolve(canonical)
+    const worker = canLead
+      ? undefined
+      : new FlowgraphWorker({
+          kv,
+          projectKey,
+          directory: options.ctx.location.directory,
+          client: options.ctx.rpc(FlowgraphRpc) as never,
+          logger: options.logger,
+        })
+    return new TaskfeedService({
+      engine,
+      bridge,
+      lease,
+      logger: options.logger,
+      canLead,
+      ...(worker === undefined ? {} : { worker }),
+      ...(options.onChange === undefined ? {} : { onChange: options.onChange }),
+    })
+  }
+
+  private constructor(input: {
+    engine: TaskfeedEngine
+    bridge: OpenCodeNativeBridge
+    lease: FileLease
+    logger: Logger
+    canLead: boolean
+    worker?: FlowgraphWorker
+    onChange?: (snapshot: TaskfeedSnapshot) => void | Promise<void>
+  }) {
+    this.engine = input.engine
+    this.bridge = input.bridge
+    this.lease = input.lease
+    this.logger = input.logger
+    this.canLead = input.canLead
+    this.worker = input.worker
+    this.onChange = input.onChange
+  }
+
+  async start(): Promise<void> {
+    if (!this.canLead) {
+      await this.worker?.start()
+      this.logger.info("Taskfeed loaded as a worktree observer; scheduler ownership remains in the canonical checkout")
+      return
+    }
+    await this.attemptLeadership()
+    // Keep the first scheduling pass off the plugin setup path so location
+    // activation and RPC registration are never blocked by GitHub work.
+    setTimeout(() => void this.tick(), 2_000)
+    this.timer = setInterval(() => void this.tick(), 1_000)
+    this.timer.unref?.()
+    this.logger.info("Taskfeed scheduler started", {
+      plugin: PLUGIN_NAME,
+      version: PLUGIN_VERSION,
+      leader: await this.lease.isLeader(),
+    })
+  }
+
+  async stop(): Promise<void> {
+    this.closed = true
+    if (this.timer) clearInterval(this.timer)
+    this.timer = undefined
+    await this.worker?.stop()
+    await this.lease.release()
+  }
+
+  async snapshot(): Promise<TaskfeedSnapshot> {
+    return await this.engine.snapshot()
+  }
+
+  async setEnabled(enabled: boolean): Promise<TaskfeedSnapshot> {
+    await this.engine.setEnabled(enabled)
+    await this.tick()
+    return await this.engine.snapshot()
+  }
+
+  async setPaused(paused: boolean): Promise<TaskfeedSnapshot> {
+    await this.engine.setPaused(paused)
+    return await this.engine.snapshot()
+  }
+
+  async refresh(): Promise<TaskfeedSnapshot> {
+    await this.engine.refresh()
+    return await this.engine.snapshot()
+  }
+
+  async requestControl(input: {
+    action: "dispatch" | "cancel" | "retry" | "cleanup_workspace" | "pause_workflow" | "resume_workflow"
+    jobID: string
+  }): Promise<TaskfeedSnapshot> {
+    await this.engine.requestControl({ ...input, requestedBy: "tui" })
+    await this.tick()
+    return await this.engine.snapshot()
+  }
+
+  private async attemptLeadership(): Promise<void> {
+    if (this.closed || (await this.lease.isLeader())) return
+    const acquired = await this.lease.acquire()
+    if (acquired) {
+      this.logger.info("Taskfeed acquired scheduler ownership")
+      this.lastHeartbeat = Date.now()
+    }
+  }
+
+  private async tick(): Promise<void> {
+    if (this.closed) return
+    const now = Date.now()
+    if (!(await this.lease.isLeader())) {
+      if (now - this.lastAttempt >= 5_000) {
+        this.lastAttempt = now
+        await this.attemptLeadership()
+      }
+      return
+    }
+    if (now - this.lastHeartbeat >= 5_000) {
+      this.lastHeartbeat = now
+      if (!(await this.lease.heartbeat())) {
+        this.logger.warn("Taskfeed scheduler ownership was lost")
+        return
+      }
+    }
+    await this.engine.tick()
+    await this.emitIfChanged()
+  }
+
+  private async emitIfChanged(): Promise<void> {
+    if (!this.onChange) return
+    try {
+      const snapshot = await this.engine.snapshot()
+      const serialized = JSON.stringify(snapshot)
+      if (serialized === this.lastSnapshot) return
+      this.lastSnapshot = serialized
+      await this.onChange(snapshot)
+    } catch (error) {
+      this.logger.warn("could not emit Taskfeed snapshot", {
+        error: error instanceof Error ? error.message : String(error),
+      })
+    }
+  }
+}

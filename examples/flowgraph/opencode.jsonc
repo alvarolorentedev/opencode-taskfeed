@@ -1,0 +1,14 @@
+{
+  "plugins": [
+    {
+      "package": "@alvarolorentedev/opencode-taskfeed",
+      "options": {
+        "globalConcurrency": 1
+      }
+    },
+    "@alvarolorentedev/opencode-flowgraph"
+  ],
+  "experimental": {
+    "location_idle_timeout": false
+  }
+}

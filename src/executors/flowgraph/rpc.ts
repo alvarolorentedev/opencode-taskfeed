@@ -1,0 +1,143 @@
+import { Rpc } from "@opencode/plugin/rpc"
+import { z } from "zod"
+
+const Empty = z.object({}).strict()
+
+const Workflow = z
+  .object({
+    id: z.string(),
+    name: z.string().optional(),
+    description: z.string().optional(),
+    valid: z.boolean(),
+    hash: z.string().optional(),
+    errors: z.array(z.object({ path: z.string(), message: z.string() })).default([]),
+    warnings: z.array(z.string()).default([]),
+  })
+  .passthrough()
+
+const RunSummary = z
+  .object({
+    runID: z.string(),
+    workflowID: z.string(),
+    status: z.string(),
+    revision: z.number(),
+    runSessionID: z.string().nullable().optional(),
+    currentNode: z.string().nullable().optional(),
+    blocker: z.any().nullable().optional(),
+    failure: z.any().nullable().optional(),
+    usage: z.any().optional(),
+  })
+  .passthrough()
+
+const Step = z
+  .object({
+    stepID: z.string(),
+    sessionID: z.string(),
+    nodeID: z.string().optional(),
+    status: z.string().optional(),
+    outcome: z.string().optional(),
+  })
+  .passthrough()
+
+const Blocker = z
+  .object({
+    type: z.string(),
+    message: z.string(),
+    nodeID: z.string().optional(),
+    outcomes: z.array(z.string()).optional(),
+  })
+  .passthrough()
+
+const RunDetail = z
+  .object({
+    run: RunSummary.extend({
+      steps: z.array(Step).default([]),
+    }).passthrough(),
+    currentStep: z.any().nullable().optional(),
+    currentSteps: z.array(Step).optional(),
+    blockers: z.array(Blocker).optional(),
+    pendingPermissions: z.array(z.any()).default([]),
+    resumable: z.boolean().optional(),
+    readOnly: z.literal(true).optional(),
+  })
+  .passthrough()
+
+const Control = z
+  .object({
+    runID: z.string(),
+    requestID: z.string(),
+    expectedRevision: z.number(),
+  })
+  .strict()
+
+export const FlowgraphRpc = Rpc.define({
+  id: "flowgraph",
+  methods: {
+    capabilities: {
+      input: Empty.optional(),
+      output: z
+        .object({
+          plugin: z.object({ name: z.string(), version: z.string() }).passthrough(),
+          rpc: z.object({ id: z.literal("flowgraph"), version: z.literal(1) }).passthrough(),
+        })
+        .passthrough(),
+    },
+    listWorkflows: {
+      input: Empty.optional(),
+      output: z.object({ workflows: z.array(Workflow), directory: z.string() }).passthrough(),
+    },
+    startRun: {
+      input: z.object({ workflowID: z.string(), objective: z.string(), requestID: z.string() }).strict(),
+      output: z.object({ runID: z.string(), status: z.string(), revision: z.number() }).passthrough(),
+    },
+    getRun: {
+      input: z.object({ runID: z.string() }).strict(),
+      output: RunDetail,
+    },
+    getRunStep: {
+      input: z.object({ runID: z.string(), stepID: z.string() }).strict(),
+      output: z
+        .object({
+          stepID: z.string(),
+          nodeID: z.string().optional(),
+          result: z
+            .object({
+              outcome: z.string().optional(),
+              summary: z.string().optional(),
+              feedback: z.string().optional(),
+              evidence: z.array(z.object({ kind: z.string(), value: z.string() })).optional(),
+            })
+            .passthrough()
+            .optional(),
+        })
+        .passthrough(),
+    },
+    respondRun: {
+      input: Control.extend({
+        nodeID: z.string().optional(),
+        outcome: z.string(),
+        summary: z.string().optional(),
+        feedback: z.string().optional(),
+      }).strict(),
+      output: z.object({ run: RunSummary }).passthrough(),
+    },
+    pauseRun: {
+      input: Control,
+      output: z.object({ run: RunSummary }).passthrough(),
+    },
+    resumeRun: {
+      input: Control.extend({ confirmRetry: z.boolean().optional() }).strict(),
+      output: z.object({ run: RunSummary }).passthrough(),
+    },
+    cancelRun: {
+      input: Control,
+      output: z.object({ run: RunSummary }).passthrough(),
+    },
+  },
+  events: {},
+})
+
+export type FlowgraphRpcDefinition = typeof FlowgraphRpc
+export type FlowgraphRunDetail = z.infer<typeof RunDetail>
+export type FlowgraphRun = z.infer<typeof RunSummary>
+export type FlowgraphStep = z.infer<typeof Step>

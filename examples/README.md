@@ -1,0 +1,6 @@
+# Examples
+
+- [native-agent](native-agent/): GitHub issue → existing OpenCode agent → draft PR review.
+- [flowgraph](flowgraph/): GitHub issue → existing Flowgraph workflow → external human gate.
+- [headless](headless/): persistent OpenCode server operation.
+- [approvals](approvals/): authorized reviewer commands and publication expectations.

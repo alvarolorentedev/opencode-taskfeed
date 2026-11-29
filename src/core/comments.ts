@@ -1,0 +1,140 @@
+import type { ExecutionEvidence, Gate, Job } from "./types.js"
+import { approvalCommand, changesCommand, outcomeCommand } from "./approval.js"
+
+function quote(value: string, max = 6_000): string {
+  return value.trim().slice(0, max) || "No summary was supplied."
+}
+
+function evidenceLines(evidence: readonly ExecutionEvidence[]): string {
+  if (evidence.length === 0) return "- No structured evidence supplied."
+  return evidence
+    .slice(0, 20)
+    .map((item) => `- **${item.kind}**: ${item.value.slice(0, 1_000)}`)
+    .join("\n")
+}
+
+export function gateMarker(gateID: string): string {
+  return `<!-- taskfeed:gate:${gateID} -->`
+}
+
+export function resultMarker(jobID: string): string {
+  return `<!-- taskfeed:result:${jobID} -->`
+}
+
+export function gateComment(input: {
+  job: Job
+  gate: Gate
+  summary: string
+  evidence: readonly ExecutionEvidence[]
+}): string {
+  const { job, gate } = input
+  const commands =
+    gate.kind === "native_review"
+      ? [
+          "```text",
+          approvalCommand(gate.id, gate.revision),
+          "```",
+          "",
+          "Request a rework:",
+          "```text",
+          changesCommand(gate.id, gate.revision),
+          "```",
+        ]
+      : workflowCommands(gate)
+  return [
+    `## Taskfeed review requested for #${job.task.issueNumber}`,
+    "",
+    `**${job.task.title}**`,
+    "",
+    `- Execution: ${job.execution.type} \`${job.execution.name}\``,
+    ...(job.workspace ? [`- Branch: \`${job.workspace.branch}\``] : []),
+    ...(gate.pullRequestURL
+      ? [`- Draft pull request: ${gate.pullRequestURL}`]
+      : ["- Remote review artifact: **unavailable**"]),
+    ...(gate.remoteHeadSHA
+      ? [`- Reviewed commit: \`${gate.remoteHeadSHA}\``]
+      : gate.commitSHA
+        ? [`- Worktree commit: \`${gate.commitSHA}\``]
+        : []),
+    "",
+    "### Summary",
+    "",
+    quote(input.summary),
+    "",
+    "### Evidence",
+    "",
+    evidenceLines(input.evidence),
+    "",
+    "### Decision",
+    "",
+    ...commands,
+    "",
+    "Only configured Taskfeed approvers can decide this gate. Stale revisions, edited/replayed commands and unauthorized users are rejected.",
+    "Taskfeed does not merge or deploy.",
+  ].join("\n")
+}
+
+function workflowCommands(gate: Gate): string[] {
+  const outcomes = gate.outcomes ?? []
+  const lines: string[] = []
+  if (outcomes.includes("approved")) {
+    lines.push("```text", approvalCommand(gate.id, gate.revision), "```", "")
+  }
+  if (outcomes.includes("changes_requested")) {
+    lines.push("Request changes:", "```text", changesCommand(gate.id, gate.revision), "```", "")
+  }
+  if (lines.length === 0) {
+    lines.push(
+      "This Flowgraph gate has no standard approved/changes_requested outcome. Use one of its declared outcomes:",
+      "```text",
+      outcomes.map((outcome) => outcomeCommand(gate.id, gate.revision, outcome)).join("\n") || "(none declared)",
+      "```",
+      "",
+    )
+  }
+  return lines
+}
+
+export function resultComment(input: {
+  job: Job
+  summary: string
+  evidence: readonly ExecutionEvidence[]
+}): string {
+  const { job } = input
+  return [
+    `## Taskfeed completed #${job.task.issueNumber}`,
+    "",
+    `**${job.task.title}**`,
+    "",
+    ...(job.gate?.pullRequestURL ? [`- Draft pull request: ${job.gate.pullRequestURL}`] : []),
+    ...(job.gate?.remoteHeadSHA
+      ? [`- Reviewed commit: \`${job.gate.remoteHeadSHA}\``]
+      : job.gate?.commitSHA
+        ? [`- Worktree commit: \`${job.gate.commitSHA}\``]
+        : []),
+    ...(job.workspace ? [`- Branch: \`${job.workspace.branch}\``] : []),
+    "",
+    "### Result",
+    "",
+    quote(input.summary),
+    "",
+    "### Evidence",
+    "",
+    evidenceLines(input.evidence),
+    "",
+    "Taskfeed does not merge or deploy. Any merge remains a human decision.",
+  ].join("\n")
+}
+
+export function blockerComment(job: Job): string {
+  return [
+    `## Taskfeed blocked #${job.task.issueNumber}`,
+    "",
+    `**${job.task.title}**`,
+    "",
+    `\`${job.blocker?.code ?? "blocked"}\`: ${quote(job.blocker?.message ?? "Execution needs attention.", 2_000)}`,
+    ...(job.blocker?.action ? ["", `Required action: ${job.blocker.action}`] : []),
+    "",
+    "The workspace and session state were retained. Taskfeed will not guess whether it is safe to replay this execution.",
+  ].join("\n")
+}

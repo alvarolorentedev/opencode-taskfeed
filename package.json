@@ -1,0 +1,84 @@
+{
+  "name": "@alvarolorentedev/opencode-taskfeed",
+  "version": "0.1.0",
+  "description": "Turn your backlog into agent work. Native GitHub automation for OpenCode.",
+  "type": "module",
+  "license": "Apache-2.0",
+  "exports": {
+    ".": "./src/index.ts",
+    "./tui": "./src/tui.tsx",
+    "./rpc": "./src/rpc.ts",
+    "./server": "./src/index.ts",
+    "./core": "./src/core/index.ts"
+  },
+  "files": [
+    "src",
+    "docs",
+    "examples",
+    "AGENTS.md",
+    "README.md",
+    "LICENSE",
+    "package.json"
+  ],
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "build": "bun run typecheck",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "test:unit": "vitest run tests/unit",
+    "test:integration": "vitest run tests/integration",
+    "test:real": "vitest run tests/real",
+    "check": "bun run typecheck && bun run test",
+    "verify:pack": "bun run scripts/verify-pack.ts",
+    "prepublishOnly": "bun run check && bun run verify:pack"
+  },
+  "engines": {
+    "bun": ">=1.2.0",
+    "node": ">=20.19.0"
+  },
+  "dependencies": {
+    "@opencode/client": "2.3.2",
+    "@opencode/plugin": "2.3.2",
+    "yaml": "^2.8.1",
+    "zod": "^4.1.12"
+  },
+  "peerDependencies": {
+    "@opentui/core": ">=0.8.0",
+    "@opentui/solid": ">=0.8.0",
+    "solid-js": ">=1.9.0"
+  },
+  "peerDependenciesMeta": {
+    "@opentui/core": { "optional": true },
+    "@opentui/solid": { "optional": true },
+    "solid-js": { "optional": true }
+  },
+  "devDependencies": {
+    "@opencode/theme": "2.3.2",
+    "@opentui/core": "0.8.0",
+    "@opentui/solid": "0.8.0",
+    "@types/node": "^22.10.0",
+    "solid-js": "1.9.17",
+    "typescript": "^5.7.2",
+    "vitest": "^4.1.12"
+  },
+  "keywords": [
+    "opencode",
+    "opencode-plugin",
+    "taskfeed",
+    "github",
+    "automation",
+    "flowgraph",
+    "agents"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/alvarolorentedev/opencode-taskfeed.git"
+  },
+  "homepage": "https://github.com/alvarolorentedev/opencode-taskfeed#readme",
+  "bugs": {
+    "url": "https://github.com/alvarolorentedev/opencode-taskfeed/issues"
+  },
+  "publishConfig": {
+    "access": "public"
+  }
+}

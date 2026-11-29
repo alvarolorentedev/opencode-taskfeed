@@ -1,0 +1,161 @@
+import type {
+  DecisionComment,
+  ExecutionEvidence,
+  ExecutionMode,
+  ExecutionObservation,
+  Gate,
+  IssueSummary,
+  IssueTask,
+  LinkedPullRequest,
+  PublicationResult,
+  PublishedComment,
+  Workspace,
+} from "./types.js"
+
+export interface SourceValidation {
+  readonly defaultBranch: string
+  readonly repository: string
+}
+
+export interface ReadyListing {
+  readonly issues: readonly IssueSummary[]
+  readonly skipped: readonly { number: number; reason: string }[]
+}
+
+export interface WorkSource {
+  readonly repository: string
+  validate(signal?: AbortSignal): Promise<SourceValidation>
+  ensureLabels(labels: readonly string[], signal?: AbortSignal): Promise<void>
+  listReady(input: { triggerLabels: readonly string[]; enqueueUsers: readonly string[]; signal?: AbortSignal }): Promise<ReadyListing>
+  loadIssue(summary: IssueSummary, signal?: AbortSignal): Promise<IssueTask>
+  readDecisions(job: { task: { repository: string; issueNumber: number } }, signal?: AbortSignal): Promise<readonly DecisionComment[]>
+  applyLabels(
+    input: { repository: string; issueNumber: number; add: readonly string[]; remove: readonly string[] },
+    signal?: AbortSignal,
+  ): Promise<void>
+  upsertComment(
+    input: {
+      repository: string
+      issueNumber: number
+      marker: string
+      body: string
+      commentID?: number
+      signal?: AbortSignal
+    },
+  ): Promise<PublishedComment>
+  listLinkedPullRequests(repository: string, issueNumber: number, signal?: AbortSignal): Promise<readonly LinkedPullRequest[]>
+}
+
+export interface WorkspaceState {
+  readonly exists: boolean
+  readonly clean: boolean
+  readonly headSHA?: string
+  readonly dirtyFiles: readonly string[]
+}
+
+export interface WorkspaceProvider {
+  prepare(input: { jobID: string; issueNumber: number; title: string; baseBranch?: string }): Promise<Workspace>
+  state(workspace: Workspace): Promise<WorkspaceState>
+  cleanup(workspace: Workspace): Promise<void>
+}
+
+export interface ExecutionStart {
+  readonly sessionID?: string
+  readonly runID?: string
+  readonly runRevision?: number
+  readonly promptMessageID?: string
+  readonly rootSessionID?: string
+}
+
+export interface ExecutionInspectionInput {
+  readonly jobID: string
+  readonly sessionID?: string
+  readonly runID?: string
+  readonly workspaceDirectory?: string
+}
+
+export interface Executor {
+  readonly mode: ExecutionMode["type"]
+  validate(input: { name: string; canonicalDirectory: string }): Promise<void>
+  start(input: {
+    jobID: string
+    task: IssueTask
+    workspace: Workspace
+    prompt: string
+    idempotencyKey: string
+    execution: ExecutionMode
+    attempt: number
+  }): Promise<ExecutionStart>
+  /** Native execution creates a session first, then admits its prompt. */
+  submit?(input: {
+    jobID: string
+    task: IssueTask
+    workspace: Workspace
+    sessionID?: string
+    prompt: string
+    attempt: number
+  }): Promise<{ promptMessageID?: string }>
+  inspect(input: ExecutionInspectionInput & { promptMessageID?: string }): Promise<ExecutionObservation>
+  respond(input: {
+    jobID: string
+    task: IssueTask
+    sessionID?: string
+    runID?: string
+    workspaceDirectory: string
+    gate: Gate
+    decision: { kind: "approved" | "changes_requested" | "outcome"; outcome?: string; feedback: string }
+    requestID: string
+    attempt: number
+  }): Promise<ExecutionStart>
+  cancel(input: ExecutionInspectionInput): Promise<{ confirmed: boolean; observation?: ExecutionObservation }>
+  recover?(input: {
+    jobID: string
+    workspace: Workspace
+    attempt: number
+  }): Promise<ExecutionStart | undefined>
+  pause?(input: ExecutionInspectionInput): Promise<void>
+  resume?(input: ExecutionInspectionInput): Promise<void>
+}
+
+export interface PublicationInput {
+  readonly jobID: string
+  readonly repository: string
+  readonly issueNumber: number
+  readonly title: string
+  readonly issueURL: string
+  readonly branch: string
+  readonly baseSHA: string
+  readonly headSHA: string
+  readonly workspace: Workspace
+  readonly summary: string
+  readonly evidence: readonly ExecutionEvidence[]
+  readonly existingPullRequest?: { number: number; url: string; headSHA: string }
+}
+
+export interface Publisher {
+  readonly enabled: boolean
+  publish(input: PublicationInput): Promise<PublicationResult>
+}
+
+export interface CapacityPort {
+  acquire(input: { projectKey: string; jobID: string; state?: "active" | "ambiguous"; recover?: boolean }): Promise<{
+    token: string
+    state: "active" | "ambiguous"
+    projectKey: string
+    jobID: string
+  } | undefined>
+  heartbeat(slot: { projectKey: string; jobID: string; token: string }): Promise<boolean>
+  markAmbiguous(slot: { projectKey: string; jobID: string; token: string }): Promise<unknown>
+  release(slot: { projectKey: string; jobID: string; token: string }): Promise<boolean>
+  snapshot(): Promise<{
+    limit: number
+    used: number
+    ambiguous: number
+    slots: readonly { projectKey: string; jobID: string; state: "active" | "ambiguous"; heartbeatAt: number }[]
+  }>
+}
+
+export interface LeaderPort {
+  isLeader(): Promise<boolean>
+  heartbeat(): Promise<boolean>
+}
