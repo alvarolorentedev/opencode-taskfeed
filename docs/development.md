@@ -200,13 +200,13 @@ A new trusted publisher must complete a successful OIDC publish within **2
 days**. Bump to the next prerelease, commit, tag, and push the tag:
 
 ```sh
-# edit package.json and src/version.ts to 0.1.0-alpha.4
+# edit package.json and src/version.ts to 0.1.0-alpha.5
 bun run check:version
 git add package.json src/version.ts docs/releases
-git commit -m "release: v0.1.0-alpha.4"
+git commit -m "release: v0.1.0-alpha.5"
 git push
-git tag v0.1.0-alpha.4
-git push origin v0.1.0-alpha.4
+git tag v0.1.0-alpha.5
+git push origin v0.1.0-alpha.5
 ```
 
 The tag must match both versions exactly:
@@ -221,6 +221,7 @@ The tag must match both versions exactly:
 | `0.1.0-alpha.2` | `next` | Prerelease |
 | `0.1.0-alpha.3` | `next` | Prerelease |
 | `0.1.0-alpha.4` | `next` | Prerelease |
+| `0.1.0-alpha.5` | `next` | Prerelease |
 | `0.1.0-beta.1` | `next` | Prerelease |
 | `0.1.0` | `latest` | Stable |
 | `0.1.1` | `latest` | Stable |
@@ -282,7 +283,7 @@ npm audit signatures
 Publish a fixed version and deprecate the broken one:
 
 ```sh
-npm deprecate @alvarolorentedev/opencode-taskfeed@0.1.0-alpha.2 "Broken prerelease; use 0.1.0-alpha.4"
+npm deprecate @alvarolorentedev/opencode-taskfeed@0.1.0-alpha.2 "Broken prerelease; use 0.1.0-alpha.5"
 ```
 
 Do not rewrite tags. The workflow publishes exactly the tagged commit.

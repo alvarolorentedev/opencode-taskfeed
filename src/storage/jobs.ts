@@ -1,6 +1,15 @@
 import type { Schema } from "effect"
 import { FileMutex } from "./locks.js"
-import { ControlRequestSchema, JobSchema, SettingsSchema, type ControlRequest, type Job, type Settings } from "../core/types.js"
+import {
+  ControlRequestSchema,
+  JobRemovalSchema,
+  JobSchema,
+  SettingsSchema,
+  type ControlRequest,
+  type Job,
+  type JobRemoval,
+  type Settings,
+} from "../core/types.js"
 import { stableHash } from "../util/ids.js"
 
 export interface KVPort {
@@ -68,6 +77,10 @@ export class ProjectStore {
     return `${this.projectKey}/scheduler-generation`
   }
 
+  private removalKey(taskKey: string): string {
+    return `${this.prefix("removed")}${stableHash(taskKey, 40)}`
+  }
+
   async setSchedulerGeneration(generation: string): Promise<void> {
     await this.kv.set(this.schedulerGenerationKey(), generation as never)
   }
@@ -110,6 +123,115 @@ export class ProjectStore {
     const value = await this.kv.get(this.indexKey(taskKey))
     if (typeof value !== "string") return undefined
     return await this.get(value)
+  }
+
+  async removals(): Promise<JobRemoval[]> {
+    const values: JobRemoval[] = []
+    let after: string | undefined
+    for (;;) {
+      const page = await this.kv.scan({ prefix: this.prefix("removed"), ...(after === undefined ? {} : { after }), limit: 100 })
+      for (const entry of page.entries) {
+        const parsed = JobRemovalSchema.safeParse(entry.value)
+        if (!parsed.success) throw new StateCorruptionError(entry.key, "Stored Taskfeed removal record is invalid")
+        values.push(parsed.data)
+      }
+      if (page.next === undefined) break
+      after = page.next
+    }
+    return values.sort((a, b) => a.removedAt - b.removedAt || a.taskKey.localeCompare(b.taskKey))
+  }
+
+  async removalForJob(jobID: string): Promise<JobRemoval | undefined> {
+    return (await this.removals()).find((removal) => removal.jobID === jobID)
+  }
+
+  async markRemoved(removal: JobRemoval): Promise<JobRemoval> {
+    const lock = await this.mutex.acquire()
+    if (!lock) throw new Error("Taskfeed state lock is unavailable")
+    try {
+      const parsed = JobRemovalSchema.parse(removal)
+      await this.kv.set(this.removalKey(parsed.taskKey), parsed as never)
+      return parsed
+    } finally {
+      await lock.release()
+    }
+  }
+
+  async clearRemoved(taskKey: string): Promise<void> {
+    const lock = await this.mutex.acquire()
+    if (!lock) throw new Error("Taskfeed state lock is unavailable")
+    try {
+      await this.kv.remove(this.removalKey(taskKey))
+    } finally {
+      await lock.release()
+    }
+  }
+
+  async remove(jobID: string): Promise<Job | undefined> {
+    const lock = await this.mutex.acquire()
+    if (!lock) throw new Error("Taskfeed state lock is unavailable")
+    try {
+      const job = await this.get(jobID)
+      if (!job) return undefined
+      await this.kv.remove(this.jobKey(jobID))
+      const indexed = await this.findByTaskKey(job.taskKey)
+      if (indexed?.jobID === job.jobID) await this.kv.remove(this.indexKey(job.taskKey))
+      return job
+    } finally {
+      await lock.release()
+    }
+  }
+
+  async removeIndex(taskKey: string): Promise<void> {
+    const lock = await this.mutex.acquire()
+    if (!lock) throw new Error("Taskfeed state lock is unavailable")
+    try {
+      await this.kv.remove(this.indexKey(taskKey))
+    } finally {
+      await lock.release()
+    }
+  }
+
+  async removeIndexKey(key: string): Promise<boolean> {
+    if (!key.startsWith(this.prefix("index"))) return false
+    const lock = await this.mutex.acquire()
+    if (!lock) throw new Error("Taskfeed state lock is unavailable")
+    try {
+      await this.kv.remove(key)
+      return true
+    } finally {
+      await lock.release()
+    }
+  }
+
+  async indexEntries(): Promise<Array<{ key: string; jobID: string }>> {
+    const entries: Array<{ key: string; jobID: string }> = []
+    let after: string | undefined
+    for (;;) {
+      const page = await this.kv.scan({ prefix: this.prefix("index"), ...(after === undefined ? {} : { after }), limit: 100 })
+      for (const entry of page.entries) {
+        if (typeof entry.value === "string") entries.push({ key: entry.key, jobID: entry.value })
+      }
+      if (page.next === undefined) break
+      after = page.next
+    }
+    return entries
+  }
+
+  async removeControlsForJob(jobID: string): Promise<void> {
+    const lock = await this.mutex.acquire()
+    if (!lock) throw new Error("Taskfeed state lock is unavailable")
+    try {
+      for (const control of await this.controls()) {
+        if (control.jobID === jobID) await this.kv.remove(this.controlKey(control.id))
+      }
+    } finally {
+      await lock.release()
+    }
+  }
+
+  async hasSettings(): Promise<boolean> {
+    return (await this.kv.get(this.settingsKey())) !== undefined
   }
 
   async create(job: Job): Promise<Job> {
@@ -212,6 +334,37 @@ export class ProjectStore {
       })
       await this.kv.set(this.settingsKey(), next as never)
       return next
+    } finally {
+      await lock.release()
+    }
+  }
+
+  async projectKeys(): Promise<string[]> {
+    const keys: string[] = []
+    let after: string | undefined
+    for (;;) {
+      const page = await this.kv.scan({ prefix: `${this.projectKey}/`, ...(after === undefined ? {} : { after }), limit: 100 })
+      keys.push(...page.entries.map((entry) => entry.key))
+      if (page.next === undefined) break
+      after = page.next
+    }
+    return keys
+  }
+
+  /**
+   * Removes every Taskfeed key owned by this project, except the scheduler
+   * generation used to fence Flowgraph workers. Capacity slots live outside
+   * this prefix and are released separately through fencing.
+   */
+  async resetProjectState(): Promise<void> {
+    const lock = await this.mutex.acquire()
+    if (!lock) throw new Error("Taskfeed state lock is unavailable")
+    try {
+      const generation = this.schedulerGenerationKey()
+      for (const key of await this.projectKeys()) {
+        if (key === generation) continue
+        await this.kv.remove(key)
+      }
     } finally {
       await lock.release()
     }

@@ -11,7 +11,7 @@ Taskfeed is an OpenCode V2 plugin. It discovers GitHub issues that an authorized
 Taskfeed is not another coding harness, agent platform, model provider, SDLC engine, or dashboard. It brings your existing agents, models, permissions and workflows to work that already exists in GitHub.
 
 - npm package: `@alvarolorentedev/opencode-taskfeed`
-- Current release: `0.1.0-alpha.4` (native workflow prerelease)
+- Current release: `0.1.0-alpha.5` (native workflow prerelease)
 - License: Apache 2.0
 - OpenCode V2 plugin APIs are the integration boundary
 
@@ -59,7 +59,7 @@ Add the explicit prerelease version through OpenCode's plugin configuration. A p
 ```jsonc title="~/.config/opencode/opencode.jsonc"
 {
   "plugins": [
-    "@alvarolorentedev/opencode-taskfeed@0.1.0-alpha.4"
+    "@alvarolorentedev/opencode-taskfeed@0.1.0-alpha.5"
   ]
 }
 ```
@@ -68,7 +68,7 @@ Or project-local:
 
 ```jsonc title="opencode.jsonc"
 {
-  "plugins": ["@alvarolorentedev/opencode-taskfeed@0.1.0-alpha.4"]
+  "plugins": ["@alvarolorentedev/opencode-taskfeed@0.1.0-alpha.5"]
 }
 ```
 
@@ -275,11 +275,13 @@ Keys:
 | `t` | Retry safely; exhausted limits require the explicit one-extra-attempt confirmation and never reset the counter |
 | `g` | Recover a blocked native job after proving no prompt, background work or permission is active |
 | `o` | Explicitly accept orphan recovery when the recorded native session was deleted; releases only that job's capacity after re-confirming the missing session and checking for other active executions |
+| `z` | Delete a job record after showing its state, issue, session, worktree and retained capacity; ambiguous executions require a second administrative override |
+| `e` | Explicitly re-enqueue a ready GitHub issue after its prior job record was removed |
 | `c` | Clean up a clean, terminal worktree; branch/commits are kept |
 | `w` | Pause/resume a Flowgraph run where supported |
 | `r` | Refresh |
 
-`/taskfeed on`, `/taskfeed off`, `/taskfeed pause`, `/taskfeed resume` and `/taskfeed refresh` are also available. In headless mode, `/taskfeed-status` prints the current status without shadowing the interactive command.
+`/taskfeed on`, `/taskfeed off`, `/taskfeed pause`, `/taskfeed resume` and `/taskfeed refresh` are also available. Administrative commands are `/taskfeed maintenance`, `/taskfeed enqueue <issue-number>`, `/taskfeed reset preview` and `/taskfeed reset`. In headless mode, `/taskfeed-status` prints the current status without shadowing the interactive command.
 
 The TUI controls through the typed Taskfeed RPC. A worktree TUI queues control requests through shared storage; the canonical scheduler owner executes them. No separate daemon or web dashboard is created.
 
@@ -332,6 +334,16 @@ State is durable in OpenCode's native plugin storage; scheduler/state locks and 
 - keeps dirty worktrees and branches;
 - releases capacity only after explicit completion, cancellation, a proven inactive state, or the explicit orphan recovery action.
 
+## Job removal, maintenance and reset
+
+`z` deletes the selected job record after displaying its status, GitHub issue, native session or Flowgraph run, worktree and retained capacity. A blocked or capacity-ambiguous job requires a second explicit administrative override. Taskfeed first checks the exact job and attempt for a discoverable active execution and refuses when one may still be running. Deletion removes the job record, issue index, pending decisions and controls, review gate and Taskfeed-owned status labels when GitHub is reachable. It releases only that job's token+generation-fenced capacity reservation. Git branches, commits, worktrees, pull requests and native OpenCode sessions are preserved.
+
+A durable removal tombstone prevents the scheduler from recreating a deleted job from a ready label that still exists. `/taskfeed enqueue <issue-number>` or `e` explicitly clears that tombstone and re-enqueues the issue when it is still ready and authorized. Deletion is idempotent: if the process stops after the tombstone or record removal, repeating the delete resumes cleanup.
+
+`/taskfeed maintenance` is read-only until a finding is selected. It reports missing native sessions, missing worktrees, unreferenced or orphaned capacity reservations, dangling issue indexes and controls, and jobs whose GitHub issue is closed or deleted. Temporary provider, filesystem or GitHub failures are warnings, not confirmed findings. Selecting a finding offers explicit removal, with a separate override for orphaned capacity.
+
+`/taskfeed reset preview` shows exactly which jobs, indexes, controls, tombstones, runtime settings and capacity reservations would be removed. `/taskfeed reset` requires confirmation and disabled automation, and refuses while an execution is active or inactivity is unverified. It removes only the current project's Taskfeed state and releases only that project's verified inactive capacity reservations. Git branches, commits, worktrees, `.taskfeed/config.yaml`, pull requests, native OpenCode sessions and other Taskfeed projects are untouched. Reset does not rewrite GitHub labels or comments; use job deletion for Taskfeed status-label cleanup. Because reset clears runtime settings, `scheduler.enabled` must already be `false` in configuration; a runtime-only disable is not enough.
+
 ## Configuration reference
 
 | Key | Default | Notes |
@@ -369,7 +381,7 @@ Plugin option:
 {
   "plugins": [
     {
-      "package": "@alvarolorentedev/opencode-taskfeed@0.1.0-alpha.4",
+      "package": "@alvarolorentedev/opencode-taskfeed@0.1.0-alpha.5",
       "options": { "globalConcurrency": 2 }
     }
   ]

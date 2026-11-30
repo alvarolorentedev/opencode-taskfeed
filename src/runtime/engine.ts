@@ -19,11 +19,15 @@ import type {
   IssueSummary,
   IssueTask,
   Job,
+  JobRemoval,
   JobStatus,
   JobView,
   LinkedPullRequest,
+  MaintenanceFinding,
+  MaintenanceReport,
   PublicationResult,
   PullRequestInfo,
+  ResetReport,
   Workspace,
 } from "../core/types.js"
 import { JobSchema, type TaskfeedSnapshot } from "../core/types.js"
@@ -83,6 +87,19 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
 }
 
+function errorCode(error: unknown): string | undefined {
+  return typeof error === "object" && error !== null && "code" in error && typeof error.code === "string"
+    ? error.code
+    : undefined
+}
+
+interface RemovalVerification {
+  readonly active: boolean
+  readonly verifiedInactive: boolean
+  readonly ambiguous: boolean
+  readonly reason: string
+}
+
 export class TaskfeedEngine {
   private readonly options: EngineOptions
   private readonly now: () => number
@@ -101,6 +118,7 @@ export class TaskfeedEngine {
   private prepared = false
   private prepareRetryAt = 0
   private tickPromise: Promise<void> | undefined
+  private exclusiveTail: Promise<void> = Promise.resolve()
 
   constructor(options: EngineOptions) {
     this.options = options
@@ -112,10 +130,28 @@ export class TaskfeedEngine {
   async tick(): Promise<void> {
     if (this.options.canLead === false) return
     if (this.tickPromise) return await this.tickPromise
-    this.tickPromise = this.runTick().finally(() => {
+    this.tickPromise = this.exclusive(() => this.runTick()).finally(() => {
       this.tickPromise = undefined
     })
     return await this.tickPromise
+  }
+
+  private async exclusive<T>(work: () => Promise<T>): Promise<T> {
+    const previous = this.exclusiveTail
+    let release!: () => void
+    const current = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    this.exclusiveTail = previous.then(
+      () => current,
+      () => current,
+    )
+    await previous.catch(() => undefined)
+    try {
+      return await work()
+    } finally {
+      release()
+    }
   }
 
   private async runTick(): Promise<void> {
@@ -600,6 +636,669 @@ export class TaskfeedEngine {
       })
     })
     await this.syncLabels(await this.options.store.get(jobID), backend)
+  }
+
+  async deleteJob(jobID: string, authorizeAmbiguous = false): Promise<{ removed: boolean; capacityReleased: boolean; warnings: string[] }> {
+    return await this.exclusive(() => this.deleteJobInner(jobID, authorizeAmbiguous))
+  }
+
+  private async deleteJobInner(jobID: string, authorizeAmbiguous: boolean): Promise<{ removed: boolean; capacityReleased: boolean; warnings: string[] }> {
+    this.assertSchedulerOwner("delete a job")
+    await this.requireLeader("delete a job")
+    const warnings: string[] = []
+    const job = await this.options.store.get(jobID)
+    if (!job) {
+      const removal = await this.options.store.removalForJob(jobID)
+      if (!removal) throw new Error("Taskfeed job not found")
+      const backend = await this.loadBackend()
+      const capacityReleased = await this.releaseProjectCapacity(jobID)
+      await this.options.store.removeIndex(removal.taskKey)
+      await this.options.store.removeControlsForJob(jobID)
+      if (backend) {
+        const warning = await this.removeGitHubLabels(removal, backend)
+        if (warning) warnings.push(warning)
+      } else {
+        warnings.push("GitHub status labels were not checked because Taskfeed configuration is unavailable")
+      }
+      for (const warning of warnings) this.addWarning(warning)
+      return { removed: true, capacityReleased, warnings }
+    }
+    if (job.status === "awaiting_approval") {
+      throw new Error("Refusing to delete a job awaiting review; cancel it first so its gate is closed explicitly.")
+    }
+    const backend = await this.loadBackend()
+    const verification = await this.verifyJobInactive(job, backend, false)
+    if (verification.active) throw new Error(`Refusing to delete an active job: ${verification.reason}`)
+    if (!verification.verifiedInactive) {
+      throw new Error(`Refusing to delete because execution inactivity is unverified: ${verification.reason}`)
+    }
+    const slot = await this.projectCapacitySlot(jobID)
+    const ambiguous = job.status === "blocked" || job.capacity?.state === "ambiguous" || (slot !== undefined && !job.capacity) || verification.ambiguous
+    if (ambiguous && !authorizeAmbiguous) {
+      throw new Error(
+        `Administrative override required: ${verification.reason} Inspect the native session and confirm that no discoverable execution is active before deleting this job.`,
+      )
+    }
+    await this.requireLeader("delete a job")
+    const labels = backend ? this.statusLabelsFor(job, backend) : []
+    await this.options.store.markRemoved({
+      version: 1,
+      jobID: job.jobID,
+      taskKey: job.taskKey,
+      repository: job.task.repository,
+      issueNumber: job.task.issueNumber,
+      labels,
+      reason: verification.reason,
+      removedAt: this.now(),
+    })
+    const capacityReleased = await this.releaseProjectCapacity(job.jobID)
+    if (!capacityReleased) throw new Error("Capacity release could not be confirmed; the job record was retained")
+    await this.options.store.remove(job.jobID)
+    await this.options.store.removeControlsForJob(job.jobID)
+    if (backend) {
+      const removal = await this.options.store.removalForJob(job.jobID)
+      if (removal) {
+        const warning = await this.removeGitHubLabels(removal, backend)
+        if (warning) warnings.push(warning)
+      }
+    } else if (labels.length > 0) {
+      warnings.push("GitHub status labels were not removed because Taskfeed configuration is unavailable")
+    }
+    for (const warning of warnings) this.addWarning(warning)
+    return { removed: true, capacityReleased, warnings }
+  }
+
+  async maintenance(): Promise<MaintenanceReport> {
+    this.assertSchedulerOwner("inspect Taskfeed state")
+    const now = this.now()
+    const findings: MaintenanceFinding[] = []
+    const warnings: string[] = []
+    const jobs = await this.options.store.list()
+    const jobIDs = new Set(jobs.map((job) => job.jobID))
+    const backend = await this.loadBackend()
+    const slots = (await this.options.capacity.snapshot().catch((error) => {
+      warnings.push(`Could not inspect capacity reservations: ${errorMessage(error)}`)
+      return undefined
+    }))?.slots.filter((slot) => slot.projectKey === this.options.projectKey) ?? []
+    const slotByJob = new Map(slots.map((slot) => [slot.jobID, slot]))
+
+    for (const job of jobs) {
+      const problems: string[] = []
+      let sessionMissing = false
+      let active = false
+      const verification = await this.verifyJobInactive(job, backend, false)
+      if (verification.active) {
+        active = true
+        problems.push(verification.reason)
+      }
+      if (job.execution.type === "agent" && job.executionRef?.sessionID && backend) {
+        try {
+          const observation = await this.executorFor(backend, job).inspect({
+            jobID: job.jobID,
+            sessionID: job.executionRef.sessionID,
+            promptMessageID: job.executionRef.promptMessageID,
+            workspaceDirectory: job.workspace?.directory,
+          })
+          if (observation.state === "blocked" && observation.error?.code === "session_missing") {
+            sessionMissing = true
+            problems.push("Native session is missing")
+          } else if (
+            observation.state === "running" ||
+            observation.state === "starting" ||
+            observation.state === "paused" ||
+            observation.state === "awaiting_approval" ||
+            (observation.state === "blocked" && observation.error?.code === "permission_pending")
+          ) {
+            active = true
+            problems.push(`Native execution may be active (${observation.state})`)
+          }
+        } catch (error) {
+          warnings.push(`Could not inspect native session for #${job.task.issueNumber}: ${errorMessage(error)}`)
+        }
+      } else if (job.executionRef && job.execution.type === "workflow" && backend) {
+        try {
+          const observation = await this.executorFor(backend, job).inspect({
+            jobID: job.jobID,
+            runID: job.executionRef.runID,
+            workspaceDirectory: job.workspace?.directory,
+          })
+          if (observation.state === "blocked" && observation.error?.code === "run_missing") {
+            problems.push("Flowgraph run reference is missing")
+          } else if (
+            observation.state === "running" ||
+            observation.state === "starting" ||
+            observation.state === "paused" ||
+            observation.state === "awaiting_approval"
+          ) {
+            active = true
+            problems.push(`Flowgraph run may be active (${observation.state})`)
+          }
+        } catch (error) {
+          warnings.push(`Could not inspect Flowgraph run for #${job.task.issueNumber}: ${errorMessage(error)}`)
+        }
+      }
+      if (!job.workspace) {
+        if (job.executionRef || job.capacity) problems.push("Worktree reference is missing")
+      } else if (backend) {
+        try {
+          const state = await backend.workspace.state(job.workspace)
+          if (!state.exists) problems.push("Worktree is missing")
+        } catch (error) {
+          warnings.push(`Could not inspect worktree for #${job.task.issueNumber}: ${errorMessage(error)}`)
+        }
+      }
+      if (backend) {
+        const issue = await this.issueProblem(job, backend, warnings)
+        if (issue) problems.push(issue)
+      }
+      const slot = slotByJob.get(job.jobID)
+      if (job.capacity && !slot) problems.push("Job references a capacity reservation that no longer exists")
+      if (!job.capacity && slot) problems.push("An unreferenced capacity reservation exists for this job")
+      if (problems.length > 0) {
+        findings.push({
+          kind: "job",
+          id: job.jobID,
+          jobID: job.jobID,
+          title: `#${job.task.issueNumber} ${job.status}`,
+          detail: problems.join("; "),
+          active,
+          requiresOverride: job.status === "blocked" || job.capacity !== null || sessionMissing || (!job.capacity && slot !== undefined),
+          capacity: job.capacity,
+        })
+      }
+    }
+
+    for (const slot of slots) {
+      if (jobIDs.has(slot.jobID)) continue
+      findings.push({
+        kind: "capacity",
+        id: slot.jobID,
+        jobID: slot.jobID,
+        title: `Capacity reservation ${slot.jobID}`,
+        detail: `No job record owns this ${slot.state} capacity reservation`,
+        active: false,
+        requiresOverride: true,
+        capacity: { token: slot.token, generation: slot.generation, state: slot.state },
+      })
+    }
+    for (const entry of await this.options.store.indexEntries()) {
+      if (jobIDs.has(entry.jobID)) continue
+      findings.push({
+        kind: "index",
+        id: entry.key,
+        jobID: entry.jobID,
+        title: "Dangling issue index",
+        detail: `Index points to missing job ${entry.jobID}`,
+        active: false,
+        requiresOverride: false,
+        capacity: null,
+      })
+    }
+    for (const control of await this.options.store.controls()) {
+      if (control.jobID && jobIDs.has(control.jobID)) continue
+      findings.push({
+        kind: "control",
+        id: control.id,
+        jobID: control.jobID ?? null,
+        title: `Pending ${control.action} request`,
+        detail: control.jobID ? `Request targets missing job ${control.jobID}` : "Request has no job target",
+        active: false,
+        requiresOverride: false,
+        capacity: null,
+      })
+    }
+    return { projectKey: this.options.projectKey, checkedAt: now, findings, warnings }
+  }
+
+  async maintenanceAction(input: {
+    kind: "capacity" | "index" | "control"
+    id: string
+    authorizeAmbiguous?: boolean
+  }): Promise<void> {
+    return await this.exclusive(() => this.maintenanceActionInner(input))
+  }
+
+  private async maintenanceActionInner(input: {
+    kind: "capacity" | "index" | "control"
+    id: string
+    authorizeAmbiguous?: boolean
+  }): Promise<void> {
+    this.assertSchedulerOwner("clean up Taskfeed state")
+    await this.requireLeader("clean up Taskfeed state")
+    if (input.kind === "index") {
+      const entry = (await this.options.store.indexEntries()).find((item) => item.key === input.id)
+      if (!entry) throw new Error("Taskfeed issue index not found")
+      if (await this.options.store.get(entry.jobID)) {
+        throw new Error("Refusing to remove an issue index that still points to an existing job")
+      }
+      if (!(await this.options.store.removeIndexKey(input.id))) throw new Error("Not a Taskfeed index key for this project")
+      return
+    }
+    if (input.kind === "control") {
+      const control = (await this.options.store.controls()).find((item) => item.id === input.id)
+      if (!control) throw new Error("Taskfeed control request not found")
+      if (control.jobID && (await this.options.store.get(control.jobID))) {
+        throw new Error("Refusing to remove a control request whose job still exists")
+      }
+      await this.options.store.removeControl(control.id)
+      return
+    }
+    if (!input.authorizeAmbiguous) {
+      throw new Error("Administrative override required to remove an orphaned capacity reservation")
+    }
+    const slot = await this.projectCapacitySlot(input.id)
+    if (!slot) throw new Error("Capacity reservation not found for this project")
+    if (await this.options.store.get(input.id)) throw new Error("Refusing to remove capacity for a job that still exists")
+    const released = await this.options.capacity.release({
+      projectKey: this.options.projectKey,
+      jobID: slot.jobID,
+      token: slot.token,
+      generation: slot.generation,
+    })
+    if (!released) throw new Error("Capacity release could not be confirmed")
+  }
+
+  async reset(dryRun: boolean): Promise<ResetReport> {
+    return await this.exclusive(() => this.resetInner(dryRun))
+  }
+
+  private async resetInner(dryRun: boolean): Promise<ResetReport> {
+    this.assertSchedulerOwner("reset Taskfeed state")
+    if (!dryRun) await this.requireLeader("reset Taskfeed state")
+    const report = await this.buildResetReport(dryRun)
+    if (dryRun || report.blocked.length > 0) return report
+    await this.requireLeader("reset Taskfeed state")
+    const slots = (await this.options.capacity.snapshot()).slots.filter(
+      (slot) => slot.projectKey === this.options.projectKey,
+    )
+    for (const slot of slots) {
+      const released = await this.options.capacity.release({
+        projectKey: this.options.projectKey,
+        jobID: slot.jobID,
+        token: slot.token,
+        generation: slot.generation,
+      })
+      if (!released) throw new Error(`Capacity release could not be confirmed for ${slot.jobID}`)
+    }
+    await this.options.store.resetProjectState()
+    this.decisionPollAt.clear()
+    this.retryAfter.clear()
+    this.warnings = []
+    this.lastError = null
+    this.lastPollAt = null
+    this.nextPollAt = 0
+    this.prepared = false
+    this.preparedHash = undefined
+    this.prepareRetryAt = 0
+    return { ...report, dryRun: false, executed: true, blocked: [] }
+  }
+
+  async reEnqueue(issueNumber: number): Promise<void> {
+    return await this.exclusive(() => this.reEnqueueInner(issueNumber))
+  }
+
+  private async reEnqueueInner(issueNumber: number): Promise<void> {
+    this.assertSchedulerOwner("re-enqueue an issue")
+    await this.requireLeader("re-enqueue an issue")
+    const backend = await this.requireBackend()
+    const repository = backend.config.repository
+    const taskKey = taskKeyFor(repository, issueNumber)
+    const listing = await backend.source.listReady({
+      triggerLabels: backend.config.config.source.labels,
+      enqueueUsers: backend.config.enqueueUsers,
+    })
+    const summary = listing.issues.find((issue) => issue.number === issueNumber)
+    if (!summary) {
+      const skipped = listing.skipped.find((issue) => issue.number === issueNumber)
+      throw new Error(
+        `Issue #${issueNumber} cannot be re-enqueued: ${skipped?.reason ?? "it is not currently labeled ready by an authorized user"}`,
+      )
+    }
+    const context = await backend.source.loadContext(summary)
+    if (context.repository !== summary.repository || context.number !== summary.number || context.url !== summary.url) {
+      throw new Error("Reloaded issue context does not match the ready issue")
+    }
+    const admission = await backend.source.authorizeAdmission(summary, {
+      triggerLabels: backend.config.config.source.labels,
+      enqueueUsers: backend.config.enqueueUsers,
+    })
+    await this.requireLeader("re-enqueue an issue")
+    await this.options.store.clearRemoved(taskKey)
+    await this.options.store.create(
+      createJob({
+        projectKey: this.options.projectKey,
+        issue: { ...context, enqueuedBy: admission.actor, enqueuedAt: admission.admittedAt },
+        admission,
+        execution: backend.config.config.execution,
+        idempotencyKey: `github:${repository}#${issueNumber}`,
+        statusLabels: backend.config.config.source.status_labels,
+        now: this.now(),
+        jobID: `tf_${this.newID()}`,
+      }),
+    )
+    this.nextPollAt = 0
+  }
+
+  private async requireLeader(action: string): Promise<void> {
+    if (!(await this.options.leader.isLeader())) throw new Error(`Taskfeed cannot ${action} without scheduler ownership`)
+  }
+
+  private async loadBackend(): Promise<BackendState | undefined> {
+    if (this.backend) return this.backend
+    const loaded = await this.options.provider.get().catch(() => undefined)
+    if (!loaded) return undefined
+    this.configState = loaded.configState
+    if (loaded.kind === "ready") this.backend = loaded.backends
+    return this.backend
+  }
+
+  private async requireBackend(): Promise<BackendState> {
+    const backend = await this.loadBackend()
+    if (!backend) throw new Error("Taskfeed configuration is not ready")
+    return backend
+  }
+
+  private async verifyJobInactive(
+    job: Job,
+    backend: BackendState | undefined,
+    strict: boolean,
+  ): Promise<RemovalVerification> {
+    if (job.status === "starting" || job.status === "running" || job.status === "paused") {
+      return { active: true, verifiedInactive: false, ambiguous: false, reason: `The job is ${job.status}` }
+    }
+    if (!job.executionRef && !job.capacity) {
+      return {
+        active: false,
+        verifiedInactive: true,
+        ambiguous: false,
+        reason: "No execution reference or capacity reservation is retained",
+      }
+    }
+    if (isTerminal(job.status) && !job.capacity && !strict) {
+      return {
+        active: false,
+        verifiedInactive: true,
+        ambiguous: false,
+        reason: "The job is terminal and retains no capacity",
+      }
+    }
+    if (!backend) {
+      return {
+        active: false,
+        verifiedInactive: false,
+        ambiguous: true,
+        reason: "Taskfeed configuration is unavailable, so execution inactivity cannot be verified",
+      }
+    }
+    const executor = this.executorFor(backend, job)
+    let reference = job.executionRef
+    if (!reference && job.execution.type === "agent" && job.workspace && executor.recover) {
+      try {
+        const recovered = await executor.recover({
+          jobID: job.jobID,
+          workspace: job.workspace,
+          attempt: job.attempts,
+        })
+        if (recovered) {
+          reference = { mode: "agent", ...recovered, startedAt: this.now(), lastObservedAt: this.now() }
+        }
+      } catch (error) {
+        return {
+          active: false,
+          verifiedInactive: false,
+          ambiguous: true,
+          reason: `Could not search for the recorded native session: ${errorMessage(error)}`,
+        }
+      }
+    }
+    if (!reference) {
+      if (job.execution.type === "agent" && job.workspace && executor.recover) {
+        return {
+          active: false,
+          verifiedInactive: true,
+          ambiguous: true,
+          reason: "No native session for this job and attempt is discoverable",
+        }
+      }
+      return strict
+        ? {
+            active: false,
+            verifiedInactive: false,
+            ambiguous: true,
+            reason: "No exact execution reference is available to verify inactivity",
+          }
+        : {
+            active: false,
+            verifiedInactive: true,
+            ambiguous: true,
+            reason: "No exact execution reference or worktree is available; administrative override required",
+          }
+    }
+    try {
+      const observation = await executor.inspect({
+        jobID: job.jobID,
+        sessionID: reference.sessionID,
+        runID: reference.runID,
+        promptMessageID: reference.promptMessageID,
+        workspaceDirectory: job.workspace?.directory,
+      })
+      if (
+        observation.state === "completed" ||
+        observation.state === "failed" ||
+        observation.state === "interrupted" ||
+        observation.state === "cancelled"
+      ) {
+        return {
+          active: false,
+          verifiedInactive: true,
+          ambiguous: job.status === "blocked" || job.capacity?.state === "ambiguous",
+          reason: `The execution provider reports ${observation.state}`,
+        }
+      }
+      if (observation.state === "blocked" && observation.error?.code === "outcome_unknown") {
+        return {
+          active: false,
+          verifiedInactive: true,
+          ambiguous: true,
+          reason: "The execution provider reports an idle execution with no active prompt, background work or permission",
+        }
+      }
+      if (
+        observation.state === "blocked" &&
+        observation.error?.code === "session_missing" &&
+        job.execution.type === "agent"
+      ) {
+        if (!executor.inspectOrphan || !job.workspace || !reference.sessionID) {
+          return strict
+            ? {
+                active: false,
+                verifiedInactive: false,
+                ambiguous: true,
+                reason: "The native session is missing but other sessions for this job and attempt cannot be searched",
+              }
+            : {
+                active: false,
+                verifiedInactive: true,
+                ambiguous: true,
+                reason: "The native session is missing and no worktree reference exists to search for other sessions",
+              }
+        }
+        try {
+          await executor.inspectOrphan({
+            jobID: job.jobID,
+            sessionID: reference.sessionID,
+            workspace: job.workspace,
+            attempt: job.attempts,
+          })
+        } catch (error) {
+          return {
+            active: false,
+            verifiedInactive: false,
+            ambiguous: true,
+            reason: `The native session is missing but inactivity could not be verified: ${errorMessage(error)}`,
+          }
+        }
+        return {
+          active: false,
+          verifiedInactive: true,
+          ambiguous: true,
+          reason: "The native session is missing and no other active execution for this job and attempt is discoverable",
+        }
+      }
+      if (observation.state === "blocked" && observation.error?.code === "run_missing" && job.execution.type === "workflow") {
+        return strict
+          ? {
+              active: false,
+              verifiedInactive: false,
+              ambiguous: true,
+              reason: "The Flowgraph run reference is missing and inactivity cannot be verified",
+            }
+          : {
+              active: false,
+              verifiedInactive: true,
+              ambiguous: true,
+              reason: "The Flowgraph run reference is missing; administrative override required",
+            }
+      }
+      return {
+        active: true,
+        verifiedInactive: false,
+        ambiguous: false,
+        reason: `The execution provider reports ${observation.state}${observation.error ? ` (${observation.error.code})` : ""}`,
+      }
+    } catch (error) {
+      return {
+        active: false,
+        verifiedInactive: false,
+        ambiguous: true,
+        reason: `The execution provider could not be inspected: ${errorMessage(error)}`,
+      }
+    }
+  }
+
+  private async projectCapacitySlot(jobID: string) {
+    const snapshot = await this.options.capacity.snapshot()
+    return snapshot.slots.find((slot) => slot.projectKey === this.options.projectKey && slot.jobID === jobID)
+  }
+
+  private async releaseProjectCapacity(jobID: string): Promise<boolean> {
+    const slot = await this.projectCapacitySlot(jobID)
+    if (!slot) return true
+    const released = await this.options.capacity.release({
+      projectKey: this.options.projectKey,
+      jobID: slot.jobID,
+      token: slot.token,
+      generation: slot.generation,
+    })
+    if (!released) {
+      this.addWarning(`Capacity release could not be confirmed for ${jobID}`)
+    }
+    return released
+  }
+
+  private statusLabelsFor(job: Job, backend: BackendState): string[] {
+    const statuses = new Set(Object.values(backend.config.config.source.status_labels))
+    return job.labels.applied.filter((label) => statuses.has(label))
+  }
+
+  private async removeGitHubLabels(removal: JobRemoval, backend: BackendState): Promise<string | undefined> {
+    if (removal.labels.length === 0) return undefined
+    try {
+      await backend.source.applyLabels({
+        repository: removal.repository,
+        issueNumber: removal.issueNumber,
+        add: [],
+        remove: removal.labels,
+      })
+      return undefined
+    } catch (error) {
+      return `Taskfeed-owned GitHub labels could not be removed: ${errorMessage(error)}`
+    }
+  }
+
+  private async issueProblem(job: Job, backend: BackendState, warnings: string[]): Promise<string | undefined> {
+    const summary: IssueSummary = {
+      repository: job.task.repository,
+      number: job.task.issueNumber,
+      title: job.task.title,
+      url: job.task.issueURL,
+      updatedAt: job.task.updatedAt,
+      labels: job.labels.ready,
+    }
+    try {
+      await backend.source.loadContext(summary)
+      return undefined
+    } catch (error) {
+      const message = errorMessage(error)
+      const code = errorCode(error)
+      if (code === "not_found" || /not found|404/iu.test(message)) return "GitHub issue is missing or deleted"
+      if (/is not open/iu.test(message)) return "GitHub issue is closed"
+      warnings.push(`Could not check GitHub issue #${job.task.issueNumber}: ${message}`)
+      return undefined
+    }
+  }
+
+  private async buildResetReport(dryRun: boolean): Promise<ResetReport> {
+    const backend = await this.loadBackend()
+    const settings = await this.options.store.settings()
+    const config = backend?.config.config
+    const automationEnabled = settings.enabledOverride ?? config?.scheduler.enabled ?? false
+    const blocked: string[] = []
+    const warnings: string[] = []
+    if (automationEnabled) blocked.push("Disable Taskfeed automation before resetting")
+    if (config?.scheduler.enabled) {
+      blocked.push("Set scheduler.enabled: false in .taskfeed/config.yaml before resetting; reset clears runtime overrides")
+    }
+    const jobs = await this.options.store.list()
+    for (const job of jobs) {
+      const verification = await this.verifyJobInactive(job, backend, true)
+      if (verification.active) {
+        blocked.push(`#${job.task.issueNumber} is active: ${verification.reason}`)
+      } else if (!verification.verifiedInactive) {
+        blocked.push(`#${job.task.issueNumber} inactivity is unverified: ${verification.reason}`)
+      }
+    }
+    const slots = (await this.options.capacity.snapshot()).slots.filter(
+      (slot) => slot.projectKey === this.options.projectKey,
+    )
+    const jobByID = new Map(jobs.map((job) => [job.jobID, job]))
+    for (const slot of slots) {
+      const job = jobByID.get(slot.jobID)
+      if (!job) {
+        blocked.push(`Capacity reservation ${slot.jobID} has no job record; inactivity cannot be verified`)
+      } else if (!job.capacity) {
+        blocked.push(`Capacity reservation ${slot.jobID} is not referenced by its job; inactivity cannot be verified`)
+      }
+    }
+    const controls = await this.options.store.controls()
+    const indexes = (await this.options.store.indexEntries()).map((entry) => entry.key)
+    const tombstones = (await this.options.store.removals()).map((removal) => removal.taskKey)
+    return {
+      projectKey: this.options.projectKey,
+      dryRun,
+      executed: false,
+      automationEnabled,
+      blocked,
+      jobs: jobs.map((job) => ({
+        jobID: job.jobID,
+        taskKey: job.taskKey,
+        issueNumber: job.task.issueNumber,
+        status: job.status,
+        sessionID: job.executionRef?.sessionID ?? job.executionRef?.rootSessionID ?? null,
+        workspaceDirectory: job.workspace?.directory ?? null,
+        capacity: job.capacity,
+      })),
+      controls: controls.map((control) => ({
+        id: control.id,
+        action: control.action,
+        jobID: control.jobID ?? null,
+      })),
+      indexes,
+      tombstones,
+      capacity: slots.map((slot) => ({ jobID: slot.jobID, state: slot.state, generation: slot.generation })),
+      settings: await this.options.store.hasSettings(),
+      warnings,
+    }
   }
 
   async cleanup(jobID: string): Promise<void> {
@@ -1094,6 +1793,7 @@ export class TaskfeedEngine {
     const now = this.now()
     this.lastPollAt = now
     try {
+      const removals = new Set((await this.options.store.removals()).map((removal) => removal.taskKey))
       const listing = await backend.source.listReady({
         triggerLabels: backend.config.config.source.labels,
         enqueueUsers: backend.config.enqueueUsers,
@@ -1103,6 +1803,7 @@ export class TaskfeedEngine {
       for (const issue of listing.issues) {
         const taskKey = taskKeyFor(issue.repository, issue.number)
         if (jobs.some((job) => job.taskKey === taskKey)) continue
+        if (removals.has(taskKey)) continue
         const context = await backend.source.loadContext(issue).catch((error) => {
           this.addWarning(`Could not load #${issue.number}: ${errorMessage(error)}`)
           return undefined

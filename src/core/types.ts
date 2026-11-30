@@ -259,6 +259,18 @@ export const ControlRequestSchema = z.object({
 })
 export type ControlRequest = z.infer<typeof ControlRequestSchema>
 
+export const JobRemovalSchema = z.object({
+  version: z.literal(1),
+  jobID: z.string().min(1),
+  taskKey: z.string().min(1),
+  repository: z.string(),
+  issueNumber: z.number().int().positive(),
+  labels: z.array(z.string()),
+  reason: z.string().min(1),
+  removedAt: z.number().int().nonnegative(),
+})
+export type JobRemoval = z.infer<typeof JobRemovalSchema>
+
 export const JobViewSchema = z.object({
   jobID: z.string(),
   task: JobTaskSchema,
@@ -274,6 +286,8 @@ export const JobViewSchema = z.object({
   publication: PublicationSchema.nullable(),
   sessionID: z.string().nullable(),
   runID: z.string().nullable(),
+  workspaceDirectory: z.string().nullable(),
+  capacity: CapacityRefSchema.nullable(),
   gate: GateSchema.nullable(),
   pendingDecision: PendingDecisionSchema.nullable(),
   blocker: BlockerSchema.nullable(),
@@ -285,6 +299,53 @@ export const JobViewSchema = z.object({
   lastError: z.string().nullable(),
 })
 export type JobView = z.infer<typeof JobViewSchema>
+
+export const MaintenanceFindingSchema = z.object({
+  kind: z.enum(["job", "capacity", "index", "control"]),
+  id: z.string().min(1),
+  jobID: z.string().nullable(),
+  title: z.string().min(1),
+  detail: z.string().min(1),
+  active: z.boolean().default(false),
+  requiresOverride: z.boolean().default(false),
+  capacity: CapacityRefSchema.nullable(),
+})
+export type MaintenanceFinding = z.infer<typeof MaintenanceFindingSchema>
+
+export const MaintenanceReportSchema = z.object({
+  projectKey: z.string(),
+  checkedAt: z.number().int().nonnegative(),
+  findings: z.array(MaintenanceFindingSchema),
+  warnings: z.array(z.string()),
+})
+export type MaintenanceReport = z.infer<typeof MaintenanceReportSchema>
+
+export const ResetReportSchema = z.object({
+  projectKey: z.string(),
+  dryRun: z.boolean(),
+  executed: z.boolean(),
+  automationEnabled: z.boolean(),
+  blocked: z.array(z.string()),
+  jobs: z.array(
+    z.object({
+      jobID: z.string(),
+      taskKey: z.string(),
+      issueNumber: z.number().int().positive(),
+      status: JobStatusSchema,
+      sessionID: z.string().nullable(),
+      workspaceDirectory: z.string().nullable(),
+      capacity: CapacityRefSchema.nullable(),
+    }),
+  ),
+  controls: z.array(z.object({ id: z.string(), action: z.string(), jobID: z.string().nullable() })),
+  indexes: z.array(z.string()),
+  tombstones: z.array(z.string()),
+  capacity: z.array(z.object({ jobID: z.string(), state: z.enum(["active", "ambiguous"]), generation: z.number().int().nonnegative() })),
+  settings: z.boolean(),
+  warnings: z.array(z.string()),
+})
+export type ResetReport = z.infer<typeof ResetReportSchema>
+
 
 export const SchedulerViewSchema = z.object({
   enabled: z.boolean(),

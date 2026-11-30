@@ -1,5 +1,5 @@
 import path from "node:path"
-import type { TaskfeedSnapshot } from "../core/types.js"
+import type { MaintenanceReport, ResetReport, TaskfeedSnapshot } from "../core/types.js"
 import type { Logger } from "../util/logger.js"
 import type { OpenCodePluginContext } from "../executors/native/bridge.js"
 import { OpenCodeNativeBridge } from "../executors/native/bridge.js"
@@ -215,6 +215,39 @@ export class TaskfeedService {
   }): Promise<TaskfeedSnapshot> {
     this.requireCanLead(`request ${input.action}`)
     await this.engine.requestControl({ ...input, requestedBy: "tui" })
+    await this.tick()
+    return await this.engine.snapshot()
+  }
+
+  async deleteJob(jobID: string, authorizeAmbiguous = false): Promise<TaskfeedSnapshot> {
+    this.requireCanLead("delete a job")
+    await this.engine.deleteJob(jobID, authorizeAmbiguous)
+    return await this.engine.snapshot()
+  }
+
+  async maintenance(): Promise<MaintenanceReport> {
+    this.requireCanLead("inspect Taskfeed state")
+    return await this.engine.maintenance()
+  }
+
+  async maintenanceAction(input: {
+    kind: "capacity" | "index" | "control"
+    id: string
+    authorizeAmbiguous?: boolean
+  }): Promise<TaskfeedSnapshot> {
+    this.requireCanLead("clean up Taskfeed state")
+    await this.engine.maintenanceAction(input)
+    return await this.engine.snapshot()
+  }
+
+  async reset(dryRun: boolean): Promise<ResetReport> {
+    this.requireCanLead("reset Taskfeed state")
+    return await this.engine.reset(dryRun)
+  }
+
+  async reEnqueue(issueNumber: number): Promise<TaskfeedSnapshot> {
+    this.requireCanLead("re-enqueue an issue")
+    await this.engine.reEnqueue(issueNumber)
     await this.tick()
     return await this.engine.snapshot()
   }

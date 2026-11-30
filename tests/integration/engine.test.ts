@@ -26,6 +26,7 @@ import type {
   Workspace,
 } from "../../src/core/types.js"
 import { JobSchema } from "../../src/core/types.js"
+import { createJob } from "../../src/core/state.js"
 import { TaskfeedEngine } from "../../src/runtime/engine.js"
 import type { BackendsProvider, ReadyBackends } from "../../src/runtime/backends.js"
 import { CapacityManager } from "../../src/storage/capacity.js"
@@ -52,6 +53,7 @@ class FakeSource implements WorkSource {
   links: LinkedPullRequest[] = []
   comments: Array<{ marker: string; body: string; id: number }> = []
   labels: Array<{ add: string[]; remove: string[] }> = []
+  loadContextError?: Error
   private nextComment = 100
   constructor(issue: IssueTask) {
     this.issues = [issue]
@@ -92,6 +94,7 @@ class FakeSource implements WorkSource {
     }
   }
   async loadContext(summary: IssueSummary) {
+    if (this.loadContextError) throw this.loadContextError
     const issue = this.issues.find((item) => item.number === summary.number)
     if (!issue) throw new Error("missing issue")
     return { ...issue, linkedPullRequests: this.links }
@@ -252,12 +255,12 @@ function issue(): IssueTask {
   }
 }
 
-function loaded(execution: "agent" | "workflow", publication: boolean): LoadedConfig {
+function loaded(execution: "agent" | "workflow", publication: boolean, schedulerEnabled = true): LoadedConfig {
   const config = TaskfeedConfigSchema.parse({
     version: 1,
     source: { type: "github", repository: "owner/repo", labels: ["agent-ready"] },
     execution: { type: execution, name: execution === "agent" ? "build" : "development" },
-    scheduler: { enabled: true, poll_interval_seconds: 5, concurrency: 1 },
+    scheduler: { enabled: schedulerEnabled, poll_interval_seconds: 5, concurrency: 1 },
     workspace: { isolation: "worktree" },
     limits: { max_attempts: 2, max_feedback_iterations: 2, execution_timeout_seconds: 3600, retry_backoff_seconds: 1 },
     approvals: { authorized_users: ["alice"], enqueue_users: ["alice"] },
@@ -277,10 +280,13 @@ function loaded(execution: "agent" | "workflow", publication: boolean): LoadedCo
 async function setup(input: {
   execution: "agent" | "workflow"
   publication?: boolean
+  schedulerEnabled?: boolean
   source?: FakeSource
   executor?: FakeExecutor
   store?: ProjectStore
+  kv?: MemoryKV
   capacity?: CapacityPort
+  capacityLimit?: number
   workspace?: FakeWorkspace
   publisher?: FakePublisher
   leader?: { value: boolean }
@@ -290,7 +296,7 @@ async function setup(input: {
   const executor = input.executor ?? new FakeExecutor(input.execution)
   const workspace = input.workspace ?? new FakeWorkspace()
   const publisher = input.publisher ?? new FakePublisher(input.publication ?? true)
-  const config = loaded(input.execution, input.publication ?? true)
+  const config = loaded(input.execution, input.publication ?? true, input.schedulerEnabled ?? true)
   const backend: ReadyBackends = {
     config,
     source,
@@ -304,12 +310,13 @@ async function setup(input: {
       return { kind: "ready", configState: config, backends: backend }
     },
   }
+  const kv = input.kv ?? new MemoryKV()
   const store = input.store ?? new ProjectStore({
-    kv: new MemoryKV(),
+    kv,
     projectKey: "project",
     lock: new FileMutex(path.join(await temp(), "state.lock")),
   })
-  const capacity = input.capacity ?? new CapacityManager(1, path.join(await temp(), "capacity"))
+  const capacity = input.capacity ?? new CapacityManager(input.capacityLimit ?? 1, path.join(await temp(), "capacity"))
   const leaderState = input.leader ?? { value: true }
   const engine = new TaskfeedEngine({
     projectID: "project-id",
@@ -331,7 +338,7 @@ async function setup(input: {
     now: () => Date.now(),
     decisionPollMs: 0,
   })
-  return { engine, source, executor, workspace, publisher, store, capacity, leaderState, config }
+  return { engine, source, executor, workspace, publisher, store, kv, capacity, leaderState, config }
 }
 
 describe("scheduler and approval flows", () => {
@@ -616,6 +623,248 @@ describe("scheduler and approval flows", () => {
     expect(retained.status).toBe("blocked")
     expect(retained.executionRef?.sessionID).toBe(job.executionRef?.sessionID)
     expect((await capacity.snapshot()).used).toBe(1)
+  })
+
+  it("deletes a stale alpha.1 job with a deleted session and capacity, releases only its slot and blocks recreation", async () => {
+    const base = await setup({ execution: "agent", publication: true, capacityLimit: 3 })
+    await base.engine.tick()
+    const original = (await base.store.list())[0]!
+    if (!original.capacity || !original.executionRef || !original.workspace) throw new Error("expected execution state")
+    const deletedSessionID = "sess_deleted_delete"
+    await base.capacity.markAmbiguous({
+      projectKey: "project",
+      jobID: original.jobID,
+      token: original.capacity.token,
+      generation: original.capacity.generation,
+    })
+    await base.store.mutate(original.jobID, (current) => ({
+      ...current,
+      status: "blocked",
+      executionRef: { ...current.executionRef!, sessionID: deletedSessionID },
+      capacity: current.capacity ? { ...current.capacity, state: "ambiguous" } : null,
+    }))
+    base.executor.inspect = async () => ({
+      state: "blocked",
+      sessionID: deletedSessionID,
+      error: { code: "session_missing", message: "Native session no longer exists" },
+    })
+    const other = await base.capacity.acquire({ projectKey: "other", jobID: "other-job" })
+    const sameProject = await base.capacity.acquire({ projectKey: "project", jobID: "same-project-job" })
+    expect(other).toBeDefined()
+    expect(sameProject).toBeDefined()
+    await expect(base.engine.deleteJob(original.jobID)).rejects.toThrow(/Administrative override/u)
+    const result = await base.engine.deleteJob(original.jobID, true)
+    expect(result.removed).toBe(true)
+    expect(result.capacityReleased).toBe(true)
+    expect(await base.store.list()).toHaveLength(0)
+    expect(await base.store.findByTaskKey(original.taskKey)).toBeUndefined()
+    expect(await base.store.removalForJob(original.jobID)).toBeDefined()
+    const snapshot = await base.capacity.snapshot()
+    expect(snapshot.used).toBe(2)
+    expect(snapshot.slots.map((slot) => `${slot.projectKey}:${slot.jobID}`).sort()).toEqual([
+      "other:other-job",
+      "project:same-project-job",
+    ])
+
+    const issueIndex = 0
+    base.source.issues[issueIndex] = {
+      ...base.source.issues[issueIndex]!,
+      labels: [...base.source.issues[issueIndex]!.labels, "agent-ready"],
+    }
+    await base.engine.refresh()
+    await base.engine.tick()
+    expect(await base.store.list()).toHaveLength(0)
+    await base.engine.reEnqueue(original.task.issueNumber)
+    const reenqueued = (await base.store.list())[0]!
+    expect(reenqueued.taskKey).toBe(original.taskKey)
+    expect(reenqueued.status).toBe("queued")
+    await base.capacity.release(other!)
+    await base.capacity.release(sameProject!)
+  })
+
+  it("refuses to delete a running job", async () => {
+    const base = await setup({ execution: "agent" })
+    await base.engine.tick()
+    const job = (await base.store.list())[0]!
+    await expect(base.engine.deleteJob(job.jobID, true)).rejects.toThrow(/active job/u)
+    expect((await base.store.list())[0]?.jobID).toBe(job.jobID)
+    expect((await base.capacity.snapshot()).used).toBe(1)
+  })
+
+  it("resumes an interrupted job deletion from its durable removal record", async () => {
+    const base = await setup({ execution: "agent" })
+    await base.engine.tick()
+    const job = (await base.store.list())[0]!
+    if (job.capacity) {
+      await base.capacity.release({
+        projectKey: "project",
+        jobID: job.jobID,
+        token: job.capacity.token,
+        generation: job.capacity.generation,
+      })
+    }
+    await base.store.mutate(job.jobID, (current) => ({
+      ...current,
+      status: "failed",
+      capacity: null,
+      executionRef: null,
+      blocker: null,
+    }))
+    await base.store.markRemoved({
+      version: 1,
+      jobID: job.jobID,
+      taskKey: job.taskKey,
+      repository: job.task.repository,
+      issueNumber: job.task.issueNumber,
+      labels: [],
+      reason: "interrupted deletion test",
+      removedAt: Date.now(),
+    })
+    await base.store.remove(job.jobID)
+    await base.store.enqueueControl({
+      id: "ctl_interrupted_delete",
+      action: "cancel",
+      jobID: job.jobID,
+      at: Date.now(),
+      requestedBy: "tui",
+    })
+    const result = await base.engine.deleteJob(job.jobID, true)
+    expect(result.removed).toBe(true)
+    expect(await base.store.controls()).toHaveLength(0)
+    expect(await base.store.findByTaskKey(job.taskKey)).toBeUndefined()
+    expect(await base.store.removalForJob(job.jobID)).toBeDefined()
+  })
+
+  it("resets only the current project, preserves other projects, and accepts new work afterwards", async () => {
+    const base = await setup({ execution: "agent", schedulerEnabled: false, capacityLimit: 2 })
+    const task = issue()
+    const current = await base.store.create(
+      createJob({
+        projectKey: "project",
+        issue: task,
+        execution: { type: "agent", name: "build" },
+        idempotencyKey: `github:${task.repository}#${task.number}`,
+        statusLabels: base.config.config.source.status_labels,
+        now: Date.now(),
+        jobID: "tf_current",
+      }),
+    )
+    const otherStore = new ProjectStore({
+      kv: base.kv,
+      projectKey: "other",
+      lock: new FileMutex(path.join(await temp(), "other-state.lock")),
+    })
+    const otherJob = await otherStore.create(
+      createJob({
+        projectKey: "other",
+        issue: { ...task, number: task.number + 1, url: `${task.url}-other` },
+        execution: { type: "agent", name: "build" },
+        idempotencyKey: "github:owner/repo#other",
+        statusLabels: base.config.config.source.status_labels,
+        now: Date.now(),
+        jobID: "tf_other",
+      }),
+    )
+    const otherSlot = await base.capacity.acquire({ projectKey: "other", jobID: otherJob.jobID })
+    expect(otherSlot).toBeDefined()
+    await base.store.enqueueControl({
+      id: "ctl_reset",
+      action: "cancel",
+      jobID: current.jobID,
+      at: Date.now(),
+      requestedBy: "tui",
+    })
+    await base.store.markRemoved({
+      version: 1,
+      jobID: "tf_removed",
+      taskKey: "github:owner/repo#99",
+      repository: "owner/repo",
+      issueNumber: 99,
+      labels: [],
+      reason: "stale",
+      removedAt: Date.now(),
+    })
+    await base.store.updateSettings((settings) => ({ ...settings, enabledOverride: false }), "tui")
+
+    const preview = await base.engine.reset(true)
+    expect(preview.executed).toBe(false)
+    expect(preview.blocked).toEqual([])
+    expect(preview.jobs).toHaveLength(1)
+    expect(preview.controls).toHaveLength(1)
+    expect(preview.tombstones).toHaveLength(1)
+    expect(preview.settings).toBe(true)
+    expect(preview.automationEnabled).toBe(false)
+
+    const result = await base.engine.reset(false)
+    expect(result.executed).toBe(true)
+    expect(await base.store.list()).toHaveLength(0)
+    expect(await base.store.controls()).toHaveLength(0)
+    expect(await base.store.removals()).toHaveLength(0)
+    expect(await base.store.hasSettings()).toBe(false)
+    expect((await base.capacity.snapshot()).slots.map((slot) => slot.projectKey)).toEqual(["other"])
+    expect(await otherStore.list()).toHaveLength(1)
+
+    await base.engine.setEnabled(true)
+    await base.engine.tick()
+    const restarted = (await base.store.list())[0]!
+    expect(restarted.taskKey).toBe(current.taskKey)
+    expect(restarted.status).toBe("running")
+    expect(base.executor.starts).toBe(1)
+    await base.capacity.release(otherSlot!)
+  })
+
+  it("refuses a project reset while an execution is running", async () => {
+    const base = await setup({ execution: "agent" })
+    await base.engine.tick()
+    const job = (await base.store.list())[0]!
+    const preview = await base.engine.reset(true)
+    expect(preview.executed).toBe(false)
+    expect(preview.blocked.some((reason) => reason.includes("#12") && reason.includes("running"))).toBe(true)
+    const result = await base.engine.reset(false)
+    expect(result.executed).toBe(false)
+    expect((await base.store.list())[0]?.jobID).toBe(job.jobID)
+    expect((await base.capacity.snapshot()).used).toBe(1)
+  })
+
+  it("reports inconsistent job, capacity and control state without modifying it", async () => {
+    const base = await setup({ execution: "agent", capacityLimit: 2 })
+    await base.engine.tick()
+    const job = (await base.store.list())[0]!
+    base.executor.inspect = async () => ({
+      state: "blocked",
+      sessionID: base.executor.sessionID,
+      error: { code: "session_missing", message: "Native session no longer exists" },
+    })
+    await base.engine.tick()
+    base.workspace.stateValue = { exists: false, clean: false, headSHA: "", dirtyFiles: [] }
+    base.source.loadContextError = new Error("issue #12 is not open")
+    const orphan = await base.capacity.acquire({ projectKey: "project", jobID: "orphan-job" })
+    expect(orphan).toBeDefined()
+    await base.store.enqueueControl({
+      id: "ctl_dangling",
+      action: "cancel",
+      jobID: "missing-job",
+      at: Date.now(),
+      requestedBy: "tui",
+    })
+    const danglingIndex = `project/index/${stableHash("github:owner/repo#77", 40)}`
+    await base.kv.set(danglingIndex, "missing-job")
+    const report = await base.engine.maintenance()
+    expect(report.findings.some((finding) => finding.kind === "job" && finding.id === job.jobID && finding.detail.includes("Native session is missing"))).toBe(true)
+    expect(report.findings.some((finding) => finding.kind === "job" && finding.id === job.jobID && finding.detail.includes("Worktree is missing"))).toBe(true)
+    expect(report.findings.some((finding) => finding.kind === "job" && finding.id === job.jobID && finding.detail.includes("GitHub issue is closed"))).toBe(true)
+    expect(report.findings.some((finding) => finding.kind === "capacity" && finding.id === "orphan-job")).toBe(true)
+    expect(report.findings.some((finding) => finding.kind === "index" && finding.id === danglingIndex)).toBe(true)
+    expect(report.findings.some((finding) => finding.kind === "control" && finding.id === "ctl_dangling")).toBe(true)
+    expect(await base.store.controls()).toHaveLength(1)
+    expect((await base.capacity.snapshot()).used).toBe(2)
+
+    await base.engine.maintenanceAction({ kind: "index", id: danglingIndex })
+    await base.engine.maintenanceAction({ kind: "control", id: "ctl_dangling" })
+    await base.engine.maintenanceAction({ kind: "capacity", id: "orphan-job", authorizeAmbiguous: true })
+    expect(await base.store.controls()).toHaveLength(0)
+    expect(await base.kv.get(danglingIndex)).toBeUndefined()
+    expect((await base.capacity.snapshot()).slots.some((slot) => slot.jobID === "orphan-job")).toBe(false)
   })
 
   it("refuses to recover while the execution is running or cannot be inspected", async () => {

@@ -174,6 +174,8 @@ export function toJobView(job: Job): JobView {
     publication: job.publication,
     sessionID: job.executionRef?.sessionID ?? job.executionRef?.rootSessionID ?? null,
     runID: job.executionRef?.runID ?? null,
+    workspaceDirectory: job.workspace?.directory ?? null,
+    capacity: job.capacity,
     gate: job.gate,
     pendingDecision: job.pendingDecision,
     blocker: job.blocker,

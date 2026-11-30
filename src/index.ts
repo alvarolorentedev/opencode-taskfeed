@@ -59,6 +59,18 @@ export default Plugin.define({
       recover: async (input) => await current.requestControl({ action: "recover", jobID: input.jobID }),
       recoverOrphan: async (input) =>
         await current.requestControl({ action: "recover_orphan", jobID: input.jobID }),
+      deleteJob: async (input) => await current.deleteJob(input.jobID, input.authorizeAmbiguous === true),
+      maintenance: async () => await current.maintenance(),
+      maintenanceAction: async (input) =>
+        await current.maintenanceAction({
+          kind: input.kind,
+          id: input.id,
+          ...(input.authorizeAmbiguous === undefined
+            ? {}
+            : { authorizeAmbiguous: input.authorizeAmbiguous }),
+        }),
+      reset: async (input) => await current.reset(input.dryRun),
+      reEnqueue: async (input) => await current.reEnqueue(input.issueNumber),
       cleanupWorkspace: async (input) =>
         await current.requestControl({ action: "cleanup_workspace", jobID: input.jobID }),
       pauseWorkflow: async (input) =>

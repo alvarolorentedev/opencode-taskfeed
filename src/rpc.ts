@@ -1,6 +1,6 @@
 import { Rpc } from "@opencode/plugin/rpc"
 import { z } from "zod"
-import { TaskfeedSnapshotSchema } from "./core/types.js"
+import { MaintenanceReportSchema, ResetReportSchema, TaskfeedSnapshotSchema } from "./core/types.js"
 
 const Empty = z.object({}).strict()
 
@@ -58,6 +58,37 @@ export const TaskfeedRpc = Rpc.define({
     },
     recoverOrphan: {
       input: z.object({ jobID: z.string().min(1) }).strict(),
+      output: TaskfeedSnapshotSchema,
+      errors: { not_found: DeclaredError, unavailable: DeclaredError },
+    },
+    deleteJob: {
+      input: z.object({ jobID: z.string().min(1), authorizeAmbiguous: z.boolean().optional() }).strict(),
+      output: TaskfeedSnapshotSchema,
+      errors: { not_found: DeclaredError, unavailable: DeclaredError },
+    },
+    maintenance: {
+      input: Empty,
+      output: MaintenanceReportSchema,
+      errors: { unavailable: DeclaredError },
+    },
+    maintenanceAction: {
+      input: z
+        .object({
+          kind: z.enum(["capacity", "index", "control"]),
+          id: z.string().min(1),
+          authorizeAmbiguous: z.boolean().optional(),
+        })
+        .strict(),
+      output: TaskfeedSnapshotSchema,
+      errors: { not_found: DeclaredError, unavailable: DeclaredError },
+    },
+    reset: {
+      input: z.object({ dryRun: z.boolean() }).strict(),
+      output: ResetReportSchema,
+      errors: { unavailable: DeclaredError },
+    },
+    reEnqueue: {
+      input: z.object({ issueNumber: z.number().int().positive() }).strict(),
       output: TaskfeedSnapshotSchema,
       errors: { not_found: DeclaredError, unavailable: DeclaredError },
     },

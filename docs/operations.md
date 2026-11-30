@@ -67,6 +67,31 @@ When the recorded native session was deleted, `g` cannot prove inactivity and th
 
 Retry never resets the attempt counter. When `limits.max_attempts` is exhausted, the TUI explicitly offers one additional authorized attempt; that authorization is recorded and cannot be reused. Further attempts require increasing `limits.max_attempts`. A retried job keeps its admitted GitHub authorization even though the trigger label was already consumed.
 
+## Job removal
+
+The TUI `z` action removes the selected job after showing its state, GitHub issue, native session or Flowgraph run, worktree and retained capacity. Terminal jobs, stale jobs, blocked jobs with a missing native session and inconsistent jobs with missing worktrees or execution references can be removed. A blocked job or an ambiguous capacity reservation requires a second explicit administrative override. Running, starting, paused and review-waiting jobs are refused.
+
+Taskfeed verifies inactivity before deletion. A confirmed missing native session is searched for the exact job, attempt and worktree; a running, pending-permission or unverifiable session blocks deletion. Provider connectivity and inspection failures are not treated as missing resources.
+
+Deletion writes a durable removal tombstone first, releases only that job's fenced capacity slot, removes pending controls and decisions, removes the job record and issue index, and best-effort removes Taskfeed-owned GitHub status labels. Git branches, commits, worktrees, pull requests and native sessions are preserved. Repeating deletion resumes after a crash. The tombstone prevents the scheduler from recreating the job from an existing ready label. Use `e` or `/taskfeed enqueue <issue-number>` to explicitly re-enqueue a still-ready issue.
+
+## Maintenance
+
+`/taskfeed maintenance` scans without modifying anything and reports:
+
+- missing native sessions and missing worktrees;
+- orphaned or unreferenced capacity reservations;
+- dangling issue indexes and pending controls that point to missing jobs;
+- jobs whose GitHub issue is closed or deleted.
+
+Temporary provider, filesystem or GitHub failures are returned as warnings rather than confirmed findings. Selecting a finding offers explicit removal. Orphaned capacity requires a separate administrative override because no job or execution reference remains to prove inactivity.
+
+## Project reset
+
+`/taskfeed reset preview` lists the exact jobs, indexes, controls, removal tombstones, runtime settings and capacity reservations that would be removed. `/taskfeed reset` requires explicit confirmation and refuses unless automation is disabled, `scheduler.enabled` is `false` in configuration, and every retained execution is verified inactive. Jobs with unverified provider inspection, orphaned capacity or unreferenced capacity block the reset.
+
+Reset removes only the current project's Taskfeed keys and releases only that project's capacity slots using token+generation fencing. It preserves Git branches, commits, worktrees, `.taskfeed/config.yaml`, pull requests, native OpenCode sessions and other Taskfeed projects. The scheduler generation used by Flowgraph workers is retained. Reset does not rewrite GitHub labels or comments; use individual job deletion when Taskfeed status-label cleanup is required. After reset, a new ready label can create a fresh job.
+
 ## Failure recovery actions
 
 | Blocker | Action |
