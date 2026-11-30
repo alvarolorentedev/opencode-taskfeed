@@ -43,6 +43,7 @@ import {
   resultMarker,
 } from "../core/comments.js"
 import { buildNativePrompt } from "../executors/native/prompt.js"
+import { PLUGIN_VERSION } from "../version.js"
 import { stableHash, uuid } from "../util/ids.js"
 
 const DEFAULT_DECISION_POLL_MS = 10_000
@@ -207,7 +208,7 @@ export class TaskfeedEngine {
     }))
     const running = jobs.filter((job) => job.capacity !== null && !isTerminal(job.status)).length
     return {
-      plugin: { name: "taskfeed", version: "0.1.0" },
+      plugin: { name: "taskfeed", version: PLUGIN_VERSION },
       project: {
         id: this.options.projectID,
         canonical: this.options.canonicalDirectory,
@@ -540,7 +541,11 @@ export class TaskfeedEngine {
       }
       const ok = await this.options.capacity.heartbeat(slot)
       if (ok) continue
-      if (isTerminal(job.status) || job.status === "awaiting_approval" || job.status === "failed") {
+      if (
+        isTerminal(job.status) ||
+        job.status === "failed" ||
+        (job.status === "awaiting_approval" && !job.pendingDecision?.admission)
+      ) {
         await this.releaseCapacity(job)
         continue
       }
@@ -701,7 +706,9 @@ export class TaskfeedEngine {
   }
 
   private async reconcileAwaiting(job: Job, backend: BackendState, paused: boolean): Promise<void> {
-    if (job.capacity) await this.releaseCapacity(job)
+    // An admitted decision may already be executing. Keep capacity until the
+    // execution is reconciled; releasing here would let another job start.
+    if (job.capacity && !job.pendingDecision?.admission) await this.releaseCapacity(job)
     if (!job.gate) {
       await this.options.store.mutate(job.jobID, (current) => ({
         ...current,
@@ -1157,7 +1164,12 @@ export class TaskfeedEngine {
     switch (observation.state) {
       case "starting":
       case "running": {
-        if (job.status === "starting" || job.status === "blocked" || job.status === "paused") {
+        if (
+          job.status === "starting" ||
+          job.status === "blocked" ||
+          job.status === "paused" ||
+          job.status === "awaiting_approval"
+        ) {
           await this.options.store.mutate(job.jobID, (current) =>
             transition(current, "running", "Execution is running", this.now(), withRef(current)),
           )
@@ -2041,16 +2053,106 @@ export class TaskfeedEngine {
     }
   }
 
+  private async reconcileAdmittedDecision(job: Job, backend: BackendState): Promise<void> {
+    const decision = job.pendingDecision
+    const gate = job.gate
+    if (!decision?.admission || !gate) return
+    const expected =
+      job.execution.type === "workflow"
+        ? `tf:${job.jobID}:${job.attempts}:decision:${stableHash(`${gate.id}:${decision.commentID}`, 32)}`
+        : `msg_tf-${stableHash(`${gate.id}:${decision.commentID}`, 32)}`
+    if (decision.admission.requestID !== expected) {
+      await this.blockAmbiguous(job, {
+        code: "decision_forward_ambiguous",
+        message: "The persisted decision admission does not match the expected request identity",
+        action: "Inspect the decision record and execution provider; capacity remains reserved.",
+      })
+      return
+    }
+    let observation: ExecutionObservation
+    try {
+      observation = await this.executorFor(backend, job).inspect({
+        jobID: job.jobID,
+        sessionID: job.executionRef?.sessionID ?? decision.admission.sessionID,
+        runID: job.executionRef?.runID ?? decision.admission.runID,
+        workspaceDirectory: job.workspace?.directory,
+      })
+    } catch (error) {
+      await this.blockAmbiguous(job, {
+        code: "decision_forward_ambiguous",
+        message: `The execution provider could not be inspected after an admitted decision: ${errorMessage(error)}`,
+        action: "Inspect the execution provider; Taskfeed will not replay an admitted decision automatically.",
+      })
+      return
+    }
+    if (observation.state === "unknown") {
+      await this.blockAmbiguous(job, {
+        code: "decision_forward_ambiguous",
+        message: "The admitted decision has no provable execution outcome",
+        action: "Inspect the execution provider; capacity remains reserved and the decision is not replayed.",
+      })
+      return
+    }
+    if (observation.state === "blocked") {
+      const code = observation.error?.code
+      if (
+        code !== "permission_pending" &&
+        code !== "session_missing" &&
+        code !== "run_missing" &&
+        code !== "workspace_isolation_failed"
+      ) {
+        await this.blockAmbiguous(job, {
+          code: "decision_forward_ambiguous",
+          message: observation.error?.message ?? "The admitted decision is blocked without a provable state",
+          action: "Inspect the execution provider; capacity remains reserved and the decision is not replayed.",
+        })
+        return
+      }
+    }
+    await this.handleObservation(job, observation, backend)
+    const after = await this.options.store.get(job.jobID)
+    if (after?.pendingDecision) {
+      await this.options.store.mutate(job.jobID, (current) => ({
+        ...current,
+        pendingDecision: null,
+        updatedAt: this.now(),
+      }))
+    }
+  }
+
   private async resumePendingDecision(job: Job, backend: BackendState): Promise<void> {
     const decision = job.pendingDecision
     const gate = job.gate
-    if (!decision || !gate || !job.workspace) return
+    if (!decision || !gate) return
+    if (!job.workspace) {
+      await this.blockAmbiguous(job, {
+        code: "workspace_missing",
+        message: "An admitted external decision has no recorded worktree",
+        action: "Inspect local Taskfeed state; capacity remains reserved and the decision is not replayed.",
+      })
+      return
+    }
     const retryAt = this.retryAfter.get(gate.id) ?? 0
     if (retryAt > this.now()) return
     if (!(await this.options.leader.isLeader())) return
-    const capacity = await this.acquire(job, "active")
+    let capacity = job.capacity ?? undefined
+    if (capacity) {
+      const owned = await this.options.capacity.heartbeat({
+        projectKey: this.options.projectKey,
+        jobID: job.jobID,
+        token: capacity.token,
+        generation: capacity.generation,
+      })
+      if (!owned) capacity = await this.acquire(job, capacity.state, true)
+    } else {
+      capacity = await this.acquire(job, "active")
+    }
     if (!capacity) return
     const latest = (await this.options.store.get(job.jobID)) ?? job
+    if (latest.pendingDecision?.admission) {
+      await this.reconcileAdmittedDecision(latest, backend)
+      return
+    }
     const task = await this.loadTask(latest, backend)
     if (!task) {
       await this.releaseCapacity(latest)
@@ -2098,6 +2200,29 @@ export class TaskfeedEngine {
         await this.releaseCapacity(latest)
         return
       }
+      const requestID =
+        latest.execution.type === "workflow"
+          ? `tf:${latest.jobID}:${latest.attempts}:decision:${stableHash(`${gate.id}:${decision.commentID}`, 32)}`
+          : `msg_tf-${stableHash(`${gate.id}:${decision.commentID}`, 32)}`
+      const admittedAt = this.now()
+      await this.options.store.mutate(latest.jobID, (current) => {
+        if (!current.pendingDecision || current.pendingDecision.commentID !== decision.commentID) return current
+        return {
+          ...current,
+          pendingDecision: {
+            ...current.pendingDecision,
+            admission: {
+              requestID,
+              startedAt: admittedAt,
+              ...(latest.executionRef?.sessionID === undefined ? {} : { sessionID: latest.executionRef.sessionID }),
+              ...(latest.executionRef?.runID === undefined ? {} : { runID: latest.executionRef.runID }),
+            },
+          },
+          updatedAt: admittedAt,
+        }
+      })
+      // Persisted before the provider side effect: restart recovery can now
+      // reconcile instead of releasing capacity or replaying the decision.
       forwarding = true
       const started = await this.executorFor(backend, latest).respond({
         jobID: latest.jobID,
@@ -2111,10 +2236,7 @@ export class TaskfeedEngine {
           ...(decision.outcome === undefined ? {} : { outcome: decision.outcome }),
           feedback: decision.feedback,
         },
-        requestID:
-          latest.execution.type === "workflow"
-            ? `tf:${latest.jobID}:${latest.attempts}:decision:${stableHash(`${gate.id}:${decision.commentID}`, 32)}`
-            : `msg_tf-${stableHash(`${gate.id}:${decision.commentID}`, 32)}`,
+        requestID,
         attempt: latest.attempts,
       })
       await this.options.store.mutate(job.jobID, (current) =>

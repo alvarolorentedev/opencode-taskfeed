@@ -112,6 +112,14 @@ export const GateSchema = z.object({
 })
 export type Gate = z.infer<typeof GateSchema>
 
+export const DecisionAdmissionSchema = z.object({
+  requestID: z.string().min(1),
+  startedAt: z.number().int().nonnegative(),
+  sessionID: z.string().optional(),
+  runID: z.string().optional(),
+})
+export type DecisionAdmission = z.infer<typeof DecisionAdmissionSchema>
+
 export const PendingDecisionSchema = z.object({
   kind: z.enum(["approved", "changes_requested", "outcome"]),
   outcome: z.string().optional(),
@@ -124,6 +132,7 @@ export const PendingDecisionSchema = z.object({
   commentBodyHash: z.string().optional(),
   reviewedSHA: z.string().optional(),
   reviewedContentHash: z.string().optional(),
+  admission: DecisionAdmissionSchema.optional(),
 })
 export type PendingDecision = z.infer<typeof PendingDecisionSchema>
 

@@ -63,10 +63,14 @@ Taskfeed is an OpenCode V2 automation plugin. Read this before changing code.
 ## Commands
 
 ```sh
-bun run typecheck
-bun run test
+bun install --frozen-lockfile
+bun run check
+bun run build
 bun run verify:pack
-RUN_REAL_OPENCODE=1 bun run test:real
+bun run test:real:native
+bun run test:real:flowgraph
+RUN_REAL_GITHUB=1 TASKFEED_TEST_REPOSITORY=owner/disposable-repo \
+  TASKFEED_GITHUB_ALLOWLIST=owner/disposable-repo bun run test:real:github
 ```
 
 Do not publish, deploy, create GitHub Actions, or mutate external repositories without explicit authorization.

@@ -2,6 +2,7 @@ import { open, lstat, mkdir, readFile, readdir, rm, writeFile, type FileHandle }
 import os from "node:os"
 import path from "node:path"
 import { randomUUID } from "node:crypto"
+import lockfile from "proper-lockfile"
 
 export function globalRoot(): string {
   const uid = typeof process.getuid === "function" ? process.getuid() : "user"
@@ -43,7 +44,6 @@ interface LockOptions {
   staleMs?: number
   waitMs?: number
   retryMs?: number
-  breakerStaleMs?: number
 }
 
 function sleep(ms: number): Promise<void> {
@@ -109,7 +109,13 @@ export async function isLockOwnerCurrent(lockPath: string, token: string, staleM
  * metadata is written before the lock is considered live; a fresh directory is
  * never reclaimed. Heartbeats use an open file descriptor so a former owner
  * can never refresh a replacement owner's lease. Stale takeover and release
- * are serialized by a short-lived breaker directory.
+ * are serialized with proper-lockfile, but the Taskfeed token and generation
+ * remain the authority: the guard only prevents two processes from mutating
+ * ownership metadata at the same time.
+ *
+ * shortcut: proper-lockfile judges staleness by mtime, so a process paused
+ * longer than staleMs can lose the guard. Scheduler/capacity tokens and
+ * generations still fence the former owner from mutating shared state.
  */
 export class FileMutex {
   constructor(
@@ -121,56 +127,36 @@ export class FileMutex {
     return this.options.staleMs ?? 30_000
   }
 
-  private get breakerStaleMs(): number {
-    return this.options.breakerStaleMs ?? Math.max(5_000, Math.min(this.staleMs, 10_000))
-  }
-
   private async isStale(): Promise<boolean> {
     const owner = await readOwner(this.path)
     const age = owner ? await ageMs(path.join(this.path, "owner.json")) : await ageMs(this.path)
     return age !== undefined && age > this.staleMs
   }
 
-  private async tryBreaker(): Promise<boolean> {
-    const breaker = `${this.path}.breaker`
+  private async withGuard<T>(work: () => Promise<T>): Promise<T | undefined> {
+    const waitMs = Math.min(1_000, Math.max(100, this.options.waitMs ?? 1_000))
+    const guard = `${this.path}.guard`
+    await mkdir(path.dirname(guard), { recursive: true, mode: 0o700 })
+    let release: (() => Promise<void>) | undefined
     try {
-      await mkdir(path.dirname(this.path), { recursive: true, mode: 0o700 })
-      await mkdir(breaker, { mode: 0o700 })
-      return true
+      release = await lockfile.lock(guard, {
+        realpath: false,
+        stale: 10_000,
+        update: 4_000,
+        onCompromised: () => undefined,
+        retries: {
+          retries: Math.max(0, Math.ceil(waitMs / 25)),
+          minTimeout: 10,
+          maxTimeout: 25,
+          factor: 1,
+        },
+      })
+      return await work()
     } catch (error) {
-      if (code(error) !== "EEXIST") throw error
-      const age = await ageMs(breaker)
-      if (age !== undefined && age > this.breakerStaleMs) {
-        await rm(breaker, { recursive: true, force: true }).catch(() => undefined)
-        try {
-          await mkdir(breaker, { mode: 0o700 })
-          return true
-        } catch (retry) {
-          if (code(retry) === "EEXIST") return false
-          throw retry
-        }
-      }
-      return false
-    }
-  }
-
-  private async withBreaker<T>(work: () => Promise<T>): Promise<T | undefined> {
-    const deadline = Date.now() + Math.min(1_000, Math.max(100, this.options.waitMs ?? 1_000))
-    for (;;) {
-      if (await this.tryBreaker()) {
-        const breaker = `${this.path}.breaker`
-        const marker = path.join(breaker, `owner-${randomUUID()}`)
-        await writeFile(marker, "held", { mode: 0o600 }).catch(() => undefined)
-        try {
-          return await work()
-        } finally {
-          // A stale former holder must never delete a replacement breaker.
-          const owned = await readFile(marker, "utf8").then((value) => value === "held").catch(() => false)
-          if (owned) await rm(breaker, { recursive: true, force: true }).catch(() => undefined)
-        }
-      }
-      if (Date.now() >= deadline) return undefined
-      await sleep(10)
+      if (code(error) === "ELOCKED" || code(error) === "ECOMPROMISED") return undefined
+      throw error
+    } finally {
+      await release?.().catch(() => undefined)
     }
   }
 
@@ -201,11 +187,10 @@ export class FileMutex {
   async tryAcquire(): Promise<LockHandle | undefined> {
     await mkdir(path.dirname(this.path), { recursive: true, mode: 0o700 })
     const generation = Math.max(Date.now(), 1)
-    const fresh = await this.install(generation)
-    if (fresh) return fresh
-    if (!(await this.isStale())) return undefined
     return (
-      (await this.withBreaker(async () => {
+      (await this.withGuard(async () => {
+        const fresh = await this.install(generation)
+        if (fresh) return fresh
         if (!(await this.isStale())) return undefined
         const previous = await readOwner(this.path)
         const nextGeneration = Math.max(Date.now(), (previous?.generation ?? 0) + 1)
@@ -263,7 +248,7 @@ export class FileMutex {
       },
       async release() {
         try {
-          const released = await mutex.withBreaker(async () => {
+          const released = await mutex.withGuard(async () => {
             const owner = await readOwner(directory)
             if (owner?.token !== token || owner.generation !== generation) return false
             await rm(directory, { recursive: true, force: true })

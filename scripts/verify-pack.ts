@@ -1,6 +1,7 @@
 import assert from "node:assert/strict"
-import { execFileSync } from "node:child_process"
+import { execFileSync, spawn } from "node:child_process"
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs"
+import net from "node:net"
 import os from "node:os"
 import path from "node:path"
 import { fileURLToPath } from "node:url"
@@ -10,47 +11,252 @@ const pkg = JSON.parse(readFileSync(path.join(root, "package.json"), "utf8")) as
   name: string
   version: string
   exports: Record<string, unknown>
+  dependencies: Record<string, string>
   files: string[]
 }
 const bun = process.execPath
 const staging = mkdtempSync(path.join(os.tmpdir(), "taskfeed-pack-"))
 
-function run(command: string, args: string[], cwd: string): string {
-  return execFileSync(command, args, { cwd, encoding: "utf8", timeout: 120_000, stdio: ["ignore", "pipe", "pipe"] })
+function run(command: string, args: string[], cwd: string, env?: NodeJS.ProcessEnv): string {
+  return execFileSync(command, args, {
+    cwd,
+    encoding: "utf8",
+    timeout: 180_000,
+    stdio: ["ignore", "pipe", "pipe"],
+    ...(env ? { env: { ...process.env, ...env } } : {}),
+  })
+}
+
+function commandExists(command: string): boolean {
+  try {
+    execFileSync(command, ["--version"], { stdio: "ignore", timeout: 10_000 })
+    return true
+  } catch {
+    return false
+  }
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms))
+}
+
+async function freePort(): Promise<number> {
+  return await new Promise((resolve, reject) => {
+    const server = net.createServer()
+    server.once("error", reject)
+    server.listen(0, "127.0.0.1", () => {
+      const address = server.address()
+      if (!address || typeof address === "string") {
+        server.close(() => reject(new Error("could not allocate a local port")))
+        return
+      }
+      server.close(() => resolve(address.port))
+    })
+  })
+}
+
+async function verifyOpenCodeLoad(installed: string): Promise<void> {
+  const binary = process.env.OPENCODE_BIN
+  if (!binary) {
+    console.log("verify-pack: OPENCODE_BIN is not set; skipping the OpenCode plugin-load smoke test")
+    return
+  }
+  assert.ok(existsSync(binary), `OPENCODE_BIN does not exist: ${binary}`)
+  const smoke = path.join(staging, "opencode-smoke")
+  const xdg = path.join(smoke, "xdg")
+  for (const name of ["config", "data", "state", "cache"]) mkdirSync(path.join(xdg, name), { recursive: true })
+  mkdirSync(path.join(smoke, "runtime"), { recursive: true, mode: 0o700 })
+  mkdirSync(path.join(smoke, ".taskfeed"), { recursive: true })
+  writeFileSync(
+    path.join(smoke, ".taskfeed", "config.yaml"),
+    `version: 1
+source:
+  type: github
+  repository: owner/repo
+execution:
+  type: agent
+  name: build
+scheduler:
+  enabled: false
+approvals:
+  authorized_users: [alice]
+publication:
+  enabled: false
+`,
+  )
+  writeFileSync(
+    path.join(smoke, "opencode.jsonc"),
+    JSON.stringify(
+      { $schema: "https://opencode.ai/config.json", plugins: [installed], experimental: { location_idle_timeout: false } },
+      null,
+      2,
+    ),
+  )
+  const port = await freePort()
+  const child = spawn(binary, ["serve", "--hostname", "127.0.0.1", "--port", String(port), "--print-logs"], {
+    cwd: smoke,
+    env: {
+      ...process.env,
+      XDG_CONFIG_HOME: path.join(xdg, "config"),
+      XDG_DATA_HOME: path.join(xdg, "data"),
+      XDG_STATE_HOME: path.join(xdg, "state"),
+      XDG_CACHE_HOME: path.join(xdg, "cache"),
+      XDG_RUNTIME_DIR: path.join(smoke, "runtime"),
+      OPENCODE_SERVER_PASSWORD: "",
+    },
+    stdio: ["ignore", "pipe", "pipe"],
+  })
+  let output = ""
+  const append = (chunk: Buffer) => {
+    output += chunk.toString()
+  }
+  child.stdout.on("data", append)
+  child.stderr.on("data", append)
+  const close = async () => {
+    child.kill("SIGTERM")
+    await new Promise<void>((resolve) => {
+      const timer = setTimeout(() => {
+        child.kill("SIGKILL")
+        resolve()
+      }, 5_000)
+      child.once("exit", () => {
+        clearTimeout(timer)
+        resolve()
+      })
+    })
+  }
+  try {
+    let password: string | undefined
+    for (let attempt = 0; attempt < 60; attempt++) {
+      const match = /server password (\S+)/u.exec(output)
+      if (match?.[1]) {
+        password = match[1]
+        break
+      }
+      await sleep(500)
+    }
+    assert.ok(password, `OpenCode did not report a server password:\n${output.slice(-4_000)}`)
+    const base = `http://127.0.0.1:${port}`
+    const authorization = `Basic ${Buffer.from(`opencode:${password}`).toString("base64")}`
+    const session = await fetch(`${base}/api/session`, {
+      method: "POST",
+      headers: { authorization, "content-type": "application/json" },
+      body: JSON.stringify({ location: { directory: smoke }, title: "packed taskfeed check" }),
+    })
+    assert.ok(session.ok, `OpenCode session creation failed: ${session.status} ${await session.text()}`)
+    const location = encodeURIComponent(smoke)
+    let snapshot: any
+    for (let attempt = 0; attempt < 60; attempt++) {
+      const response = await fetch(`${base}/api/rpc/taskfeed/getSnapshot?location%5Bdirectory%5D=${location}`, {
+        method: "POST",
+        headers: { authorization, "content-type": "application/json" },
+        body: JSON.stringify({ input: {} }),
+      })
+      if (response.ok) {
+        snapshot = await response.json()
+        break
+      }
+      await sleep(500)
+    }
+    assert.ok(snapshot, `Taskfeed RPC did not become available:\n${output.slice(-4_000)}`)
+    const value = snapshot.output ?? snapshot
+    assert.equal(value.plugin?.name, "taskfeed")
+    assert.equal(value.plugin?.version, pkg.version, "runtime reports a different version than the package")
+    assert.equal(value.config?.status, "valid", "packed plugin did not load a valid configuration")
+    assert.equal(value.scheduler?.enabled, false, "automation must remain disabled by default")
+    console.log(`verify-pack: OpenCode loaded ${pkg.name}@${pkg.version} with automation disabled and no Flowgraph`)
+  } finally {
+    await close()
+  }
 }
 
 try {
   const packDir = path.join(staging, "pack")
   mkdirSync(packDir, { recursive: true })
-  run(bun, ["pm", "pack", "--destination", packDir, "--ignore-scripts", "--quiet"], root)
+  const npm = commandExists("npm") ? "npm" : undefined
+  if (npm) {
+    run(npm, ["pack", "--pack-destination", packDir, "--ignore-scripts"], root)
+  } else {
+    run(bun, ["pm", "pack", "--destination", packDir, "--ignore-scripts", "--quiet"], root)
+  }
   const tarballs = readdirSync(packDir).filter((name) => name.endsWith(".tgz"))
   assert.equal(tarballs.length, 1, "expected exactly one packed tarball")
+  const tarball = path.join(packDir, tarballs[0]!)
+
+  const entries = run("tar", ["-tzf", tarball], staging).split("\n").filter(Boolean)
+  const forbidden = [
+    /^package\/tests\//u,
+    /^package\/node_modules\//u,
+    /^package\/\.git\//u,
+    /^package\/\.taskfeed\//u,
+    /^package\/coverage\//u,
+    /^package\/scripts\//u,
+    /^package\/\.github\//u,
+    /^package\/AGENTS\.md$/u,
+    /^package\/.*\.tgz$/u,
+    /^package\/\.env/u,
+    /^package\/.*\.(pem|key)$/u,
+    /^package\/\.npmrc$/u,
+  ]
+  for (const entry of entries) {
+    for (const pattern of forbidden) assert.doesNotMatch(entry, pattern, `forbidden package content: ${entry}`)
+  }
+
   const consumer = path.join(staging, "consumer")
   mkdirSync(consumer, { recursive: true })
-  writeFileSync(path.join(consumer, "package.json"), JSON.stringify({ name: "taskfeed-pack-check", private: true, type: "module" }, null, 2))
-  run(bun, ["add", path.join(packDir, tarballs[0]!), "--ignore-scripts"], consumer)
-  const installed = path.join(consumer, "node_modules", ...pkg.name.split("/"))
-  assert.ok(existsSync(path.join(installed, "src/index.ts")), "server entrypoint missing from package")
-  assert.ok(existsSync(path.join(installed, "src/tui.tsx")), "TUI entrypoint missing from package")
-  assert.ok(existsSync(path.join(installed, "src/rpc.ts")), "RPC entrypoint missing from package")
-  assert.ok(existsSync(path.join(installed, "LICENSE")), "LICENSE missing from package")
-  for (const name of ["README.md", "AGENTS.md", "docs", "examples"]) {
-    assert.ok(existsSync(path.join(installed, name)), `${name} missing from package`)
+  writeFileSync(
+    path.join(consumer, "package.json"),
+    JSON.stringify({ name: "taskfeed-pack-check", private: true, type: "module" }, null, 2),
+  )
+  if (npm) {
+    run(npm, ["install", tarball, "--ignore-scripts", "--no-audit", "--no-fund", "--no-package-lock"], consumer)
+  } else {
+    run(bun, ["add", tarball, "--ignore-scripts"], consumer)
   }
-  for (const key of [".", "./tui", "./rpc", "./core"]) assert.ok(key in pkg.exports, `export ${key} missing`)
+
+  const installed = path.join(consumer, "node_modules", ...pkg.name.split("/"))
+  const installedPackage = JSON.parse(readFileSync(path.join(installed, "package.json"), "utf8")) as {
+    name: string
+    version: string
+    exports: Record<string, unknown>
+    dependencies: Record<string, string>
+  }
+  assert.equal(installedPackage.name, pkg.name)
+  assert.equal(installedPackage.version, pkg.version)
+  for (const file of ["src/index.ts", "src/tui.tsx", "src/rpc.ts", "src/core/index.ts", "LICENSE", "README.md"]) {
+    assert.ok(existsSync(path.join(installed, file)), `${file} missing from the packed package`)
+  }
+  for (const key of [".", "./tui", "./rpc", "./server", "./core"]) {
+    assert.ok(key in installedPackage.exports, `export ${key} missing from the packed package`)
+  }
+  for (const dependency of Object.keys(installedPackage.dependencies)) {
+    assert.ok(
+      existsSync(path.join(consumer, "node_modules", ...dependency.split("/"))),
+      `required dependency ${dependency} was not installed`,
+    )
+  }
+  assert.equal(existsSync(path.join(consumer, "node_modules", "@alvarolorentedev", "opencode-flowgraph")), false)
 
   const check = path.join(consumer, "check.ts")
   writeFileSync(
     check,
-    `import { TaskfeedRpc } from "${pkg.name}/rpc"\n` +
-      `import { JobSchema, parseApprovalComment } from "${pkg.name}/core"\n` +
+    `import taskfeed from ${JSON.stringify(pkg.name + "/server")}\n` +
+      `import { TaskfeedRpc } from ${JSON.stringify(pkg.name + "/rpc")}\n` +
+      `import { JobSchema, parseApprovalComment } from ${JSON.stringify(pkg.name + "/core")}\n` +
+      `const schema = await import(${JSON.stringify(path.join(installed, "src/config/schema.ts"))})\n` +
       `if (TaskfeedRpc.id !== "taskfeed") throw new Error("RPC contract missing")\n` +
       `if (!JobSchema || !parseApprovalComment) throw new Error("core exports missing")\n` +
-      `console.log(JSON.stringify({ ok: true, version: "${pkg.version}" }))\n`,
+      `if (typeof taskfeed !== "object" || taskfeed === null) throw new Error("server entry missing")\n` +
+      `const defaults = schema.TaskfeedConfigSchema.parse({ version: 1, source: { type: "github", repository: "owner/repo" }, execution: { type: "agent", name: "build" }, approvals: { authorized_users: ["alice"] } })\n` +
+      `if (defaults.scheduler.enabled !== false) throw new Error("automation is not disabled by default")\n` +
+      `if (defaults.publication.enabled !== false) throw new Error("publication is not disabled by default")\n` +
+      `console.log(JSON.stringify({ ok: true, version: ${JSON.stringify(pkg.version)}, rpc: TaskfeedRpc.id }))\n`,
   )
-  const output = run(bun, ["check.ts"], consumer)
-  assert.match(output, /"ok":true/)
-  console.log(`verify-pack: ${pkg.name}@${pkg.version} installed and imported from ${path.basename(tarballs[0]!)}`)
+  const output = run(bun, [check], consumer, { NODE_PATH: "" })
+  assert.match(output, /"ok":true/u)
+
+  await verifyOpenCodeLoad(installed)
+  console.log(`verify-pack: ${pkg.name}@${pkg.version} installed and verified from ${path.basename(tarball)}`)
 } finally {
   rmSync(staging, { recursive: true, force: true })
 }

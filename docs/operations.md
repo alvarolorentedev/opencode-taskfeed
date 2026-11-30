@@ -104,15 +104,16 @@ bun run test
 bun run verify:pack
 ```
 
-Opt-in real tests:
+Opt-in real tests are split by scope:
 
 ```sh
-RUN_REAL_OPENCODE=1 bun run test:real
+bun run test:real:native
+bun run test:real:flowgraph
 ```
 
-Flowgraph coverage resolves the Flowgraph plugin from `../opencode-flowgraph` or `FLOWGRAPH_PLUGIN`. The tests start real OpenCode services with controlled temporary repositories and a deterministic mock OpenAI-compatible model that performs real file edits and commits. Native restart coverage uses a killed process and genuine stale-lease recovery; it does not delete locks.
+The native suite starts real OpenCode services with controlled temporary repositories and a deterministic mock OpenAI-compatible model that performs real file edits and commits. Native restart coverage uses a killed process and genuine stale-lease recovery; it does not delete locks. It does not require Flowgraph.
 
-The plan-review real test demonstrates the current upstream blocker: Flowgraph executes a real planning agent, but its public human gate does not expose a typed content artifact, so Taskfeed blocks instead of inferring a plan from prose.
+The Flowgraph suites resolve the Flowgraph plugin from `../opencode-flowgraph` or `FLOWGRAPH_PLUGIN`. The plan-review test demonstrates the current upstream blocker: Flowgraph executes a real planning agent, but its public human gate does not expose a typed content artifact, so Taskfeed blocks instead of inferring a plan from prose.
 
 A separately gated real GitHub mutation suite is available but is not run without explicit authorization:
 
@@ -120,7 +121,7 @@ A separately gated real GitHub mutation suite is available but is not run withou
 RUN_REAL_GITHUB=1 \
 TASKFEED_TEST_REPOSITORY=owner/disposable-repo \
 TASKFEED_GITHUB_ALLOWLIST=owner/disposable-repo \
-bun run test:real
+bun run test:real:github
 ```
 
 The suite refuses the production Taskfeed repository, requires an exact allowlist match, and cleans up its test issue, label (if created), branch and PR. It is reported as pending until actually executed.

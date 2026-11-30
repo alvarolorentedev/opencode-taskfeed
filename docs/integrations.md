@@ -54,7 +54,9 @@ Completion uses native session outcome, pending permissions, idle-hook backgroun
 
 Request-changes decisions continue the same session and worktree, bounded by `max_feedback_iterations`.
 
-## Flowgraph
+## Flowgraph (experimental)
+
+Flowgraph execution is opt-in and experimental in the `0.1.0-alpha.1` release. The native workflow does not require it.
 
 Taskfeed uses Flowgraph's public RPC:
 

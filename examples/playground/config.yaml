@@ -1,0 +1,40 @@
+version: 1
+
+source:
+  type: github
+  repository: auto
+  labels:
+    - agent-ready
+
+execution:
+  type: agent
+  name: build
+
+scheduler:
+  # Keep automation off until the repository and identities are verified.
+  enabled: false
+  poll_interval_seconds: 60
+  concurrency: 1
+
+workspace:
+  isolation: worktree
+
+limits:
+  max_attempts: 2
+  max_feedback_iterations: 3
+  execution_timeout_seconds: 14400
+  retry_backoff_seconds: 30
+
+approvals:
+  provider: github
+  authorized_users:
+    - your-github-login
+  enqueue_users:
+    - your-github-login
+
+publication:
+  # Draft PR publication is opt-in.
+  enabled: false
+  remote: origin
+  draft_pull_request: true
+  branch_prefix: taskfeed/

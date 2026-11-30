@@ -13,11 +13,11 @@ Taskfeed
   discovery · scheduler · jobs · workspaces · publication · reconciliation
         │
         ├── existing OpenCode agent/session
-        └── optional Flowgraph workflow
+        └── optional experimental Flowgraph workflow
               existing SDLC, agents and routing
 ```
 
-Taskfeed and Flowgraph are sibling OpenCode plugins. Neither requires the other. Native agent execution is always available. Workflow execution is optional and uses Flowgraph's public location-scoped RPC.
+Taskfeed and Flowgraph are sibling OpenCode plugins. Neither requires the other. Native agent execution is always available and is the supported alpha workflow. Workflow execution is experimental, opt-in, and uses Flowgraph's public location-scoped RPC.
 
 ## Module layout
 
@@ -83,7 +83,7 @@ Only the canonical owner polls and dispatches. Each tick:
 
 Only the canonical checkout can acquire the scheduler lease or execute a tick. Worktree observers reject enable/disable, pause, refresh, dispatch, cancel, retry, cleanup and workflow-control requests with an actionable error; they never execute those controls locally. The public engine and service entry points enforce this independently of startup.
 
-A stale owner re-checks the lease before dispatch, before prompt submission, before forwarding decisions and before publication. If it loses ownership, it stops dispatching; a new owner observes existing sessions/runs and does not start replacements. Lease acquisition is atomic; stale takeover/release are serialized by a breaker and heartbeat uses an open descriptor. Capacity slots use token+generation fencing under a serialized mutex. These are local single-machine guarantees, not cross-host exactly-once execution.
+A stale owner re-checks the lease before dispatch, before prompt submission, before forwarding decisions and before publication. If it loses ownership, it stops dispatching; a new owner observes existing sessions/runs and does not start replacements. Lease acquisition is atomic; stale takeover/release are serialized by a `proper-lockfile` guard, and heartbeat uses an open descriptor. Taskfeed's token+generation remain the ownership authority. Capacity slots use token+generation fencing under a serialized mutex. `proper-lockfile` judges guard staleness by mtime, so a process paused past the guard threshold can lose the guard; scheduler and capacity generations still fence it from mutating shared state. These are local single-machine guarantees, not cross-host exactly-once execution.
 
 ## Worktrees
 
@@ -118,6 +118,6 @@ Flowgraph's current public `human_input` blocker does not expose a typed content
 - Ambiguous admission/outcome, missing session/run, unconfirmed cancellation or lost provider response → blocked, capacity retained in `ambiguous` state.
 - Native permission pending → blocked, capacity retained.
 - Publication disabled/failed after confirmed completion → local-only/blocked, no external gate.
-- Awaiting approval → capacity released, workspace retained.
+- Awaiting approval → capacity released, workspace retained. An already-admitted decision keeps capacity until the execution is reconciled.
 - Approval resume → capacity acquired before forwarding; a lost response retains capacity and is never automatically replayed.
 - Restart → observe, adopt with a new capacity generation, never blindly replay.

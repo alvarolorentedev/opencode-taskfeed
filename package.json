@@ -1,6 +1,6 @@
 {
   "name": "@alvarolorentedev/opencode-taskfeed",
-  "version": "0.1.0",
+  "version": "0.1.0-alpha.1",
   "description": "Turn your backlog into agent work. Native GitHub automation for OpenCode.",
   "type": "module",
   "license": "Apache-2.0",
@@ -15,21 +15,26 @@
     "src",
     "docs",
     "examples",
-    "AGENTS.md",
     "README.md",
     "LICENSE",
     "package.json"
   ],
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "build": "bun run typecheck",
+    "build": "bun run check:version && bun run typecheck",
     "test": "vitest run",
     "test:watch": "vitest",
     "test:unit": "vitest run tests/unit",
     "test:integration": "vitest run tests/integration",
     "test:real": "vitest run tests/real",
-    "check": "bun run typecheck && bun run test",
+    "test:real:native": "RUN_REAL_OPENCODE=1 vitest run tests/real/opencode.test.ts -t 'native agent|draft PR'",
+    "test:real:flowgraph": "RUN_REAL_OPENCODE=1 vitest run tests/real/opencode.test.ts -t 'Flowgraph'",
+    "test:real:github": "vitest run tests/real/github.test.ts",
+    "check:version": "bun run scripts/release.ts check-version",
+    "check": "bun run check:version && bun run typecheck && bun run test",
     "verify:pack": "bun run scripts/verify-pack.ts",
+    "release:info": "bun run scripts/release.ts info",
+    "release:publish": "bun run scripts/release.ts publish",
     "prepublishOnly": "bun run check && bun run verify:pack"
   },
   "engines": {
@@ -39,6 +44,7 @@
   "dependencies": {
     "@opencode/client": "2.3.2",
     "@opencode/plugin": "2.3.2",
+    "proper-lockfile": "^4.1.2",
     "yaml": "^2.8.1",
     "zod": "^4.1.12"
   },
@@ -57,6 +63,7 @@
     "@opentui/core": "0.8.0",
     "@opentui/solid": "0.8.0",
     "@types/node": "^22.10.0",
+    "@types/proper-lockfile": "^4.1.4",
     "solid-js": "1.9.17",
     "typescript": "^5.7.2",
     "vitest": "^4.1.12"

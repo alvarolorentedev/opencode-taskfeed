@@ -147,18 +147,37 @@ describe("locks and global capacity", () => {
   it("serializes stale takeover between two contenders", async () => {
     const dir = await temp()
     const lock = path.join(dir, "lease")
-    const first = new FileMutex(lock, { staleMs: 30 })
+    const first = new FileMutex(lock, { staleMs: 1_000 })
     const staleHandle = await first.tryAcquire()
-    const stale = new Date(Date.now() - 2_000)
+    const stale = new Date(Date.now() - 5_000)
     await utimes(path.join(lock, "owner.json"), stale, stale)
-    await mkdir(`${lock}.breaker`, { mode: 0o700 })
-    const staleBreaker = new Date(Date.now() - 10_000)
-    await utimes(`${lock}.breaker`, staleBreaker, staleBreaker)
-    const contenders = [new FileMutex(lock, { staleMs: 30 }), new FileMutex(lock, { staleMs: 30 })]
+    const contenders = [new FileMutex(lock, { staleMs: 1_000 }), new FileMutex(lock, { staleMs: 1_000 })]
     const handles = await Promise.all(contenders.map((contender) => contender.tryAcquire()))
     expect(handles.filter(Boolean)).toHaveLength(1)
     await Promise.all(handles.filter(Boolean).map((handle) => handle!.release()))
     await staleHandle?.release()
+  })
+
+  it("recovers a stale guard and keeps concurrent takeovers fenced", async () => {
+    const dir = await temp()
+    const lock = path.join(dir, "lease")
+    const first = new FileMutex(lock, { staleMs: 1_000 })
+    const staleHandle = await first.tryAcquire()
+    const stale = new Date(Date.now() - 5_000)
+    await utimes(path.join(lock, "owner.json"), stale, stale)
+    await mkdir(`${lock}.guard.lock`, { mode: 0o700 })
+    const staleGuard = new Date(Date.now() - 20_000)
+    await utimes(`${lock}.guard.lock`, staleGuard, staleGuard)
+    const contenders = Array.from({ length: 6 }, () => new FileMutex(lock, { staleMs: 1_000 }))
+    const [handles] = await Promise.all([
+      Promise.all(contenders.map((contender) => contender.tryAcquire())),
+      staleHandle!.release(),
+    ])
+    const winners = handles.filter((handle) => handle !== undefined)
+    expect(winners).toHaveLength(1)
+    expect(await winners[0]!.isHeld()).toBe(true)
+    expect(await winners[0]!.heartbeat()).toBe(true)
+    await winners[0]!.release()
   })
 
   it("keeps a lease leader from reclaiming after a fresh replacement", async () => {

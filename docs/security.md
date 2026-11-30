@@ -41,7 +41,7 @@ Content-based review instead publishes immutable text as a GitHub issue comment 
 
 Approval comments require valid, exactly matching `created_at` and `updated_at` values. Any difference is treated as an edit. Missing, invalid, edited or ambiguous timestamps fail closed. A comment created before the gate and edited into a command is rejected. GitHub REST exposes second precision; an edit within the same second as creation cannot be distinguished from an unedited comment.
 
-For decisions persisted while waiting for capacity, Taskfeed rechecks that the original comment still exists with the same author, body and timestamps, that the author remains authorized, and that the gate revision and artifact are still current before forwarding.
+For decisions persisted while waiting for capacity, Taskfeed rechecks that the original comment still exists with the same author, body and timestamps, that the author remains authorized, and that the gate revision and artifact are still current before forwarding. The decision admission (deterministic request ID, start time and session/run identity) is persisted before the provider side effect. After a crash, restart recovery reconciles the execution instead of releasing capacity or replaying an ambiguous decision.
 
 GitHub attributes comments to an account. If ChatGPT and the human share the same authenticated account, GitHub cannot distinguish them. The configuration delegates authority to that account explicitly.
 

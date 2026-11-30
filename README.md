@@ -1,14 +1,21 @@
 # Taskfeed
 
+[![CI](https://github.com/alvarolorentedev/opencode-taskfeed/actions/workflows/ci.yml/badge.svg)](https://github.com/alvarolorentedev/opencode-taskfeed/actions/workflows/ci.yml)
+[![npm](https://img.shields.io/npm/v/@alvarolorentedev/opencode-taskfeed)](https://www.npmjs.com/package/@alvarolorentedev/opencode-taskfeed)
+[![license](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
+
 **Turn your backlog into agent work.**
 
-Taskfeed is an OpenCode V2 plugin. It discovers GitHub issues that an authorized developer has explicitly marked ready, runs them through an existing OpenCode agent or an existing Flowgraph workflow, isolates each execution in a Git worktree, publishes a remote review artifact when enabled, and synchronizes decisions and results back to GitHub.
+Taskfeed is an OpenCode V2 plugin. It discovers GitHub issues that an authorized developer has explicitly marked ready, runs them through an existing native OpenCode agent, isolates each execution in a Git worktree, publishes a draft pull request when enabled, and synchronizes decisions and results back to GitHub. Flowgraph workflow execution is available as an experimental opt-in.
 
 Taskfeed is not another coding harness, agent platform, model provider, SDLC engine, or dashboard. It brings your existing agents, models, permissions and workflows to work that already exists in GitHub.
 
 - npm package: `@alvarolorentedev/opencode-taskfeed`
+- Current release: `0.1.0-alpha.1` (native workflow prerelease)
 - License: Apache 2.0
 - OpenCode V2 plugin APIs are the integration boundary
+
+> This alpha validates the native workflow. Install and operate Taskfeed without Flowgraph. Flowgraph remains experimental and is not production-ready.
 
 > Worktrees provide file isolation, not a security sandbox. Native OpenCode permissions remain authoritative.
 
@@ -18,8 +25,8 @@ Taskfeed is not another coding harness, agent platform, model provider, SDLC eng
 2. Verifies that the ready label was applied by a configured enqueue user.
 3. Claims the issue with Taskfeed status labels.
 4. Creates an isolated Git worktree and a deterministic Taskfeed branch.
-5. Starts the configured existing OpenCode agent, or a Flowgraph workflow, in that worktree.
-6. Tracks the native session or Flowgraph run, permission blockers, timeouts and recovery.
+5. Starts the configured existing native OpenCode agent in that worktree. Flowgraph workflows are an experimental opt-in.
+6. Tracks the native session (or experimental Flowgraph run), permission blockers, timeouts and recovery.
 7. For native execution, requires the agent to commit and leave a clean worktree.
 8. When publication is enabled, pushes only the Taskfeed-owned branch and creates or reuses a draft pull request.
 9. Publishes a review gate with the pull request, exact commit SHA and `/taskfeed` decision commands.
@@ -43,16 +50,16 @@ Taskfeed never calls an LLM to poll, schedule, prioritize, synchronize, validate
 - `git` and an authenticated GitHub CLI (`gh auth login`).
 - Bun for plugin development and packaging. OpenCode loads TypeScript plugin source with Bun.
 - Node.js 20.19+ to run the Vitest suite (the plugin itself runs inside OpenCode).
-- Optional: `@alvarolorentedev/opencode-flowgraph` for workflow execution.
+- Optional experimental: `@alvarolorentedev/opencode-flowgraph` for workflow execution. It is not required.
 
 ## Install
 
-Add Taskfeed through OpenCode's plugin configuration. A published install can be global:
+Add the explicit prerelease version through OpenCode's plugin configuration. A published install can be global:
 
 ```jsonc title="~/.config/opencode/opencode.jsonc"
 {
   "plugins": [
-    "@alvarolorentedev/opencode-taskfeed"
+    "@alvarolorentedev/opencode-taskfeed@0.1.0-alpha.1"
   ]
 }
 ```
@@ -61,9 +68,11 @@ Or project-local:
 
 ```jsonc title="opencode.jsonc"
 {
-  "plugins": ["@alvarolorentedev/opencode-taskfeed"]
+  "plugins": ["@alvarolorentedev/opencode-taskfeed@0.1.0-alpha.1"]
 }
 ```
+
+Do not install the unversioned package until a stable `latest` release exists. A complete first-run example is in [`examples/playground`](examples/playground).
 
 For a local checkout:
 
@@ -123,13 +132,13 @@ approvals:
     - your-github-login
 
 publication:
-  enabled: true
+  enabled: false
   remote: origin
   draft_pull_request: true
   branch_prefix: "taskfeed/"
 ```
 
-3. Start OpenCode in the canonical repository and open `/taskfeed` in the TUI. Enable automation explicitly. If this is a headless server, activate the location once and disable location idle eviction as described below.
+3. Start OpenCode in the canonical repository and open `/taskfeed` in the TUI. Enable automation explicitly, and enable `publication.enabled` once the repository and identities are verified. If this is a headless server, activate the location once and disable location idle eviction as described below.
 
 4. Create an issue and apply the ready label **from an authorized enqueue user**:
 
@@ -225,7 +234,9 @@ If publication is disabled or fails, the result is shown as local-only and the j
 
 For Flowgraph execution, Taskfeed does not create a second publication path. It requires the workflow's own publication step to produce a linked PR whose head SHA matches the worktree. Otherwise the external gate is blocked/local-only. This avoids duplicating Flowgraph SDLC behavior.
 
-## Flowgraph integration
+## Flowgraph integration (experimental)
+
+Flowgraph is opt-in and experimental in this prerelease. The native workflow does not require it. Flowgraph plan approval remains fail-closed until the upstream public API exposes a typed content artifact and a per-node admission/policy hook.
 
 Configure an existing workflow:
 
@@ -313,6 +324,7 @@ State is durable in OpenCode's native plugin storage; scheduler/state locks and 
 - reuses recorded sessions/runs and worktrees;
 - adopts existing capacity obligations;
 - never silently launches a duplicate when admission or outcome is ambiguous;
+- persists an external decision admission before forwarding it, then reconciles instead of replaying after a crash;
 - marks unproven executions blocked with an actionable message;
 - keeps dirty worktrees and branches;
 - releases capacity only after explicit completion, cancellation, or a proven inactive state.
@@ -354,7 +366,7 @@ Plugin option:
 {
   "plugins": [
     {
-      "package": "@alvarolorentedev/opencode-taskfeed",
+      "package": "@alvarolorentedev/opencode-taskfeed@0.1.0-alpha.1",
       "options": { "globalConcurrency": 2 }
     }
   ]
@@ -390,16 +402,20 @@ bun run test
 bun run verify:pack
 ```
 
-Default tests use fakes and temporary Git repositories and make no paid model calls. Real OpenCode integration tests are opt-in:
+Default tests use fakes and temporary Git repositories and make no paid model calls. Real OpenCode integration tests are opt-in and separate:
 
 ```sh
-RUN_REAL_OPENCODE=1 bun run test:real
+bun run test:real:native     # supported native workflow
+bun run test:real:flowgraph  # experimental Flowgraph coverage
+bun run test:real            # both real OpenCode suites
+bun run test:real:github     # opt-in disposable GitHub repository
 ```
 
-Flowgraph coverage resolves the Flowgraph plugin from `../opencode-flowgraph` or `FLOWGRAPH_PLUGIN`. The tests start real OpenCode servers with a deterministic mock provider that performs real file edits and commits, and restart coverage uses genuine process interruption. A separately gated real GitHub mutation suite requires an explicit disposable-repository allowlist and is not enabled by default. See [docs/operations.md](docs/operations.md).
+The native suite starts a real OpenCode server with a deterministic mock provider that performs real file edits and commits, and restart coverage uses genuine process interruption. It does not require Flowgraph. The GitHub mutation suite requires an explicit disposable-repository allowlist and is never run by CI or the release workflow. See [docs/development.md](docs/development.md).
 
 ## Known limitations
 
+- This is an alpha prerelease for the native workflow. Flowgraph integration is experimental.
 - No automatic merge or deployment.
 - Taskfeed-created pull requests are drafts; merging is always external.
 - Native execution requires the agent to commit. Taskfeed does not auto-commit dirty files or bypass repository hooks.

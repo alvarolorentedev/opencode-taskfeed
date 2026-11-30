@@ -495,6 +495,98 @@ describe("scheduler and approval flows", () => {
     expect(executor.responds).toHaveLength(1)
   })
 
+  it("reconciles an admitted decision after a crash without releasing capacity or replaying", async () => {
+    const { engine, source, executor, capacity, store } = await setup({ execution: "agent" })
+    await engine.tick()
+    executor.state = { state: "completed", sessionID: executor.sessionID, summary: "done", evidence: [] }
+    await engine.tick()
+    const waiting = (await store.list())[0]!
+    const slot = await capacity.acquire({ projectKey: "project", jobID: waiting.jobID })
+    expect(slot).toBeDefined()
+    const gate = waiting.gate!
+    const commentID = 77
+    const requestID = `msg_tf-${stableHash(`${gate.id}:${commentID}`, 32)}`
+    await store.mutate(waiting.jobID, (current) => ({
+      ...current,
+      gate: { ...gate, status: "changes_requested" },
+      capacity: { token: slot!.token, generation: slot!.generation, state: "active" },
+      pendingDecision: {
+        kind: "changes_requested",
+        feedback: "Add a regression test.",
+        gateID: gate.id,
+        gateRevision: gate.revision,
+        commentID,
+        receivedAt: Date.now(),
+        commentAuthor: "alice",
+        admission: { requestID, startedAt: Date.now(), sessionID: executor.sessionID },
+      },
+      updatedAt: Date.now(),
+    }))
+    executor.state = { state: "running", sessionID: executor.sessionID }
+    const restartedCapacity = new CapacityManager(1, path.join(await temp(), "capacity"))
+    const restarted = await setup({ execution: "agent", source, executor, store, capacity: restartedCapacity })
+    await restarted.engine.tick()
+    const after = (await restarted.store.list())[0]!
+    expect(after.status).toBe("running")
+    expect(after.pendingDecision).toBeNull()
+    expect(executor.responds).toHaveLength(0)
+    const snapshot = await restartedCapacity.snapshot()
+    expect(snapshot.used).toBe(1)
+    expect(snapshot.ambiguous).toBe(0)
+  })
+
+  it("fails closed when an admitted decision cannot be reconciled", async () => {
+    const { engine, source, executor, capacity, store } = await setup({ execution: "workflow" })
+    source.links = [
+      { number: 7, url: "https://github.com/owner/repo/pull/7", state: "open", headSHA: "abc123", draft: true },
+    ]
+    await engine.tick()
+    executor.state = {
+      state: "awaiting_approval",
+      runID: executor.runID,
+      runRevision: 3,
+      gate: {
+        kind: "workflow_human",
+        providerRevision: 3,
+        nodeID: "review",
+        outcomes: ["approved", "changes_requested"],
+        summary: "Review",
+        evidence: [],
+      },
+    }
+    await engine.tick()
+    const waiting = (await store.list())[0]!
+    const slot = await capacity.acquire({ projectKey: "project", jobID: waiting.jobID })
+    const gate = waiting.gate!
+    const commentID = 78
+    const requestID = `tf:${waiting.jobID}:${waiting.attempts}:decision:${stableHash(`${gate.id}:${commentID}`, 32)}`
+    await store.mutate(waiting.jobID, (current) => ({
+      ...current,
+      gate: { ...gate, status: "approved" },
+      capacity: { token: slot!.token, generation: slot!.generation, state: "active" },
+      pendingDecision: {
+        kind: "approved",
+        feedback: "",
+        gateID: gate.id,
+        gateRevision: gate.revision,
+        commentID,
+        receivedAt: Date.now(),
+        commentAuthor: "alice",
+        admission: { requestID, startedAt: Date.now(), runID: executor.runID },
+      },
+      updatedAt: Date.now(),
+    }))
+    executor.state = { state: "blocked", error: { code: "outcome_unknown", message: "no provable outcome" } }
+    const restarted = await setup({ execution: "workflow", source, executor, store, capacity })
+    await restarted.engine.tick()
+    const after = (await restarted.store.list())[0]!
+    expect(after.status).toBe("blocked")
+    expect(after.blocker?.code).toBe("decision_forward_ambiguous")
+    expect(after.pendingDecision).not.toBeNull()
+    expect(executor.responds).toHaveLength(0)
+    expect((await capacity.snapshot()).ambiguous).toBe(1)
+  })
+
   it("an ambiguous job prevents a second job from starting and survives restart", async () => {
     const firstIssue = issue()
     const secondIssue = { ...issue(), number: 13, title: "Second", url: "https://github.com/owner/repo/issues/13" }
