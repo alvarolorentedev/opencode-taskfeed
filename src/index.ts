@@ -57,6 +57,8 @@ export default Plugin.define({
             : { authorizeExtraAttempt: input.authorizeExtraAttempt }),
         }),
       recover: async (input) => await current.requestControl({ action: "recover", jobID: input.jobID }),
+      recoverOrphan: async (input) =>
+        await current.requestControl({ action: "recover_orphan", jobID: input.jobID }),
       cleanupWorkspace: async (input) =>
         await current.requestControl({ action: "cleanup_workspace", jobID: input.jobID }),
       pauseWorkflow: async (input) =>

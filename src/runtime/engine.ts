@@ -303,6 +303,10 @@ export class TaskfeedEngine {
             if (!control.jobID) throw new Error("recover request is missing a job ID")
             await this.recover(control.jobID)
             break
+          case "recover_orphan":
+            if (!control.jobID) throw new Error("orphan recovery request is missing a job ID")
+            await this.recoverOrphan(control.jobID)
+            break
           case "cleanup_workspace":
             if (!control.jobID) throw new Error("cleanup request is missing a job ID")
             await this.cleanup(control.jobID)
@@ -538,6 +542,59 @@ export class TaskfeedEngine {
           message: observation.error?.message ?? "The execution provider proved that no native execution is active",
           at: this.now(),
           action: "Retry to start a new attempt, or cancel to close the job.",
+        },
+        lastError: undefined,
+      })
+    })
+    await this.syncLabels(await this.options.store.get(jobID), backend)
+  }
+
+  async recoverOrphan(jobID: string): Promise<void> {
+    this.assertSchedulerOwner("recover an orphaned job")
+    const job = await this.options.store.get(jobID)
+    if (!job) throw new Error("Taskfeed job not found")
+    if (job.status !== "blocked") throw new Error(`Job ${jobID} cannot be orphan-recovered from ${job.status}`)
+    if (job.execution.type !== "agent") throw new Error("Orphan recovery is only supported for native agent execution")
+    const backend = this.backend
+    if (!backend) throw new Error("Taskfeed configuration is not ready")
+    const reference = job.executionRef
+    if (!reference?.sessionID) {
+      throw new Error("Taskfeed cannot confirm an orphaned native session without an exact session reference")
+    }
+    if (!job.workspace) throw new Error("Taskfeed cannot search for other native sessions without a worktree reference")
+    const executor = this.executorFor(backend, job)
+    if (!executor.inspectOrphan) throw new Error("The native executor does not support manual orphan recovery")
+    let evidence
+    try {
+      evidence = await executor.inspectOrphan({
+        jobID: job.jobID,
+        sessionID: reference.sessionID,
+        workspace: job.workspace,
+        attempt: job.attempts,
+      })
+    } catch (error) {
+      throw new Error(`Taskfeed could not confirm an orphaned native session: ${errorMessage(error)}`)
+    }
+    if (!(await this.releaseCapacity(job))) {
+      throw new Error("Capacity release could not be confirmed; execution reference and blocker were retained")
+    }
+    await this.options.store.mutate(job.jobID, (current) => {
+      if (current.status !== "blocked") return current
+      const executionHistory = current.executionRef
+        ? [...current.executionHistory, current.executionRef].slice(-20)
+        : current.executionHistory
+      return transition(current, "failed", "Manual orphan recovery accepted by developer", this.now(), {
+        capacity: null,
+        executionRef: null,
+        executionHistory,
+        pendingDecision: null,
+        blocker: {
+          code: "manual_orphan_recovery",
+          message: `Native session ${evidence.missingSessionID} no longer exists and no other active execution was discoverable for attempt ${job.attempts}`,
+          at: this.now(),
+          action: `The developer accepted responsibility for the remaining uncertainty. Other sessions inspected for this job and attempt: ${
+            evidence.inspectedSessionIDs.join(", ") || "none"
+          }. Retry to start a new attempt; the workspace, branch, commits, admission evidence and attempt history were preserved.`,
         },
         lastError: undefined,
       })

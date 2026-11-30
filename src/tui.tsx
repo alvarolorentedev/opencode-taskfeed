@@ -170,6 +170,23 @@ function TaskfeedPage() {
     )
   }
 
+  const recoverOrphan = () => {
+    const job = selected()
+    if (!job) return
+    if (job.status !== "blocked") {
+      toast("Manual orphan recovery is only available for blocked jobs", "warning")
+      return
+    }
+    void action(
+      "Accept orphan recovery",
+      () => rpc().recoverOrphan({ jobID: job.jobID }, { location: { directory: location().directory } }),
+      {
+        title: "Accept orphan recovery",
+        message: `Taskfeed must confirm that the native session for #${job.task.issueNumber} no longer exists and that no other execution for this job and attempt is discoverable and active. Taskfeed cannot prove that nothing else is running. Continuing means you accept responsibility for that remaining uncertainty. Only this job's capacity reservation is released; the worktree, branch, commits, admission evidence and attempt history are kept, and the job is marked failed so the normal retry action can start the same issue again.`,
+      },
+    )
+  }
+
   const cleanup = () => {
     const job = selected()
     if (!job) return
@@ -220,6 +237,7 @@ function TaskfeedPage() {
       { id: "taskfeed.cancel", title: "Cancel Taskfeed job", bind: "x", run: cancel },
       { id: "taskfeed.retry", title: "Retry Taskfeed job", bind: "t", run: retry },
       { id: "taskfeed.recover", title: "Recover blocked Taskfeed job", bind: "g", run: recover },
+      { id: "taskfeed.recoverOrphan", title: "Force orphan recovery for a blocked Taskfeed job", bind: "o", run: recoverOrphan },
       { id: "taskfeed.cleanup", title: "Clean Taskfeed worktree", bind: "c", run: cleanup },
       { id: "taskfeed.workflow", title: "Pause or resume Taskfeed workflow", bind: "w", run: toggleWorkflow },
       { id: "taskfeed.refresh", title: "Refresh Taskfeed", bind: "r", run: () => void reload() },
@@ -354,7 +372,7 @@ function TaskfeedPage() {
             </Show>
             <text> </text>
             <text fg={context.theme.text.faint}>
-              up/down select · enter open session · a automation · p scheduler pause · r refresh · d dispatch · x cancel · t retry · g recover · c cleanup · w workflow pause/resume
+              up/down select · enter open session · a automation · p scheduler pause · r refresh · d dispatch · x cancel · t retry · g recover · o orphan recover · c cleanup · w workflow pause/resume
             </text>
           </box>
         )}

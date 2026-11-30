@@ -44,6 +44,7 @@ class FakeBridge implements NativeBridge {
   validated: Array<{ name: string; directory?: string }> = []
   worktreeAgentError?: Error
   createSessionError?: Error
+  getSessionError?: Error
   private admitted = new Map<string, string>()
 
   async validateAgent(name: string, directory?: string): Promise<NativeAgentInfo> {
@@ -89,6 +90,7 @@ class FakeBridge implements NativeBridge {
     return { messageID: input.requestID, recovered: false }
   }
   async getSession(sessionID: string): Promise<NativeSession | undefined> {
+    if (this.getSessionError) throw this.getSessionError
     return this.sessions.find((session) => session.id === sessionID)
   }
   async messages(sessionID: string): Promise<readonly NativeMessage[]> {
@@ -186,6 +188,96 @@ describe("native executor idempotency", () => {
       },
     ]
     await expect(executor.recover({ jobID: "job1", workspace, attempt: 1 })).resolves.toBeUndefined()
+  })
+
+  it("confirms an orphaned native session and ignores sessions for other attempts", async () => {
+    const bridge = new FakeBridge()
+    bridge.sessions = [
+      {
+        id: "sess_other_attempt",
+        location: { directory: workspace.directory },
+        time: {},
+        metadata: { taskfeed: { jobID: "job1", attempt: 2, managed: true } },
+      },
+    ]
+    const executor = new NativeExecutor(bridge, new MemoryLogger())
+    const evidence = await executor.inspectOrphan({
+      jobID: "job1",
+      sessionID: "sess_deleted",
+      workspace,
+      attempt: 1,
+    })
+    expect(evidence).toEqual({ missingSessionID: "sess_deleted", inspectedSessionIDs: [] })
+  })
+
+  it("refuses orphan recovery when another session for the exact job and attempt may be active", async () => {
+    const bridge = new FakeBridge()
+    bridge.sessions = [
+      {
+        id: "sess_active",
+        location: { directory: workspace.directory },
+        time: {},
+        metadata: { taskfeed: { jobID: "job1", attempt: 1, managed: true } },
+      },
+    ]
+    const executor = new NativeExecutor(bridge, new MemoryLogger())
+    await expect(
+      executor.inspectOrphan({ jobID: "job1", sessionID: "sess_deleted", workspace, attempt: 1 }),
+    ).rejects.toThrow(/discoverable execution may be active/u)
+  })
+
+  it("allows orphan recovery when another exact-attempt session is verifiably inactive", async () => {
+    const bridge = new FakeBridge()
+    bridge.sessions = [
+      {
+        id: "sess_finished",
+        location: { directory: workspace.directory },
+        time: { idle: 1 },
+        outcome: "succeeded",
+        metadata: { taskfeed: { jobID: "job1", attempt: 1, managed: true } },
+      },
+    ]
+    bridge.messagesBySession.set("sess_finished", [
+      { id: "tf-primary", type: "user", metadata: { taskfeed: { jobID: "job1", attempt: 1, kind: "primary" } } },
+      { id: "assistant", type: "assistant", content: [{ type: "text", text: "done" }] },
+    ])
+    const executor = new NativeExecutor(bridge, new MemoryLogger())
+    const evidence = await executor.inspectOrphan({
+      jobID: "job1",
+      sessionID: "sess_deleted",
+      workspace,
+      attempt: 1,
+    })
+    expect(evidence.inspectedSessionIDs).toEqual(["sess_finished"])
+  })
+
+  it("refuses orphan recovery when the referenced session still exists", async () => {
+    const bridge = new FakeBridge()
+    bridge.sessions = [
+      {
+        id: "sess_1",
+        location: { directory: workspace.directory },
+        time: { idle: 1 },
+        metadata: { taskfeed: { jobID: "job1", attempt: 1, managed: true } },
+      },
+    ]
+    const executor = new NativeExecutor(bridge, new MemoryLogger())
+    await expect(
+      executor.inspectOrphan({ jobID: "job1", sessionID: "sess_1", workspace, attempt: 1 }),
+    ).rejects.toThrow(/still exists/u)
+  })
+
+  it("keeps a provider failure distinct from a confirmed missing session", async () => {
+    const bridge = new FakeBridge()
+    bridge.getSessionError = new Error("connect ECONNREFUSED 127.0.0.1")
+    const executor = new NativeExecutor(bridge, new MemoryLogger())
+    await expect(
+      executor.inspectOrphan({ jobID: "job1", sessionID: "sess_deleted", workspace, attempt: 1 }),
+    ).rejects.toThrow(/ECONNREFUSED/u)
+    bridge.getSessionError = undefined
+    await expect(
+      executor.inspectOrphan({ jobID: "job1", sessionID: "sess_deleted", workspace, attempt: 1 }),
+    ).resolves.toEqual({ missingSessionID: "sess_deleted", inspectedSessionIDs: [] })
   })
 
   it("recovers an admitted prompt without resubmitting it", async () => {

@@ -1,4 +1,9 @@
-import { PreAdmissionError, type ExecutionInspectionInput, type Executor } from "../../core/ports.js"
+import {
+  PreAdmissionError,
+  type ExecutionInspectionInput,
+  type Executor,
+  type OrphanRecoveryEvidence,
+} from "../../core/ports.js"
 import type {
   ExecutionEvidence,
   ExecutionObservation,
@@ -279,7 +284,57 @@ export class NativeExecutor implements Executor {
     attempt: number
   }): Promise<{ sessionID: string; promptMessageID?: string } | undefined> {
     const sessions = await this.bridge.findJobSessions(input.workspace.directory, input.jobID)
-    const matching = sessions.filter((session) => {
+    const matching = this.matchingSessions(sessions, input)
+    if (matching.length > 1) {
+      throw new Error("multiple native sessions match this Taskfeed attempt; refusing to guess")
+    }
+    const session = matching[0]
+    if (!session) return undefined
+    const messages = await this.bridge.messages(session.id)
+    const prompt = this.taskfeedPrompt(messages, input.jobID, input.attempt)
+    return { sessionID: session.id, ...(prompt === undefined ? {} : { promptMessageID: prompt.id }) }
+  }
+
+  async inspectOrphan(input: {
+    jobID: string
+    sessionID: string
+    workspace: Workspace
+    attempt: number
+  }): Promise<OrphanRecoveryEvidence> {
+    // getSession returns undefined only for a confirmed SessionNotFoundError;
+    // connectivity and other inspection failures are thrown to the caller.
+    if (await this.bridge.getSession(input.sessionID)) {
+      throw new Error(`Native session ${input.sessionID} still exists; use normal recovery or cancellation`)
+    }
+    const sessions = this.matchingSessions(
+      await this.bridge.findJobSessions(input.workspace.directory, input.jobID),
+      input,
+    )
+    const inspectedSessionIDs: string[] = []
+    for (const session of sessions) {
+      inspectedSessionIDs.push(session.id)
+      const messages = await this.bridge.messages(session.id)
+      const prompt = this.taskfeedPrompt(messages, input.jobID, input.attempt)
+      const observation = await this.inspect({
+        jobID: input.jobID,
+        sessionID: session.id,
+        workspaceDirectory: input.workspace.directory,
+        ...(prompt === undefined ? {} : { promptMessageID: prompt.id }),
+      })
+      if (!this.orphanInactive(observation)) {
+        throw new Error(
+          `Native session ${session.id} still shows ${observation.state}; refusing orphan recovery while a discoverable execution may be active`,
+        )
+      }
+    }
+    return { missingSessionID: input.sessionID, inspectedSessionIDs }
+  }
+
+  private matchingSessions(
+    sessions: readonly NativeSession[],
+    input: { jobID: string; workspace: Workspace; attempt: number },
+  ): NativeSession[] {
+    return sessions.filter((session) => {
       const metadata = session.metadata?.taskfeed
       return (
         session.location.directory === input.workspace.directory &&
@@ -290,23 +345,39 @@ export class NativeExecutor implements Executor {
         (metadata as Record<string, unknown>).attempt === input.attempt
       )
     })
-    if (matching.length > 1) {
-      throw new Error("multiple native sessions match this Taskfeed attempt; refusing to guess")
-    }
-    const session = matching[0]
-    if (!session) return undefined
-    const messages = await this.bridge.messages(session.id)
-    const prompt = messages.find((message) => {
+  }
+
+  private taskfeedPrompt(
+    messages: readonly NativeMessage[],
+    jobID: string,
+    attempt: number,
+  ): NativeMessage | undefined {
+    return messages.find((message) => {
       const metadata = message.metadata?.taskfeed
       return (
         metadata !== null &&
         typeof metadata === "object" &&
-        (metadata as Record<string, unknown>).jobID === input.jobID &&
-        (metadata as Record<string, unknown>).attempt === input.attempt &&
+        (metadata as Record<string, unknown>).jobID === jobID &&
+        (metadata as Record<string, unknown>).attempt === attempt &&
         ((metadata as Record<string, unknown>).kind === "primary" || (metadata as Record<string, unknown>).kind === "rework")
       )
     })
-    return { sessionID: session.id, ...(prompt === undefined ? {} : { promptMessageID: prompt.id }) }
+  }
+
+  private orphanInactive(observation: ExecutionObservation): boolean {
+    if (
+      observation.state === "completed" ||
+      observation.state === "failed" ||
+      observation.state === "interrupted" ||
+      observation.state === "cancelled"
+    ) {
+      return true
+    }
+    // A session that disappeared during the search is no longer discoverable.
+    return (
+      observation.state === "blocked" &&
+      (observation.error?.code === "outcome_unknown" || observation.error?.code === "session_missing")
+    )
   }
 
   private hasAdmittedTaskfeedPrompt(messages: readonly NativeMessage[], jobID: string): boolean {

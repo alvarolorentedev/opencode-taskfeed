@@ -9,6 +9,7 @@ import { PreAdmissionError } from "../../src/core/ports.js"
 import type {
   CapacityPort,
   Executor,
+  OrphanRecoveryEvidence,
   PublicationInput,
   Publisher,
   WorkSource,
@@ -181,6 +182,16 @@ class FakeExecutor implements Executor {
   }
   async recover() {
     return this.starts > 0 ? { sessionID: this.sessionID } : undefined
+  }
+  orphanError?: Error
+  async inspectOrphan(input: {
+    jobID: string
+    sessionID: string
+    workspace: Workspace
+    attempt: number
+  }): Promise<OrphanRecoveryEvidence> {
+    if (this.orphanError) throw this.orphanError
+    return { missingSessionID: input.sessionID, inspectedSessionIDs: [] }
   }
 }
 
@@ -513,6 +524,98 @@ describe("scheduler and approval flows", () => {
     expect(published.status).toBe("awaiting_approval")
     expect(published.gate?.pullRequestURL).toContain("/pull/4")
     expect(base.publisher.publishes).toBe(1)
+  })
+
+  it("manually recovers an alpha.1 blocked job after its native session was deleted, then retries the same issue", async () => {
+    const base = await setup({ execution: "agent", publication: true })
+    await base.engine.tick()
+    const original = (await base.store.list())[0]!
+    const { executionHistory: _history, extraAttemptsUsed: _extra, ...legacy } = original
+    const deletedSessionID = "sess_deleted"
+    if (!original.capacity || !original.executionRef || !original.workspace || !original.admission) {
+      throw new Error("expected a durable alpha.1 execution")
+    }
+    await base.capacity.markAmbiguous({
+      projectKey: "project",
+      jobID: original.jobID,
+      token: original.capacity.token,
+      generation: original.capacity.generation,
+    })
+    await base.store.replace(
+      JobSchema.parse({
+        ...legacy,
+        status: "blocked",
+        revision: original.revision + 1,
+        executionRef: { ...original.executionRef, sessionID: deletedSessionID },
+        capacity: { ...original.capacity, state: "ambiguous" },
+        blocker: {
+          code: "cancel_unconfirmed",
+          message: "The execution provider did not confirm cancellation and inactivity is not proven",
+          at: Date.now(),
+          action: "Inspect the native session before trying again; capacity remains reserved.",
+        },
+        lastError: "The execution provider did not confirm cancellation",
+      }),
+    )
+    const restarted = await setup({
+      execution: "agent",
+      source: base.source,
+      store: base.store,
+      capacity: base.capacity,
+      executor: base.executor,
+      publisher: base.publisher,
+      workspace: base.workspace,
+    })
+    const normalInspect = restarted.executor.inspect.bind(restarted.executor)
+    restarted.executor.inspect = async () => ({
+      state: "blocked",
+      sessionID: deletedSessionID,
+      error: { code: "session_missing", message: "Native session no longer exists" },
+    })
+    await restarted.engine.tick()
+    await expect(restarted.engine.recover(original.jobID)).rejects.toThrow(/blocked/u)
+    expect((await base.capacity.snapshot()).ambiguous).toBe(1)
+
+    await restarted.engine.recoverOrphan(original.jobID)
+    const recovered = (await base.store.list())[0]!
+    expect(recovered.status).toBe("failed")
+    expect(recovered.capacity).toBeNull()
+    expect(recovered.executionRef).toBeNull()
+    expect(recovered.executionHistory).toHaveLength(1)
+    expect(recovered.executionHistory[0]?.sessionID).toBe(deletedSessionID)
+    expect(recovered.workspace).toEqual(original.workspace)
+    expect(recovered.admission).toEqual(original.admission)
+    expect(recovered.attempts).toBe(original.attempts)
+    expect(recovered.blocker?.code).toBe("manual_orphan_recovery")
+    expect((await base.capacity.snapshot()).used).toBe(0)
+
+    restarted.executor.inspect = normalInspect
+    restarted.executor.state = { state: "running", sessionID: restarted.executor.sessionID }
+    await restarted.engine.retry(original.jobID)
+    await restarted.engine.tick()
+    const retried = (await base.store.list())[0]!
+    expect(retried.jobID).toBe(original.jobID)
+    expect(retried.taskKey).toBe(original.taskKey)
+    expect(retried.attempts).toBe(original.attempts + 1)
+    expect(retried.status).toBe("running")
+    expect(base.executor.starts).toBe(2)
+  })
+
+  it("retains the execution reference and capacity when orphan confirmation fails", async () => {
+    const { engine, executor, store, capacity } = await setup({ execution: "agent" })
+    await engine.tick()
+    const job = (await store.list())[0]!
+    await store.mutate(job.jobID, (current) => ({
+      ...current,
+      status: "blocked",
+      blocker: { code: "cancel_unconfirmed", message: "Cancellation was not confirmed", at: Date.now() },
+    }))
+    executor.orphanError = new Error("connect ECONNREFUSED 127.0.0.1")
+    await expect(engine.recoverOrphan(job.jobID)).rejects.toThrow(/could not confirm/u)
+    const retained = (await store.list())[0]!
+    expect(retained.status).toBe("blocked")
+    expect(retained.executionRef?.sessionID).toBe(job.executionRef?.sessionID)
+    expect((await capacity.snapshot()).used).toBe(1)
   })
 
   it("refuses to recover while the execution is running or cannot be inspected", async () => {

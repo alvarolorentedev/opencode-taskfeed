@@ -11,7 +11,7 @@ Taskfeed is an OpenCode V2 plugin. It discovers GitHub issues that an authorized
 Taskfeed is not another coding harness, agent platform, model provider, SDLC engine, or dashboard. It brings your existing agents, models, permissions and workflows to work that already exists in GitHub.
 
 - npm package: `@alvarolorentedev/opencode-taskfeed`
-- Current release: `0.1.0-alpha.3` (native workflow prerelease)
+- Current release: `0.1.0-alpha.4` (native workflow prerelease)
 - License: Apache 2.0
 - OpenCode V2 plugin APIs are the integration boundary
 
@@ -59,7 +59,7 @@ Add the explicit prerelease version through OpenCode's plugin configuration. A p
 ```jsonc title="~/.config/opencode/opencode.jsonc"
 {
   "plugins": [
-    "@alvarolorentedev/opencode-taskfeed@0.1.0-alpha.3"
+    "@alvarolorentedev/opencode-taskfeed@0.1.0-alpha.4"
   ]
 }
 ```
@@ -68,7 +68,7 @@ Or project-local:
 
 ```jsonc title="opencode.jsonc"
 {
-  "plugins": ["@alvarolorentedev/opencode-taskfeed@0.1.0-alpha.3"]
+  "plugins": ["@alvarolorentedev/opencode-taskfeed@0.1.0-alpha.4"]
 }
 ```
 
@@ -274,6 +274,7 @@ Keys:
 | `x` | Cancel a job with confirmation |
 | `t` | Retry safely; exhausted limits require the explicit one-extra-attempt confirmation and never reset the counter |
 | `g` | Recover a blocked native job after proving no prompt, background work or permission is active |
+| `o` | Explicitly accept orphan recovery when the recorded native session was deleted; releases only that job's capacity after re-confirming the missing session and checking for other active executions |
 | `c` | Clean up a clean, terminal worktree; branch/commits are kept |
 | `w` | Pause/resume a Flowgraph run where supported |
 | `r` | Refresh |
@@ -327,8 +328,9 @@ State is durable in OpenCode's native plugin storage; scheduler/state locks and 
 - never silently launches a duplicate when admission or outcome is ambiguous;
 - persists an external decision admission before forwarding it, then reconciles instead of replaying after a crash;
 - marks unproven executions blocked with an actionable message;
+- never treats a deleted native session as inactive automatically; the explicit `o` TUI action re-confirms the missing session, checks the exact job/attempt for other discoverable executions and records that the developer accepted the remaining uncertainty;
 - keeps dirty worktrees and branches;
-- releases capacity only after explicit completion, cancellation, or a proven inactive state.
+- releases capacity only after explicit completion, cancellation, a proven inactive state, or the explicit orphan recovery action.
 
 ## Configuration reference
 
@@ -367,7 +369,7 @@ Plugin option:
 {
   "plugins": [
     {
-      "package": "@alvarolorentedev/opencode-taskfeed@0.1.0-alpha.3",
+      "package": "@alvarolorentedev/opencode-taskfeed@0.1.0-alpha.4",
       "options": { "globalConcurrency": 2 }
     }
   ]

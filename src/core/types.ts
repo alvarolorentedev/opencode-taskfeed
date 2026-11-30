@@ -247,6 +247,7 @@ export const ControlRequestSchema = z.object({
     "cancel",
     "retry",
     "recover",
+    "recover_orphan",
     "cleanup_workspace",
     "pause_workflow",
     "resume_workflow",

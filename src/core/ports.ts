@@ -92,6 +92,13 @@ export interface ExecutionInspectionInput {
   readonly workspaceDirectory?: string
 }
 
+export interface OrphanRecoveryEvidence {
+  /** Session the provider explicitly reported as not found. */
+  readonly missingSessionID: string
+  /** Other sessions for the exact job, attempt and worktree that were inspected. */
+  readonly inspectedSessionIDs: readonly string[]
+}
+
 export interface Executor {
   readonly mode: ExecutionMode["type"]
   validate(input: { name: string; canonicalDirectory: string }): Promise<void>
@@ -132,6 +139,13 @@ export interface Executor {
     workspace: Workspace
     attempt: number
   }): Promise<ExecutionStart | undefined>
+  /** Explicit developer override for a session the provider confirms no longer exists. */
+  inspectOrphan?(input: {
+    jobID: string
+    sessionID: string
+    workspace: Workspace
+    attempt: number
+  }): Promise<OrphanRecoveryEvidence>
   pause?(input: ExecutionInspectionInput): Promise<void>
   resume?(input: ExecutionInspectionInput): Promise<void>
 }

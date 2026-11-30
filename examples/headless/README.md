@@ -4,7 +4,7 @@ Persistent OpenCode service, no TUI required.
 
 ```jsonc title="opencode.jsonc"
 {
-  "plugins": ["@alvarolorentedev/opencode-taskfeed@0.1.0-alpha.3"],
+  "plugins": ["@alvarolorentedev/opencode-taskfeed@0.1.0-alpha.4"],
   "experimental": {
     "location_idle_timeout": false
   }

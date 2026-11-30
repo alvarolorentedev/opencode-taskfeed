@@ -206,6 +206,7 @@ export class TaskfeedService {
       | "cancel"
       | "retry"
       | "recover"
+      | "recover_orphan"
       | "cleanup_workspace"
       | "pause_workflow"
       | "resume_workflow"
