@@ -3,10 +3,11 @@ import { createMemo, createSignal, onCleanup, onMount, Show } from "solid-js"
 import { Plugin, usePlugin } from "@opencode/plugin/tui"
 import type { RpcClient } from "@opencode/client/promise"
 import { TaskfeedRpc, type TaskfeedRpcDefinition } from "./rpc.js"
+import { TUI_COMMAND } from "./commands.js"
 import type { JobView, TaskfeedSnapshot } from "./core/types.js"
 import { PLUGIN_VERSION } from "./version.js"
 
-const PAGE = "taskfeed"
+const PAGE = TUI_COMMAND
 type TaskfeedClient = RpcClient<TaskfeedRpcDefinition>
 
 const SECTIONS: Array<{ key: JobView["status"]; label: string }> = [
@@ -142,8 +143,30 @@ function TaskfeedPage() {
   const retry = () => {
     const job = selected()
     if (!job) return
-    void action("Retry job", () =>
-      rpc().retry({ jobID: job.jobID }, { location: { directory: location().directory } }),
+    void action(
+      "Retry job",
+      () =>
+        rpc().retry(
+          { jobID: job.jobID, authorizeExtraAttempt: true },
+          { location: { directory: location().directory } },
+        ),
+      {
+        title: "Retry job",
+        message: `Retry #${job.task.issueNumber}? Attempts are not reset. If the configured limit is exhausted, this authorizes one additional attempt.`,
+      },
+    )
+  }
+
+  const recover = () => {
+    const job = selected()
+    if (!job) return
+    void action(
+      "Recover job",
+      () => rpc().recover({ jobID: job.jobID }, { location: { directory: location().directory } }),
+      {
+        title: "Recover blocked job",
+        message: `Verify that Taskfeed #${job.task.issueNumber} has no active prompt, background work or permission, then release its retained capacity? The worktree is kept.`,
+      },
     )
   }
 
@@ -196,6 +219,7 @@ function TaskfeedPage() {
       { id: "taskfeed.dispatch", title: "Dispatch Taskfeed job", bind: "d", run: dispatch },
       { id: "taskfeed.cancel", title: "Cancel Taskfeed job", bind: "x", run: cancel },
       { id: "taskfeed.retry", title: "Retry Taskfeed job", bind: "t", run: retry },
+      { id: "taskfeed.recover", title: "Recover blocked Taskfeed job", bind: "g", run: recover },
       { id: "taskfeed.cleanup", title: "Clean Taskfeed worktree", bind: "c", run: cleanup },
       { id: "taskfeed.workflow", title: "Pause or resume Taskfeed workflow", bind: "w", run: toggleWorkflow },
       { id: "taskfeed.refresh", title: "Refresh Taskfeed", bind: "r", run: () => void reload() },
@@ -330,7 +354,7 @@ function TaskfeedPage() {
             </Show>
             <text> </text>
             <text fg={context.theme.text.faint}>
-              up/down select · enter open session · a automation · p scheduler pause · r refresh · d dispatch · x cancel · t retry · c cleanup · w workflow pause/resume
+              up/down select · enter open session · a automation · p scheduler pause · r refresh · d dispatch · x cancel · t retry · g recover · c cleanup · w workflow pause/resume
             </text>
           </box>
         )}
@@ -386,7 +410,7 @@ export default Plugin.define({
           description: "Open the Taskfeed automation panel",
           group: "Taskfeed",
           palette: true,
-          slash: { name: "taskfeed", arguments: true },
+          slash: { name: TUI_COMMAND, arguments: true },
           run: (input) => void runCommand(input),
         },
       ],

@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest"
 import { canTransition, createJob, InvalidTransition, labelPlan, transition } from "../../src/core/state.js"
-import type { IssueTask } from "../../src/core/types.js"
+import { JobSchema, type IssueTask } from "../../src/core/types.js"
 
 const labels = { running: "agent-running", review: "agent-review", blocked: "agent-blocked", completed: "agent-completed" }
 const issue: IssueTask = {
@@ -38,6 +38,31 @@ describe("job state machine", () => {
     const job = newJob()
     expect(transition(job, "starting", "start", 2).status).toBe("starting")
     expect(() => transition(job, "completed", "bad", 2)).toThrow(InvalidTransition)
+  })
+
+  it("repeats an existing blocked observation idempotently", () => {
+    const blocked = transition(newJob(), "starting", "start", 2)
+    const observed = transition(
+      transition(blocked, "blocked", "provider unavailable", 3, {
+        blocker: { code: "provider_error", message: "provider unavailable", at: 3 },
+      }),
+      "blocked",
+      "provider unavailable",
+      4,
+      { blocker: { code: "provider_error", message: "provider unavailable", at: 4 } },
+    )
+    expect(observed.status).toBe("blocked")
+    expect(observed.revision).toBe(3)
+    expect(observed.events).toHaveLength(3)
+    expect(observed.blocker?.at).toBe(4)
+  })
+
+  it("parses an alpha.1 job without the new recovery fields", () => {
+    const job = newJob()
+    const { executionHistory: _history, extraAttemptsUsed: _extra, ...legacy } = job
+    const parsed = JobSchema.parse(legacy)
+    expect(parsed.executionHistory).toEqual([])
+    expect(parsed.extraAttemptsUsed).toBe(0)
   })
 
   it("plans labels without touching unrelated labels", () => {

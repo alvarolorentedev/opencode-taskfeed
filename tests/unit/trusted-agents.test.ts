@@ -8,8 +8,9 @@ function editor(initial: Array<Record<string, unknown>>): AgentEditorLike & { va
     list: () => [...values.values()],
     get: (id) => values.get(id),
     update(id, update) {
-      const agent = values.get(id)
-      if (agent) update(agent)
+      const agent = values.get(id) ?? { id }
+      values.set(id, agent)
+      update(agent)
     },
     remove(id) {
       values.delete(id)
@@ -30,9 +31,9 @@ describe("trusted worktree agents", () => {
     expect(target.values.has("mallory")).toBe(false)
   })
 
-  it("leaves a missing canonical agent missing instead of inventing it", () => {
+  it("materializes a canonical agent the worktree location did not discover", () => {
     const target = editor([{ id: "build" }])
-    applyTrustedAgents(target, { build: { id: "build" }, plan: { id: "plan" } })
-    expect(target.values.has("plan")).toBe(false)
+    applyTrustedAgents(target, { build: { id: "build" }, plan: { id: "plan", mode: "primary" } })
+    expect(target.values.get("plan")).toEqual({ id: "plan", mode: "primary" })
   })
 })

@@ -61,7 +61,9 @@ On restart Taskfeed observes rather than replays:
 - Queued Flowgraph worker requests expire and are cancellable. Immediately before admission the worker rechecks the live lease, generation, claim, job/run identity and capacity. A worker restart does not revive an expired or cancelled request.
 - Dirty worktrees are preserved and block publication/cleanup.
 
-A blocked job exposes the recovery action in the TUI. Use retry only when the blocker says it is safe, or cancel and inspect the worktree.
+A blocked job exposes the `g` recovery action in the TUI. Recovery re-inspects the exact native session and releases retained capacity only when the provider proves the session is inactive: no active run, pending inbox prompt, background operation or unresolved permission. The old execution reference is retained in job history. A failed recovery keeps both the reference and the blocker.
+
+Retry never resets the attempt counter. When `limits.max_attempts` is exhausted, the TUI explicitly offers one additional authorized attempt; that authorization is recorded and cannot be reused. Further attempts require increasing `limits.max_attempts`. A retried job keeps its admitted GitHub authorization even though the trigger label was already consumed.
 
 ## Failure recovery actions
 
@@ -78,7 +80,8 @@ A blocked job exposes the recovery action in the TUI. Use retry only when the bl
 | `trusted_context_changed` | Worktree executable policy, agent definitions or plugins no longer match the canonical snapshot. Restore them and start a fresh workflow; the run is cancelled. |
 | `decision_precheck_failed` | No provider side effect occurred. Taskfeed rechecks the persisted decision/artifact before forwarding. |
 | `decision_forward_ambiguous` | The provider may have admitted the decision. Capacity is retained; inspect the provider and do not replay automatically. |
-| `execution_ambiguous` / `provider_error` | Inspect the native session/run; cancel or explicitly retry only after proving state. |
+| `execution_ambiguous` / `provider_error` | Inspect the native session/run; press `g` to recover once Taskfeed proves inactivity, or cancel. |
+| `recovered_inactive` | Capacity was released and the stale execution reference was archived. Retry to start a new attempt. |
 | `workspace_isolation_failed` | The run was cancelled; inspect Flowgraph and fix location/plugin configuration. |
 
 ## Cleanup

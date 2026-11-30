@@ -45,6 +45,13 @@ export const TaskfeedRpc = Rpc.define({
       errors: { not_found: DeclaredError, unavailable: DeclaredError },
     },
     retry: {
+      input: z
+        .object({ jobID: z.string().min(1), authorizeExtraAttempt: z.boolean().optional() })
+        .strict(),
+      output: TaskfeedSnapshotSchema,
+      errors: { not_found: DeclaredError, unavailable: DeclaredError },
+    },
+    recover: {
       input: z.object({ jobID: z.string().min(1) }).strict(),
       output: TaskfeedSnapshotSchema,
       errors: { not_found: DeclaredError, unavailable: DeclaredError },

@@ -1,5 +1,6 @@
 import { Plugin } from "@opencode/plugin"
 import { ConsoleLogger } from "./util/logger.js"
+import { SERVER_STATUS_COMMAND } from "./commands.js"
 import { TaskfeedRpc } from "./rpc.js"
 import { TaskfeedService } from "./runtime/service.js"
 import { PLUGIN_NAME, PLUGIN_VERSION } from "./version.js"
@@ -47,7 +48,15 @@ export default Plugin.define({
       refresh: async () => await current.refresh(),
       dispatch: async (input) => await current.requestControl({ action: "dispatch", jobID: input.jobID }),
       cancel: async (input) => await current.requestControl({ action: "cancel", jobID: input.jobID }),
-      retry: async (input) => await current.requestControl({ action: "retry", jobID: input.jobID }),
+      retry: async (input) =>
+        await current.requestControl({
+          action: "retry",
+          jobID: input.jobID,
+          ...(input.authorizeExtraAttempt === undefined
+            ? {}
+            : { authorizeExtraAttempt: input.authorizeExtraAttempt }),
+        }),
+      recover: async (input) => await current.requestControl({ action: "recover", jobID: input.jobID }),
       cleanupWorkspace: async (input) =>
         await current.requestControl({ action: "cleanup_workspace", jobID: input.jobID }),
       pauseWorkflow: async (input) =>
@@ -77,7 +86,7 @@ export default Plugin.define({
 
     await ctx.command.transform((editor) => {
       editor.add({
-        name: "taskfeed",
+        name: SERVER_STATUS_COMMAND,
         description: "Show the current Taskfeed automation status",
         execute: async ({ sessionID, delivery }) => {
           try {

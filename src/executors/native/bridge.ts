@@ -1,5 +1,6 @@
 import { lstat, readdir, readFile } from "node:fs/promises"
 import path from "node:path"
+import { isAgentNotFoundError, isSessionNotFoundError } from "@opencode/client/promise"
 import type { Plugin as PluginType } from "@opencode/plugin"
 import type { Agent } from "@opencode/schema/agent"
 import type { Session } from "@opencode/schema/session"
@@ -120,7 +121,7 @@ export type OpenCodePluginContext = Parameters<Parameters<typeof PluginType.defi
 export interface NativeSession {
   readonly id: string
   readonly location: { readonly directory: string }
-  readonly time: { readonly idle?: number }
+  readonly time: { readonly busy?: number; readonly idle?: number }
   readonly outcome?: "succeeded" | "failed" | "interrupted"
   readonly metadata?: Record<string, unknown>
   readonly agent?: string
@@ -170,7 +171,8 @@ export interface TrustedContextSnapshot {
 }
 
 export interface NativeBridge {
-  validateAgent(name: string): Promise<NativeAgentInfo>
+  validateAgent(name: string, directory?: string): Promise<NativeAgentInfo>
+  waitForAgent(name: string, directory: string, timeoutMs: number): Promise<NativeAgentInfo>
   createSession(input: {
     jobID: string
     title: string
@@ -207,13 +209,32 @@ export class OpenCodeNativeBridge implements NativeBridge {
     private readonly logger: Logger,
   ) {}
 
-  async validateAgent(name: string): Promise<NativeAgentInfo> {
-    const result = await this.ctx.agent.get({ agentID: name as never })
+  async validateAgent(name: string, directory?: string): Promise<NativeAgentInfo> {
+    const result = await this.ctx.agent.get({
+      agentID: name as never,
+      ...(directory === undefined ? {} : { location: { directory } }),
+    })
     const agent = result.data as unknown as Agent.Info
     if (!agent) throw new Error(`Native agent "${name}" was not found`)
     if (agent.hidden) throw new Error(`Native agent "${name}" is hidden and cannot be dispatched`)
     if (agent.mode === "subagent") throw new Error(`Native agent "${name}" is a subagent; use a primary or all-mode agent`)
     return { id: agent.id, name: agent.name, mode: agent.mode, hidden: agent.hidden }
+  }
+
+  async waitForAgent(name: string, directory: string, timeoutMs: number): Promise<NativeAgentInfo> {
+    const deadline = Date.now() + timeoutMs
+    for (;;) {
+      try {
+        return await this.validateAgent(name, directory)
+      } catch (error) {
+        const missing = isAgentNotFoundError(error) || /agent.*not found/iu.test(errorText(error))
+        if (!missing) throw error
+        if (Date.now() >= deadline) {
+          throw new Error(`Native agent "${name}" was not available at the worktree location ${directory}`)
+        }
+        await new Promise((resolve) => setTimeout(resolve, 100))
+      }
+    }
   }
 
   async createSession(input: {
@@ -342,8 +363,10 @@ export class OpenCodeNativeBridge implements NativeBridge {
     try {
       return (await this.ctx.session.get({ sessionID: sessionID as never })) as unknown as NativeSession
     } catch (error) {
-      const message = error instanceof Error ? error.message : String(error)
-      if (/not found|NotFound/iu.test(message)) return undefined
+      if (isSessionNotFoundError(error)) return undefined
+      const message = errorText(error)
+      // Older servers may not expose the tagged error to the client.
+      if (/^Session not found\b/iu.test(message)) return undefined
       throw error
     }
   }

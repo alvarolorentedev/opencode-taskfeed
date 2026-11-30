@@ -77,10 +77,10 @@ function idOf(value: unknown): string | undefined {
 }
 
 /**
- * Replaces every resolved agent with the canonical definition and removes
- * agents that do not exist canonically. Missing canonical agents are left
- * missing so the trusted-context comparison fails closed instead of inventing
- * an agent from an untrusted source.
+ * Replaces every resolved agent with the canonical definition, materializes a
+ * canonical agent that the worktree location did not discover, and removes
+ * agents that do not exist canonically. Definitions come from the trusted
+ * canonical snapshot; the worktree never supplies this policy.
  */
 export function applyTrustedAgents(
   editor: AgentEditorLike,
@@ -92,7 +92,6 @@ export function applyTrustedAgents(
     if (id && !allowed.has(id)) editor.remove(id)
   }
   for (const id of allowed) {
-    if (!editor.get(id)) continue
     const definition = definitions[id]
     if (definition === null || typeof definition !== "object" || Array.isArray(definition)) continue
     editor.update(id, (agent) => {

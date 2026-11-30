@@ -15,6 +15,14 @@ import type {
   Workspace,
 } from "./types.js"
 
+/** A provider failure proven to happen before session creation or prompt submission. */
+export class PreAdmissionError extends Error {
+  constructor(message: string, options?: { cause?: unknown }) {
+    super(message, options)
+    this.name = "PreAdmissionError"
+  }
+}
+
 export interface SourceValidation {
   readonly defaultBranch: string
   readonly repository: string

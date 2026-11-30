@@ -1,4 +1,4 @@
-import type { ExecutionInspectionInput, Executor } from "../../core/ports.js"
+import { PreAdmissionError, type ExecutionInspectionInput, type Executor } from "../../core/ports.js"
 import type {
   ExecutionEvidence,
   ExecutionObservation,
@@ -16,6 +16,25 @@ export interface NativeTrustProvider {
   configSnapshot(directory: string): Promise<string>
 }
 
+const AGENT_READY_TIMEOUT_MS = 10_000
+
+function errorText(error: unknown): string {
+  return error instanceof Error ? error.message : String(error)
+}
+
+function snapshotDifference(active: TrustedContextSnapshot, trusted: TrustedContextSnapshot): string[] {
+  const differences: string[] = []
+  if (active.configHash !== trusted.configHash) differences.push("executable policy")
+  const keys = (left: Readonly<Record<string, string>>, right: Readonly<Record<string, string>>, label: string) => {
+    for (const key of new Set([...Object.keys(left), ...Object.keys(right)])) {
+      if (left[key] !== right[key]) differences.push(`${label}:${key}`)
+    }
+  }
+  keys(active.agents, trusted.agents, "agent")
+  keys(active.plugins, trusted.plugins, "plugin")
+  return differences
+}
+
 export class NativeExecutor implements Executor {
   readonly mode = "agent" as const
   private trusted?: TrustedContextSnapshot
@@ -27,8 +46,14 @@ export class NativeExecutor implements Executor {
   ) {}
 
   async validate(input: { name: string; canonicalDirectory: string }): Promise<void> {
-    await this.bridge.validateAgent(input.name)
-    if (this.trust) this.trusted = await this.trust.snapshot(input.canonicalDirectory)
+    const agent = await this.bridge.validateAgent(input.name, input.canonicalDirectory)
+    if (this.trust) {
+      const snapshot = await this.trust.snapshot(input.canonicalDirectory)
+      if (!snapshot.agents[agent.id]) {
+        throw new Error(`Trusted canonical snapshot does not include agent "${agent.id}"`)
+      }
+      this.trusted = snapshot
+    }
   }
 
   async start(input: {
@@ -41,13 +66,25 @@ export class NativeExecutor implements Executor {
     attempt: number
   }): Promise<{ sessionID: string }> {
     const trusted = this.trusted
-    if (this.trust) {
-      if (!trusted) throw new Error("Native execution has no canonical trusted configuration snapshot")
-      const worktreeConfig = await this.trust.configSnapshot(input.workspace.directory)
-      if (worktreeConfig !== trusted.configHash) {
-        throw new Error("Worktree executable policy differs from the canonical trusted configuration")
+    try {
+      if (this.trust) {
+        if (!trusted) throw new Error("Native execution has no canonical trusted configuration snapshot")
+        const worktreeConfig = await this.trust.configSnapshot(input.workspace.directory)
+        if (worktreeConfig !== trusted.configHash) {
+          throw new Error("Worktree executable policy differs from the canonical trusted configuration")
+        }
       }
+      // A fresh worktree location starts with no resolved agents. Activate it and
+      // wait for the pinned canonical agent before any session is created.
+      await this.bridge.ensureLocation(input.workspace.directory)
+      await this.bridge.waitForAgent(input.execution.name, input.workspace.directory, AGENT_READY_TIMEOUT_MS)
+      if (this.trust && trusted) {
+        await this.waitForTrustedContext(input.workspace.directory, trusted)
+      }
+    } catch (error) {
+      throw new PreAdmissionError(errorText(error), { cause: error })
     }
+    // From here on a provider-side session may exist; failures are ambiguous.
     const session = await this.bridge.createSession({
       jobID: input.jobID,
       title: `Taskfeed #${input.task.number} ${input.task.title}`.slice(0, 200),
@@ -56,14 +93,7 @@ export class NativeExecutor implements Executor {
       attempt: input.attempt,
     })
     if (this.trust && trusted) {
-      const active = await this.trust.snapshot(input.workspace.directory)
-      if (
-        active.configHash !== trusted.configHash ||
-        JSON.stringify(active.agents) !== JSON.stringify(trusted.agents) ||
-        JSON.stringify(active.plugins) !== JSON.stringify(trusted.plugins)
-      ) {
-        throw new Error("Native worktree execution context no longer matches the canonical trusted snapshot")
-      }
+      await this.waitForTrustedContext(input.workspace.directory, trusted)
     }
     return { sessionID: session.id }
   }
@@ -89,6 +119,23 @@ export class NativeExecutor implements Executor {
       requestID: input.requestID,
     })
     return { promptMessageID: admitted.messageID }
+  }
+
+  private async waitForTrustedContext(directory: string, trusted: TrustedContextSnapshot): Promise<void> {
+    const trust = this.trust
+    if (!trust) return
+    const deadline = Date.now() + AGENT_READY_TIMEOUT_MS
+    for (;;) {
+      const active = await trust.snapshot(directory)
+      const differences = snapshotDifference(active, trusted)
+      if (differences.length === 0) return
+      if (Date.now() >= deadline) {
+        throw new Error(
+          `Native worktree execution context no longer matches the canonical trusted snapshot (${differences.slice(0, 8).join(", ")})`,
+        )
+      }
+      await new Promise((resolve) => setTimeout(resolve, 100))
+    }
   }
 
   async inspect(input: ExecutionInspectionInput & { promptMessageID?: string }): Promise<ExecutionObservation> {
@@ -123,11 +170,20 @@ export class NativeExecutor implements Executor {
     if (session.time.idle === undefined) {
       return { state: "running", sessionID: session.id }
     }
+    if (session.time.busy !== undefined && session.time.busy > session.time.idle) {
+      return { state: "running", sessionID: session.id }
+    }
     const background = this.bridge.idleBackground(session.id)
     if (background && background.length > 0) {
       return { state: "running", sessionID: session.id }
     }
     const allMessages = await this.bridge.messages(session.id)
+    if (!input.promptMessageID && this.hasAdmittedTaskfeedPrompt(allMessages, input.jobID)) {
+      return { state: "running", sessionID: session.id }
+    }
+    if (this.hasPendingInput(allMessages)) {
+      return { state: "running", sessionID: session.id }
+    }
     const promptIndex = input.promptMessageID
       ? allMessages.findIndex((message) => message.id === input.promptMessageID)
       : -1
@@ -251,6 +307,23 @@ export class NativeExecutor implements Executor {
       )
     })
     return { sessionID: session.id, ...(prompt === undefined ? {} : { promptMessageID: prompt.id }) }
+  }
+
+  private hasAdmittedTaskfeedPrompt(messages: readonly NativeMessage[], jobID: string): boolean {
+    return messages.some((message) => {
+      if (message.type !== "user") return false
+      const metadata = message.metadata?.taskfeed
+      return (
+        metadata !== null &&
+        typeof metadata === "object" &&
+        (metadata as Record<string, unknown>).jobID === jobID
+      )
+    })
+  }
+
+  private hasPendingInput(messages: readonly NativeMessage[]): boolean {
+    const last = messages.at(-1)
+    return last?.type === "user" || last?.type === "synthetic"
   }
 
   private summary(messages: readonly NativeMessage[]): string {

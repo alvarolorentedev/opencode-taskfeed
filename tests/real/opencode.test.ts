@@ -372,6 +372,8 @@ async function makeRepo(input: {
   workflow?: boolean
   workflowKind?: "plan" | "implementation"
   modelBaseUrl?: string
+  agentName?: string
+  customAgent?: boolean
 }): Promise<{ root: string; project: string; xdg: string; baseSHA: string; fake: { bin: string; fakeRoot: string } }> {
   const root = await mkdtemp(path.join(os.tmpdir(), "taskfeed-real-"))
   roots.push(root)
@@ -449,7 +451,13 @@ source:
   labels: [agent-ready]
 execution:
   type: ${input.execution}
-  name: ${input.execution === "agent" ? "build" : input.workflowKind === "plan" ? "taskfeed-plan" : "taskfeed-implementation"}
+  name: ${
+    input.execution === "agent"
+      ? (input.agentName ?? "build")
+      : input.workflowKind === "plan"
+        ? "taskfeed-plan"
+        : "taskfeed-implementation"
+  }
 scheduler:
   enabled: true
   poll_interval_seconds: 5
@@ -471,7 +479,15 @@ publication:
   }
   if (input.modelBaseUrl) {
     config.model = "mock/mock"
-    config.default_agent = "build"
+    config.default_agent = input.agentName ?? "build"
+    if (input.customAgent && input.agentName) {
+      config.agents = {
+        [input.agentName]: {
+          mode: "primary",
+          description: "Project-defined Taskfeed acceptance agent",
+        },
+      }
+    }
     config.providers = {
       mock: {
         name: "Mock",
@@ -565,6 +581,50 @@ describe.skipIf(!enabled)("real OpenCode runtime", () => {
     }
   }, 180_000)
 
+  it("runs a project-defined native agent in a real worktree", async () => {
+    const modelPort = await freePort()
+    const modelServer = mockModelServer()
+    const model = await modelServer.start(modelPort)
+    const repo = await makeRepo({
+      execution: "agent",
+      publication: false,
+      modelBaseUrl: model.url,
+      agentName: "taskfeed-native-agent",
+      customAgent: true,
+    })
+    const server = await startServer({
+      root: repo.root,
+      project: repo.project,
+      xdg: repo.xdg,
+      fakeRoot: repo.fake.fakeRoot,
+      port: await freePort(),
+    })
+    try {
+      await new Promise((resolve) => setTimeout(resolve, 8_000))
+      await server.session(repo.project)
+      const first = await waitFor(async () => {
+        const snapshot = await server.rpc("taskfeed", "getSnapshot", {}, repo.project)
+        const job = snapshot.jobs[0]
+        return job?.sessionID && job.status === "blocked" ? { snapshot, job } : undefined
+      }, 90_000, "custom native agent execution")
+      expect(first.job.status).toBe("blocked")
+      expect(first.job.publication?.status).toBe("disabled")
+      const auth = { authorization: `Basic ${Buffer.from(`opencode:${server.password}`).toString("base64")}` }
+      const session = (await fetch(`${server.base}/api/session/${first.job.sessionID}`, { headers: auth }).then((response) =>
+        response.json(),
+      )) as any
+      expect(session.data.outcome).toBe("succeeded")
+      const worktree = session.data.location.directory as string
+      expect(worktree).not.toBe(repo.project)
+      expect(await readFile(path.join(worktree, "taskfeed-result.txt"), "utf8")).toContain("created by mock agent")
+      expect(await git(worktree, "log", "-1", "--pretty=%s")).toContain("mock implementation")
+      expect(model.commands()).toHaveLength(1)
+    } finally {
+      await server.close()
+      await modelServer.close()
+    }
+  }, 120_000)
+
   it("publishes a real draft PR, reworks the same session and approves the exact new commit", async () => {
     const modelPort = await freePort()
     const modelServer = mockModelServer()
@@ -628,6 +688,35 @@ describe.skipIf(!enabled)("real OpenCode runtime", () => {
       await modelServer.close()
     }
   }, 240_000)
+
+  it("registers a distinct server status command instead of shadowing the TUI command", async () => {
+    const repo = await makeRepo({ execution: "agent", publication: false })
+    const server = await startServer({
+      root: repo.root,
+      project: repo.project,
+      xdg: repo.xdg,
+      fakeRoot: repo.fake.fakeRoot,
+      port: await freePort(),
+    })
+    try {
+      await new Promise((resolve) => setTimeout(resolve, 4_000))
+      await server.session(repo.project)
+      const names = await waitFor(async () => {
+        const auth = { authorization: `Basic ${Buffer.from(`opencode:${server.password}`).toString("base64")}` }
+        const response = await fetch(
+          `${server.base}/api/command?${new URLSearchParams({ "location[directory]": repo.project }).toString()}`,
+          { headers: auth },
+        )
+        const body = (await response.json()) as { data?: Array<{ name: string }> }
+        const values = body.data?.map((command) => command.name) ?? []
+        return values.includes("taskfeed-status") ? values : undefined
+      }, 30_000, "Taskfeed server command")
+      expect(names).toContain("taskfeed-status")
+      expect(names).not.toContain("taskfeed")
+    } finally {
+      await server.close()
+    }
+  }, 60_000)
 
   it("executes a real Flowgraph planning agent and fails closed at the missing content-artifact contract", async () => {
     const modelPort = await freePort()

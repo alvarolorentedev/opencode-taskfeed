@@ -35,6 +35,11 @@ export function transition(
   at: number,
   patch: Partial<Job> = {},
 ): Job {
+  // Repeated scheduler observations of an existing blocked state are idempotent:
+  // refresh the blocker without bumping the revision or appending duplicate events.
+  if (job.status === "blocked" && to === "blocked") {
+    return JobSchema.parse({ ...job, ...patch, status: to, updatedAt: at })
+  }
   if (!canTransition(job.status, to)) throw new InvalidTransition(job.status, to)
   const event = { at, status: to, message: message.slice(0, 500) }
   return JobSchema.parse({

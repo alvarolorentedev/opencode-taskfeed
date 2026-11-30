@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process"
-import { mkdir, mkdtemp, rm, stat, utimes, writeFile } from "node:fs/promises"
+import { mkdir, mkdtemp, readFile, readdir, rm, stat, utimes, writeFile } from "node:fs/promises"
 import os from "node:os"
 import path from "node:path"
 import { promisify } from "node:util"
@@ -58,6 +58,18 @@ describe("locks and global capacity", () => {
     expect((await capacity.snapshot()).ambiguous).toBe(1)
     expect(await capacity.release(first!)).toBe(true)
     expect(await capacity.acquire({ projectKey: "b", jobID: "job-b" })).toBeDefined()
+  })
+
+  it("reads an alpha.1 capacity slot that has no generation field", async () => {
+    const dir = await temp()
+    const capacity = new CapacityManager(1, path.join(dir, "capacity"))
+    const slot = await capacity.acquire({ projectKey: "a", jobID: "job-a" })
+    const file = path.join(capacity.slotsDirectory, (await readdir(capacity.slotsDirectory))[0]!)
+    const legacy = JSON.parse(await readFile(file, "utf8")) as Record<string, unknown>
+    delete legacy.generation
+    await writeFile(file, JSON.stringify(legacy))
+    expect(await capacity.heartbeat(slot!)).toBe(true)
+    expect(await capacity.release(slot!)).toBe(true)
   })
 
   it("recovers an existing obligation even when the global budget is full", async () => {

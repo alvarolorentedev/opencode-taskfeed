@@ -1,3 +1,4 @@
+import { PreAdmissionError } from "../core/ports.js"
 import type {
   CapacityPort,
   ExecutionInspectionInput,
@@ -12,6 +13,7 @@ import type {
   DecisionComment,
   ExecutionEvidence,
   ExecutionObservation,
+  ExecutionRef,
   ExternalGate,
   Gate,
   IssueSummary,
@@ -260,12 +262,18 @@ export class TaskfeedEngine {
     this.nextPollAt = 0
   }
 
-  async requestControl(input: { action: ControlRequest["action"]; jobID?: string; requestedBy: string }): Promise<ControlRequest> {
+  async requestControl(input: {
+    action: ControlRequest["action"]
+    jobID?: string
+    authorizeExtraAttempt?: boolean
+    requestedBy: string
+  }): Promise<ControlRequest> {
     this.assertSchedulerOwner(`request ${input.action}`)
     const request = await this.options.store.enqueueControl({
       id: `ctl_${this.newID()}`,
       action: input.action,
       ...(input.jobID === undefined ? {} : { jobID: input.jobID }),
+      ...(input.authorizeExtraAttempt === undefined ? {} : { authorizeExtraAttempt: input.authorizeExtraAttempt }),
       at: this.now(),
       requestedBy: input.requestedBy,
     })
@@ -289,7 +297,11 @@ export class TaskfeedEngine {
             break
           case "retry":
             if (!control.jobID) throw new Error("retry request is missing a job ID")
-            await this.retry(control.jobID)
+            await this.retry(control.jobID, control.authorizeExtraAttempt === true)
+            break
+          case "recover":
+            if (!control.jobID) throw new Error("recover request is missing a job ID")
+            await this.recover(control.jobID)
             break
           case "cleanup_workspace":
             if (!control.jobID) throw new Error("cleanup request is missing a job ID")
@@ -345,7 +357,8 @@ export class TaskfeedEngine {
     if (isTerminal(job.status)) return
     const backend = this.backend
     if (!backend) throw new Error("Taskfeed configuration is not ready")
-    if (!job.executionRef && (job.status === "starting" || job.status === "running")) {
+    const reference = await this.resolveExecutionReference(job, backend)
+    if (!reference && job.capacity && (job.status === "starting" || job.status === "running" || job.status === "blocked")) {
       await this.markAmbiguous(job)
       await this.options.store.mutate(job.jobID, (current) =>
         transition(current, "blocked", "Cancellation cannot be proven without an execution reference", this.now(), {
@@ -354,35 +367,59 @@ export class TaskfeedEngine {
             code: "cancel_unproven",
             message: "The job has no durable execution reference, so Taskfeed cannot prove cancellation",
             at: this.now(),
-            action: "Inspect the provider and worktree before retrying or cancelling.",
+            action: "Restore the provider or inspect the worktree; capacity remains reserved.",
           },
         }),
       )
       return
     }
-    if (job.executionRef) {
+    if (reference) {
       const result = await this.executorFor(backend, job).cancel({
         jobID: job.jobID,
-        sessionID: job.executionRef.sessionID,
-        runID: job.executionRef.runID,
+        sessionID: reference.sessionID,
+        runID: reference.runID,
         workspaceDirectory: job.workspace?.directory,
       })
       if (!result.confirmed) {
-        await this.options.store.mutate(job.jobID, (current) =>
-          transition(current, "blocked", "Cancellation was not confirmed", this.now(), {
-            blocker: {
-              code: "cancel_unconfirmed",
-              message: "The execution provider did not confirm cancellation",
-              at: this.now(),
-              action: "Inspect the native session before trying again",
-            },
-            capacity: current.capacity,
-          }),
-        )
-        return
+        const observation = await this.executorFor(backend, job)
+          .inspect({
+            jobID: job.jobID,
+            sessionID: reference.sessionID,
+            runID: reference.runID,
+            promptMessageID: reference.promptMessageID,
+            workspaceDirectory: job.workspace?.directory,
+          })
+          .catch(() => undefined)
+        if (!observation || !this.provesInactive(observation)) {
+          await this.options.store.mutate(job.jobID, (current) =>
+            transition(current, "blocked", "Cancellation was not confirmed", this.now(), {
+              blocker: {
+                code: "cancel_unconfirmed",
+                message: "The execution provider did not confirm cancellation and inactivity is not proven",
+                at: this.now(),
+                action: "Inspect the native session before trying again; capacity remains reserved.",
+              },
+              capacity: current.capacity,
+            }),
+          )
+          return
+        }
       }
     }
-    await this.releaseCapacity(job)
+    if (!(await this.releaseCapacity(job))) {
+      await this.options.store.mutate(job.jobID, (current) =>
+        transition(current, "blocked", "Cancellation could not release capacity", this.now(), {
+          blocker: {
+            code: "cancel_release_unconfirmed",
+            message: "Taskfeed could not confirm release of the retained capacity slot",
+            at: this.now(),
+            action: "Inspect local capacity state and retry the cancellation.",
+          },
+          capacity: current.capacity,
+        }),
+      )
+      return
+    }
     await this.options.store.mutate(job.jobID, (current) =>
       transition(current, "cancelled", "Cancelled by developer", this.now(), {
         gate: current.gate ? { ...current.gate, status: "cancelled", decidedAt: this.now(), decidedBy: "tui" } : null,
@@ -394,7 +431,7 @@ export class TaskfeedEngine {
     await this.syncLabels(await this.options.store.get(jobID), backend)
   }
 
-  async retry(jobID: string): Promise<void> {
+  async retry(jobID: string, authorizeExtraAttempt = false): Promise<void> {
     this.assertSchedulerOwner("retry a job")
     const job = await this.options.store.get(jobID)
     if (!job) throw new Error("Taskfeed job not found")
@@ -412,7 +449,7 @@ export class TaskfeedEngine {
           await this.handleNativeCompletion(job, observation, backend)
           return
         }
-        throw new Error(`Execution is ${observation.state}; inspect it instead of retrying the publication`)
+        throw new Error(`Execution is ${observation.state}; recover or inspect it instead of retrying the publication`)
       }
       if (job.execution.type === "workflow" && job.gate?.kind === "workflow_human" && !job.gate.pullRequestURL) {
         await this.recheckWorkflowArtifact(job, backend)
@@ -420,16 +457,92 @@ export class TaskfeedEngine {
       }
       throw new Error("Job has an active execution reference; cancel or inspect it instead of retrying")
     }
-    if (job.attempts >= backend.config.config.limits.max_attempts) {
-      throw new Error(`Attempt limit ${backend.config.config.limits.max_attempts} reached`)
+    const limit = backend.config.config.limits.max_attempts
+    const overLimit = job.attempts >= limit
+    if (overLimit) {
+      if (!authorizeExtraAttempt) {
+        throw new Error(
+          `Attempt limit ${limit} reached. Increase limits.max_attempts or authorize one extra attempt from the TUI.`,
+        )
+      }
+      if (job.extraAttemptsUsed >= 1) {
+        throw new Error(
+          `The one authorized extra attempt was already used. Increase limits.max_attempts to continue.`,
+        )
+      }
     }
     await this.options.store.mutate(jobID, (current) =>
-      transition(current, "queued", "Retry requested by developer", this.now(), {
-        blocker: null,
-        retryAt: undefined,
-        lastError: undefined,
-      }),
+      transition(
+        current,
+        "queued",
+        overLimit ? "Developer authorized one extra attempt" : "Retry requested by developer",
+        this.now(),
+        {
+          blocker: null,
+          retryAt: undefined,
+          lastError: undefined,
+          ...(overLimit ? { extraAttemptsUsed: current.extraAttemptsUsed + 1 } : {}),
+        },
+      ),
     )
+  }
+
+  async recover(jobID: string): Promise<void> {
+    this.assertSchedulerOwner("recover a job")
+    const job = await this.options.store.get(jobID)
+    if (!job) throw new Error("Taskfeed job not found")
+    if (job.status !== "blocked") throw new Error(`Job ${jobID} cannot be recovered from ${job.status}`)
+    if (job.execution.type !== "agent") throw new Error("Recovery is only supported for native agent execution")
+    const backend = this.backend
+    if (!backend) throw new Error("Taskfeed configuration is not ready")
+    if (!job.capacity && !job.executionRef) throw new Error("Job has no retained execution capacity or execution reference")
+    const reference = await this.resolveExecutionReference(job, backend)
+    if (!reference) {
+      throw new Error("Taskfeed cannot prove execution inactivity without an exact native session reference")
+    }
+    const observation = await this.executorFor(backend, job)
+      .inspect({
+        jobID: job.jobID,
+        sessionID: reference.sessionID,
+        runID: reference.runID,
+        promptMessageID: reference.promptMessageID,
+        workspaceDirectory: job.workspace?.directory,
+      })
+      .catch((error) => {
+        throw new Error(`Taskfeed could not verify execution inactivity: ${errorMessage(error)}`)
+      })
+    if (observation.state === "completed") {
+      await this.handleNativeCompletion(job, observation, backend)
+      return
+    }
+    if (!this.provesInactive(observation)) {
+      throw new Error(
+        `Execution is ${observation.state}; capacity remains reserved until no prompt, background work or permission is active`,
+      )
+    }
+    if (!(await this.releaseCapacity(job))) {
+      throw new Error("Capacity release could not be confirmed; execution reference and blocker were retained")
+    }
+    await this.options.store.mutate(job.jobID, (current) => {
+      if (current.status !== "blocked") return current
+      const executionHistory = current.executionRef
+        ? [...current.executionHistory, current.executionRef].slice(-20)
+        : current.executionHistory
+      return transition(current, "failed", "Recovered an inactive execution", this.now(), {
+        capacity: null,
+        executionRef: null,
+        executionHistory,
+        pendingDecision: null,
+        blocker: {
+          code: "recovered_inactive",
+          message: observation.error?.message ?? "The execution provider proved that no native execution is active",
+          at: this.now(),
+          action: "Retry to start a new attempt, or cancel to close the job.",
+        },
+        lastError: undefined,
+      })
+    })
+    await this.syncLabels(await this.options.store.get(jobID), backend)
   }
 
   async cleanup(jobID: string): Promise<void> {
@@ -638,15 +751,25 @@ export class TaskfeedEngine {
       if (!task) return
       if (!(await this.options.leader.isLeader())) return
       const requestID = this.nativeRequestID(job.jobID, job.attempts, "primary")
-      const admitted = await executor.submit({
-        jobID: job.jobID,
-        task,
-        workspace,
-        sessionID: job.executionRef.sessionID,
-        prompt: this.promptFor(job, task, backend.config.config),
-        requestID,
-        attempt: job.attempts,
-      })
+      let admitted: { promptMessageID?: string }
+      try {
+        admitted = await executor.submit({
+          jobID: job.jobID,
+          task,
+          workspace,
+          sessionID: job.executionRef.sessionID,
+          prompt: this.promptFor(job, task, backend.config.config),
+          requestID,
+          attempt: job.attempts,
+        })
+      } catch (error) {
+        await this.blockAmbiguous(job, {
+          code: "execution_admission_failed",
+          message: `The recovered execution could not be resumed: ${errorMessage(error)}`,
+          action: "Inspect the native session; Taskfeed will not retry an ambiguous prompt automatically.",
+        })
+        return
+      }
       job = await this.options.store.mutate(job.jobID, (current) => ({
         ...current,
         executionRef: current.executionRef
@@ -772,9 +895,9 @@ export class TaskfeedEngine {
     return ref
   }
 
-  private async releaseCapacity(job: Job): Promise<void> {
+  private async releaseCapacity(job: Job): Promise<boolean> {
     const capacity = job.capacity
-    if (!capacity) return
+    if (!capacity) return true
     let released = false
     try {
       released = await this.options.capacity.release({
@@ -790,8 +913,39 @@ export class TaskfeedEngine {
       const snapshot = await this.options.capacity.snapshot().catch(() => undefined)
       released = !snapshot?.slots.some((slot) => slot.projectKey === this.options.projectKey && slot.jobID === job.jobID)
     }
-    if (!released) return
+    if (!released) return false
     await this.options.store.mutate(job.jobID, (current) => ({ ...current, capacity: null, updatedAt: this.now() })).catch(() => undefined)
+    return true
+  }
+
+  private provesInactive(observation: ExecutionObservation): boolean {
+    if (observation.state === "completed" || observation.state === "failed" || observation.state === "interrupted" || observation.state === "cancelled") {
+      return true
+    }
+    // NativeExecutor only reports outcome_unknown after it has verified the
+    // session is idle with no active run, inbox prompts, background work or
+    // unresolved permissions.
+    return observation.state === "blocked" && observation.error?.code === "outcome_unknown"
+  }
+
+  private async resolveExecutionReference(
+    job: Job,
+    backend: BackendState,
+  ): Promise<ExecutionRef | undefined> {
+    if (job.executionRef) return job.executionRef
+    if (!job.workspace) return undefined
+    const recovered = await this.executorFor(backend, job).recover?.({
+      jobID: job.jobID,
+      workspace: job.workspace,
+      attempt: job.attempts,
+    })
+    if (!recovered) return undefined
+    return {
+      mode: job.execution.type,
+      ...recovered,
+      startedAt: this.now(),
+      lastObservedAt: this.now(),
+    }
   }
 
   private async markAmbiguous(job: Job): Promise<void> {
@@ -889,7 +1043,6 @@ export class TaskfeedEngine {
       })
       this.nextPollAt = now + backend.config.config.scheduler.poll_interval_seconds * 1_000
       for (const skipped of listing.skipped) this.addWarning(`Skipped #${skipped.number}: ${skipped.reason}`)
-      const ready = new Set(listing.issues.map((issue) => taskKeyFor(issue.repository, issue.number)))
       for (const issue of listing.issues) {
         const taskKey = taskKeyFor(issue.repository, issue.number)
         if (jobs.some((job) => job.taskKey === taskKey)) continue
@@ -929,16 +1082,8 @@ export class TaskfeedEngine {
           }),
         )
       }
-      // A ready label removed before admission withdraws the queued work. Running
-      // jobs are never cancelled by label changes.
-      for (const job of jobs) {
-        if (job.status !== "queued" && job.status !== "discovered") continue
-        if (!ready.has(job.taskKey)) {
-          await this.options.store.mutate(job.jobID, (current) =>
-            transition(current, "cancelled", "Ready label was removed before dispatch", now),
-          )
-        }
-      }
+      // Admission evidence is durable. Consuming the trigger label at dispatch
+      // does not withdraw an already admitted queued or retried job.
     } catch (error) {
       this.nextPollAt = now + Math.min(900, backend.config.config.scheduler.poll_interval_seconds * 1_000 * 2)
       this.lastError = `GitHub poll failed: ${errorMessage(error)}`
@@ -960,7 +1105,7 @@ export class TaskfeedEngine {
 
   private async dispatchOne(job: Job, backend: BackendState): Promise<boolean> {
     if (!(await this.options.leader.isLeader())) return false
-    if (job.attempts >= backend.config.config.limits.max_attempts) {
+    if (job.attempts >= backend.config.config.limits.max_attempts + job.extraAttemptsUsed) {
       await this.options.store.mutate(job.jobID, (current) =>
         transition(current, "failed", "Attempt limit reached", this.now(), {
           blocker: {
@@ -1071,7 +1216,8 @@ export class TaskfeedEngine {
       return true
     } catch (error) {
       const message = errorMessage(error)
-      const partial = current.executionRef !== null || admissionPossible
+      const preAdmission = error instanceof PreAdmissionError
+      const partial = !preAdmission && (current.executionRef !== null || admissionPossible)
       if (partial) {
         await this.markAmbiguous(current)
         await this.options.store.mutate(current.jobID, (value) =>
@@ -1085,8 +1231,21 @@ export class TaskfeedEngine {
             lastError: message,
           }),
         )
+      } else if (!(await this.releaseCapacity(current))) {
+        await this.markAmbiguous(current)
+        await this.options.store.mutate(current.jobID, (value) =>
+          transition(value, "blocked", "Pre-admission failure could not release capacity", this.now(), {
+            blocker: {
+              code: "release_unconfirmed",
+              message,
+              at: this.now(),
+              action: "Inspect local capacity state before retrying.",
+            },
+            lastError: message,
+            capacity: current.capacity,
+          }),
+        )
       } else {
-        await this.releaseCapacity(current)
         const retryable = /timeout|network|rate|temporar|unavailable|ECONN|ENOTFOUND|503|429/iu.test(message)
         const retryAt =
           retryable && attempt < backend.config.config.limits.max_attempts

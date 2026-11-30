@@ -7,7 +7,9 @@ import type {
   PendingPermission,
   TrustedContextSnapshot,
 } from "../../src/executors/native/bridge.js"
+import { OpenCodeNativeBridge } from "../../src/executors/native/bridge.js"
 import { NativeExecutor } from "../../src/executors/native/executor.js"
+import { PreAdmissionError } from "../../src/core/ports.js"
 import type { IssueTask, Workspace } from "../../src/core/types.js"
 import { MemoryLogger } from "../../src/util/logger.js"
 
@@ -38,12 +40,22 @@ class FakeBridge implements NativeBridge {
   sessions: NativeSession[] = []
   messagesBySession = new Map<string, NativeMessage[]>()
   prompts: Array<{ sessionID: string; requestID: string; kind: string }> = []
+  ensured: string[] = []
+  validated: Array<{ name: string; directory?: string }> = []
+  worktreeAgentError?: Error
+  createSessionError?: Error
   private admitted = new Map<string, string>()
 
-  async validateAgent(name: string): Promise<NativeAgentInfo> {
+  async validateAgent(name: string, directory?: string): Promise<NativeAgentInfo> {
+    this.validated.push({ name, ...(directory === undefined ? {} : { directory }) })
+    if (directory !== undefined && this.worktreeAgentError) throw this.worktreeAgentError
     return { id: name, name, mode: "primary", hidden: false }
   }
+  async waitForAgent(name: string, directory: string): Promise<NativeAgentInfo> {
+    return await this.validateAgent(name, directory)
+  }
   async createSession(): Promise<NativeSession> {
+    if (this.createSessionError) throw this.createSessionError
     const session: NativeSession = {
       id: "sess_1",
       location: { directory: workspace.directory },
@@ -53,7 +65,9 @@ class FakeBridge implements NativeBridge {
     this.sessions.push(session)
     return session
   }
-  async ensureLocation(): Promise<void> {}
+  async ensureLocation(directory: string): Promise<void> {
+    this.ensured.push(directory)
+  }
   async executionConfig(): Promise<string> {
     return "config"
   }
@@ -245,6 +259,86 @@ describe("native executor idempotency", () => {
       execution: { type: "agent", name: "build" },
       attempt: 1,
     })).rejects.toThrow(/execution context no longer matches/)
+  })
+
+  it("activates the worktree and validates the agent there before creating a session", async () => {
+    const bridge = new FakeBridge()
+    const executor = new NativeExecutor(bridge, new MemoryLogger())
+    const session = await executor.start({
+      jobID: "job1",
+      task,
+      workspace,
+      prompt: "do it",
+      idempotencyKey: "idem",
+      execution: { type: "agent", name: "build" },
+      attempt: 1,
+    })
+    expect(session.sessionID).toBe("sess_1")
+    expect(bridge.ensured).toEqual([workspace.directory])
+    expect(bridge.validated).toContainEqual({ name: "build", directory: workspace.directory })
+    expect(bridge.sessions).toHaveLength(1)
+  })
+
+  it("fails closed before session creation when the worktree agent is unavailable", async () => {
+    const bridge = new FakeBridge()
+    bridge.worktreeAgentError = new Error('Agent not found: "build"')
+    const executor = new NativeExecutor(bridge, new MemoryLogger())
+    await expect(
+      executor.start({
+        jobID: "job1",
+        task,
+        workspace,
+        prompt: "do it",
+        idempotencyKey: "idem",
+        execution: { type: "agent", name: "build" },
+        attempt: 1,
+      }),
+    ).rejects.toBeInstanceOf(PreAdmissionError)
+    expect(bridge.sessions).toHaveLength(0)
+  })
+
+  it("does not treat an agent resolution error as a missing session", async () => {
+    const bridge = new OpenCodeNativeBridge(
+      {
+        session: {
+          get: async () => {
+            throw Object.assign(new Error('Agent not found: "build"'), { _tag: "AgentNotFoundError" })
+          },
+        },
+      } as never,
+      new MemoryLogger(),
+    )
+    await expect(bridge.getSession("sess_1")).rejects.toThrow(/Agent not found/u)
+  })
+
+  it("treats a real session-not-found error as a missing session", async () => {
+    const bridge = new OpenCodeNativeBridge(
+      {
+        session: {
+          get: async () => {
+            throw Object.assign(new Error("Session not found: sess_1"), { _tag: "SessionNotFoundError" })
+          },
+        },
+      } as never,
+      new MemoryLogger(),
+    )
+    await expect(bridge.getSession("sess_1")).resolves.toBeUndefined()
+  })
+
+  it("does not report an idle session with a pending or admitted prompt as inactive", async () => {
+    const bridge = new FakeBridge()
+    const session = await bridge.createSession()
+    bridge.sessions[0] = { ...session, time: { idle: 1 } }
+    bridge.messagesBySession.set(session.id, [
+      {
+        id: "admitted-without-persisted-id",
+        type: "user",
+        metadata: { taskfeed: { jobID: "job1", attempt: 1, kind: "primary" } },
+      },
+    ])
+    const executor = new NativeExecutor(bridge, new MemoryLogger())
+    const observation = await executor.inspect({ jobID: "job1", sessionID: session.id })
+    expect(observation.state).toBe("running")
   })
 
   it("uses the stable decision request ID for native continuations", async () => {

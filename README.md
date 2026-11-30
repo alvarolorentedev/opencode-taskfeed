@@ -11,7 +11,7 @@ Taskfeed is an OpenCode V2 plugin. It discovers GitHub issues that an authorized
 Taskfeed is not another coding harness, agent platform, model provider, SDLC engine, or dashboard. It brings your existing agents, models, permissions and workflows to work that already exists in GitHub.
 
 - npm package: `@alvarolorentedev/opencode-taskfeed`
-- Current release: `0.1.0-alpha.1` (native workflow prerelease)
+- Current release: `0.1.0-alpha.2` (native workflow prerelease)
 - License: Apache 2.0
 - OpenCode V2 plugin APIs are the integration boundary
 
@@ -59,7 +59,7 @@ Add the explicit prerelease version through OpenCode's plugin configuration. A p
 ```jsonc title="~/.config/opencode/opencode.jsonc"
 {
   "plugins": [
-    "@alvarolorentedev/opencode-taskfeed@0.1.0-alpha.1"
+    "@alvarolorentedev/opencode-taskfeed@0.1.0-alpha.2"
   ]
 }
 ```
@@ -68,7 +68,7 @@ Or project-local:
 
 ```jsonc title="opencode.jsonc"
 {
-  "plugins": ["@alvarolorentedev/opencode-taskfeed@0.1.0-alpha.1"]
+  "plugins": ["@alvarolorentedev/opencode-taskfeed@0.1.0-alpha.2"]
 }
 ```
 
@@ -272,12 +272,13 @@ Keys:
 | `p` | Pause/resume new scheduling; active jobs continue |
 | `d` | Manually dispatch an eligible job |
 | `x` | Cancel a job with confirmation |
-| `t` | Retry safely, or retry publication after a completed native session |
+| `t` | Retry safely; exhausted limits require the explicit one-extra-attempt confirmation and never reset the counter |
+| `g` | Recover a blocked native job after proving no prompt, background work or permission is active |
 | `c` | Clean up a clean, terminal worktree; branch/commits are kept |
 | `w` | Pause/resume a Flowgraph run where supported |
 | `r` | Refresh |
 
-`/taskfeed on`, `/taskfeed off`, `/taskfeed pause`, `/taskfeed resume` and `/taskfeed refresh` are also available.
+`/taskfeed on`, `/taskfeed off`, `/taskfeed pause`, `/taskfeed resume` and `/taskfeed refresh` are also available. In headless mode, `/taskfeed-status` prints the current status without shadowing the interactive command.
 
 The TUI controls through the typed Taskfeed RPC. A worktree TUI queues control requests through shared storage; the canonical scheduler owner executes them. No separate daemon or web dashboard is created.
 
@@ -366,7 +367,7 @@ Plugin option:
 {
   "plugins": [
     {
-      "package": "@alvarolorentedev/opencode-taskfeed@0.1.0-alpha.1",
+      "package": "@alvarolorentedev/opencode-taskfeed@0.1.0-alpha.2",
       "options": { "globalConcurrency": 2 }
     }
   ]

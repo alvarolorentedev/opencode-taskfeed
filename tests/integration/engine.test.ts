@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it } from "vitest"
 import { TaskfeedConfigSchema } from "../../src/config/schema.js"
 import type { LoadedConfig } from "../../src/config/load.js"
 import { approvalCommand, changesCommand } from "../../src/core/approval.js"
+import { PreAdmissionError } from "../../src/core/ports.js"
 import type {
   CapacityPort,
   Executor,
@@ -23,6 +24,7 @@ import type {
   PublishedComment,
   Workspace,
 } from "../../src/core/types.js"
+import { JobSchema } from "../../src/core/types.js"
 import { TaskfeedEngine } from "../../src/runtime/engine.js"
 import type { BackendsProvider, ReadyBackends } from "../../src/runtime/backends.js"
 import { CapacityManager } from "../../src/storage/capacity.js"
@@ -410,6 +412,227 @@ describe("scheduler and approval flows", () => {
     expect(snapshot.jobs[0]?.blocker?.code).toBe("provider_error")
     expect((await capacity.snapshot()).ambiguous).toBe(1)
     executor.inspect = original
+  })
+
+  it("repeats blocked observations without an invalid transition or revision churn", async () => {
+    const { engine, executor, store } = await setup({ execution: "agent" })
+    await engine.tick()
+    executor.inspect = async () => ({
+      state: "blocked",
+      sessionID: executor.sessionID,
+      error: { code: "session_missing", message: "Native session no longer exists" },
+    })
+    await engine.tick()
+    const first = (await store.list())[0]!
+    expect(first.status).toBe("blocked")
+    await engine.tick()
+    await engine.tick()
+    const after = (await store.list())[0]!
+    expect(after.status).toBe("blocked")
+    expect(after.revision).toBe(first.revision)
+    expect((await engine.snapshot()).scheduler.lastError).toBeNull()
+  })
+
+  it("recovers an inactive blocked execution, preserves its history and releases capacity", async () => {
+    const { engine, executor, store, capacity } = await setup({ execution: "agent" })
+    await engine.tick()
+    executor.inspect = async () => ({
+      state: "blocked",
+      sessionID: executor.sessionID,
+      error: { code: "outcome_unknown", message: "Native session is idle but has no provable outcome" },
+    })
+    await engine.tick()
+    const blocked = (await store.list())[0]!
+    expect(blocked.status).toBe("blocked")
+    expect((await capacity.snapshot()).ambiguous).toBe(1)
+    await engine.requestControl({ action: "recover", jobID: blocked.jobID, requestedBy: "tui" })
+    await engine.tick()
+    const recovered = (await store.list())[0]!
+    expect(recovered.status).toBe("failed")
+    expect(recovered.capacity).toBeNull()
+    expect(recovered.executionRef).toBeNull()
+    expect(recovered.executionHistory.at(-1)?.sessionID).toBe(executor.sessionID)
+    expect(recovered.blocker?.code).toBe("recovered_inactive")
+    expect((await capacity.snapshot()).used).toBe(0)
+  })
+
+  it("upgrades an alpha.1 blocked ambiguous job, recovers, retries the same issue and publishes", async () => {
+    const base = await setup({ execution: "agent", publication: true })
+    await base.engine.tick()
+    const original = (await base.store.list())[0]!
+    const { executionHistory: _history, extraAttemptsUsed: _extra, ...legacy } = original
+    await base.store.replace(
+      JobSchema.parse({
+        ...legacy,
+        status: "blocked",
+        revision: original.revision + 1,
+        blocker: {
+          code: "provider_error",
+          message: "Execution provider could not be inspected",
+          at: Date.now(),
+        },
+        lastError: "Execution provider could not be inspected",
+      }),
+    )
+    const restarted = await setup({
+      execution: "agent",
+      source: base.source,
+      store: base.store,
+      capacity: base.capacity,
+      executor: base.executor,
+      publisher: base.publisher,
+      workspace: base.workspace,
+    })
+    const originalInspect = restarted.executor.inspect.bind(restarted.executor)
+    restarted.executor.inspect = async () => ({
+      state: "blocked",
+      sessionID: restarted.executor.sessionID,
+      error: { code: "outcome_unknown", message: "idle" },
+    })
+    await restarted.engine.tick()
+    await restarted.engine.recover(original.jobID)
+    const recovered = (await base.store.list())[0]!
+    expect(recovered.status).toBe("failed")
+    expect(recovered.executionHistory).toHaveLength(1)
+    expect((await base.capacity.snapshot()).used).toBe(0)
+
+    restarted.executor.inspect = originalInspect
+    restarted.executor.state = {
+      state: "completed",
+      sessionID: restarted.executor.sessionID,
+      summary: "Upgraded implementation",
+      evidence: [],
+    }
+    await restarted.engine.retry(original.jobID)
+    await restarted.engine.tick()
+    await restarted.engine.tick()
+    const published = (await base.store.list())[0]!
+    expect(published.jobID).toBe(original.jobID)
+    expect(published.taskKey).toBe(original.taskKey)
+    expect(published.attempts).toBe(2)
+    expect(published.status).toBe("awaiting_approval")
+    expect(published.gate?.pullRequestURL).toContain("/pull/4")
+    expect(base.publisher.publishes).toBe(1)
+  })
+
+  it("refuses to recover while the execution is running or cannot be inspected", async () => {
+    const { engine, executor, store, capacity } = await setup({ execution: "agent" })
+    await engine.tick()
+    executor.inspect = async () => ({
+      state: "blocked",
+      sessionID: executor.sessionID,
+      error: { code: "outcome_unknown", message: "idle" },
+    })
+    await engine.tick()
+    const jobID = (await store.list())[0]!.jobID
+    executor.inspect = async () => ({ state: "running", sessionID: executor.sessionID })
+    await expect(engine.recover(jobID)).rejects.toThrow(/running/u)
+    expect((await store.list())[0]?.executionRef).not.toBeNull()
+    expect((await capacity.snapshot()).ambiguous).toBe(1)
+
+    executor.inspect = async () => {
+      throw new Error("provider unavailable")
+    }
+    await expect(engine.recover(jobID)).rejects.toThrow(/could not verify/u)
+    expect((await store.list())[0]?.executionRef).not.toBeNull()
+    expect((await capacity.snapshot()).ambiguous).toBe(1)
+  })
+
+  it("cancels a blocked idle execution only after inactivity is proven", async () => {
+    const { engine, executor, store, capacity } = await setup({ execution: "agent" })
+    await engine.tick()
+    executor.cancelConfirmed = false
+    executor.inspect = async () => ({
+      state: "blocked",
+      sessionID: executor.sessionID,
+      error: { code: "outcome_unknown", message: "idle" },
+    })
+    await engine.tick()
+    const jobID = (await store.list())[0]!.jobID
+    await engine.cancel(jobID)
+    const cancelled = (await store.list())[0]!
+    expect(cancelled.status).toBe("cancelled")
+    expect((await capacity.snapshot()).used).toBe(0)
+  })
+
+  it("releases capacity when a failure is proven pre-admission", async () => {
+    const executor = new FakeExecutor("agent")
+    executor.startError = new PreAdmissionError("worktree agent is unavailable")
+    const { engine, store, capacity } = await setup({ execution: "agent", executor })
+    await engine.tick()
+    const job = (await store.list())[0]!
+    expect(job.status).toBe("failed")
+    expect(job.capacity).toBeNull()
+    expect((await capacity.snapshot()).used).toBe(0)
+    expect((await capacity.snapshot()).ambiguous).toBe(0)
+  })
+
+  it("keeps ambiguous capacity when session creation was attempted", async () => {
+    const executor = new FakeExecutor("agent")
+    executor.startError = new Error("response lost after session creation")
+    const { engine, store, capacity } = await setup({ execution: "agent", executor })
+    await engine.tick()
+    expect((await store.list())[0]?.status).toBe("blocked")
+    expect((await capacity.snapshot()).ambiguous).toBe(1)
+  })
+
+  it("allows one explicit extra attempt without resetting the attempt counter", async () => {
+    const { engine, executor, store, config, capacity } = await setup({ execution: "agent" })
+    await engine.tick()
+    const job = (await store.list())[0]!
+    if (job.capacity) {
+      await capacity.release({
+        projectKey: "project",
+        jobID: job.jobID,
+        token: job.capacity.token,
+        generation: job.capacity.generation,
+      })
+    }
+    await store.mutate(job.jobID, (current) => ({
+      ...current,
+      status: "failed",
+      capacity: null,
+      executionRef: null,
+      attempts: config.config.limits.max_attempts,
+      blocker: null,
+    }))
+    await expect(engine.retry(job.jobID)).rejects.toThrow(/Attempt limit/u)
+    await engine.retry(job.jobID, true)
+    const queued = (await store.list())[0]!
+    expect(queued.status).toBe("queued")
+    expect(queued.attempts).toBe(config.config.limits.max_attempts)
+    expect(queued.extraAttemptsUsed).toBe(1)
+    await engine.tick()
+    expect(executor.starts).toBe(2)
+    expect((await store.list())[0]?.attempts).toBe(config.config.limits.max_attempts + 1)
+    await store.mutate(job.jobID, (current) => ({ ...current, status: "failed", capacity: null, executionRef: null }))
+    await expect(engine.retry(job.jobID, true)).rejects.toThrow(/already used/u)
+  })
+
+  it("dispatches a retried admitted job even after its ready label was consumed", async () => {
+    const { engine, executor, source, store, capacity } = await setup({ execution: "agent" })
+    await engine.tick()
+    expect(source.issues[0]?.labels).not.toContain("agent-ready")
+    const job = (await store.list())[0]!
+    if (job.capacity) {
+      await capacity.release({
+        projectKey: "project",
+        jobID: job.jobID,
+        token: job.capacity.token,
+        generation: job.capacity.generation,
+      })
+    }
+    await store.mutate(job.jobID, (current) => ({
+      ...current,
+      status: "failed",
+      capacity: null,
+      executionRef: null,
+      blocker: null,
+    }))
+    await engine.retry(job.jobID)
+    await engine.tick()
+    expect(executor.starts).toBe(2)
+    expect((await store.list())[0]?.status).toBe("running")
   })
 
   it("retains capacity when cancellation times out or fails", async () => {

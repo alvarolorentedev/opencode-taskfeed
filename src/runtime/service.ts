@@ -201,8 +201,16 @@ export class TaskfeedService {
   }
 
   async requestControl(input: {
-    action: "dispatch" | "cancel" | "retry" | "cleanup_workspace" | "pause_workflow" | "resume_workflow"
+    action:
+      | "dispatch"
+      | "cancel"
+      | "retry"
+      | "recover"
+      | "cleanup_workspace"
+      | "pause_workflow"
+      | "resume_workflow"
     jobID: string
+    authorizeExtraAttempt?: boolean
   }): Promise<TaskfeedSnapshot> {
     this.requireCanLead(`request ${input.action}`)
     await this.engine.requestControl({ ...input, requestedBy: "tui" })

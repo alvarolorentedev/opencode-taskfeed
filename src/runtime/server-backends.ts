@@ -1,3 +1,4 @@
+import path from "node:path"
 import type { BackendsProvider, BackendsResult, ReadyBackends } from "./backends.js"
 import { loadConfig, type ConfigState } from "../config/load.js"
 import type { Logger } from "../util/logger.js"
@@ -99,7 +100,12 @@ export class ServerBackendsProvider implements BackendsProvider {
     const trust = {
       snapshot: async (directory: string) => {
         const snapshot = await this.options.bridge.trustedContext(directory)
-        if (snapshot.agentDefinitions) {
+        // Only the canonical checkout may publish executable policy. A worktree
+        // snapshot is compared, never adopted as the trusted source.
+        if (
+          snapshot.agentDefinitions &&
+          path.resolve(directory) === path.resolve(this.options.canonicalDirectory)
+        ) {
           await this.options.kv.set(trustedAgentsKey(this.options.projectKey), snapshot.agentDefinitions as never)
         }
         return snapshot
