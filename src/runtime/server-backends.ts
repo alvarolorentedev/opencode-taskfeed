@@ -5,6 +5,7 @@ import type { CommandRunner } from "../util/process.js"
 import type { OpenCodePluginContext, NativeBridge } from "../executors/native/bridge.js"
 import { NativeExecutor } from "../executors/native/executor.js"
 import { LazyFlowgraphExecutor } from "../executors/flowgraph/lazy.js"
+import { trustedAgentsKey } from "../executors/native/trust.js"
 import { WorkerFlowgraphClient } from "../executors/flowgraph/worker.js"
 import { FlowgraphRpc } from "../executors/flowgraph/rpc.js"
 import type { FlowgraphClient } from "../executors/flowgraph/client.js"
@@ -23,6 +24,7 @@ export interface ServerBackendsOptions {
   readonly projectKey: string
   readonly canonicalDirectory: string
   readonly kv: KVPort
+  readonly schedulerGeneration?: () => string | undefined
 }
 
 export class ServerBackendsProvider implements BackendsProvider {
@@ -89,22 +91,35 @@ export class ServerBackendsProvider implements BackendsProvider {
       ...(config.publication.base_branch === undefined ? {} : { baseBranch: config.publication.base_branch }),
       remote: config.publication.remote,
       branchPrefix: config.publication.branch_prefix,
-      draft: config.publication.draft_pull_request,
       protectedPaths: config.publication.protected_paths,
+      generatedArtifacts: config.publication.generated_artifacts,
+      maxFileBytes: config.publication.max_file_bytes,
     })
     const localFlowgraph = this.options.ctx.rpc(FlowgraphRpc) as never
+    const trust = {
+      snapshot: async (directory: string) => {
+        const snapshot = await this.options.bridge.trustedContext(directory)
+        if (snapshot.agentDefinitions) {
+          await this.options.kv.set(trustedAgentsKey(this.options.projectKey), snapshot.agentDefinitions as never)
+        }
+        return snapshot
+      },
+    }
     const workerFlowgraph = new WorkerFlowgraphClient({
       kv: this.options.kv,
       projectKey: this.options.projectKey,
       canonicalDirectory: this.options.canonicalDirectory,
       localClient: localFlowgraph,
       logger: this.options.logger,
+      generation: this.options.schedulerGeneration ?? (() => undefined),
+      trust: () => trust.snapshot(this.options.canonicalDirectory),
     }) as unknown as FlowgraphClient
     const executors = {
       agent: new NativeExecutor(this.options.bridge, this.options.logger),
       workflow: new LazyFlowgraphExecutor(
         async () => workerFlowgraph,
         this.options.bridge,
+        trust,
         this.options.logger,
       ),
     } as const

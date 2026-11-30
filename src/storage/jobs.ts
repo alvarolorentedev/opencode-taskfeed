@@ -64,6 +64,24 @@ export class ProjectStore {
     return `${this.projectKey}/control/${id}`
   }
 
+  private schedulerGenerationKey(): string {
+    return `${this.projectKey}/scheduler-generation`
+  }
+
+  async setSchedulerGeneration(generation: string): Promise<void> {
+    await this.kv.set(this.schedulerGenerationKey(), generation as never)
+  }
+
+  async schedulerGeneration(): Promise<string | undefined> {
+    const value = await this.kv.get(this.schedulerGenerationKey())
+    return typeof value === "string" ? value : undefined
+  }
+
+  async clearSchedulerGeneration(generation: string): Promise<void> {
+    if ((await this.schedulerGeneration()) !== generation) return
+    await this.kv.remove(this.schedulerGenerationKey())
+  }
+
   async get(jobID: string): Promise<Job | undefined> {
     const value = await this.kv.get(this.jobKey(jobID))
     if (value === undefined) return undefined

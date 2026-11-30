@@ -18,6 +18,20 @@ class FixtureRunner implements CommandRunner {
   readonly calls: string[][] = []
   labeledBy = "alice"
   issueLabels = ["agent-ready"]
+  timeline: Array<Record<string, unknown>> = [
+    {
+      event: "labeled",
+      label: { name: "agent-ready" },
+      actor: { login: "alice" },
+      created_at: "2026-01-01T00:00:00Z",
+    },
+    {
+      event: "cross-referenced",
+      source: {
+        issue: { number: 9, html_url: "https://github.com/owner/repo/pull/9", state: "open", pull_request: {} },
+      },
+    },
+  ]
   async run(command: string, args: readonly string[], _options?: CommandOptions): Promise<CommandResult> {
     this.calls.push([command, ...args])
     const endpoint = args.find((arg) => arg.startsWith("repos/")) ?? ""
@@ -25,20 +39,13 @@ class FixtureRunner implements CommandRunner {
     if (args.includes("label") && args.includes("list")) return result(command, args, [{ name: "agent-ready" }, { name: "agent-review" }])
     if (args.includes("label") && args.includes("create")) return result(command, args, "")
     if (endpoint.endsWith("/issues/1/timeline?per_page=100&page=1")) {
-      return result(command, args, [
-        {
-          event: "labeled",
-          label: { name: "agent-ready" },
-          actor: { login: this.labeledBy },
-          created_at: "2026-01-01T00:00:00Z",
-        },
-        {
-          event: "cross-referenced",
-          source: {
-            issue: { number: 9, html_url: "https://github.com/owner/repo/pull/9", state: "open", pull_request: {} },
-          },
-        },
-      ])
+      return result(
+        command,
+        args,
+        this.timeline.map((event) =>
+          event.event === "labeled" && event.actor === undefined ? { ...event, actor: { login: this.labeledBy } } : event,
+        ),
+      )
     }
     if (endpoint.endsWith("/issues/1/comments?per_page=100&page=1")) {
       return result(command, args, [
@@ -57,6 +64,7 @@ class FixtureRunner implements CommandRunner {
         title: "Fix timeout",
         html_url: "https://github.com/owner/repo/issues/1",
         body: "The timeout is wrong.",
+        state: "open",
         updated_at: "2026-01-01T00:00:00Z",
         labels: this.issueLabels.map((name) => ({ name })),
       })
@@ -80,7 +88,13 @@ class FixtureRunner implements CommandRunner {
       })
     }
     if (endpoint.startsWith("repos/owner/repo/pulls/")) {
-      return result(command, args, { state: "open", head: { sha: "abc123" } })
+      return result(command, args, {
+        number: 9,
+        html_url: "https://github.com/owner/repo/pull/9",
+        state: "open",
+        draft: true,
+        head: { sha: "abc123" },
+      })
     }
     if (args.includes("POST") || args.includes("PATCH")) {
       return result(command, args, { id: 42, html_url: "https://github.com/owner/repo/issues/1#issuecomment-42" })
@@ -103,12 +117,16 @@ describe("GitHub source", () => {
     const ready = await source.listReady({ triggerLabels: ["agent-ready"], enqueueUsers: ["alice"] })
     expect(ready.issues).toHaveLength(1)
     expect(ready.skipped).toHaveLength(0)
-    const issue = await source.loadIssue(ready.issues[0]!)
+    const issue = await source.loadIssue(ready.issues[0]!, {
+      triggerLabels: ["agent-ready"],
+      enqueueUsers: ["alice"],
+    })
     expect(issue.enqueuedBy).toBe("alice")
     expect(issue.comments[0]?.body).toContain("test")
     expect(issue.linkedPullRequests[0]?.number).toBe(9)
     const links = await source.listLinkedPullRequests("owner/repo", 1)
     expect(links[0]?.headSHA).toBe("abc123")
+    expect((await source.getPullRequest("owner/repo", 9))?.draft).toBe(true)
     const published = await source.upsertComment({
       repository: "owner/repo",
       issueNumber: 1,
@@ -127,7 +145,14 @@ describe("GitHub source", () => {
 
   it("does not enqueue a ready issue labelled by an unauthorized account", async () => {
     const runner = new FixtureRunner()
-    runner.labeledBy = "mallory"
+    runner.timeline = [
+      {
+        event: "labeled",
+        label: { name: "agent-ready" },
+        actor: { login: "mallory" },
+        created_at: "2026-01-01T00:00:00Z",
+      },
+    ]
     const source = new GitHubSource({
       client: new GitHubClient({ runner, cwd: "/tmp" }),
       repository: "owner/repo",
@@ -136,5 +161,68 @@ describe("GitHub source", () => {
     const ready = await source.listReady({ triggerLabels: ["agent-ready"], enqueueUsers: ["alice"] })
     expect(ready.issues).toHaveLength(0)
     expect(ready.skipped[0]?.reason).toMatch(/unauthorized/)
+  })
+
+  it("revalidates the active ready label immediately before enqueue", async () => {
+    const runner = new FixtureRunner()
+    const source = new GitHubSource({
+      client: new GitHubClient({ runner, cwd: "/tmp" }),
+      repository: "owner/repo",
+      logger: new MemoryLogger(),
+    })
+    const ready = await source.listReady({ triggerLabels: ["agent-ready"], enqueueUsers: ["alice"] })
+    expect(ready.issues).toHaveLength(1)
+    runner.issueLabels = []
+    await expect(
+      source.loadIssue(ready.issues[0]!, { triggerLabels: ["agent-ready"], enqueueUsers: ["alice"] }),
+    ).rejects.toThrow(/no longer present/)
+  })
+
+  it("rejects a label removed and reapplied by an unauthorized user", async () => {
+    const runner = new FixtureRunner()
+    runner.timeline = [
+      {
+        event: "labeled",
+        label: { name: "agent-ready" },
+        actor: { login: "alice" },
+        created_at: "2026-01-01T00:00:00Z",
+      },
+      { event: "unlabeled", label: { name: "agent-ready" }, actor: { login: "alice" } },
+    ]
+    const source = new GitHubSource({
+      client: new GitHubClient({ runner, cwd: "/tmp" }),
+      repository: "owner/repo",
+      logger: new MemoryLogger(),
+    })
+    const ready = await source.listReady({ triggerLabels: ["agent-ready"], enqueueUsers: ["alice"] })
+    expect(ready.issues).toHaveLength(0)
+    expect(ready.skipped[0]?.reason).toMatch(/no active ready-label history/)
+  })
+
+  it("uses the latest active application after removal and reapplication", async () => {
+    const runner = new FixtureRunner()
+    runner.timeline = [
+      {
+        event: "labeled",
+        label: { name: "agent-ready" },
+        actor: { login: "alice" },
+        created_at: "2026-01-01T00:00:00Z",
+      },
+      { event: "unlabeled", label: { name: "agent-ready" }, actor: { login: "alice" } },
+      {
+        event: "labeled",
+        label: { name: "agent-ready" },
+        actor: { login: "mallory" },
+        created_at: "2026-01-02T00:00:00Z",
+      },
+    ]
+    const source = new GitHubSource({
+      client: new GitHubClient({ runner, cwd: "/tmp" }),
+      repository: "owner/repo",
+      logger: new MemoryLogger(),
+    })
+    const ready = await source.listReady({ triggerLabels: ["agent-ready"], enqueueUsers: ["alice"] })
+    expect(ready.issues).toHaveLength(0)
+    expect(ready.skipped[0]?.reason).toMatch(/unauthorized user mallory/)
   })
 })

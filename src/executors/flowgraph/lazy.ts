@@ -2,7 +2,7 @@ import type { ExecutionInspectionInput, Executor } from "../../core/ports.js"
 import type { ExecutionMode, Gate, IssueTask, Workspace } from "../../core/types.js"
 import type { Logger } from "../../util/logger.js"
 import type { NativeBridge } from "../native/bridge.js"
-import { FlowgraphExecutor } from "./executor.js"
+import { FlowgraphExecutor, type TrustedContextProvider } from "./executor.js"
 import type { FlowgraphClient } from "./client.js"
 
 export class LazyFlowgraphExecutor implements Executor {
@@ -12,6 +12,7 @@ export class LazyFlowgraphExecutor implements Executor {
   constructor(
     private readonly factory: () => Promise<FlowgraphClient>,
     private readonly sessions: Pick<NativeBridge, "getSession" | "ensureLocation">,
+    private readonly trust: TrustedContextProvider,
     private readonly logger: Logger,
   ) {}
 
@@ -21,6 +22,7 @@ export class LazyFlowgraphExecutor implements Executor {
         new FlowgraphExecutor({
           client,
           sessions: this.sessions,
+          trust: this.trust,
           logger: this.logger,
         }),
     )

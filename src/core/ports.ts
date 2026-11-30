@@ -9,6 +9,7 @@ import type {
   LinkedPullRequest,
   PublicationResult,
   PublishedComment,
+  PullRequestInfo,
   Workspace,
 } from "./types.js"
 
@@ -27,7 +28,11 @@ export interface WorkSource {
   validate(signal?: AbortSignal): Promise<SourceValidation>
   ensureLabels(labels: readonly string[], signal?: AbortSignal): Promise<void>
   listReady(input: { triggerLabels: readonly string[]; enqueueUsers: readonly string[]; signal?: AbortSignal }): Promise<ReadyListing>
-  loadIssue(summary: IssueSummary, signal?: AbortSignal): Promise<IssueTask>
+  loadIssue(
+    summary: IssueSummary,
+    policy: { triggerLabels: readonly string[]; enqueueUsers: readonly string[] },
+    signal?: AbortSignal,
+  ): Promise<IssueTask>
   readDecisions(job: { task: { repository: string; issueNumber: number } }, signal?: AbortSignal): Promise<readonly DecisionComment[]>
   applyLabels(
     input: { repository: string; issueNumber: number; add: readonly string[]; remove: readonly string[] },
@@ -44,6 +49,7 @@ export interface WorkSource {
     },
   ): Promise<PublishedComment>
   listLinkedPullRequests(repository: string, issueNumber: number, signal?: AbortSignal): Promise<readonly LinkedPullRequest[]>
+  getPullRequest(repository: string, pullRequestNumber: number, signal?: AbortSignal): Promise<PullRequestInfo | undefined>
 }
 
 export interface WorkspaceState {
@@ -93,6 +99,7 @@ export interface Executor {
     workspace: Workspace
     sessionID?: string
     prompt: string
+    requestID: string
     attempt: number
   }): Promise<{ promptMessageID?: string }>
   inspect(input: ExecutionInspectionInput & { promptMessageID?: string }): Promise<ExecutionObservation>
@@ -138,20 +145,33 @@ export interface Publisher {
 }
 
 export interface CapacityPort {
-  acquire(input: { projectKey: string; jobID: string; state?: "active" | "ambiguous"; recover?: boolean }): Promise<{
+  acquire(input: {
+    projectKey: string
+    jobID: string
+    state?: "active" | "ambiguous"
+    recover?: boolean
+  }): Promise<{
     token: string
+    generation: number
     state: "active" | "ambiguous"
     projectKey: string
     jobID: string
   } | undefined>
-  heartbeat(slot: { projectKey: string; jobID: string; token: string }): Promise<boolean>
-  markAmbiguous(slot: { projectKey: string; jobID: string; token: string }): Promise<unknown>
-  release(slot: { projectKey: string; jobID: string; token: string }): Promise<boolean>
+  heartbeat(slot: { projectKey: string; jobID: string; token: string; generation?: number }): Promise<boolean>
+  markAmbiguous(slot: { projectKey: string; jobID: string; token: string; generation?: number }): Promise<unknown>
+  release(slot: { projectKey: string; jobID: string; token: string; generation?: number }): Promise<boolean>
   snapshot(): Promise<{
     limit: number
     used: number
     ambiguous: number
-    slots: readonly { projectKey: string; jobID: string; state: "active" | "ambiguous"; heartbeatAt: number }[]
+    slots: readonly {
+      projectKey: string
+      jobID: string
+      token: string
+      generation: number
+      state: "active" | "ambiguous"
+      heartbeatAt: number
+    }[]
   }>
 }
 

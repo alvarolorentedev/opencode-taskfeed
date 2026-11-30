@@ -79,7 +79,9 @@ Only the canonical owner polls and dispatches. Each tick:
 6. dispatches queued jobs while respecting project/global capacity;
 7. synchronizes labels and pending external decisions.
 
-A stale owner re-checks the lease before dispatch and before forwarding decisions. If it loses ownership, it stops dispatching; a new owner observes existing sessions/runs and does not start replacements.
+Only the canonical checkout can acquire the scheduler lease or execute a tick. Worktree observers reject enable/disable, pause, refresh, dispatch, cancel, retry, cleanup and workflow-control requests with an actionable error; they never execute those controls locally. The public engine and service entry points enforce this independently of startup.
+
+A stale owner re-checks the lease before dispatch, before prompt submission, before forwarding decisions and before publication. If it loses ownership, it stops dispatching; a new owner observes existing sessions/runs and does not start replacements. Lease acquisition is atomic; stale takeover/release are serialized by a breaker and heartbeat uses an open descriptor. Capacity slots use token+generation fencing under a serialized mutex. These are local single-machine guarantees, not cross-host exactly-once execution.
 
 ## Worktrees
 
@@ -87,11 +89,17 @@ Taskfeed uses OpenCode's native worktree API, then creates/records a Taskfeed br
 
 The Flowgraph worktree location worker invokes location-scoped RPC through the Taskfeed plugin instance at that location. This avoids using the canonical location for sessions that must run in isolation.
 
+The canonical Flowgraph executor captures effective agent/plugin snapshots and publishes the canonical agent definitions to shared Taskfeed storage. The worktree Taskfeed plugin pins those definitions with OpenCode's agent transform. Worker requests carry the expected trusted-context snapshot, scheduler generation and expiry. The worker verifies trust, generation and cancellation immediately before each side-effecting RPC; stale or untrusted requests are answered without execution.
+
+Native execution uses a deterministic OpenCode message ID for each job/attempt prompt and each decision continuation. Recovery requires exact job/attempt/worktree metadata and never adopts an arbitrary session.
+
 ## Publication
 
-Native success requires a clean committed worktree; Taskfeed never creates a snapshot commit and never bypasses hooks. When publication is enabled, only a recorded Taskfeed branch is pushed (no force), a draft PR is created or reused, and the remote head SHA is verified. Review approval binds to that remote SHA.
+Native success requires a clean committed worktree; Taskfeed never creates a snapshot commit and never bypasses hooks. When publication is enabled, only a recorded Taskfeed branch is pushed (no force), a draft PR is created or reused, and the remote head SHA is verified. Draft status is mandatory and cannot be disabled by configuration. Review approval binds to that remote SHA and re-verifies the live PR and worktree immediately before acceptance and forwarding.
 
-Flowgraph publication remains Flowgraph's responsibility. Taskfeed requires a linked PR with a matching head SHA and does not create a competing PR.
+Publication inspects committed changes, not an unstructured textual diff: added/modified/renamed paths, protected/generated paths, symlinks, submodules, sizes and file content.
+
+Flowgraph publication remains Flowgraph's responsibility. Taskfeed requires a linked draft PR with a matching head SHA and does not create a competing PR.
 
 ## Failure semantics
 

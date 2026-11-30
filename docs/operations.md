@@ -30,13 +30,15 @@ A session is only used to activate the location; it does not need a prompt or a 
 
 ## Scheduler ownership
 
-A local lease keyed by project ID + canonical checkout is stored outside the checkout (runtime/temp directory). Heartbeats are frequent; stale leases are taken with an atomic rename. A former owner checks the lease before dispatching and before forwarding approvals. On loss it stops.
+A local lease keyed by project ID + canonical checkout is stored outside the checkout (runtime/temp directory). Acquisition uses an atomic directory create; stale takeover and release are serialized by a breaker; heartbeat updates an open file descriptor so an old owner cannot touch a replacement lease. A former owner checks the lease before dispatching, prompt submission, approval forwarding, workflow observation and publication. On loss it stops.
+
+Only the canonical checkout can acquire the lease or run a tick. Worktree observers reject all scheduler controls with an actionable error; they never dispatch, retry or enable automation locally.
 
 Supported boundary: one local OpenCode server/user on one machine. Cross-host exactly-once execution is not supported. Local state is source of truth for execution ownership; GitHub is source of truth for requirements and decisions.
 
 ## Global capacity
 
-Capacity slots are file-backed and shared across projects in the local server boundary. A slot is created before workspace/session admission and released only when execution is complete, cancelled, or proven inactive.
+Capacity slots are file-backed and shared across projects in the local server boundary. Every adoption, heartbeat, ambiguous mark and release is serialized by a capacity mutex and fenced by token+generation, so a former owner cannot overwrite a newer adoption. A slot is created before workspace/session admission and released only when execution is complete, cancelled, or proven inactive. Adopting an existing slot requires explicit recovery and increments its generation.
 
 - Awaiting external approval: capacity released, workspace retained.
 - Native permission pending: capacity retained.
@@ -51,9 +53,11 @@ On restart Taskfeed observes rather than replays:
 
 - Existing worktrees and branches are never reset.
 - Recorded native sessions/Flowgraph runs are reused.
+- Native session recovery requires metadata for the exact job, attempt and worktree. A recovered session without a persisted prompt message is resubmitted with the same deterministic message ID, so a prompt that was already accepted is never duplicated.
 - A starting job with no execution reference tries provider recovery; if it cannot prove admission, it blocks.
 - A running job with an unprovable outcome blocks instead of launching a duplicate.
-- Existing capacity obligations are adopted.
+- Existing capacity obligations are adopted with a new generation; old tokens cannot heartbeat or release them.
+- Queued Flowgraph worker requests expire and are cancellable; a worker restart does not revive an expired or cancelled request.
 - Dirty worktrees are preserved and block publication/cleanup.
 
 A blocked job exposes the recovery action in the TUI. Use retry only when the blocker says it is safe, or cancel and inspect the worktree.
@@ -69,6 +73,9 @@ A blocked job exposes the recovery action in the TUI. Use retry only when the bl
 | `remote_artifact_missing` (Flowgraph) | Publish the workflow PR through the workflow's own publication step; Taskfeed rechecks. |
 | `remote_sha_mismatch` | Update the PR or rerun explicitly. |
 | `decision_stale` | Wait for a fresh gate and decide the new revision. |
+| `review_artifact_changed` | The PR, its draft state, or the worktree HEAD changed. Review the current artifact and start a fresh review; the old decision is not replayed. |
+| `trusted_context_changed` | Worktree agent/plugin definitions no longer match the canonical snapshot. Restore them and start a fresh workflow; the run is cancelled. |
+| `decision_forward_failed` | Taskfeed persists the decision and retries forwarding, but only after re-verifying capacity, PR SHA and worktree HEAD. |
 | `execution_ambiguous` / `provider_error` | Inspect the native session/run; cancel or explicitly retry only after proving state. |
 | `workspace_isolation_failed` | The run was cancelled; inspect Flowgraph and fix location/plugin configuration. |
 

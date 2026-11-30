@@ -13,15 +13,27 @@ Taskfeed treats the local developer environment, repository configuration, OpenC
 
 Configuration, agents and Flowgraph workflows are resolved from the canonical checkout. A worktree cannot silently alter scheduler permissions or trusted configuration for subsequent steps. Flowgraph workflow hashes at the worktree must match the canonical validated workflow.
 
+Before a Flowgraph run starts, Taskfeed captures the effective canonical agent definitions and plugin manifest. The worktree Taskfeed plugin pins those agent definitions through OpenCode's supported agent transform and removes agents that do not exist canonically. The worker rechecks the effective agent/plugin snapshot immediately before every side-effecting Flowgraph RPC and on every observation. A changed definition, added agent/plugin, or changed local plugin source fails closed. This is detection/pinning at Taskfeed's RPC boundaries, not an OS sandbox: plugin code loaded earlier in the worktree process cannot be revoked, and Flowgraph can execute several nodes between Taskfeed observations. See [Known limitations](#known-limitations).
+
 ## Authorization
 
 ### Enqueue
 
-A ready label is only a scheduling signal. Taskfeed reads the GitHub issue timeline and requires the label to have been applied by an account in `enqueue_users`. Unauthorized signals are ignored and surfaced as warnings.
+A ready label is only a scheduling signal. Taskfeed reads the GitHub issue timeline and requires the **latest active** application of every configured ready label to have been made by an account in `enqueue_users`. Removing a label withdraws the active application; reapplying it by an unauthorized account invalidates the signal. The current issue labels and timeline are revalidated immediately before the durable job is created, not trusted from the discovery result. Unauthorized signals are ignored and surfaced as warnings.
 
 ### Approval
 
 Only `authorized_users` can decide gates. Commands must match the current gate ID, revision, repository, issue, job and captured reviewed SHA. Stale, duplicate, malformed, pre-gate and edited/replayed decisions are rejected. Natural language is never an approval.
+
+Before a decision is accepted, Taskfeed fetches the current pull request from GitHub and requires:
+
+1. the PR still exists and is open and a draft;
+2. the gate's recorded `commitSHA`, the current worktree HEAD and the current GitHub PR head SHA are identical;
+3. the gate's recorded local and remote SHAs are identical.
+
+The accepted decision records the exact reviewed PR head SHA. Immediately before forwarding an approval/continuation to an executor (or finalizing a native approval), Taskfeed re-fetches the PR and worktree state and repeats the comparison. Any difference invalidates the gate and blocks the job; a new review is required. Cached linked-PR data is not used for this check.
+
+Approval comments are accepted only when `updated_at` is not later than `created_at` beyond GitHub's one-second timestamp precision. Missing, invalid, edited or ambiguous timestamps fail closed. A comment created before the gate and edited into a command is rejected. GitHub REST exposes second precision; an edit within the same second as creation cannot be distinguished from an unedited comment.
 
 GitHub attributes comments to an account. If ChatGPT and the human share the same authenticated account, GitHub cannot distinguish them. The configuration delegates authority to that account explicitly.
 
@@ -30,8 +42,9 @@ GitHub attributes comments to an account. If ChatGPT and the human share the sam
 - Publication is opt-in.
 - Only Taskfeed-owned branches are pushed.
 - Pushes never use force; non-fast-forward failures block publication.
-- A draft PR is created or reused; PR head SHA is verified.
-- Secret/protected-file/oversized-file scanning occurs before push.
+- Taskfeed-created pull requests are always drafts. `draft_pull_request: false` is rejected by configuration validation. An existing PR is reused only when it is open, a draft and its head SHA matches the reviewed commit; otherwise publication blocks with an actionable error.
+- Before push, Taskfeed inspects every committed change between the recorded base and reviewed head: protected and generated paths, symlinks, submodules, file sizes and file content. Renames check both old and new paths. Binary files are scanned as raw text for credential markers.
+- The internal scanner is a conservative denylist, not a replacement for a dedicated secret scanner. See [Known limitations](#known-limitations).
 - Approvals never merge or deploy.
 - Taskfeed does not auto-approve native permissions.
 
@@ -68,9 +81,27 @@ Issue content is delimited and labeled untrusted, but prompt boundaries are not 
 - Publication validates the exact remote head SHA.
 - External content never becomes a shell command string: `gh`/`git` calls use argument arrays.
 
-## Recovery
+## Recovery and idempotency
 
 An unprovable admission or outcome is blocked, not replayed. Capacity is retained for ambiguous executions. This prioritizes avoiding duplicate side effects and secret/data loss over automatic progress.
+
+Native prompt submission uses a deterministic `msg_`-prefixed message ID through OpenCode's supported session prompt `id` field. OpenCode rejects a conflicting durable message ID. Taskfeed treats that conflict as an already-accepted prompt only when the existing message metadata identifies the same job, attempt and prompt kind; otherwise it fails closed. Session recovery requires metadata for the exact job and attempt, at the exact worktree. There is no fallback that adopts the only available session.
+
+Flowgraph worker requests carry an expiry, scheduler generation, trusted-context snapshot and response ID. The worker claims one request with a local file lease, rechecks expiry/cancellation immediately before execution, and acknowledges by response. A caller timeout writes a cancellation tombstone and removes the request; a worker that observes it does not execute. Expired requests and requests from an obsolete scheduler generation are answered without execution. Flowgraph's deterministic `requestID` remains the provider-level idempotency boundary for side effects that were already in flight.
+
+## Local coordination and fencing
+
+Scheduler leases and capacity slots are local files under `XDG_RUNTIME_DIR` (or the OS temp directory). Lock acquisition is atomic (`mkdir`), stale takeover and release are serialized by a short-lived breaker directory, and heartbeat uses an open file descriptor so a former owner cannot refresh a replacement lease. Every lock and capacity mutation checks its token and generation; capacity adoption increments the generation. A former owner cannot heartbeat, release or overwrite a newer owner.
+
+Taskfeed verifies leadership immediately before dispatch, prompt submission, approval forwarding, workflow observation and publication. Losing ownership stops new side effects. This is single-machine coordination for one local OpenCode server/user; it is not cross-host consensus and does not claim exactly-once execution.
+
+## Known limitations
+
+- Approval edit detection is limited by GitHub REST second precision. An edit in the same second as creation is indistinguishable from an unedited comment.
+- Worktrees are not a sandbox. The agent runs with the host user's authority, and a malicious plugin loaded before Taskfeed cannot be revoked by later detection.
+- Flowgraph nodes are executed by Flowgraph. Taskfeed verifies trusted agent/plugin state at start, respond and observation boundaries, not inside every node.
+- The internal publication scanner covers common credential markers, private keys, certificates, protected/generated paths, symlinks, submodules and size limits. It does not replace gitleaks/trufflehog or a repository-specific policy.
+- Package plugin integrity relies on the installed package version and plugin manifest; local plugin sources are content-hashed. A compromised package registry or already-running plugin code is outside this boundary.
 
 ## Reporting
 

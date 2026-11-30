@@ -69,6 +69,19 @@ describe("configuration", () => {
     ).toThrow(/trigger/)
   })
 
+  it("rejects configurations that disable draft PR enforcement", () => {
+    expect(() =>
+      TaskfeedConfigSchema.parse({
+        ...base,
+        publication: { enabled: true, draft_pull_request: false },
+      }),
+    ).toThrow()
+    const parsed = TaskfeedConfigSchema.parse(base)
+    expect(parsed.publication.protected_paths).toContain("**/.env")
+    expect(parsed.publication.generated_artifacts).toContain("**/dist/**")
+    expect(parsed.publication.max_file_bytes).toBe(1_048_576)
+  })
+
   it("parses only credential-free GitHub remotes", () => {
     expect(parseGitHubRemote("git@github.com:owner/repo.git")).toBe("owner/repo")
     expect(parseGitHubRemote("https://github.com/owner/repo.git")).toBe("owner/repo")

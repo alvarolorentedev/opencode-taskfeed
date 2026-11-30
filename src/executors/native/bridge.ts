@@ -1,7 +1,77 @@
+import { lstat, readdir, readFile, readlink } from "node:fs/promises"
+import path from "node:path"
 import type { Plugin as PluginType } from "@opencode/plugin"
 import type { Agent } from "@opencode/schema/agent"
 import type { Session } from "@opencode/schema/session"
 import type { Logger } from "../../util/logger.js"
+import { stableHash } from "../../util/ids.js"
+
+function errorText(error: unknown): string {
+  if (error instanceof Error) return error.message
+  if (typeof error === "object" && error !== null && "message" in error && typeof error.message === "string") {
+    return error.message
+  }
+  return String(error)
+}
+
+async function hashLocalSource(root: string): Promise<string> {
+  const files: Array<{ relative: string; content: string }> = []
+  let bytes = 0
+  const visit = async (directory: string, relative: string): Promise<void> => {
+    for (const entry of await readdir(directory, { withFileTypes: true })) {
+      if (entry.name === "node_modules" || entry.name === ".git" || entry.name === ".taskfeed") continue
+      const full = path.join(directory, entry.name)
+      const child = relative ? `${relative}/${entry.name}` : entry.name
+      const info = await lstat(full)
+      if (info.isSymbolicLink()) {
+        files.push({ relative: child, content: `symlink:${await readlink(full)}` })
+        continue
+      }
+      if (info.isDirectory()) {
+        await visit(full, child)
+        continue
+      }
+      if (!info.isFile()) continue
+      if (files.length >= 2_000) throw new Error(`trusted plugin source ${root} contains too many files to verify`)
+      bytes += info.size
+      if (bytes > 16 * 1024 * 1024) throw new Error(`trusted plugin source ${root} is too large to verify`)
+      files.push({ relative: child, content: await readFile(full, "base64") })
+    }
+  }
+  const info = await lstat(root)
+  if (info.isFile()) return stableHash(await readFile(root, "base64"), 64)
+  await visit(root, "")
+  files.sort((left, right) => left.relative.localeCompare(right.relative))
+  return stableHash(JSON.stringify(files), 64)
+}
+
+function normalizeAgent(agent: unknown): Record<string, unknown> {
+  const value = agent as Record<string, unknown>
+  const permissions = Array.isArray(value.permissions) ? value.permissions : undefined
+  if (!permissions) return value
+  const seen = new Set<string>()
+  return {
+    ...value,
+    permissions: permissions.filter((permission) => {
+      const key = stableJson(permission)
+      if (seen.has(key)) return false
+      seen.add(key)
+      return true
+    }),
+  }
+}
+
+function stableJson(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(stableJson).join(",")}]`
+  if (value !== null && typeof value === "object") {
+    const record = value as Record<string, unknown>
+    return `{${Object.keys(record)
+      .sort()
+      .map((key) => `${JSON.stringify(key)}:${stableJson(record[key])}`)
+      .join(",")}}`
+  }
+  return JSON.stringify(value)
+}
 
 export type OpenCodePluginContext = Parameters<Parameters<typeof PluginType.define>[0]["setup"]>[0]
 
@@ -50,6 +120,12 @@ export interface NativeAgentInfo {
   readonly hidden: boolean
 }
 
+export interface TrustedContextSnapshot {
+  readonly agents: Readonly<Record<string, string>>
+  readonly plugins: Readonly<Record<string, string>>
+  readonly agentDefinitions?: Readonly<Record<string, unknown>>
+}
+
 export interface NativeBridge {
   validateAgent(name: string): Promise<NativeAgentInfo>
   createSession(input: {
@@ -60,14 +136,16 @@ export interface NativeBridge {
     attempt: number
   }): Promise<NativeSession>
   ensureLocation(directory: string): Promise<void>
+  trustedContext(directory: string): Promise<TrustedContextSnapshot>
   prompt(input: {
     sessionID: string
     text: string
     jobID: string
     attempt: number
     kind: string
+    requestID: string
     metadata?: Record<string, string>
-  }): Promise<{ messageID: string }>
+  }): Promise<{ messageID: string; recovered: boolean }>
   getSession(sessionID: string): Promise<NativeSession | undefined>
   messages(sessionID: string): Promise<readonly NativeMessage[]>
   permissions(sessionID: string): Promise<readonly PendingPermission[]>
@@ -133,21 +211,88 @@ export class OpenCodeNativeBridge implements NativeBridge {
     jobID: string
     attempt: number
     kind: string
+    requestID: string
     metadata?: Record<string, string>
-  }): Promise<{ messageID: string }> {
-    const admitted = await this.ctx.session.prompt({
-      sessionID: input.sessionID as never,
-      text: input.text,
-      metadata: {
-        taskfeed: {
-          jobID: input.jobID,
-          attempt: input.attempt,
-          kind: input.kind,
-          ...(input.metadata ?? {}),
+  }): Promise<{ messageID: string; recovered: boolean }> {
+    try {
+      const admitted = await this.ctx.session.prompt({
+        sessionID: input.sessionID as never,
+        id: input.requestID,
+        text: input.text,
+        metadata: {
+          taskfeed: {
+            jobID: input.jobID,
+            attempt: input.attempt,
+            kind: input.kind,
+            ...(input.metadata ?? {}),
+          },
         },
-      },
-    })
-    return { messageID: admitted.id }
+      })
+      return { messageID: admitted.id, recovered: false }
+    } catch (error) {
+      const message = errorText(error)
+      if (!/conflict|existing durable record|already exists/iu.test(message)) throw error
+      const existing = (await this.messages(input.sessionID)).find((item) => item.id === input.requestID)
+      const metadata = existing?.metadata?.taskfeed
+      if (
+        existing &&
+        metadata !== null &&
+        typeof metadata === "object" &&
+        (metadata as Record<string, unknown>).jobID === input.jobID &&
+        (metadata as Record<string, unknown>).attempt === input.attempt &&
+        (metadata as Record<string, unknown>).kind === input.kind
+      ) {
+        return { messageID: existing.id, recovered: true }
+      }
+      throw new Error(
+        `Prompt message ID ${input.requestID} is already used by a different durable record; refusing to replay.`,
+      )
+    }
+  }
+
+  async trustedContext(directory: string): Promise<TrustedContextSnapshot> {
+    const [agents, plugins] = await Promise.all([
+      this.ctx.agent.list({ location: { directory } }),
+      this.ctx.plugin.list({ location: { directory } }),
+    ])
+    const pluginEntries = await Promise.all(
+      plugins.data.map(async (plugin) => {
+        const source = plugin.source
+        const trustedSource =
+          source.type === "local"
+            ? { type: source.type, content: await hashLocalSource(source.path) }
+            : source
+        return [
+          plugin.id ??
+            `${source.type}:${
+              source.type === "local"
+                ? path.basename(source.path)
+                : source.type === "package"
+                  ? source.target
+                  : "plugin"
+            }`,
+          stableHash(
+            stableJson({
+              source: trustedSource,
+              features: plugin.features,
+              state: plugin.state,
+            }),
+            64,
+          ),
+        ] as const
+      }),
+    )
+    return {
+      agents: Object.fromEntries(
+        agents.data
+          .map((agent) => [agent.id, stableHash(stableJson(normalizeAgent(agent)), 64)] as const)
+          .sort(([left], [right]) => left.localeCompare(right)),
+      ),
+      plugins: Object.fromEntries(pluginEntries.sort(([left], [right]) => left.localeCompare(right))),
+      agentDefinitions: Object.fromEntries(
+        agents.data.map((agent) => [agent.id, normalizeAgent(agent)]),
+      ),
+    }
   }
 
   async getSession(sessionID: string): Promise<NativeSession | undefined> {

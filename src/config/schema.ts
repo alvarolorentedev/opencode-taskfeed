@@ -26,6 +26,48 @@ const BranchPrefix = z
   .regex(/^[A-Za-z0-9._/-]+$/u, "invalid branch prefix")
   .refine((value) => !value.startsWith("/") && !value.includes(".."), "invalid branch prefix")
 
+export const DEFAULT_PROTECTED_PATHS = [
+  ".env",
+  ".env.*",
+  "**/.env",
+  "**/.env.*",
+  "*.pem",
+  "**/*.pem",
+  "*.key",
+  "**/*.key",
+  "*.p12",
+  "**/*.p12",
+  "*.pfx",
+  "**/*.pfx",
+  "id_rsa*",
+  "**/id_rsa*",
+  "id_ed25519*",
+  "**/id_ed25519*",
+  ".npmrc",
+  "**/.npmrc",
+  ".pypirc",
+  "**/.pypirc",
+  ".aws/**",
+  "**/.aws/**",
+  ".ssh/**",
+  "**/.ssh/**",
+  "**/credentials",
+  "**/credentials.json",
+  "**/*.crt",
+  "**/*.cer",
+  "**/*.der",
+] as const
+
+export const DEFAULT_GENERATED_ARTIFACTS = [
+  "**/node_modules/**",
+  "**/dist/**",
+  "**/coverage/**",
+  "**/*.tgz",
+  "**/*.tar.gz",
+  "**/*.zip",
+  "**/*.log",
+] as const
+
 export const StatusLabelsSchema = z
   .object({
     running: Label.default("agent-running"),
@@ -109,27 +151,17 @@ export const TaskfeedConfigSchema = z
         provider: z.literal("github").default("github"),
         remote: z.string().min(1).max(100).regex(/^[A-Za-z0-9._-]+$/u).default("origin"),
         base_branch: Ref.optional(),
-        draft_pull_request: z.boolean().default(true),
+        draft_pull_request: z.literal(true).default(true),
         branch_prefix: BranchPrefix.default("taskfeed/"),
         protected_paths: z
           .array(z.string().min(1).max(300))
           .max(200)
-          .default([
-            ".env",
-            ".env.*",
-            "*.pem",
-            "*.key",
-            "*.p12",
-            "*.pfx",
-            "id_rsa*",
-            "id_ed25519*",
-            ".npmrc",
-            ".pypirc",
-            ".aws/**",
-            ".ssh/**",
-            "**/credentials",
-            "**/credentials.json",
-          ]),
+          .default([...DEFAULT_PROTECTED_PATHS]),
+        generated_artifacts: z
+          .array(z.string().min(1).max(300))
+          .max(200)
+          .default([...DEFAULT_GENERATED_ARTIFACTS]),
+        max_file_bytes: z.number().int().min(1_024).max(100 * 1024 * 1024).default(1_048_576),
       })
       .strict()
       .default({
@@ -138,22 +170,9 @@ export const TaskfeedConfigSchema = z
         remote: "origin",
         draft_pull_request: true,
         branch_prefix: "taskfeed/",
-        protected_paths: [
-          ".env",
-          ".env.*",
-          "*.pem",
-          "*.key",
-          "*.p12",
-          "*.pfx",
-          "id_rsa*",
-          "id_ed25519*",
-          ".npmrc",
-          ".pypirc",
-          ".aws/**",
-          ".ssh/**",
-          "**/credentials",
-          "**/credentials.json",
-        ],
+        protected_paths: [...DEFAULT_PROTECTED_PATHS],
+        generated_artifacts: [...DEFAULT_GENERATED_ARTIFACTS],
+        max_file_bytes: 1_048_576,
       }),
   })
   .strict()

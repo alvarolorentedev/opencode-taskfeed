@@ -11,6 +11,7 @@ import type {
 } from "../../core/types.js"
 import type { Logger } from "../../util/logger.js"
 import { stableHash } from "../../util/ids.js"
+import type { TrustedContextSnapshot } from "../native/bridge.js"
 import type { FlowgraphRpcDefinition, FlowgraphRun, FlowgraphStep } from "./rpc.js"
 
 type FlowgraphClient = RpcClient<FlowgraphRpcDefinition>
@@ -29,15 +30,28 @@ export class FlowgraphIsolationError extends Error {
   }
 }
 
+export interface TrustedContextProvider {
+  snapshot(directory: string): Promise<TrustedContextSnapshot>
+}
+
 export interface FlowgraphExecutorOptions {
   readonly client: FlowgraphClient
   readonly sessions: Pick<NativeBridge, "getSession" | "ensureLocation">
+  readonly trust: TrustedContextProvider
   readonly logger: Logger
   readonly verificationTimeoutMs?: number
 }
 
 function callOptions(directory: string) {
   return { location: { directory } }
+}
+
+function changedKeys(
+  expected: Readonly<Record<string, string>>,
+  actual: Readonly<Record<string, string>>,
+): string[] {
+  const keys = new Set([...Object.keys(expected), ...Object.keys(actual)])
+  return [...keys].filter((key) => expected[key] !== actual[key]).sort()
 }
 
 function errorText(error: unknown): string {
@@ -74,19 +88,23 @@ export class FlowgraphExecutor implements Executor {
   readonly mode = "workflow" as const
   private readonly client: FlowgraphClient
   private readonly sessions: Pick<NativeBridge, "getSession" | "ensureLocation">
+  private readonly trust: TrustedContextProvider
   private readonly logger: Logger
   private readonly verificationTimeoutMs: number
   private readonly validatedWorkflowHashes = new Map<string, string>()
+  private trusted?: TrustedContextSnapshot
 
   constructor(options: FlowgraphExecutorOptions) {
     this.client = options.client
     this.sessions = options.sessions
+    this.trust = options.trust
     this.logger = options.logger
     this.verificationTimeoutMs = options.verificationTimeoutMs ?? 20_000
   }
 
   async validate(input: { name: string; canonicalDirectory: string }): Promise<void> {
     try {
+      this.trusted = await this.captureTrusted(input.canonicalDirectory, this.verificationTimeoutMs)
       const capabilities = await this.client.capabilities(undefined, callOptions(input.canonicalDirectory))
       if (capabilities.rpc.id !== "flowgraph" || capabilities.rpc.version !== 1) {
         throw new FlowgraphUnavailableError("Flowgraph RPC contract version is not compatible with Taskfeed")
@@ -129,6 +147,7 @@ export class FlowgraphExecutor implements Executor {
         `Could not activate the Taskfeed worktree location: ${errorText(error)}`,
       )
     }
+    await this.assertTrustedContext(input.workspace.directory, this.verificationTimeoutMs)
     const mountDeadline = Date.now() + this.verificationTimeoutMs
     for (;;) {
       try {
@@ -211,6 +230,24 @@ export class FlowgraphExecutor implements Executor {
         state: "blocked",
         runID: input.runID,
         error: { code: "workspace_missing", message: "Worktree directory is missing from job state" },
+      }
+    }
+    try {
+      await this.assertTrustedContext(input.workspaceDirectory)
+    } catch (error) {
+      const revision = await this.client
+        .getRun({ runID: input.runID }, callOptions(input.workspaceDirectory))
+        .then((detail) => detail.run.revision)
+        .catch(() => 0)
+      await this.cancelRun(input.runID, revision, input.jobID, input.workspaceDirectory).catch(() => undefined)
+      return {
+        state: "blocked",
+        runID: input.runID,
+        error: {
+          code: "trusted_context_changed",
+          message: errorText(error),
+          action: "Restore the canonical agent and plugin definitions before resuming this workflow.",
+        },
       }
     }
     let detail
@@ -368,6 +405,7 @@ export class FlowgraphExecutor implements Executor {
     if (!input.runID) throw new Error("Flowgraph continuation requires a run ID")
     const expectedRevision = input.gate.providerRevision
     if (expectedRevision === undefined) throw new Error("Flowgraph gate has no provider revision")
+    await this.assertTrustedContext(input.workspaceDirectory)
     const outcome = this.outcome(input.decision, input.gate.outcomes ?? [])
     const response = await this.client.respondRun(
       {
@@ -447,6 +485,37 @@ export class FlowgraphExecutor implements Executor {
       },
       callOptions(directory),
     )
+  }
+
+  private async captureTrusted(directory: string, waitMs: number): Promise<TrustedContextSnapshot> {
+    const deadline = Date.now() + waitMs
+    for (;;) {
+      const snapshot = await this.trust.snapshot(directory)
+      if (Object.keys(snapshot.agents).length > 0 && Object.keys(snapshot.plugins).length > 0) return snapshot
+      if (Date.now() >= deadline) {
+        throw new FlowgraphUnavailableError(`The agent/plugin registry at ${directory} is not ready`)
+      }
+      await new Promise((resolve) => setTimeout(resolve, 250))
+    }
+  }
+
+  private async assertTrustedContext(directory: string, waitMs = 0): Promise<void> {
+    if (!this.trusted) {
+      throw new FlowgraphIsolationError("Taskfeed has no canonical trusted agent/plugin snapshot")
+    }
+    const current = await this.captureTrusted(directory, waitMs)
+    const agentDiff = changedKeys(this.trusted.agents, current.agents)
+    if (agentDiff.length > 0) {
+      throw new FlowgraphIsolationError(
+        `Agent definitions at the worktree location do not match the canonical trusted definitions (${agentDiff.slice(0, 10).join(", ")})`,
+      )
+    }
+    const pluginDiff = changedKeys(this.trusted.plugins, current.plugins)
+    if (pluginDiff.length > 0) {
+      throw new FlowgraphIsolationError(
+        `Plugin configuration at the worktree location does not match the canonical trusted configuration (${pluginDiff.slice(0, 10).join(", ")})`,
+      )
+    }
   }
 
   private async verifySessions(run: FlowgraphRun, workspaceDirectory: string): Promise<"verified" | "mismatch" | "unknown"> {

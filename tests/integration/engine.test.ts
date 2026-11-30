@@ -75,6 +75,17 @@ class FakeSource implements WorkSource {
     if (!issue) throw new Error("missing issue")
     return { ...issue, linkedPullRequests: this.links }
   }
+  async getPullRequest(_repository: string, pullRequestNumber: number) {
+    const link = this.links.find((item) => item.number === pullRequestNumber)
+    if (link?.headSHA) return { ...link, headSHA: link.headSHA, draft: link.draft ?? true }
+    return {
+      number: pullRequestNumber,
+      url: `https://github.com/owner/repo/pull/${pullRequestNumber}`,
+      state: "open" as const,
+      headSHA: "abc123",
+      draft: true,
+    }
+  }
   async readDecisions() {
     return this.decisions
   }
@@ -228,6 +239,7 @@ async function setup(input: {
   workspace?: FakeWorkspace
   publisher?: FakePublisher
   leader?: { value: boolean }
+  canLead?: boolean
 }) {
   const source = input.source ?? new FakeSource(issue())
   const executor = input.executor ?? new FakeExecutor(input.execution)
@@ -270,6 +282,7 @@ async function setup(input: {
     },
     provider: backends,
     logger: new MemoryLogger(),
+    canLead: input.canLead ?? true,
     now: () => Date.now(),
     decisionPollMs: 0,
   })
@@ -378,7 +391,7 @@ describe("scheduler and approval flows", () => {
   it("Scenario B: Flowgraph human gate is published and an authorized decision is relayed to the same run", async () => {
     const { engine, source, executor } = await setup({ execution: "workflow" })
     source.links = [
-      { number: 7, url: "https://github.com/owner/repo/pull/7", state: "open", headSHA: "abc123" },
+      { number: 7, url: "https://github.com/owner/repo/pull/7", state: "open", headSHA: "abc123", draft: true },
     ]
     await engine.tick()
     expect(executor.starts).toBe(1)
@@ -412,6 +425,182 @@ describe("scheduler and approval flows", () => {
     await engine.tick()
     expect(executor.responds.at(-1)?.kind).toBe("approved")
     expect((await engine.snapshot()).jobs[0]?.status).toBe("running")
+  })
+
+  it("invalidates approval when the remote PR head changes after the gate", async () => {
+    const { engine, source, executor } = await setup({ execution: "workflow" })
+    source.links = [
+      { number: 7, url: "https://github.com/owner/repo/pull/7", state: "open", headSHA: "abc123", draft: true },
+    ]
+    await engine.tick()
+    executor.state = {
+      state: "awaiting_approval",
+      runID: executor.runID,
+      runRevision: 3,
+      gate: {
+        kind: "workflow_human",
+        providerRevision: 3,
+        nodeID: "review",
+        outcomes: ["approved", "changes_requested"],
+        summary: "Review the plan",
+        evidence: [],
+      },
+    }
+    await engine.tick()
+    const waiting = (await engine.snapshot()).jobs[0]!
+    executor.state = { state: "running", runID: executor.runID, runRevision: 3 }
+    source.links = [
+      { number: 7, url: "https://github.com/owner/repo/pull/7", state: "open", headSHA: "remote-moved", draft: true },
+    ]
+    source.decisions = [
+      {
+        id: 80,
+        author: "alice",
+        body: approvalCommand(waiting.gate!.id, waiting.gate!.revision),
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+      },
+    ]
+    await engine.tick()
+    const blocked = (await engine.snapshot()).jobs[0]!
+    expect(blocked.status).toBe("blocked")
+    expect(blocked.blocker?.code).toBe("review_artifact_changed")
+    expect(blocked.gate?.status).toBe("stale")
+    expect(executor.responds).toHaveLength(0)
+  })
+
+  it("invalidates approval when the PR closes or the worktree HEAD changes", async () => {
+    const { engine, source, executor, workspace } = await setup({ execution: "workflow" })
+    source.links = [
+      { number: 7, url: "https://github.com/owner/repo/pull/7", state: "open", headSHA: "abc123", draft: true },
+    ]
+    await engine.tick()
+    executor.state = {
+      state: "awaiting_approval",
+      runID: executor.runID,
+      runRevision: 3,
+      gate: {
+        kind: "workflow_human",
+        providerRevision: 3,
+        nodeID: "review",
+        outcomes: ["approved", "changes_requested"],
+        summary: "Review the plan",
+        evidence: [],
+      },
+    }
+    await engine.tick()
+    const waiting = (await engine.snapshot()).jobs[0]!
+    executor.state = { state: "running", runID: executor.runID, runRevision: 3 }
+    source.decisions = [
+      {
+        id: 81,
+        author: "alice",
+        body: approvalCommand(waiting.gate!.id, waiting.gate!.revision),
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+      },
+    ]
+    workspace.stateValue = { exists: true, clean: true, headSHA: "local-moved", dirtyFiles: [] }
+    await engine.tick()
+    expect((await engine.snapshot()).jobs[0]?.status).toBe("blocked")
+    expect(executor.responds).toHaveLength(0)
+  })
+
+  it("refuses a Flowgraph review artifact that is not a draft", async () => {
+    const { engine, source, executor } = await setup({ execution: "workflow" })
+    source.links = [
+      { number: 7, url: "https://github.com/owner/repo/pull/7", state: "open", headSHA: "abc123", draft: false },
+    ]
+    await engine.tick()
+    executor.state = {
+      state: "awaiting_approval",
+      runID: executor.runID,
+      runRevision: 3,
+      gate: {
+        kind: "workflow_human",
+        providerRevision: 3,
+        nodeID: "review",
+        outcomes: ["approved", "changes_requested"],
+        summary: "Review",
+        evidence: [],
+      },
+    }
+    await engine.tick()
+    const job = (await engine.snapshot()).jobs[0]!
+    expect(job.status).toBe("blocked")
+    expect(job.blocker?.code).toBe("remote_artifact_not_draft")
+    expect(job.gate).toBeNull()
+  })
+
+  it("rechecks the remote SHA immediately before forwarding a persisted decision", async () => {
+    const { engine, source, executor, capacity } = await setup({ execution: "workflow" })
+    source.links = [
+      { number: 7, url: "https://github.com/owner/repo/pull/7", state: "open", headSHA: "abc123", draft: true },
+    ]
+    await engine.tick()
+    executor.state = {
+      state: "awaiting_approval",
+      runID: executor.runID,
+      runRevision: 3,
+      gate: {
+        kind: "workflow_human",
+        providerRevision: 3,
+        nodeID: "review",
+        outcomes: ["approved", "changes_requested"],
+        summary: "Review",
+        evidence: [],
+      },
+    }
+    await engine.tick()
+    const waiting = (await engine.snapshot()).jobs[0]!
+    const blocker = await capacity.acquire({ projectKey: "other", jobID: "other-job" })
+    source.decisions = [
+      {
+        id: 82,
+        author: "alice",
+        body: approvalCommand(waiting.gate!.id, waiting.gate!.revision),
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+      },
+    ]
+    executor.state = { state: "running", runID: executor.runID, runRevision: 3 }
+    await engine.tick()
+    expect((await engine.snapshot()).jobs[0]?.pendingDecision).not.toBeNull()
+    expect(executor.responds).toHaveLength(0)
+    source.links = [
+      { number: 7, url: "https://github.com/owner/repo/pull/7", state: "open", headSHA: "moved", draft: true },
+    ]
+    await capacity.release(blocker!)
+    await engine.tick()
+    expect(executor.responds).toHaveLength(0)
+    expect((await engine.snapshot()).jobs[0]?.status).toBe("blocked")
+    expect((await engine.snapshot()).jobs[0]?.blocker?.code).toBe("review_artifact_changed")
+  })
+
+  it("never lets a worktree observer acquire scheduler ownership through controls", async () => {
+    const { engine, executor, source, capacity } = await setup({ execution: "agent", canLead: false })
+    await engine.tick()
+    expect(executor.starts).toBe(0)
+    expect(source.labels).toHaveLength(0)
+    await expect(engine.setEnabled(true)).rejects.toThrow(/canonical checkout/)
+    await expect(engine.setPaused(true)).rejects.toThrow(/canonical checkout/)
+    await expect(engine.requestControl({ action: "dispatch", requestedBy: "tui" })).rejects.toThrow(/canonical checkout/)
+    await expect(engine.dispatch("missing")).rejects.toThrow(/canonical checkout/)
+    expect((await capacity.snapshot()).used).toBe(0)
+  })
+
+  it("resubmits a recovered session with a deterministic prompt ID when admission was not persisted", async () => {
+    const { engine, executor, store } = await setup({ execution: "agent" })
+    await engine.tick()
+    const job = (await store.list())[0]!
+    await store.mutate(job.jobID, (current) => ({
+      ...current,
+      executionRef: current.executionRef ? { ...current.executionRef, promptMessageID: undefined } : null,
+    }))
+    await engine.tick()
+    expect(executor.starts).toBe(1)
+    expect(executor.submits).toBe(2)
+    expect((await store.list())[0]?.executionRef?.promptMessageID).toBe("msg_1")
   })
 
   it("Scenario D: restart observes the existing execution and never starts a duplicate", async () => {

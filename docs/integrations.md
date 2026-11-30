@@ -30,11 +30,11 @@ Approval requests and results use hidden markers so a restart can find/edit its 
 - it is a comment on the same issue, created after the gate;
 - the actor is in `authorized_users`;
 - the gate, issue, job and revision match;
-- for native review, the remote PR and exact SHA are present and match the current worktree;
+- the live GitHub PR is open and a draft, and its current head SHA matches both the gate's reviewed SHA and the current worktree HEAD;
 - the gate is still open;
 - the decision is a declared outcome.
 
-Approval comments older than the gate, edited/replayed decisions, stale revisions and malformed commands are rejected. Natural language is never an approval.
+Approval comments older than the gate, edited/replayed decisions, stale revisions and malformed commands are rejected. The live PR/worktree check is repeated immediately before forwarding. Natural language is never an approval.
 
 ### Rate limits and failures
 
@@ -42,7 +42,7 @@ Rate-limit/auth/network failures are logged, surfaced in the TUI and retried wit
 
 ### Linked pull requests
 
-Taskfeed reads issue timeline cross-references and resolves PR head SHAs. For Flowgraph it requires an existing remote PR; it does not create a second one.
+Taskfeed reads issue timeline cross-references and resolves current PR head SHAs and draft state directly for approval. For Flowgraph it requires an existing remote draft PR with a matching head SHA; it does not create a second one.
 
 ## Native OpenCode agents
 

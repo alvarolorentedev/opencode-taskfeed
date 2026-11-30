@@ -82,7 +82,7 @@ if ep.startswith("repos/owner/repo/issues/1/timeline"):
     out([{"event":"labeled","actor":{"login":"alice"},"label":{"name":"agent-ready"},"created_at":now},
          {"event":"cross-referenced","source":{"issue":{"number":9,"html_url":"https://github.com/owner/repo/pull/9","state":"open","pull_request":{}}}}])
 if ep.startswith("repos/owner/repo/pulls/9"):
-    out({"state":"open","head":{"sha":base_sha}})
+    out({"number":9,"html_url":"https://github.com/owner/repo/pull/9","state":"open","draft":True,"head":{"sha":base_sha}})
 if ep.startswith("repos/owner/repo/pulls"):
     if method == "POST":
         body = json.loads(sys.stdin.read() or "{}")

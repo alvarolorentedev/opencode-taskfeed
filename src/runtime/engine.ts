@@ -21,6 +21,7 @@ import type {
   JobView,
   LinkedPullRequest,
   PublicationResult,
+  PullRequestInfo,
   Workspace,
 } from "../core/types.js"
 import { JobSchema, type TaskfeedSnapshot } from "../core/types.js"
@@ -53,6 +54,7 @@ export interface EngineOptions {
   readonly leader: LeaderPort
   readonly provider: BackendsProvider
   readonly logger: Logger
+  readonly canLead?: boolean
   readonly now?: () => number
   readonly newID?: () => string
   readonly decisionPollMs?: number
@@ -98,6 +100,7 @@ export class TaskfeedEngine {
   }
 
   async tick(): Promise<void> {
+    if (this.options.canLead === false) return
     if (this.tickPromise) return await this.tickPromise
     this.tickPromise = this.runTick().finally(() => {
       this.tickPromise = undefined
@@ -234,19 +237,23 @@ export class TaskfeedEngine {
   }
 
   async setEnabled(enabled: boolean): Promise<void> {
+    this.assertSchedulerOwner("change automation")
     await this.options.store.updateSettings((settings) => ({ ...settings, enabledOverride: enabled }), "tui")
     this.nextPollAt = 0
   }
 
   async setPaused(paused: boolean): Promise<void> {
+    this.assertSchedulerOwner("pause automation")
     await this.options.store.updateSettings((settings) => ({ ...settings, paused }), "tui")
   }
 
   async refresh(): Promise<void> {
+    this.assertSchedulerOwner("refresh automation")
     this.nextPollAt = 0
   }
 
   async requestControl(input: { action: ControlRequest["action"]; jobID?: string; requestedBy: string }): Promise<ControlRequest> {
+    this.assertSchedulerOwner(`request ${input.action}`)
     const request = await this.options.store.enqueueControl({
       id: `ctl_${this.newID()}`,
       action: input.action,
@@ -303,6 +310,7 @@ export class TaskfeedEngine {
   }
 
   async dispatch(jobID: string): Promise<void> {
+    this.assertSchedulerOwner("dispatch a job")
     const backend = this.backend
     if (!backend) throw new Error("Taskfeed configuration is not ready")
     await this.prepareManual(backend)
@@ -323,6 +331,7 @@ export class TaskfeedEngine {
   }
 
   async cancel(jobID: string): Promise<void> {
+    this.assertSchedulerOwner("cancel a job")
     const job = await this.options.store.get(jobID)
     if (!job) throw new Error("Taskfeed job not found")
     if (isTerminal(job.status)) return
@@ -363,6 +372,7 @@ export class TaskfeedEngine {
   }
 
   async retry(jobID: string): Promise<void> {
+    this.assertSchedulerOwner("retry a job")
     const job = await this.options.store.get(jobID)
     if (!job) throw new Error("Taskfeed job not found")
     const backend = this.backend
@@ -400,6 +410,7 @@ export class TaskfeedEngine {
   }
 
   async cleanup(jobID: string): Promise<void> {
+    this.assertSchedulerOwner("clean up a workspace")
     const job = await this.options.store.get(jobID)
     if (!job) throw new Error("Taskfeed job not found")
     if (!job.workspace) throw new Error("Job has no workspace")
@@ -413,6 +424,7 @@ export class TaskfeedEngine {
   }
 
   async pauseWorkflow(jobID: string): Promise<void> {
+    this.assertSchedulerOwner("pause a workflow")
     const job = await this.options.store.get(jobID)
     if (!job?.executionRef) throw new Error("Job has no execution reference")
     const backend = this.backend
@@ -427,6 +439,7 @@ export class TaskfeedEngine {
   }
 
   async resumeWorkflow(jobID: string): Promise<void> {
+    this.assertSchedulerOwner("resume a workflow")
     const job = await this.options.store.get(jobID)
     if (!job?.executionRef) throw new Error("Job has no execution reference")
     const backend = this.backend
@@ -449,6 +462,14 @@ export class TaskfeedEngine {
 
   private addWarning(message: string): void {
     this.warnings = [...this.warnings.filter((item) => item !== message), message].slice(-20)
+  }
+
+  private assertSchedulerOwner(action: string): void {
+    if (this.options.canLead === false) {
+      throw new Error(
+        `Taskfeed cannot ${action} from a worktree observer. Use the canonical checkout at ${this.options.canonicalDirectory}.`,
+      )
+    }
   }
 
   private async prepare(backend: BackendState): Promise<boolean> {
@@ -489,7 +510,12 @@ export class TaskfeedEngine {
   private async reconcileCapacity(jobs: readonly Job[]): Promise<void> {
     for (const job of jobs) {
       if (!job.capacity) continue
-      const slot = { projectKey: this.options.projectKey, jobID: job.jobID, token: job.capacity.token }
+      const slot = {
+        projectKey: this.options.projectKey,
+        jobID: job.jobID,
+        token: job.capacity.token,
+        generation: job.capacity.generation,
+      }
       const ok = await this.options.capacity.heartbeat(slot)
       if (ok) continue
       if (isTerminal(job.status) || job.status === "awaiting_approval" || job.status === "failed") {
@@ -524,6 +550,7 @@ export class TaskfeedEngine {
         projectKey: this.options.projectKey,
         jobID: job.jobID,
         token: job.capacity.token,
+        generation: job.capacity.generation,
       })
     }
     const workspace = job.workspace
@@ -564,21 +591,28 @@ export class TaskfeedEngine {
       )
     }
     const executor = this.executorFor(backend, job)
-    if (job.status === "starting" && !job.executionRef?.promptMessageID && executor.submit && job.executionRef) {
-      const task = await this.loadTask(job, backend.source)
+    if (!job.executionRef?.promptMessageID && executor.submit && job.executionRef) {
+      const task = await this.loadTask(job, backend)
       if (!task) return
+      if (!(await this.options.leader.isLeader())) return
+      const requestID = this.nativeRequestID(job.jobID, job.attempts, "primary")
       const admitted = await executor.submit({
         jobID: job.jobID,
         task,
         workspace,
         sessionID: job.executionRef.sessionID,
         prompt: this.promptFor(job, task, backend.config.config),
+        requestID,
         attempt: job.attempts,
       })
       job = await this.options.store.mutate(job.jobID, (current) => ({
         ...current,
         executionRef: current.executionRef
-          ? { ...current.executionRef, ...(admitted.promptMessageID ? { promptMessageID: admitted.promptMessageID } : {}) }
+          ? {
+              ...current.executionRef,
+              promptRequestID: requestID,
+              ...(admitted.promptMessageID ? { promptMessageID: admitted.promptMessageID } : {}),
+            }
           : null,
         updatedAt: this.now(),
       }))
@@ -684,7 +718,7 @@ export class TaskfeedEngine {
       recover,
     })
     if (!slot) return undefined
-    const ref: CapacityRef = { token: slot.token, state: slot.state }
+    const ref: CapacityRef = { token: slot.token, generation: slot.generation, state: slot.state }
     await this.options.store.mutate(job.jobID, (current) => ({
       ...JobSchema.parse(current),
       capacity: ref,
@@ -702,6 +736,7 @@ export class TaskfeedEngine {
         projectKey: this.options.projectKey,
         jobID: job.jobID,
         token: capacity.token,
+        generation: capacity.generation,
       })
     } catch (error) {
       this.addWarning(`Capacity release failed: ${errorMessage(error)}`)
@@ -720,6 +755,7 @@ export class TaskfeedEngine {
       projectKey: this.options.projectKey,
       jobID: job.jobID,
       token: job.capacity.token,
+      generation: job.capacity.generation,
     }).catch(() => undefined)
     await this.options.store.mutate(job.jobID, (current) => ({
       ...current,
@@ -741,17 +777,20 @@ export class TaskfeedEngine {
     })
   }
 
-  private async loadTask(job: Job, source: WorkSource): Promise<IssueTask | undefined> {
+  private async loadTask(job: Job, backend: BackendState): Promise<IssueTask | undefined> {
     const summary: IssueSummary = {
       repository: job.task.repository,
       number: job.task.issueNumber,
       title: job.task.title,
       url: job.task.issueURL,
       updatedAt: job.task.updatedAt,
-      labels: this.backend?.config.config.source.labels ?? job.labels.ready,
+      labels: backend.config.config.source.labels,
     }
     try {
-      return await source.loadIssue(summary)
+      return await backend.source.loadIssue(summary, {
+        triggerLabels: backend.config.config.source.labels,
+        enqueueUsers: backend.config.enqueueUsers,
+      })
     } catch (error) {
       const message = `Could not reload GitHub issue #${job.task.issueNumber}: ${errorMessage(error)}`
       this.addWarning(message)
@@ -796,10 +835,15 @@ export class TaskfeedEngine {
       for (const issue of listing.issues) {
         const taskKey = taskKeyFor(issue.repository, issue.number)
         if (jobs.some((job) => job.taskKey === taskKey)) continue
-        const task = await backend.source.loadIssue(issue).catch((error) => {
-          this.addWarning(`Could not load #${issue.number}: ${errorMessage(error)}`)
-          return undefined
-        })
+        const task = await backend.source
+          .loadIssue(issue, {
+            triggerLabels: backend.config.config.source.labels,
+            enqueueUsers: backend.config.enqueueUsers,
+          })
+          .catch((error) => {
+            this.addWarning(`Could not load #${issue.number}: ${errorMessage(error)}`)
+            return undefined
+          })
         if (!task) continue
         await this.options.store.create(
           createJob({
@@ -893,7 +937,7 @@ export class TaskfeedEngine {
       }
       const workspace = current.workspace
       if (!workspace) throw new Error("Workspace preparation did not produce a worktree")
-      const task = await this.loadTask(current, backend.source)
+      const task = await this.loadTask(current, backend)
       if (!task) throw new Error("Could not load the issue for execution")
       const prompt = this.promptFor(current, task, backend.config.config)
       const executor = this.executorFor(backend, current)
@@ -901,6 +945,8 @@ export class TaskfeedEngine {
         name: current.execution.name,
         canonicalDirectory: this.options.canonicalDirectory,
       })
+      // Re-check ownership immediately before the provider side effect.
+      if (!(await this.options.leader.isLeader())) return false
       const started = await executor.start({
         jobID: current.jobID,
         task,
@@ -921,18 +967,25 @@ export class TaskfeedEngine {
         updatedAt: this.now(),
       }))
       if (executor.submit) {
+        if (!(await this.options.leader.isLeader())) return false
+        const requestID = this.nativeRequestID(current.jobID, attempt, "primary")
         const admitted = await executor.submit({
           jobID: current.jobID,
           task,
           workspace,
           sessionID: current.executionRef?.sessionID,
           prompt,
+          requestID,
           attempt,
         })
         current = await this.options.store.mutate(current.jobID, (value) => ({
           ...value,
           executionRef: value.executionRef
-            ? { ...value.executionRef, ...(admitted.promptMessageID ? { promptMessageID: admitted.promptMessageID } : {}) }
+            ? {
+                ...value.executionRef,
+                promptRequestID: requestID,
+                ...(admitted.promptMessageID ? { promptMessageID: admitted.promptMessageID } : {}),
+              }
             : value.executionRef,
           updatedAt: this.now(),
         }))
@@ -1210,6 +1263,7 @@ export class TaskfeedEngine {
       }, { status: "disabled" }, backend)
       return
     }
+    if (!(await this.options.leader.isLeader())) return
     const publication = await backend.publisher.publish({
       jobID: job.jobID,
       repository: job.task.repository,
@@ -1275,6 +1329,7 @@ export class TaskfeedEngine {
     observation: ExecutionObservation,
     backend: BackendState,
   ): Promise<void> {
+    if (!(await this.options.leader.isLeader())) return
     if (!job.workspace) {
       await this.releaseCapacity(job)
       await this.blockAmbiguous(job, { code: "workspace_missing", message: "Flowgraph approval has no worktree" })
@@ -1303,6 +1358,32 @@ export class TaskfeedEngine {
         }
         if (current.status === "blocked") return { ...current, ...patch, updatedAt: this.now() }
         return transition(current, "blocked", "Multiple open pull requests linked", this.now(), patch)
+      })
+      return
+    }
+    if (pull && pull.draft !== true) {
+      await this.releaseCapacity(job)
+      await this.options.store.mutate(job.jobID, (current) => {
+        const patch = {
+          capacity: null,
+          publication: {
+            status: "local_only" as const,
+            branch: job.workspace?.branch,
+            pullRequestNumber: pull.number,
+            pullRequestURL: pull.url,
+            ...(pull.headSHA === undefined ? {} : { headSHA: pull.headSHA }),
+            error: "The linked pull request is not a draft",
+          },
+          blocker: {
+            code: "remote_artifact_not_draft",
+            message: "The linked GitHub pull request is not a draft",
+            at: this.now(),
+            action: "Mark the pull request as a draft or configure the workflow to create draft review artifacts.",
+          },
+          lastError: "Linked pull request is not a draft",
+        }
+        if (current.status === "blocked") return { ...current, ...patch, updatedAt: this.now() }
+        return transition(current, "blocked", "Linked pull request is not a draft", this.now(), patch)
       })
       return
     }
@@ -1492,6 +1573,10 @@ export class TaskfeedEngine {
     return `gate_${stableHash(`${job.jobID}\0${kind}\0${discriminator}`, 24)}`
   }
 
+  private nativeRequestID(jobID: string, attempt: number, kind: string): string {
+    return `msg_tf-${stableHash(`${jobID}\0${attempt}\0${kind}`, 32)}`
+  }
+
   private async blockForPublication(
     job: Job,
     blocker: { code: string; message: string; action?: string },
@@ -1514,6 +1599,7 @@ export class TaskfeedEngine {
   }
 
   private async publishGate(job: Job, backend: BackendState, force = false): Promise<void> {
+    if (!(await this.options.leader.isLeader())) return
     const gate = job.gate
     if (!gate || gate.status !== "open" || !gate.pullRequestURL) return
     if (gate.commentID !== undefined && !force) return
@@ -1556,9 +1642,15 @@ export class TaskfeedEngine {
       this.addWarning(`Could not read approval comments: ${errorMessage(error)}`)
       return
     }
-    const workspaceState = job.workspace ? await backend.workspace.state(job.workspace).catch(() => undefined) : undefined
-    if (!workspaceState?.exists || !workspaceState.clean || !workspaceState.headSHA) {
-      this.addWarning(`Approval waiting on #${job.task.issueNumber}, but the worktree is not clean and reviewable`)
+    let artifact: { localHeadSHA: string; pull: PullRequestInfo }
+    try {
+      artifact = await this.currentReviewArtifact(job, gate, backend)
+    } catch (error) {
+      if (error instanceof DecisionError && error.code === "artifact_changed") {
+        await this.invalidateReviewGate(job, gate, error.message, backend)
+      } else {
+        this.addWarning(`Could not verify the review artifact on #${job.task.issueNumber}: ${errorMessage(error)}`)
+      }
       return
     }
     for (const comment of comments) {
@@ -1568,7 +1660,8 @@ export class TaskfeedEngine {
           gate,
           comment,
           authorizedUsers: backend.config.config.approvals.authorized_users,
-          currentHeadSHA: workspaceState?.headSHA,
+          currentHeadSHA: artifact.localHeadSHA,
+          currentPullRequest: artifact.pull,
         })
         if (
           validated.decision.kind !== "approved" &&
@@ -1602,14 +1695,18 @@ export class TaskfeedEngine {
             gateRevision: gate.revision,
             commentID: comment.id,
             receivedAt: now,
-            ...(workspaceState?.headSHA === undefined ? {} : { reviewedSHA: workspaceState.headSHA }),
+            reviewedSHA: artifact.pull.headSHA,
           },
         }))
         await this.resumePendingDecision(updated, backend)
         return
       } catch (error) {
         if (error instanceof DecisionError) {
-          if (error.code !== "unauthorized" && error.code !== "malformed" && error.code !== "duplicate") {
+          if (error.code === "artifact_changed") {
+            await this.invalidateReviewGate(job, gate, error.message, backend)
+            return
+          }
+          if (error.code !== "unauthorized" && error.code !== "malformed" && error.code !== "duplicate" && error.code !== "edited") {
             this.addWarning(`Rejected decision on #${job.task.issueNumber}: ${error.message}`)
           }
           this.options.logger.info("ignored GitHub approval command", {
@@ -1626,7 +1723,71 @@ export class TaskfeedEngine {
     }
   }
 
+  private async currentReviewArtifact(
+    job: Job,
+    gate: Gate,
+    backend: BackendState,
+  ): Promise<{ localHeadSHA: string; pull: PullRequestInfo }> {
+    if (!gate.pullRequestNumber) {
+      throw new DecisionError("missing_remote_artifact", "The gate has no GitHub pull request number.")
+    }
+    const local = job.workspace ? await backend.workspace.state(job.workspace) : undefined
+    if (!local?.exists || !local.clean || !local.headSHA) {
+      throw new DecisionError("artifact_changed", "The worktree is missing, dirty or has no reviewed commit.")
+    }
+    const pull = await backend.source.getPullRequest(job.task.repository, gate.pullRequestNumber)
+    if (!pull) throw new DecisionError("artifact_changed", "The reviewed GitHub pull request no longer exists.")
+    return { localHeadSHA: local.headSHA, pull }
+  }
+
+  private async invalidateReviewGate(
+    job: Job,
+    gate: Gate,
+    reason: string,
+    backend: BackendState,
+  ): Promise<void> {
+    await this.releaseCapacity(job)
+    await this.options.store.mutate(job.jobID, (current) => {
+      const patch = {
+        gate: { ...gate, status: "stale" as const },
+        pendingDecision: null,
+        capacity: null,
+        blocker: {
+          code: "review_artifact_changed",
+          message: reason,
+          at: this.now(),
+          action: "Review the current worktree and pull request, then start a fresh review or retry explicitly.",
+        },
+        lastError: reason,
+      } satisfies Partial<Job>
+      if (current.status === "blocked") return { ...current, ...patch, updatedAt: this.now() }
+      return transition(current, "blocked", "Review artifact changed", this.now(), patch)
+    })
+    this.retryAfter.delete(gate.id)
+    const blocked = await this.options.store.get(job.jobID)
+    if (blocked) await this.syncLabels(blocked, backend)
+  }
+
   private async finalizeApproval(job: Job, gate: Gate, backend: BackendState): Promise<void> {
+    try {
+      const artifact = await this.currentReviewArtifact(job, gate, backend)
+      if (
+        artifact.pull.state !== "open" ||
+        artifact.pull.draft !== true ||
+        artifact.pull.headSHA !== gate.remoteHeadSHA ||
+        artifact.localHeadSHA !== gate.commitSHA ||
+        gate.commitSHA !== gate.remoteHeadSHA
+      ) {
+        throw new DecisionError("artifact_changed", "The reviewed pull request changed before approval was finalized.")
+      }
+    } catch (error) {
+      if (error instanceof DecisionError) {
+        await this.invalidateReviewGate(job, gate, error.message, backend)
+        return
+      }
+      this.addWarning(`Could not recheck approval artifact: ${errorMessage(error)}`)
+      return
+    }
     await this.releaseCapacity(job)
     await this.options.store.mutate(job.jobID, (current) =>
       transition(current, "completed", "External approval accepted", this.now(), {
@@ -1654,12 +1815,27 @@ export class TaskfeedEngine {
     const capacity = await this.acquire(job, "active")
     if (!capacity) return
     const latest = (await this.options.store.get(job.jobID)) ?? job
-    const task = await this.loadTask(latest, backend.source)
+    const task = await this.loadTask(latest, backend)
     if (!task) {
       await this.releaseCapacity(latest)
       return
     }
     try {
+      const artifact = await this.currentReviewArtifact(latest, gate, backend)
+      if (
+        artifact.pull.state !== "open" ||
+        artifact.pull.draft !== true ||
+        artifact.pull.headSHA !== gate.remoteHeadSHA ||
+        artifact.localHeadSHA !== gate.commitSHA ||
+        gate.commitSHA !== gate.remoteHeadSHA ||
+        (decision.reviewedSHA !== undefined && decision.reviewedSHA !== artifact.pull.headSHA)
+      ) {
+        throw new DecisionError("artifact_changed", "The reviewed pull request changed before the decision could be forwarded.")
+      }
+      if (!(await this.options.leader.isLeader())) {
+        await this.releaseCapacity(latest)
+        return
+      }
       const started = await this.executorFor(backend, latest).respond({
         jobID: latest.jobID,
         task,
@@ -1672,7 +1848,7 @@ export class TaskfeedEngine {
           ...(decision.outcome === undefined ? {} : { outcome: decision.outcome }),
           feedback: decision.feedback,
         },
-        requestID: `tf-${stableHash(`${gate.id}:${decision.commentID}`, 32)}`,
+        requestID: `msg_tf-${stableHash(`${gate.id}:${decision.commentID}`, 32)}`,
         attempt: latest.attempts,
       })
       await this.options.store.mutate(job.jobID, (current) =>
@@ -1700,6 +1876,10 @@ export class TaskfeedEngine {
     } catch (error) {
       await this.releaseCapacity(latest)
       const message = errorMessage(error)
+      if (error instanceof DecisionError && error.code === "artifact_changed") {
+        await this.invalidateReviewGate(latest, gate, message, backend)
+        return
+      }
       const stale = /stale|revision|not resumable|no human step/iu.test(message)
       if (stale) {
         await this.options.store.mutate(job.jobID, (current) =>

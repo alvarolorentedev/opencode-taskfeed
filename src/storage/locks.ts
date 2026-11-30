@@ -1,4 +1,4 @@
-import { readFile, mkdir, lstat, readdir, rename, rm, stat, utimes, writeFile } from "node:fs/promises"
+import { open, lstat, mkdir, readFile, readdir, rm, writeFile, type FileHandle } from "node:fs/promises"
 import os from "node:os"
 import path from "node:path"
 import { randomUUID } from "node:crypto"
@@ -13,8 +13,10 @@ export function globalRoot(): string {
 
 async function ensureRoot(root: string): Promise<void> {
   await mkdir(root, { recursive: true, mode: 0o700 })
-  const info = await lstat(root)
-  if (info.isSymbolicLink() || !info.isDirectory()) throw new Error(`Taskfeed lock root is not a directory: ${root}`)
+  const info = await lstatSafe(root)
+  if (!info || info.isSymbolicLink() || !info.isDirectory()) {
+    throw new Error(`Taskfeed lock root is not a directory: ${root}`)
+  }
   if (typeof process.getuid === "function" && info.uid !== process.getuid()) {
     throw new Error(`Taskfeed lock root is owned by another user: ${root}`)
   }
@@ -22,6 +24,7 @@ async function ensureRoot(root: string): Promise<void> {
 
 export interface LockHandle {
   readonly token: string
+  readonly generation: number
   readonly path: string
   heartbeat(): Promise<boolean>
   isHeld(): Promise<boolean>
@@ -30,6 +33,7 @@ export interface LockHandle {
 
 interface LockOwner {
   token: string
+  generation: number
   pid: number
   hostname: string
   acquiredAt: number
@@ -39,36 +43,62 @@ interface LockOptions {
   staleMs?: number
   waitMs?: number
   retryMs?: number
+  breakerStaleMs?: number
 }
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms))
 }
 
+function code(error: unknown): string | undefined {
+  return typeof error === "object" && error !== null && "code" in error && typeof error.code === "string"
+    ? error.code
+    : undefined
+}
+
+async function lstatSafe(file: string) {
+  try {
+    return await lstat(file)
+  } catch (error) {
+    if (code(error) === "ENOENT" || code(error) === "ENOTDIR") return undefined
+    throw error
+  }
+}
+
 async function readOwner(directory: string): Promise<LockOwner | undefined> {
   try {
     const source = await readFile(path.join(directory, "owner.json"), "utf8")
     const value = JSON.parse(source) as Partial<LockOwner>
-    if (typeof value.token !== "string" || typeof value.pid !== "number") return undefined
-    return value as LockOwner
+    if (
+      typeof value.token !== "string" ||
+      typeof value.pid !== "number" ||
+      typeof value.acquiredAt !== "number"
+    ) {
+      return undefined
+    }
+    return {
+      token: value.token,
+      generation: typeof value.generation === "number" ? value.generation : 1,
+      pid: value.pid,
+      hostname: typeof value.hostname === "string" ? value.hostname : "unknown",
+      acquiredAt: value.acquiredAt,
+    }
   } catch {
     return undefined
   }
 }
 
 async function ageMs(file: string): Promise<number | undefined> {
-  try {
-    const info = await stat(file)
-    return Date.now() - info.mtimeMs
-  } catch {
-    return undefined
-  }
+  const info = await lstatSafe(file)
+  return info ? Date.now() - info.mtimeMs : undefined
 }
 
 /**
- * Cross-process mutex implemented with an atomic directory create. A stale
- * lock is renamed before removal so two contenders cannot both delete a live
- * owner's directory.
+ * Cross-process mutex implemented with an atomic directory create. Ownership
+ * metadata is written before the lock is considered live; a fresh directory is
+ * never reclaimed. Heartbeats use an open file descriptor so a former owner
+ * can never refresh a replacement owner's lease. Stale takeover and release
+ * are serialized by a short-lived breaker directory.
  */
 export class FileMutex {
   constructor(
@@ -76,37 +106,97 @@ export class FileMutex {
     private readonly options: LockOptions = {},
   ) {}
 
-  async tryAcquire(): Promise<LockHandle | undefined> {
-    const staleMs = this.options.staleMs ?? 30_000
-    const token = randomUUID()
+  private get staleMs(): number {
+    return this.options.staleMs ?? 30_000
+  }
+
+  private get breakerStaleMs(): number {
+    return this.options.breakerStaleMs ?? Math.max(5_000, Math.min(this.staleMs, 10_000))
+  }
+
+  private async isStale(): Promise<boolean> {
+    const owner = await readOwner(this.path)
+    const age = owner ? await ageMs(path.join(this.path, "owner.json")) : await ageMs(this.path)
+    return age !== undefined && age > this.staleMs
+  }
+
+  private async tryBreaker(): Promise<boolean> {
+    const breaker = `${this.path}.breaker`
     try {
       await mkdir(path.dirname(this.path), { recursive: true, mode: 0o700 })
-      await mkdir(this.path, { mode: 0o700 })
-      const owner: LockOwner = {
-        token,
-        pid: process.pid,
-        hostname: os.hostname(),
-        acquiredAt: Date.now(),
+      await mkdir(breaker, { mode: 0o700 })
+      return true
+    } catch (error) {
+      if (code(error) !== "EEXIST") throw error
+      const age = await ageMs(breaker)
+      if (age !== undefined && age > this.breakerStaleMs) {
+        await rm(breaker, { recursive: true, force: true }).catch(() => undefined)
+        try {
+          await mkdir(breaker, { mode: 0o700 })
+          return true
+        } catch (retry) {
+          if (code(retry) === "EEXIST") return false
+          throw retry
+        }
       }
-      await writeFile(path.join(this.path, "owner.json"), JSON.stringify(owner), { mode: 0o600 })
-      return this.handle(token)
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error
+      return false
     }
+  }
 
-    const ownerAge = await ageMs(path.join(this.path, "owner.json"))
-    const directoryAge = ownerAge ?? (await ageMs(this.path))
-    if (directoryAge === undefined) return undefined
-    if (directoryAge < staleMs) return undefined
+  private async withBreaker<T>(work: () => Promise<T>): Promise<T | undefined> {
+    const deadline = Date.now() + Math.min(1_000, Math.max(100, this.options.waitMs ?? 1_000))
+    for (;;) {
+      if (await this.tryBreaker()) {
+        try {
+          return await work()
+        } finally {
+          await rm(`${this.path}.breaker`, { recursive: true, force: true }).catch(() => undefined)
+        }
+      }
+      if (Date.now() >= deadline) return undefined
+      await sleep(10)
+    }
+  }
 
-    const stale = `${this.path}.stale-${randomUUID()}`
+  private async install(generation: number): Promise<LockHandle | undefined> {
+    const token = randomUUID()
+    const owner: LockOwner = {
+      token,
+      generation,
+      pid: process.pid,
+      hostname: os.hostname(),
+      acquiredAt: Date.now(),
+    }
     try {
-      await rename(this.path, stale)
-      await rm(stale, { recursive: true, force: true })
+      await mkdir(this.path, { mode: 0o700 })
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error
+      if (code(error) === "EEXIST") return undefined
+      throw error
     }
-    return await this.tryAcquire()
+    try {
+      await writeFile(path.join(this.path, "owner.json"), JSON.stringify(owner), { mode: 0o600 })
+    } catch (error) {
+      await rm(this.path, { recursive: true, force: true }).catch(() => undefined)
+      throw error
+    }
+    return await this.handle(token, generation)
+  }
+
+  async tryAcquire(): Promise<LockHandle | undefined> {
+    await mkdir(path.dirname(this.path), { recursive: true, mode: 0o700 })
+    const generation = Math.max(Date.now(), 1)
+    const fresh = await this.install(generation)
+    if (fresh) return fresh
+    if (!(await this.isStale())) return undefined
+    return (
+      (await this.withBreaker(async () => {
+        if (!(await this.isStale())) return undefined
+        const previous = await readOwner(this.path)
+        const nextGeneration = Math.max(Date.now(), (previous?.generation ?? 0) + 1)
+        await rm(this.path, { recursive: true, force: true })
+        return await this.install(nextGeneration)
+      })) ?? undefined
+    )
   }
 
   async acquire(): Promise<LockHandle | undefined> {
@@ -121,27 +211,52 @@ export class FileMutex {
     }
   }
 
-  private handle(token: string): LockHandle {
+  private async handle(token: string, generation: number): Promise<LockHandle> {
+    const mutex = this
     const directory = this.path
+    const ownerFile = path.join(directory, "owner.json")
+    let descriptor: FileHandle | undefined = await open(ownerFile, "r").catch(() => undefined)
+    const close = async () => {
+      const current = descriptor
+      descriptor = undefined
+      await current?.close().catch(() => undefined)
+    }
     return {
       token,
+      generation,
       path: directory,
       async isHeld() {
         const owner = await readOwner(directory)
-        return owner?.token === token
+        return owner?.token === token && owner.generation === generation
       },
       async heartbeat() {
         const owner = await readOwner(directory)
-        if (owner?.token !== token) return false
-        const now = new Date()
-        await utimes(path.join(directory, "owner.json"), now, now).catch(() => undefined)
-        return true
+        if (owner?.token !== token || owner.generation !== generation) {
+          await close()
+          return false
+        }
+        if (!descriptor) return false
+        try {
+          const now = new Date()
+          await descriptor.utimes(now, now)
+          return (await readOwner(directory))?.token === token
+        } catch {
+          await close()
+          return false
+        }
       },
       async release() {
-        const owner = await readOwner(directory)
-        if (owner?.token !== token) return false
-        await rm(directory, { recursive: true, force: true })
-        return true
+        try {
+          const released = await mutex.withBreaker(async () => {
+            const owner = await readOwner(directory)
+            if (owner?.token !== token || owner.generation !== generation) return false
+            await rm(directory, { recursive: true, force: true })
+            return true
+          })
+          return released ?? false
+        } finally {
+          await close()
+        }
       },
     }
   }
@@ -162,8 +277,16 @@ export class FileLease {
     return this.handle?.token
   }
 
+  get generation(): number | undefined {
+    return this.handle?.generation
+  }
+
   async acquire(): Promise<boolean> {
-    if (this.handle && (await this.handle.isHeld())) return true
+    if (this.handle) {
+      if (await this.handle.isHeld()) return true
+      await this.handle.release().catch(() => undefined)
+      this.handle = undefined
+    }
     const handle = await this.mutex.tryAcquire()
     this.handle = handle
     return handle !== undefined
@@ -201,8 +324,10 @@ export async function projectLockPath(projectKey: string, name: string): Promise
 
 export async function ensurePrivateDirectory(directory: string): Promise<string> {
   await mkdir(directory, { recursive: true, mode: 0o700 })
-  const info = await lstat(directory)
-  if (info.isSymbolicLink() || !info.isDirectory()) throw new Error(`Unsafe Taskfeed directory: ${directory}`)
+  const info = await lstatSafe(directory)
+  if (!info || info.isSymbolicLink() || !info.isDirectory()) {
+    throw new Error(`Unsafe Taskfeed directory: ${directory}`)
+  }
   return directory
 }
 
@@ -210,7 +335,7 @@ export async function listJsonFiles(directory: string): Promise<string[]> {
   try {
     return (await readdir(directory)).filter((name) => name.endsWith(".json")).map((name) => path.join(directory, name))
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return []
+    if (code(error) === "ENOENT") return []
     throw error
   }
 }

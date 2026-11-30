@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process"
-import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises"
+import { mkdtemp, mkdir, rm, symlink, writeFile } from "node:fs/promises"
 import os from "node:os"
 import path from "node:path"
 import { promisify } from "node:util"
@@ -19,7 +19,7 @@ async function git(cwd: string, ...args: string[]): Promise<string> {
 }
 
 class FakeGitHubClient {
-  readonly pulls: Array<{ number: number; html_url: string; draft: boolean; head: { ref: string; sha: string }; base: { ref: string }; body?: string }> = []
+  readonly pulls: Array<{ number: number; html_url: string; state: string; draft: boolean; head: { ref: string; sha: string }; base: { ref: string }; body?: string }> = []
   async api(endpoint: string, options?: { method?: string; body?: Record<string, unknown> }) {
     if (endpoint.includes("/pulls?state=open")) return this.pulls
     if (endpoint.match(/\/pulls\/\d+$/) && (!options?.method || options.method === "GET")) return this.pulls[0]
@@ -32,6 +32,7 @@ class FakeGitHubClient {
       const pull = {
         number: 1,
         html_url: "https://github.com/owner/repo/pull/1",
+        state: "open",
         draft: Boolean(body.draft),
         head: { ref: String(body.head), sha: (globalThis as { head?: string }).head ?? "" },
         base: { ref: String(body.base) },
@@ -87,8 +88,9 @@ async function fixture() {
     canonicalDirectory: repo,
     remote: "origin",
     branchPrefix: "taskfeed/",
-    draft: true,
-    protectedPaths: [".env", "*.key"],
+    protectedPaths: [".env", "**/.env", "*.key", "**/*.key"],
+    generatedArtifacts: ["**/dist/**"],
+    maxFileBytes: 1_048_576,
   })
   ;(globalThis as { head?: string }).head = headSHA
   return { root, repo, remote, tree, workspace, headSHA, publisher, client }
@@ -119,6 +121,99 @@ describe("GitHub publication", () => {
     expect(result.headSHA).toBe(headSHA)
     expect(result.pullRequestURL).toContain("/pull/1")
     expect(await git(repo, "ls-remote", "--heads", "origin", workspace.branch)).toContain(headSHA)
+  })
+
+  it("blocks nested protected files, binary secrets, generated artifacts, renamed secrets and oversized files", async () => {
+    const { workspace, headSHA, publisher, tree } = await fixture()
+    const publish = async (sha: string, base = workspace.baseSHA) =>
+      await publisher.publish({
+        jobID: "job-guard",
+        repository: "owner/repo",
+        issueNumber: 1,
+        issueURL: "https://github.com/owner/repo/issues/1",
+        title: "Feature",
+        branch: workspace.branch,
+        baseSHA: base,
+        headSHA: sha,
+        workspace,
+        summary: "guard",
+        evidence: [],
+      })
+
+    await mkdir(path.join(tree, "config"), { recursive: true })
+    await writeFile(path.join(tree, "config", ".env"), "SECRET=1\n")
+    await git(tree, "add", ".")
+    await git(tree, "commit", "-qm", "nested env")
+    const nested = await publish(await git(tree, "rev-parse", "HEAD"))
+    expect(nested.status).toBe("local_only")
+    expect(nested.error).toMatch(/protected/i)
+
+    await git(tree, "reset", "--hard", headSHA)
+    await mkdir(path.join(tree, "assets"), { recursive: true })
+    await writeFile(path.join(tree, "assets", "blob.bin"), Buffer.from("\0-----BEGIN PRIVATE KEY-----\nMIIE\n\0"))
+    await git(tree, "add", ".")
+    await git(tree, "commit", "-qm", "binary secret")
+    const binary = await publish(await git(tree, "rev-parse", "HEAD"))
+    expect(binary.status).toBe("local_only")
+    expect(binary.error).toMatch(/probable secret/i)
+
+    await git(tree, "reset", "--hard", headSHA)
+    await mkdir(path.join(tree, "dist"), { recursive: true })
+    await writeFile(path.join(tree, "dist", "bundle.js"), "generated\n")
+    await git(tree, "add", ".")
+    await git(tree, "commit", "-qm", "generated")
+    const generated = await publish(await git(tree, "rev-parse", "HEAD"))
+    expect(generated.status).toBe("local_only")
+    expect(generated.error).toMatch(/generated artifacts/i)
+
+    await git(tree, "reset", "--hard", headSHA)
+    await writeFile(path.join(tree, ".env"), "SECRET=1\n")
+    await git(tree, "add", ".env")
+    await git(tree, "commit", "-qm", "add env")
+    const baseWithEnv = await git(tree, "rev-parse", "HEAD")
+    await git(tree, "mv", ".env", "renamed.env.txt")
+    await git(tree, "commit", "-qm", "rename env")
+    const renamed = await publish(await git(tree, "rev-parse", "HEAD"), baseWithEnv)
+    expect(renamed.status).toBe("local_only")
+    expect(renamed.error).toMatch(/protected/i)
+
+    await git(tree, "reset", "--hard", headSHA)
+    await writeFile(path.join(tree, "large.bin"), Buffer.alloc(1_048_577, 1))
+    await git(tree, "add", ".")
+    await git(tree, "commit", "-qm", "large")
+    const oversized = await publish(await git(tree, "rev-parse", "HEAD"))
+    expect(oversized.status).toBe("local_only")
+    expect(oversized.error).toMatch(/exceeds/)
+
+    await git(tree, "reset", "--hard", headSHA)
+    await symlink("README.md", path.join(tree, "link.md"))
+    await git(tree, "add", "link.md")
+    await git(tree, "commit", "-qm", "symlink")
+    const linked = await publish(await git(tree, "rev-parse", "HEAD"))
+    expect(linked.status).toBe("local_only")
+    expect(linked.error).toMatch(/symbolic link/i)
+  })
+
+  it("refuses an existing pull request that is no longer a draft", async () => {
+    const { workspace, headSHA, publisher, client } = await fixture()
+    const input = {
+      jobID: "job-draft",
+      repository: "owner/repo",
+      issueNumber: 1,
+      issueURL: "https://github.com/owner/repo/issues/1",
+      title: "Feature",
+      branch: workspace.branch,
+      baseSHA: workspace.baseSHA,
+      headSHA,
+      workspace,
+      summary: "draft",
+      evidence: [],
+    }
+    expect((await publisher.publish(input)).status).toBe("published")
+    client.pulls[0]!.draft = false
+    const reused = await publisher.publish(input)
+    expect(reused.status).toBe("failed")
+    expect(reused.error).toMatch(/not a draft/i)
   })
 
   it("reuses the existing draft PR and refuses protected paths", async () => {

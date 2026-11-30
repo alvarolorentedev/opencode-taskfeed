@@ -15,26 +15,41 @@ export interface GitHubPublisherOptions {
   readonly baseBranch?: string
   readonly remote: string
   readonly branchPrefix: string
-  readonly draft: boolean
   readonly protectedPaths: readonly string[]
+  readonly generatedArtifacts?: readonly string[]
+  readonly maxFileBytes?: number
   readonly enabled: boolean
 }
 
 interface PullRequest {
   readonly number: number
   readonly html_url: string
+  readonly state?: string
   readonly draft: boolean
   readonly body?: string | null
   readonly head: { readonly ref: string; readonly sha: string }
   readonly base: { readonly ref: string }
 }
 
+interface ChangedFile {
+  readonly status: string
+  readonly path: string
+  readonly oldPath?: string
+}
+
 const SECRET_CONTENT = [
-  /-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----/u,
+  /-----BEGIN (?:RSA |DSA |EC |OPENSSH |PGP )?PRIVATE KEY-----/u,
+  /-----BEGIN CERTIFICATE-----/u,
+  /PuTTY-User-Key-File-\d+:/u,
   /\bgh[pousr]_[A-Za-z0-9_]{20,}\b/u,
   /\bgithub_pat_[A-Za-z0-9_]{20,}\b/u,
   /\bsk-[A-Za-z0-9_-]{20,}\b/u,
   /\bAKIA[0-9A-Z]{16}\b/u,
+  /\bASIA[0-9A-Z]{16}\b/u,
+  /\bxox[baprs]-[A-Za-z0-9-]{10,}\b/u,
+  /\bnpm_[A-Za-z0-9]{30,}\b/u,
+  /\bpypi-AgEIcHlwaS5vcmc[A-Za-z0-9_-]{20,}\b/u,
+  /\bAIza[0-9A-Za-z_-]{35}\b/u,
 ]
 
 function globToRegExp(pattern: string): RegExp {
@@ -146,36 +161,98 @@ export class GitHubPublisher implements Publisher {
   }
 
   private async guardDiff(input: PublicationInput, headSHA: string): Promise<string | undefined> {
-    const paths = await this.options.runner.run("git", ["diff", "--name-only", `${input.baseSHA}...${headSHA}`], {
-      cwd: input.workspace.directory,
-      timeoutMs: 20_000,
+    const changed = await this.changedFiles(input, headSHA)
+    const protectedPatterns = this.options.protectedPaths.map(globToRegExp)
+    const generatedPatterns = (this.options.generatedArtifacts ?? []).map(globToRegExp)
+    const protectedFiles = changed.flatMap((file) => {
+      const paths = file.status === "D" ? [] : [file.path, ...(file.oldPath ? [file.oldPath] : [])]
+      return paths.filter((filePath) => protectedPatterns.some((pattern) => pattern.test(filePath)))
     })
-    if (paths.exitCode !== 0) throw new CommandFailure(paths)
-    const changed = paths.stdout.split(/\r?\n/u).map((value) => value.trim()).filter(Boolean)
-    const patterns = this.options.protectedPaths.map(globToRegExp)
-    const protectedFiles = changed.filter((file) => patterns.some((pattern) => pattern.test(file)))
     if (protectedFiles.length > 0) {
-      return `Publication blocked: protected paths changed (${protectedFiles.slice(0, 10).join(", ")})`
+      return `Publication blocked: protected paths changed (${[...new Set(protectedFiles)].slice(0, 10).join(", ")})`
     }
+    const generated = changed.flatMap((file) => {
+      const paths = [file.path, ...(file.oldPath ? [file.oldPath] : [])]
+      return paths.filter((filePath) => generatedPatterns.some((pattern) => pattern.test(filePath)))
+    })
+    if (generated.length > 0) {
+      return `Publication blocked: generated artifacts changed (${[...new Set(generated)].slice(0, 10).join(", ")})`
+    }
+    const maxFileBytes = this.options.maxFileBytes ?? 1_048_576
     for (const file of changed) {
-      const size = await this.options.runner.run("git", ["cat-file", "-s", `${headSHA}:${file}`], {
+      if (file.status === "D") continue
+      const tree = await this.options.runner.run("git", ["ls-tree", "-z", headSHA, "--", file.path], {
         cwd: input.workspace.directory,
         timeoutMs: 10_000,
       })
-      if (size.exitCode === 0 && Number(size.stdout.trim()) > 1_048_576) {
-        return `Publication blocked: ${file} exceeds the 1 MiB review file limit`
+      if (tree.exitCode !== 0) throw new CommandFailure(tree)
+      const record = tree.stdout.split("\0").find((entry) => entry.length > 0)
+      if (!record) continue
+      const [meta] = record.split("\t")
+      const mode = meta?.split(" ")[0]
+      if (mode === "120000") {
+        return `Publication blocked: ${file.path} is a symbolic link`
+      }
+      if (mode === "160000") {
+        return `Publication blocked: ${file.path} is a Git submodule`
+      }
+      const size = await this.options.runner.run("git", ["cat-file", "-s", `${headSHA}:${file.path}`], {
+        cwd: input.workspace.directory,
+        timeoutMs: 10_000,
+      })
+      if (size.exitCode !== 0) throw new CommandFailure(size)
+      const bytes = Number(size.stdout.trim())
+      if (!Number.isSafeInteger(bytes) || bytes < 0) {
+        return `Publication blocked: could not determine the size of ${file.path}`
+      }
+      if (bytes > maxFileBytes) {
+        return `Publication blocked: ${file.path} exceeds the ${maxFileBytes} byte review file limit`
+      }
+      const content = await this.options.runner.run("git", ["cat-file", "-p", `${headSHA}:${file.path}`], {
+        cwd: input.workspace.directory,
+        timeoutMs: 20_000,
+        maxBytes: maxFileBytes + 1,
+      })
+      if (content.exitCode !== 0) throw new CommandFailure(content)
+      if (SECRET_CONTENT.some((pattern) => pattern.test(content.stdout))) {
+        return `Publication blocked: ${file.path} contains a probable secret`
       }
     }
-    const diff = await this.options.runner.run(
-      "git",
-      ["diff", "--unified=0", `${input.baseSHA}...${headSHA}`],
-      { cwd: input.workspace.directory, timeoutMs: 30_000, maxBytes: 16 * 1024 * 1024 },
-    )
-    if (diff.exitCode !== 0) throw new CommandFailure(diff)
-    if (SECRET_CONTENT.some((pattern) => pattern.test(diff.stdout))) {
-      return "Publication blocked: the committed diff contains a probable secret"
-    }
     return undefined
+  }
+
+  private async changedFiles(input: PublicationInput, headSHA: string): Promise<ChangedFile[]> {
+    const result = await this.options.runner.run(
+      "git",
+      ["diff", "--name-status", "-z", "--find-renames", `${input.baseSHA}...${headSHA}`],
+      { cwd: input.workspace.directory, timeoutMs: 20_000, maxBytes: 4 * 1024 * 1024 },
+    )
+    if (result.exitCode !== 0) throw new CommandFailure(result)
+    const tokens = result.stdout.split("\0")
+    const files: ChangedFile[] = []
+    for (let index = 0; index < tokens.length; ) {
+      const status = tokens[index++]?.trim()
+      if (!status) break
+      if (status.startsWith("R") || status.startsWith("C")) {
+        const oldPath = tokens[index++]
+        const newPath = tokens[index++]
+        if (!oldPath || !newPath) throw new Error("Could not parse the renamed publication path")
+        for (const value of [oldPath, newPath]) this.assertSafePath(value)
+        files.push({ status: status[0]!, path: newPath, oldPath })
+        continue
+      }
+      const file = tokens[index++]
+      if (!file) throw new Error("Could not parse the changed publication path")
+      this.assertSafePath(file)
+      files.push({ status: status[0]!, path: file })
+    }
+    return files
+  }
+
+  private assertSafePath(file: string): void {
+    if (file.startsWith("/") || file.split("/").some((segment) => segment === ".." || segment === "")) {
+      throw new Error(`Publication blocked: unsafe Git path ${file}`)
+    }
   }
 
   private async push(input: PublicationInput, headSHA: string): Promise<void> {
@@ -232,6 +309,14 @@ export class GitHubPublisher implements Publisher {
       const found = await this.options.client.api<PullRequest>(
         `${repositoryPath(this.options.repository)}/pulls/${existing[0]!.number}`,
       )
+      if (found.state !== undefined && found.state !== "open") {
+        throw new Error(`Existing pull request #${found.number} is not open; Taskfeed will not reuse it`)
+      }
+      if (found.draft !== true) {
+        throw new Error(
+          `Existing pull request #${found.number} is not a draft. Mark it as a draft or close it before Taskfeed can publish a review artifact.`,
+        )
+      }
       if (found.head.sha !== headSHA) throw new Error("Open pull request head does not match the reviewed commit")
       await this.updatePullRequestBody(found.number, this.body(input, found.number))
       return found
@@ -244,9 +329,10 @@ export class GitHubPublisher implements Publisher {
         head: input.branch,
         base: baseBranch,
         body: this.body(input),
-        draft: this.options.draft,
+        draft: true,
       },
     })
+    if (created.draft !== true) throw new Error("GitHub did not create the Taskfeed pull request as a draft")
     if (created.head.sha !== headSHA) throw new Error("Created pull request head does not match the reviewed commit")
     return created
   }

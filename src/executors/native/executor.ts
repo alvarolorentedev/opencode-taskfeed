@@ -47,16 +47,19 @@ export class NativeExecutor implements Executor {
     workspace: Workspace
     sessionID?: string
     prompt: string
+    requestID: string
     attempt: number
   }): Promise<{ promptMessageID?: string }> {
     if (!input.prompt.trim()) throw new Error("native execution prompt is empty")
     if (!input.sessionID) throw new Error("native session reference is missing")
+    if (!input.requestID) throw new Error("native execution request ID is missing")
     const admitted = await this.bridge.prompt({
       sessionID: input.sessionID,
       text: input.prompt,
       jobID: input.jobID,
       attempt: input.attempt,
       kind: "primary",
+      requestID: input.requestID,
     })
     return { promptMessageID: admitted.messageID }
   }
@@ -169,6 +172,7 @@ export class NativeExecutor implements Executor {
       jobID: input.jobID,
       attempt: input.attempt,
       kind: "rework",
+      requestID: input.requestID,
     })
     return { sessionID: input.sessionID, promptMessageID: admitted.messageID }
   }
@@ -186,12 +190,19 @@ export class NativeExecutor implements Executor {
     const sessions = await this.bridge.findJobSessions(input.workspace.directory, input.jobID)
     const matching = sessions.filter((session) => {
       const metadata = session.metadata?.taskfeed
-      return metadata !== null && typeof metadata === "object" && (metadata as Record<string, unknown>).attempt === input.attempt
+      return (
+        session.location.directory === input.workspace.directory &&
+        metadata !== null &&
+        typeof metadata === "object" &&
+        (metadata as Record<string, unknown>).managed === true &&
+        (metadata as Record<string, unknown>).jobID === input.jobID &&
+        (metadata as Record<string, unknown>).attempt === input.attempt
+      )
     })
     if (matching.length > 1) {
       throw new Error("multiple native sessions match this Taskfeed attempt; refusing to guess")
     }
-    const session = matching[0] ?? (sessions.length === 1 ? sessions[0] : undefined)
+    const session = matching[0]
     if (!session) return undefined
     const messages = await this.bridge.messages(session.id)
     const prompt = messages.find((message) => {
@@ -200,6 +211,7 @@ export class NativeExecutor implements Executor {
         metadata !== null &&
         typeof metadata === "object" &&
         (metadata as Record<string, unknown>).jobID === input.jobID &&
+        (metadata as Record<string, unknown>).attempt === input.attempt &&
         ((metadata as Record<string, unknown>).kind === "primary" || (metadata as Record<string, unknown>).kind === "rework")
       )
     })

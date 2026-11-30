@@ -2,7 +2,7 @@ import { readFile, rename, rm, writeFile } from "node:fs/promises"
 import os from "node:os"
 import path from "node:path"
 import { randomUUID } from "node:crypto"
-import { FileMutex, ensurePrivateDirectory, listJsonFiles, taskfeedRoot } from "./locks.js"
+import { FileMutex, ensurePrivateDirectory, listJsonFiles } from "./locks.js"
 import { stableHash } from "../util/ids.js"
 
 export interface CapacitySlot {
@@ -10,6 +10,7 @@ export interface CapacitySlot {
   readonly jobID: string
   readonly projectKey: string
   readonly token: string
+  readonly generation: number
   readonly state: "active" | "ambiguous"
   readonly acquiredAt: number
   readonly heartbeatAt: number
@@ -22,6 +23,13 @@ export interface CapacitySnapshot {
   readonly used: number
   readonly ambiguous: number
   readonly slots: readonly CapacitySlot[]
+}
+
+interface SlotFence {
+  readonly projectKey: string
+  readonly jobID: string
+  readonly token: string
+  readonly generation?: number
 }
 
 async function readSlot(file: string): Promise<CapacitySlot | undefined> {
@@ -37,7 +45,10 @@ async function readSlot(file: string): Promise<CapacitySlot | undefined> {
     ) {
       return undefined
     }
-    return value as CapacitySlot
+    return {
+      ...(value as CapacitySlot),
+      generation: typeof value.generation === "number" ? value.generation : 1,
+    }
   } catch {
     return undefined
   }
@@ -49,10 +60,21 @@ async function writeJsonAtomic(file: string, value: unknown): Promise<void> {
   await rename(temp, file)
 }
 
+function matches(slot: CapacitySlot, fence: SlotFence): boolean {
+  return (
+    slot.projectKey === fence.projectKey &&
+    slot.jobID === fence.jobID &&
+    slot.token === fence.token &&
+    (fence.generation === undefined || slot.generation === fence.generation)
+  )
+}
+
 /**
  * Server-boundary execution capacity. Slots are file-backed so independent
- * plugin instances and multiple project leaders share one budget. A slot is
- * released only explicitly; ambiguous slots are never timed out into release.
+ * plugin instances and multiple project leaders share one budget. Every
+ * mutation is serialized by the capacity mutex and fenced by token+generation,
+ * so a former owner can never overwrite a newer adoption. Ambiguous slots are
+ * never timed out into release.
  */
 export class CapacityManager {
   private readonly mutex: FileMutex
@@ -75,8 +97,7 @@ export class CapacityManager {
     return path.join(this.slotsDirectory, `${stableHash(`${projectKey}\0${jobID}`, 40)}.json`)
   }
 
-  async list(): Promise<readonly CapacitySlot[]> {
-    await this.ensure()
+  private async listUnlocked(): Promise<readonly CapacitySlot[]> {
     const files = await listJsonFiles(this.slotsDirectory)
     const slots: CapacitySlot[] = []
     for (const file of files) {
@@ -84,6 +105,11 @@ export class CapacityManager {
       if (slot) slots.push(slot)
     }
     return slots.sort((a, b) => a.acquiredAt - b.acquiredAt)
+  }
+
+  async list(): Promise<readonly CapacitySlot[]> {
+    await this.ensure()
+    return await this.listUnlocked()
   }
 
   async snapshot(): Promise<CapacitySnapshot> {
@@ -109,9 +135,11 @@ export class CapacityManager {
       const slotFile = this.fileFor(input.projectKey, input.jobID)
       const existing = await readSlot(slotFile)
       if (existing) {
+        if (input.recover !== true) return undefined
         const adopted: CapacitySlot = {
           ...existing,
           token: randomUUID(),
+          generation: existing.generation + 1,
           state: input.state ?? existing.state,
           heartbeatAt: Date.now(),
           pid: process.pid,
@@ -120,13 +148,14 @@ export class CapacityManager {
         await writeJsonAtomic(slotFile, adopted)
         return adopted
       }
-      const slots = await this.list()
+      const slots = await this.listUnlocked()
       if (slots.length >= this.limit && input.recover !== true) return undefined
       const slot: CapacitySlot = {
         version: 1,
         jobID: input.jobID,
         projectKey: input.projectKey,
         token: randomUUID(),
+        generation: 1,
         state: input.state ?? "active",
         acquiredAt: Date.now(),
         heartbeatAt: Date.now(),
@@ -140,30 +169,42 @@ export class CapacityManager {
     }
   }
 
-  async heartbeat(slot: CapacitySlot): Promise<boolean> {
-    const slotFile = this.fileFor(slot.projectKey, slot.jobID)
-    const current = await readSlot(slotFile)
-    if (!current || current.token !== slot.token) return false
-    await writeJsonAtomic(slotFile, { ...current, heartbeatAt: Date.now() })
-    return true
+  async heartbeat(slot: SlotFence): Promise<boolean> {
+    const lock = await this.mutex.acquire()
+    if (!lock) return false
+    try {
+      const slotFile = this.fileFor(slot.projectKey, slot.jobID)
+      const current = await readSlot(slotFile)
+      if (!current || !matches(current, slot)) return false
+      await writeJsonAtomic(slotFile, { ...current, heartbeatAt: Date.now() })
+      return true
+    } finally {
+      await lock.release()
+    }
   }
 
-  async markAmbiguous(slot: CapacitySlot): Promise<CapacitySlot | undefined> {
-    const slotFile = this.fileFor(slot.projectKey, slot.jobID)
-    const current = await readSlot(slotFile)
-    if (!current || current.token !== slot.token) return undefined
-    const next: CapacitySlot = { ...current, state: "ambiguous", heartbeatAt: Date.now() }
-    await writeJsonAtomic(slotFile, next)
-    return next
+  async markAmbiguous(slot: SlotFence): Promise<CapacitySlot | undefined> {
+    const lock = await this.mutex.acquire()
+    if (!lock) return undefined
+    try {
+      const slotFile = this.fileFor(slot.projectKey, slot.jobID)
+      const current = await readSlot(slotFile)
+      if (!current || !matches(current, slot)) return undefined
+      const next: CapacitySlot = { ...current, state: "ambiguous", heartbeatAt: Date.now() }
+      await writeJsonAtomic(slotFile, next)
+      return next
+    } finally {
+      await lock.release()
+    }
   }
 
-  async release(slot: { projectKey: string; jobID: string; token: string }): Promise<boolean> {
+  async release(slot: SlotFence): Promise<boolean> {
     const lock = await this.mutex.acquire()
     if (!lock) return false
     try {
       const file = this.fileFor(slot.projectKey, slot.jobID)
       const current = await readSlot(file)
-      if (!current || current.token !== slot.token) return false
+      if (!current || !matches(current, slot)) return false
       await rm(file, { force: true })
       return true
     } finally {
@@ -172,9 +213,17 @@ export class CapacityManager {
   }
 
   async releaseJob(projectKey: string, jobID: string): Promise<boolean> {
-    const slot = (await this.list()).find((item) => item.projectKey === projectKey && item.jobID === jobID)
-    if (!slot) return false
-    return await this.release(slot)
+    const lock = await this.mutex.acquire()
+    if (!lock) return false
+    try {
+      const file = this.fileFor(projectKey, jobID)
+      const current = await readSlot(file)
+      if (!current) return false
+      await rm(file, { force: true })
+      return true
+    } finally {
+      await lock.release()
+    }
   }
 }
 

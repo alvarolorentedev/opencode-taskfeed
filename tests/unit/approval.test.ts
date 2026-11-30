@@ -40,7 +40,11 @@ function awaiting(input: { kind?: Gate["kind"]; outcomes?: string[]; remote?: bo
     revision: 4,
     ...(input.kind === "workflow_human"
       ? { providerRevision: 7, nodeID: "review", outcomes: input.outcomes ?? ["approved", "changes_requested"] }
-      : { remoteHeadSHA: "abc123", pullRequestURL: "https://github.com/owner/repo/pull/1", commitSHA: "abc123" }),
+      : {}),
+    remoteHeadSHA: "abc123",
+    pullRequestNumber: 1,
+    pullRequestURL: "https://github.com/owner/repo/pull/1",
+    commitSHA: "abc123",
     status: "open",
   }
   const waiting = transition(created, "starting", "start", Date.now() - 40)
@@ -48,6 +52,14 @@ function awaiting(input: { kind?: Gate["kind"]; outcomes?: string[]; remote?: bo
     job: transition(waiting, "awaiting_approval", "review", Date.now() - 30, { gate }),
     gate,
   }
+}
+
+const pull = {
+  number: 1,
+  url: "https://github.com/owner/repo/pull/1",
+  state: "open" as const,
+  headSHA: "abc123",
+  draft: true,
 }
 
 const comment = (body: string, author = "alice") => ({
@@ -87,6 +99,7 @@ describe("approval commands", () => {
       comment: comment(approvalCommand(gate.id, gate.revision)),
       authorizedUsers: ["alice"],
       currentHeadSHA: "abc123",
+      currentPullRequest: pull,
     })
     expect(result.decision.kind).toBe("approved")
     expect(() =>
@@ -96,6 +109,7 @@ describe("approval commands", () => {
         comment: comment(approvalCommand(gate.id, gate.revision)),
         authorizedUsers: ["alice"],
         currentHeadSHA: "different",
+        currentPullRequest: pull,
       }),
     ).toThrow(/no longer matches/)
   })
@@ -110,6 +124,7 @@ describe("approval commands", () => {
           comment: comment(approvalCommand(gate.id, 3)),
           authorizedUsers: ["alice"],
           currentHeadSHA: "abc123",
+          currentPullRequest: pull,
         }),
       () =>
         validateDecision({
@@ -118,6 +133,7 @@ describe("approval commands", () => {
           comment: comment(approvalCommand(gate.id, gate.revision), "mallory"),
           authorizedUsers: ["alice"],
           currentHeadSHA: "abc123",
+          currentPullRequest: pull,
         }),
       () =>
         validateDecision({
@@ -126,6 +142,7 @@ describe("approval commands", () => {
           comment: { ...comment("not a command"), body: "not a command" },
           authorizedUsers: ["alice"],
           currentHeadSHA: "abc123",
+          currentPullRequest: pull,
         }),
       () =>
         validateDecision({
@@ -137,9 +154,81 @@ describe("approval commands", () => {
           },
           authorizedUsers: ["alice"],
           currentHeadSHA: "abc123",
+          currentPullRequest: pull,
         }),
     ]
     for (const fn of cases) expect(fn).toThrow()
+  })
+
+  it("rejects comments edited into an approval command", () => {
+    const { job: current, gate } = awaiting()
+    const original = comment(approvalCommand(gate.id, gate.revision))
+    expect(() =>
+      validateDecision({
+        job: current,
+        gate,
+        comment: {
+          ...original,
+          createdAt: new Date(gate.createdAt + 1_000).toISOString(),
+          updatedAt: new Date(gate.createdAt + 5_000).toISOString(),
+        },
+        authorizedUsers: ["alice"],
+        currentHeadSHA: "abc123",
+        currentPullRequest: pull,
+      }),
+    ).toThrow(/edited/)
+    expect(() =>
+      validateDecision({
+        job: current,
+        gate,
+        comment: {
+          ...original,
+          createdAt: new Date(gate.createdAt - 60_000).toISOString(),
+          updatedAt: new Date().toISOString(),
+        },
+        authorizedUsers: ["alice"],
+        currentHeadSHA: "abc123",
+        currentPullRequest: pull,
+      }),
+    ).toThrow()
+  })
+
+  it("requires the gate, worktree and current GitHub PR to agree", () => {
+    const { job: current, gate } = awaiting()
+    const base = {
+      job: current,
+      gate,
+      comment: comment(approvalCommand(gate.id, gate.revision)),
+      authorizedUsers: ["alice"],
+      currentHeadSHA: "abc123",
+      currentPullRequest: pull,
+    }
+    expect(() =>
+      validateDecision({ ...base, currentPullRequest: { ...pull, headSHA: "different" } }),
+    ).toThrow(/pull request head/)
+    expect(() =>
+      validateDecision({ ...base, currentPullRequest: { ...pull, state: "closed" } }),
+    ).toThrow(/no longer open/)
+    expect(() =>
+      validateDecision({ ...base, currentPullRequest: { ...pull, draft: false } }),
+    ).toThrow(/not a draft/)
+    expect(() => validateDecision({ ...base, currentHeadSHA: "different" })).toThrow(/worktree HEAD/)
+    expect(() => validateDecision({ ...base, currentPullRequest: undefined })).toThrow(/could not verify/)
+  })
+
+  it("rejects duplicate decision comments", () => {
+    const { job: current, gate } = awaiting()
+    expect(() =>
+      validateDecision({
+        job: current,
+        gate,
+        comment: comment(approvalCommand(gate.id, gate.revision)),
+        authorizedUsers: ["alice"],
+        currentHeadSHA: "abc123",
+        currentPullRequest: pull,
+        processedCommentIDs: [99],
+      }),
+    ).toThrow(/already been processed/)
   })
 
   it("maps workflow decisions only to declared outcomes", () => {
@@ -151,6 +240,7 @@ describe("approval commands", () => {
         comment: comment(approvalCommand(gate.id, gate.revision)),
         authorizedUsers: ["alice"],
         currentHeadSHA: "abc123",
+        currentPullRequest: pull,
       }).decision.outcome,
     ).toBe("approved")
     expect(() =>
@@ -160,6 +250,7 @@ describe("approval commands", () => {
         comment: comment(outcomeCommand(gate.id, gate.revision, "blocked")),
         authorizedUsers: ["alice"],
         currentHeadSHA: "abc123",
+        currentPullRequest: pull,
       }),
     ).toThrow(/not available/)
   })
@@ -181,6 +272,7 @@ describe("approval commands", () => {
         comment: comment(approvalCommand(gate.id, gate.revision)),
         authorizedUsers: ["alice"],
         currentHeadSHA: "abc",
+        currentPullRequest: undefined,
       }),
     ).toThrow(/no remotely accessible pull request/)
   })

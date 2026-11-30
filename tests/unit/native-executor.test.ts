@@ -1,0 +1,210 @@
+import { describe, expect, it } from "vitest"
+import type {
+  NativeAgentInfo,
+  NativeBridge,
+  NativeMessage,
+  NativeSession,
+  PendingPermission,
+  TrustedContextSnapshot,
+} from "../../src/executors/native/bridge.js"
+import { NativeExecutor } from "../../src/executors/native/executor.js"
+import type { IssueTask, Workspace } from "../../src/core/types.js"
+import { MemoryLogger } from "../../src/util/logger.js"
+
+const task: IssueTask = {
+  repository: "owner/repo",
+  number: 1,
+  title: "Fix it",
+  url: "https://github.com/owner/repo/issues/1",
+  body: "body",
+  bodyHash: "hash",
+  labels: ["agent-ready"],
+  updatedAt: new Date().toISOString(),
+  enqueuedBy: "alice",
+  enqueuedAt: Date.now(),
+  comments: [],
+  linkedPullRequests: [],
+}
+
+const workspace: Workspace = {
+  directory: "/tmp/worktree",
+  branch: "taskfeed/issue-1",
+  baseSHA: "base",
+  strategy: "git",
+  createdAt: 1,
+}
+
+class FakeBridge implements NativeBridge {
+  sessions: NativeSession[] = []
+  messagesBySession = new Map<string, NativeMessage[]>()
+  prompts: Array<{ sessionID: string; requestID: string; kind: string }> = []
+  private admitted = new Map<string, string>()
+
+  async validateAgent(name: string): Promise<NativeAgentInfo> {
+    return { id: name, name, mode: "primary", hidden: false }
+  }
+  async createSession(): Promise<NativeSession> {
+    const session: NativeSession = {
+      id: "sess_1",
+      location: { directory: workspace.directory },
+      time: {},
+      metadata: { taskfeed: { jobID: "job1", attempt: 1, managed: true } },
+    }
+    this.sessions.push(session)
+    return session
+  }
+  async ensureLocation(): Promise<void> {}
+  async trustedContext(): Promise<TrustedContextSnapshot> {
+    return { agents: {}, plugins: {} }
+  }
+  async prompt(input: {
+    sessionID: string
+    text: string
+    jobID: string
+    attempt: number
+    kind: string
+    requestID: string
+  }): Promise<{ messageID: string; recovered: boolean }> {
+    this.prompts.push({ sessionID: input.sessionID, requestID: input.requestID, kind: input.kind })
+    const existing = this.admitted.get(input.requestID)
+    if (existing) return { messageID: existing, recovered: true }
+    this.admitted.set(input.requestID, input.requestID)
+    return { messageID: input.requestID, recovered: false }
+  }
+  async getSession(sessionID: string): Promise<NativeSession | undefined> {
+    return this.sessions.find((session) => session.id === sessionID)
+  }
+  async messages(sessionID: string): Promise<readonly NativeMessage[]> {
+    return this.messagesBySession.get(sessionID) ?? []
+  }
+  async permissions(): Promise<readonly PendingPermission[]> {
+    return []
+  }
+  async interrupt(): Promise<boolean> {
+    return true
+  }
+  async findJobSessions(): Promise<readonly NativeSession[]> {
+    return this.sessions
+  }
+  recordIdle(): void {}
+  idleBackground(): readonly string[] | undefined {
+    return undefined
+  }
+}
+
+describe("native executor idempotency", () => {
+  it("passes the deterministic prompt ID to the bridge", async () => {
+    const bridge = new FakeBridge()
+    const executor = new NativeExecutor(bridge, new MemoryLogger())
+    const session = await executor.start({
+      jobID: "job1",
+      task,
+      workspace,
+      prompt: "do it",
+      idempotencyKey: "idem",
+      execution: { type: "agent", name: "build" },
+      attempt: 1,
+    })
+    const admitted = await executor.submit({
+      jobID: "job1",
+      task,
+      workspace,
+      sessionID: session.sessionID,
+      prompt: "do it",
+      requestID: "tf-request",
+      attempt: 1,
+    })
+    expect(admitted.promptMessageID).toBe("tf-request")
+    expect(bridge.prompts[0]?.requestID).toBe("tf-request")
+  })
+
+  it("recovers only a session belonging to the exact job and attempt", async () => {
+    const bridge = new FakeBridge()
+    bridge.sessions = [
+      {
+        id: "sess_1",
+        location: { directory: workspace.directory },
+        time: {},
+        metadata: { taskfeed: { jobID: "job1", attempt: 1, managed: true } },
+      },
+      {
+        id: "sess_2",
+        location: { directory: workspace.directory },
+        time: {},
+        metadata: { taskfeed: { jobID: "job1", attempt: 2, managed: true } },
+      },
+    ]
+    const executor = new NativeExecutor(bridge, new MemoryLogger())
+    const recovered = await executor.recover({ jobID: "job1", workspace, attempt: 2 })
+    expect(recovered?.sessionID).toBe("sess_2")
+    await expect(
+      new NativeExecutor(bridge, new MemoryLogger()).recover({ jobID: "job1", workspace, attempt: 3 }),
+    ).resolves.toBeUndefined()
+  })
+
+  it("refuses multiple candidate sessions and never adopts an arbitrary session", async () => {
+    const bridge = new FakeBridge()
+    bridge.sessions = [
+      {
+        id: "sess_1",
+        location: { directory: workspace.directory },
+        time: {},
+        metadata: { taskfeed: { jobID: "job1", attempt: 1, managed: true } },
+      },
+      {
+        id: "sess_2",
+        location: { directory: workspace.directory },
+        time: {},
+        metadata: { taskfeed: { jobID: "job1", attempt: 1, managed: true } },
+      },
+    ]
+    const executor = new NativeExecutor(bridge, new MemoryLogger())
+    await expect(executor.recover({ jobID: "job1", workspace, attempt: 1 })).rejects.toThrow(/multiple/)
+    bridge.sessions = [
+      {
+        id: "sess_3",
+        location: { directory: workspace.directory },
+        time: {},
+        metadata: { taskfeed: { jobID: "other-job", attempt: 1, managed: true } },
+      },
+    ]
+    await expect(executor.recover({ jobID: "job1", workspace, attempt: 1 })).resolves.toBeUndefined()
+  })
+
+  it("recovers an admitted prompt without resubmitting it", async () => {
+    const bridge = new FakeBridge()
+    const session = await bridge.createSession()
+    bridge.messagesBySession.set(session.id, [
+      {
+        id: "tf-primary",
+        type: "user",
+        metadata: { taskfeed: { jobID: "job1", attempt: 1, kind: "primary" } },
+      },
+    ])
+    const executor = new NativeExecutor(bridge, new MemoryLogger())
+    const recovered = await executor.recover({
+      jobID: "job1",
+      workspace,
+      attempt: 1,
+    })
+    expect(recovered?.promptMessageID).toBe("tf-primary")
+  })
+
+  it("uses the stable decision request ID for native continuations", async () => {
+    const bridge = new FakeBridge()
+    const executor = new NativeExecutor(bridge, new MemoryLogger())
+    const input = {
+      jobID: "job1",
+      task,
+      sessionID: "sess_1",
+      workspaceDirectory: workspace.directory,
+      gate: { id: "gate" },
+      decision: { kind: "changes_requested" as const, feedback: "add tests" },
+      requestID: "tf-decision",
+      attempt: 1,
+    }
+    await executor.respond(input)
+    await executor.respond(input)
+    expect(bridge.prompts.map((prompt) => prompt.requestID)).toEqual(["tf-decision", "tf-decision"])
+  })
+})

@@ -95,6 +95,7 @@ export const ExecutionRefSchema = z.object({
   runID: z.string().optional(),
   runRevision: z.number().int().nonnegative().optional(),
   promptMessageID: z.string().optional(),
+  promptRequestID: z.string().optional(),
   rootSessionID: z.string().optional(),
   startedAt: z.number().int().nonnegative(),
   lastObservedAt: z.number().int().nonnegative().optional(),
@@ -103,6 +104,7 @@ export type ExecutionRef = z.infer<typeof ExecutionRefSchema>
 
 export const CapacityRefSchema = z.object({
   token: z.string(),
+  generation: z.number().int().nonnegative().default(1),
   state: z.enum(["active", "ambiguous"]),
 })
 export type CapacityRef = z.infer<typeof CapacityRefSchema>
@@ -264,6 +266,12 @@ export interface LinkedPullRequest {
   readonly url: string
   readonly state: "open" | "closed" | "merged"
   readonly headSHA?: string
+  readonly draft?: boolean
+}
+
+export interface PullRequestInfo extends LinkedPullRequest {
+  readonly headSHA: string
+  readonly draft: boolean
 }
 
 export interface IssueTask {

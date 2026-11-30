@@ -12,6 +12,7 @@ import { ServerBackendsProvider } from "./server-backends.js"
 import { PLUGIN_NAME, PLUGIN_VERSION } from "../version.js"
 import { FlowgraphRpc } from "../executors/flowgraph/rpc.js"
 import { FlowgraphWorker } from "../executors/flowgraph/worker.js"
+import { applyTrustedAgents, trustedAgentsKey, type AgentEditorLike } from "../executors/native/trust.js"
 
 export interface TaskfeedServiceOptions {
   readonly ctx: OpenCodePluginContext
@@ -23,6 +24,7 @@ export class TaskfeedService {
   readonly engine: TaskfeedEngine
   readonly bridge: OpenCodeNativeBridge
   private readonly lease: FileLease
+  private readonly store: ProjectStore
   private readonly logger: Logger
   private readonly onChange?: (snapshot: TaskfeedSnapshot) => void | Promise<void>
   private timer?: ReturnType<typeof setInterval>
@@ -32,6 +34,7 @@ export class TaskfeedService {
   private closed = false
   private readonly canLead: boolean
   private readonly worker?: FlowgraphWorker
+  private readonly disposeTrust?: () => Promise<void>
 
   static async create(options: TaskfeedServiceOptions): Promise<TaskfeedService> {
     const projectID = options.ctx.location.project.id
@@ -72,7 +75,9 @@ export class TaskfeedService {
       projectKey,
       canonicalDirectory: canonical,
       kv,
+      schedulerGeneration: () => lease.token,
     })
+    const canLead = path.resolve(options.ctx.location.directory) === path.resolve(canonical)
     const engine = new TaskfeedEngine({
       projectID,
       canonicalDirectory: canonical,
@@ -82,8 +87,8 @@ export class TaskfeedService {
       leader,
       provider,
       logger: options.logger,
+      canLead,
     })
-    const canLead = path.resolve(options.ctx.location.directory) === path.resolve(canonical)
     const worker = canLead
       ? undefined
       : new FlowgraphWorker({
@@ -91,15 +96,30 @@ export class TaskfeedService {
           projectKey,
           directory: options.ctx.location.directory,
           client: options.ctx.rpc(FlowgraphRpc) as never,
+          trust: () => bridge.trustedContext(options.ctx.location.directory),
           logger: options.logger,
         })
+    let disposeTrust: (() => Promise<void>) | undefined
+    if (!canLead) {
+      const definitions = await kv.get(trustedAgentsKey(projectKey)).catch(() => undefined)
+      if (definitions !== null && typeof definitions === "object" && !Array.isArray(definitions)) {
+        const registration = await options.ctx.agent.transform((editor) =>
+          applyTrustedAgents(editor as unknown as AgentEditorLike, definitions as Record<string, unknown>),
+        )
+        disposeTrust = () => registration.dispose()
+      } else {
+        options.logger.debug("Taskfeed worktree has no canonical agent snapshot yet; native execution is unaffected")
+      }
+    }
     return new TaskfeedService({
       engine,
       bridge,
       lease,
+      store,
       logger: options.logger,
       canLead,
       ...(worker === undefined ? {} : { worker }),
+      ...(disposeTrust === undefined ? {} : { disposeTrust }),
       ...(options.onChange === undefined ? {} : { onChange: options.onChange }),
     })
   }
@@ -108,17 +128,21 @@ export class TaskfeedService {
     engine: TaskfeedEngine
     bridge: OpenCodeNativeBridge
     lease: FileLease
+    store: ProjectStore
     logger: Logger
     canLead: boolean
     worker?: FlowgraphWorker
+    disposeTrust?: () => Promise<void>
     onChange?: (snapshot: TaskfeedSnapshot) => void | Promise<void>
   }) {
     this.engine = input.engine
     this.bridge = input.bridge
     this.lease = input.lease
+    this.store = input.store
     this.logger = input.logger
     this.canLead = input.canLead
     this.worker = input.worker
+    this.disposeTrust = input.disposeTrust
     this.onChange = input.onChange
   }
 
@@ -146,7 +170,10 @@ export class TaskfeedService {
     if (this.timer) clearInterval(this.timer)
     this.timer = undefined
     await this.worker?.stop()
+    await this.disposeTrust?.()
+    const generation = this.lease.token
     await this.lease.release()
+    if (generation) await this.store.clearSchedulerGeneration(generation).catch(() => undefined)
   }
 
   async snapshot(): Promise<TaskfeedSnapshot> {
@@ -154,17 +181,20 @@ export class TaskfeedService {
   }
 
   async setEnabled(enabled: boolean): Promise<TaskfeedSnapshot> {
+    this.requireCanLead("change automation")
     await this.engine.setEnabled(enabled)
     await this.tick()
     return await this.engine.snapshot()
   }
 
   async setPaused(paused: boolean): Promise<TaskfeedSnapshot> {
+    this.requireCanLead("pause automation")
     await this.engine.setPaused(paused)
     return await this.engine.snapshot()
   }
 
   async refresh(): Promise<TaskfeedSnapshot> {
+    this.requireCanLead("refresh automation")
     await this.engine.refresh()
     return await this.engine.snapshot()
   }
@@ -173,22 +203,40 @@ export class TaskfeedService {
     action: "dispatch" | "cancel" | "retry" | "cleanup_workspace" | "pause_workflow" | "resume_workflow"
     jobID: string
   }): Promise<TaskfeedSnapshot> {
+    this.requireCanLead(`request ${input.action}`)
     await this.engine.requestControl({ ...input, requestedBy: "tui" })
     await this.tick()
     return await this.engine.snapshot()
   }
 
+  private requireCanLead(action: string): void {
+    if (!this.canLead) {
+      throw new Error(`Taskfeed cannot ${action} from a worktree observer; use the canonical checkout.`)
+    }
+  }
+
   private async attemptLeadership(): Promise<void> {
-    if (this.closed || (await this.lease.isLeader())) return
+    if (!this.canLead || this.closed) return
+    if (await this.lease.isLeader()) {
+      if (this.lease.token) await this.store.setSchedulerGeneration(this.lease.token).catch(() => undefined)
+      return
+    }
     const acquired = await this.lease.acquire()
     if (acquired) {
+      if (this.lease.token) {
+        await this.store.setSchedulerGeneration(this.lease.token).catch((error) => {
+          this.logger.warn("could not publish the scheduler generation for Flowgraph workers", {
+            error: error instanceof Error ? error.message : String(error),
+          })
+        })
+      }
       this.logger.info("Taskfeed acquired scheduler ownership")
       this.lastHeartbeat = Date.now()
     }
   }
 
   private async tick(): Promise<void> {
-    if (this.closed) return
+    if (this.closed || !this.canLead) return
     const now = Date.now()
     if (!(await this.lease.isLeader())) {
       if (now - this.lastAttempt >= 5_000) {
@@ -199,7 +247,9 @@ export class TaskfeedService {
     }
     if (now - this.lastHeartbeat >= 5_000) {
       this.lastHeartbeat = now
+      const generation = this.lease.token
       if (!(await this.lease.heartbeat())) {
+        if (generation) await this.store.clearSchedulerGeneration(generation).catch(() => undefined)
         this.logger.warn("Taskfeed scheduler ownership was lost")
         return
       }

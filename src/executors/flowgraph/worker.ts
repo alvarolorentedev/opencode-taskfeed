@@ -1,7 +1,17 @@
+import path from "node:path"
 import { z } from "zod"
 import type { Logger } from "../../util/logger.js"
 import type { KVPort } from "../../storage/jobs.js"
+import { FileMutex, taskfeedRoot } from "../../storage/locks.js"
 import { stableHash, uuid } from "../../util/ids.js"
+import type { TrustedContextSnapshot } from "../native/bridge.js"
+
+const TrustSnapshot = z
+  .object({
+    agents: z.record(z.string(), z.string()),
+    plugins: z.record(z.string(), z.string()),
+  })
+  .strict()
 
 export const WorkerRequestSchema = z
   .object({
@@ -21,6 +31,9 @@ export const WorkerRequestSchema = z
     input: z.unknown().optional(),
     directory: z.string().min(1),
     createdAt: z.number().int().nonnegative(),
+    expiresAt: z.number().int().nonnegative(),
+    generation: z.string().min(1),
+    trust: TrustSnapshot.optional(),
   })
   .strict()
 
@@ -33,6 +46,7 @@ export const WorkerResponseSchema = z
     ok: z.boolean(),
     output: z.unknown().optional(),
     error: z.string().optional(),
+    errorCode: z.enum(["expired", "cancelled", "obsolete_generation", "untrusted_context", "failed"]).optional(),
     completedAt: z.number().int().nonnegative(),
   })
   .strict()
@@ -52,6 +66,8 @@ const METHODS: readonly Method[] = [
   "cancelRun",
 ]
 
+const SIDE_EFFECTS = new Set<Method>(["startRun", "respondRun", "pauseRun", "resumeRun", "cancelRun"])
+
 function workerKey(projectKey: string, directory: string): string {
   return stableHash(`${projectKey}\0${directory}`, 40)
 }
@@ -68,10 +84,26 @@ export function workerResponseKey(projectKey: string, directory: string, id: str
   return `flowgraph-worker/${projectKey}/responses/${workerKey(projectKey, directory)}/${id}`
 }
 
+export function workerCancelKey(projectKey: string, directory: string, id: string): string {
+  return `flowgraph-worker/${projectKey}/cancelled/${workerKey(projectKey, directory)}/${id}`
+}
+
+export function workerSchedulerGenerationKey(projectKey: string): string {
+  return `${projectKey}/scheduler-generation`
+}
+
+function sameTrust(left: TrustedContextSnapshot, right: TrustedContextSnapshot): boolean {
+  return JSON.stringify(left.agents) === JSON.stringify(right.agents) && JSON.stringify(left.plugins) === JSON.stringify(right.plugins)
+}
+
 /**
  * A non-canonical Taskfeed instance proxies Flowgraph RPC for its own location.
  * Server plugins cannot pass another location to ctx.rpc, so this storage-backed
  * worker is the supported way to invoke the location-scoped Flowgraph plugin.
+ * Requests carry an expiry, scheduler generation and trusted-context snapshot.
+ * A local file lease claims one request per worker; a crash leaves the request
+ * in place and the next worker retries it. Flowgraph's deterministic requestID
+ * remains the final idempotency boundary for side effects.
  */
 type LocalClient = Readonly<Record<string, ((input?: unknown) => Promise<unknown>) | undefined>>
 
@@ -80,6 +112,7 @@ export class FlowgraphWorker {
   private timer?: ReturnType<typeof setInterval>
   private running = false
   private lastReadyAt = 0
+  private claimRoot?: string
 
   constructor(
     private readonly options: {
@@ -88,13 +121,20 @@ export class FlowgraphWorker {
       readonly directory: string
       readonly client: LocalClient
       readonly logger: Logger
+      readonly trust?: () => Promise<TrustedContextSnapshot>
+      readonly claimRoot?: string
       readonly now?: () => number
     },
   ) {
     this.client = options.client
   }
 
+  private now(): number {
+    return this.options.now?.() ?? Date.now()
+  }
+
   async start(): Promise<void> {
+    this.claimRoot = this.options.claimRoot ?? (await taskfeedRoot())
     await this.heartbeat()
     this.timer = setInterval(() => void this.tick(), 250)
     this.timer.unref?.()
@@ -124,22 +164,14 @@ export class FlowgraphWorker {
     this.running = true
     try {
       await this.heartbeat()
+      const generationValue = await this.options.kv.get(workerSchedulerGenerationKey(this.options.projectKey))
+      const schedulerGeneration = typeof generationValue === "string" ? generationValue : undefined
       const prefix = workerRequestPrefix(this.options.projectKey, this.options.directory)
       let after: string | undefined
       for (;;) {
         const page = await this.options.kv.scan({ prefix, ...(after === undefined ? {} : { after }), limit: 20 })
         for (const entry of page.entries) {
-          const parsed = WorkerRequestSchema.safeParse(entry.value)
-          await this.options.kv.remove(entry.key).catch(() => undefined)
-          if (!parsed.success) continue
-          const request = parsed.data
-          if (request.directory !== this.options.directory) continue
-          if (!METHODS.includes(request.method)) continue
-          const response = await this.execute(request)
-          await this.options.kv.set(
-            workerResponseKey(this.options.projectKey, this.options.directory, request.id),
-            response as never,
-          )
+          await this.process(entry.key, entry.value, schedulerGeneration)
         }
         if (page.next === undefined) break
         after = page.next
@@ -153,6 +185,110 @@ export class FlowgraphWorker {
     }
   }
 
+  private async process(key: string, value: unknown, schedulerGeneration: string | undefined): Promise<void> {
+    const parsed = WorkerRequestSchema.safeParse(value)
+    if (!parsed.success) {
+      await this.options.kv.remove(key).catch(() => undefined)
+      return
+    }
+    const request = parsed.data
+    if (request.directory !== this.options.directory || !METHODS.includes(request.method)) {
+      await this.options.kv.remove(key).catch(() => undefined)
+      return
+    }
+    const responseKey = workerResponseKey(this.options.projectKey, this.options.directory, request.id)
+    if ((await this.options.kv.get(responseKey)) !== undefined) {
+      await this.options.kv.remove(key).catch(() => undefined)
+      return
+    }
+    if (this.now() > request.expiresAt) {
+      await this.respond(key, request, this.failure(request, "expired", "Flowgraph worker request expired"))
+      return
+    }
+    if ((await this.options.kv.get(workerCancelKey(this.options.projectKey, this.options.directory, request.id))) !== undefined) {
+      await this.respond(key, request, this.failure(request, "cancelled", "Flowgraph worker request was cancelled"))
+      return
+    }
+    const claim = await this.claim(request.id)
+    if (!claim) return
+    let heartbeat: ReturnType<typeof setInterval> | undefined
+    try {
+      const current = WorkerRequestSchema.safeParse(await this.options.kv.get(key))
+      if (!current.success) return
+      const claimed = current.data
+      if (this.now() > claimed.expiresAt) {
+        await this.respond(key, claimed, this.failure(claimed, "expired", "Flowgraph worker request expired"))
+        return
+      }
+      if ((await this.options.kv.get(workerCancelKey(this.options.projectKey, this.options.directory, claimed.id))) !== undefined) {
+        await this.respond(key, claimed, this.failure(claimed, "cancelled", "Flowgraph worker request was cancelled"))
+        return
+      }
+      if (SIDE_EFFECTS.has(claimed.method)) {
+        if (!schedulerGeneration || claimed.generation !== schedulerGeneration) {
+          await this.respond(
+            key,
+            claimed,
+            this.failure(claimed, "obsolete_generation", "Flowgraph request belongs to an obsolete scheduler generation"),
+          )
+          return
+        }
+        if (!claimed.trust || !this.options.trust) {
+          await this.respond(
+            key,
+            claimed,
+            this.failure(claimed, "untrusted_context", "Flowgraph side effects require a trusted context snapshot"),
+          )
+          return
+        }
+        const currentTrust = await this.options.trust()
+        if (!sameTrust(currentTrust, claimed.trust)) {
+          await this.respond(
+            key,
+            claimed,
+            this.failure(claimed, "untrusted_context", "Worktree agent or plugin definitions no longer match the canonical snapshot"),
+          )
+          return
+        }
+      }
+      heartbeat = setInterval(() => void claim.heartbeat(), 5_000)
+      heartbeat.unref?.()
+      const response = await this.execute(claimed)
+      await this.respond(key, claimed, response)
+    } finally {
+      if (heartbeat) clearInterval(heartbeat)
+      await claim.release().catch(() => undefined)
+    }
+  }
+
+  private async claim(id: string) {
+    if (!this.claimRoot) return undefined
+    const mutex = new FileMutex(
+      path.join(this.claimRoot, "flowgraph-worker", workerKey(this.options.projectKey, this.options.directory), `${stableHash(id, 40)}.lock`),
+      { staleMs: 30_000, waitMs: 0 },
+    )
+    return await mutex.tryAcquire()
+  }
+
+  private failure(request: WorkerRequest, errorCode: NonNullable<WorkerResponse["errorCode"]>, error: string): WorkerResponse {
+    return { version: 1, id: request.id, ok: false, error, errorCode, completedAt: this.now() }
+  }
+
+  private async respond(key: string, request: WorkerRequest, response: WorkerResponse): Promise<void> {
+    try {
+      await this.options.kv.set(
+        workerResponseKey(this.options.projectKey, this.options.directory, request.id),
+        response as never,
+      )
+      await this.options.kv.remove(key).catch(() => undefined)
+    } catch (error) {
+      this.options.logger.warn("Flowgraph worker could not publish its response; the request will be retried", {
+        requestID: request.id,
+        error: error instanceof Error ? error.message : String(error),
+      })
+    }
+  }
+
   private async execute(request: WorkerRequest): Promise<WorkerResponse> {
     try {
       const method = this.client[request.method]
@@ -163,7 +299,7 @@ export class FlowgraphWorker {
         id: request.id,
         ok: true,
         output,
-        completedAt: Date.now(),
+        completedAt: this.now(),
       }
     } catch (error) {
       return {
@@ -171,7 +307,8 @@ export class FlowgraphWorker {
         id: request.id,
         ok: false,
         error: error instanceof Error ? error.message : String(error),
-        completedAt: Date.now(),
+        errorCode: "failed",
+        completedAt: this.now(),
       }
     }
   }
@@ -189,6 +326,9 @@ export class WorkerFlowgraphClient {
   private readonly logger: Logger
   private readonly timeoutMs: number
   private readonly readyTimeoutMs: number
+  private readonly generation: () => string | undefined
+  private readonly trust?: () => Promise<TrustedContextSnapshot>
+  private readonly now: () => number
 
   constructor(options: {
     kv: KVPort
@@ -196,8 +336,11 @@ export class WorkerFlowgraphClient {
     canonicalDirectory: string
     localClient: LocalClient
     logger: Logger
+    generation: () => string | undefined
+    trust?: () => Promise<TrustedContextSnapshot>
     timeoutMs?: number
     readyTimeoutMs?: number
+    now?: () => number
   }) {
     this.kv = options.kv
     this.projectKey = options.projectKey
@@ -206,6 +349,9 @@ export class WorkerFlowgraphClient {
     this.logger = options.logger
     this.timeoutMs = options.timeoutMs ?? 60_000
     this.readyTimeoutMs = options.readyTimeoutMs ?? 20_000
+    this.generation = options.generation
+    this.trust = options.trust
+    this.now = options.now ?? Date.now
   }
 
   private async call(method: Method, input: unknown, directory?: string): Promise<unknown> {
@@ -215,15 +361,15 @@ export class WorkerFlowgraphClient {
       return await local(input)
     }
     const readyKey = workerReadyKey(this.projectKey, directory)
-    const deadline = Date.now() + this.readyTimeoutMs
+    const deadline = this.now() + this.readyTimeoutMs
     for (;;) {
       const ready = await this.kv.get(readyKey)
       if (ready !== undefined) {
         const at =
           ready !== null && typeof ready === "object" && "at" in ready && typeof ready.at === "number" ? ready.at : 0
-        if (Date.now() - at < 30_000) break
+        if (this.now() - at < 30_000) break
       }
-      if (Date.now() >= deadline) {
+      if (this.now() >= deadline) {
         throw new Error(
           `No Taskfeed Flowgraph worker is active at ${directory}. Configure Taskfeed and Flowgraph globally or commit their plugin config so the worktree location can load them.`,
         )
@@ -231,17 +377,28 @@ export class WorkerFlowgraphClient {
       await new Promise((resolve) => setTimeout(resolve, 250))
     }
     const id = `fgrpc_${uuid()}`
+    const generation = this.generation()
+    if (!generation) throw new Error("Taskfeed scheduler generation is unavailable; refusing a Flowgraph side effect")
+    const snapshot = SIDE_EFFECTS.has(method) ? await this.trust?.() : undefined
+    const trust = snapshot ? { agents: snapshot.agents, plugins: snapshot.plugins } : undefined
+    if (SIDE_EFFECTS.has(method) && !trust) {
+      throw new Error("Taskfeed cannot establish a canonical trusted context for the Flowgraph worker")
+    }
     const request: WorkerRequest = {
       version: 1,
       id,
       method,
       ...(input === undefined ? {} : { input }),
       directory,
-      createdAt: Date.now(),
+      createdAt: this.now(),
+      expiresAt: this.now() + this.timeoutMs,
+      generation,
+      ...(trust === undefined ? {} : { trust }),
     }
-    await this.kv.set(`${workerRequestPrefix(this.projectKey, directory)}${id}`, request as never)
+    const requestKey = `${workerRequestPrefix(this.projectKey, directory)}${id}`
+    await this.kv.set(requestKey, request as never)
     const responseKey = workerResponseKey(this.projectKey, directory, id)
-    const responseDeadline = Date.now() + this.timeoutMs
+    const responseDeadline = this.now() + this.timeoutMs
     try {
       for (;;) {
         const value = await this.kv.get(responseKey)
@@ -251,12 +408,28 @@ export class WorkerFlowgraphClient {
           if (!response.data.ok) throw new Error(response.data.error ?? `Flowgraph ${method} failed`)
           return response.data.output
         }
-        if (Date.now() >= responseDeadline) throw new Error(`Flowgraph ${method} timed out in the worktree worker`)
+        if (this.now() >= responseDeadline) {
+          await this.cancel(directory, id)
+          throw new Error(`Flowgraph ${method} timed out in the worktree worker`)
+        }
         await new Promise((resolve) => setTimeout(resolve, 100))
       }
+    } catch (error) {
+      throw error
     } finally {
       await this.kv.remove(responseKey).catch(() => undefined)
     }
+  }
+
+  private async cancel(directory: string, id: string): Promise<void> {
+    await this.kv
+      .set(workerCancelKey(this.projectKey, directory, id), {
+        id,
+        at: this.now(),
+        expiresAt: this.now() + this.timeoutMs,
+      } as never)
+      .catch(() => undefined)
+    await this.kv.remove(`${workerRequestPrefix(this.projectKey, directory)}${id}`).catch(() => undefined)
   }
 
   async capabilities(input?: unknown, options?: { location?: { directory?: string } }): Promise<unknown> {

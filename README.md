@@ -138,7 +138,7 @@ gh issue create --title "Fix connection timeout" --body "..."
 gh issue edit <number> --add-label agent-ready
 ```
 
-The label alone is not authorization. Taskfeed checks the issue timeline and accepts the ready label only when the actor is in `enqueue_users` (which defaults to `authorized_users`).
+The label alone is not authorization. Taskfeed checks the current issue labels and the latest active label event in the issue timeline, and requires the actor to be in `enqueue_users` (which defaults to `authorized_users`). Removal withdraws authorization; removal and reapplication are revalidated immediately before a durable job is created.
 
 5. A native agent must commit its change and leave the worktree clean. Taskfeed does not auto-commit dirty files. With publication enabled it pushes the Taskfeed branch, creates/reuses a draft PR, and publishes a review gate. If publication is disabled or fails, the job is blocked as local-only rather than presented as ready for independent review.
 
@@ -176,7 +176,7 @@ For a Flowgraph human gate whose declared outcomes are not `approved` / `changes
 /taskfeed outcome <gate-id> <revision> <declared-outcome>
 ```
 
-Only configured `authorized_users` are accepted. Decisions are bound to the repository, issue, job, current run/gate, exact revision, and the captured remote commit SHA. Stale, duplicate, malformed, unauthorized and pre-gate commands are rejected. Natural language is never treated as approval.
+Only configured `authorized_users` are accepted. Decisions are bound to the repository, issue, job, current run/gate, exact revision, and the captured remote commit SHA. Before acceptance and again before forwarding, Taskfeed fetches the live PR and requires it to be open and a draft, with the gate SHA, current worktree HEAD and current PR head SHA all equal. Edited comments are rejected. Stale, duplicate, malformed, unauthorized and pre-gate commands are rejected. Natural language is never treated as approval.
 
 GitHub comments are attributed to an account, not to a human or bot behind that account. If ChatGPT and a developer share one GitHub identity, GitHub cannot distinguish them. Authorization is an explicit delegation to that identity.
 
@@ -212,11 +212,14 @@ publication:
 When enabled, Taskfeed:
 
 - refuses dirty worktrees;
-- scans the committed diff for protected paths, likely secrets and files larger than 1 MiB;
+- inspects every committed changed file, including added, modified and renamed paths, for protected/generated paths, symlinks, submodules, size limits and common credential/private-key markers;
+- blocks files larger than the configured `max_file_bytes` (default 1 MiB);
 - pushes only a recorded Taskfeed-owned branch, never force-pushes;
-- creates a draft PR or reuses one open PR for that branch;
+- creates a draft PR or reuses one open, still-draft PR for that branch;
 - verifies the remote head SHA;
 - records the PR URL and exact SHA on the review gate.
+
+Draft enforcement is mandatory. `publication.draft_pull_request` must be `true`; configurations that disable it are rejected.
 
 If publication is disabled or fails, the result is shown as local-only and the job is blocked; no approval gate is published. Automatic merging and deployment are not implemented.
 
@@ -337,9 +340,11 @@ State is durable in OpenCode's native plugin storage; scheduler/state locks and 
 | `publication.enabled` | `false` | Explicit opt-in for push/draft PR. |
 | `publication.remote` | `origin` | Git remote. |
 | `publication.base_branch` | repository default | PR base. |
-| `publication.draft_pull_request` | `true` | Creates draft PRs. |
+| `publication.draft_pull_request` | `true` | Must be `true`; draft enforcement cannot be disabled. |
 | `publication.branch_prefix` | `taskfeed/` | Taskfeed-owned branches only. |
-| `publication.protected_paths` | safe defaults | Publication is blocked when changed. |
+| `publication.protected_paths` | safe defaults | Nested secret/credential paths block publication when changed. |
+| `publication.generated_artifacts` | safe defaults | Generated paths that block publication. |
+| `publication.max_file_bytes` | `1048576` | Per-file publication size limit. |
 
 Unknown keys and unsupported modes are rejected. Configuration is read only from the canonical checkout; edits made by an agent inside a worktree cannot change scheduler permissions or trusted configuration.
 
@@ -403,4 +408,8 @@ Flowgraph coverage resolves the Flowgraph plugin from `../opencode-flowgraph` or
 - One scheduler owner is supported per local machine; cross-host coordination is not.
 - No browser automation, ChatGPT session automation, Jira/Linear/GitLab adapters, or separate dashboard.
 - The TUI and server must see the same OpenCode server to share RPC state.
+- Approval edit detection uses GitHub REST second precision; an edit within the same second as creation is indistinguishable.
+- Worktrees are not a sandbox. Taskfeed pins/hashes agent and plugin context at supported RPC boundaries, but cannot revoke plugin code already loaded in the worktree process.
+- Flowgraph executes nodes between Taskfeed observations; trusted-context checks happen at start, respond and observation boundaries.
+- The internal publication scanner is a conservative denylist, not a full secret-scanning product.
 - Real-model and real-GitHub-mutation verification is opt-in.

@@ -70,15 +70,36 @@ Awaiting-approval jobs do not consume execution capacity. Pending native permiss
 
 ## Approvals and enqueue authorization
 
-At least one `enqueue_users` entry is required. It defaults to `authorized_users`. An issue ready label is accepted only when GitHub's issue timeline shows that an allowed account applied it. A label alone is never authorization.
+At least one `enqueue_users` entry is required. It defaults to `authorized_users`. An issue ready label is accepted only when the latest active application of every configured ready label was made by an allowed account. Label removal withdraws authorization; removal and reapplication are evaluated from the current issue labels and timeline immediately before a durable job is created. A label alone is never authorization.
 
-`authorized_users` is the allowlist for approval commands and must be non-empty for native agent execution. GitHub cannot distinguish two users sharing one authenticated identity; delegation is explicit.
+`authorized_users` is the allowlist for approval commands and must be non-empty for native agent execution. Approval requires an unedited comment that matches the gate ID/revision and a live draft PR whose head SHA, the gate's reviewed SHA and the current worktree HEAD all agree. The check is repeated immediately before forwarding. GitHub cannot distinguish two users sharing one authenticated identity; delegation is explicit.
 
 ## Publication
 
 Publication is disabled by default. Enabling it authorizes Taskfeed to push a Taskfeed-owned branch and create/reuse a draft PR. It never force-pushes, merges, deploys or writes a non-Taskfeed branch.
 
-The worktree must be clean. The agent must commit. Publication scans for protected paths, likely secret material, and files over 1 MiB. Failure blocks external review.
+The worktree must be clean. The agent must commit. Publication always creates a draft PR; `draft_pull_request` is accepted only as `true`, and existing PRs must still be open drafts. Publication scans every committed changed path and file for protected paths, generated artifacts, symlinks, submodules, size limits and common credential/private-key markers. Failure blocks external review.
+
+```yaml
+publication:
+  enabled: true
+  protected_paths:
+    - "**/.env"
+    - "**/.env.*"
+    - "**/.npmrc"
+    - "**/.pypirc"
+    - "**/.aws/**"
+    - "**/.ssh/**"
+    - "**/*.pem"
+    - "**/*.key"
+  generated_artifacts:
+    - "**/dist/**"
+    - "**/coverage/**"
+    - "**/*.tgz"
+  max_file_bytes: 1048576
+```
+
+Defaults include nested `.env`, `.npmrc`, `.pypirc`, `.aws`, `.ssh`, private key/certificate patterns and a generated-artifact denylist. The scanner is a conservative internal denylist; add repository-specific paths or use an external scanner if your policy requires more.
 
 ## Global defaults
 
@@ -97,4 +118,6 @@ OpenCode does not provide a native per-repository Taskfeed defaults mechanism. R
 
 ## Rejecting configuration
 
-Missing, non-regular or oversized files, symlinks, invalid YAML, unknown keys, invalid labels, unavailable agents/workflows and incomplete authorization are surfaced in the TUI and stop new work. They never cause a silent fallback.
+Missing, non-regular or oversized files, symlinks, invalid YAML, unknown keys, invalid labels, unavailable agents/workflows, incomplete authorization and `draft_pull_request: false` are surfaced in the TUI and stop new work. They never cause a silent fallback.
+
+Flowgraph execution additionally requires the effective worktree agent/plugin context to match the canonical snapshot. Taskfeed pins canonical agent definitions in worktree locations and fails closed when the worker sees a mismatch. Existing installations that changed `draft_pull_request` to `false` must remove the key or set it to `true`.

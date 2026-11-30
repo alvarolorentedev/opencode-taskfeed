@@ -1,13 +1,18 @@
-import type { DecisionComment, Gate, Job, PendingDecision } from "./types.js"
+import type { DecisionComment, Gate, Job, PullRequestInfo } from "./types.js"
 
 export type DecisionErrorCode =
   | "malformed"
   | "unauthorized"
   | "stale"
+  | "edited"
+  | "artifact_changed"
   | "duplicate"
   | "invalid_state"
   | "forbidden"
   | "missing_remote_artifact"
+
+/** GitHub REST timestamps have second precision. */
+const EDIT_TOLERANCE_MS = 1_000
 
 export class DecisionError extends Error {
   constructor(
@@ -33,6 +38,7 @@ export interface DecisionContext {
   readonly comment: DecisionComment
   readonly authorizedUsers: readonly string[]
   readonly currentHeadSHA: string | undefined
+  readonly currentPullRequest: PullRequestInfo | undefined
   readonly processedCommentIDs?: readonly number[]
 }
 
@@ -91,6 +97,14 @@ export function validateDecision(context: DecisionContext): {
   const { job, gate, comment } = context
   const command = parseApprovalComment(comment)
   if (!command) throw new DecisionError("malformed", "The command is not a valid Taskfeed approval command.")
+  const created = Date.parse(comment.createdAt)
+  const updated = Date.parse(comment.updatedAt)
+  if (!Number.isFinite(created) || !Number.isFinite(updated)) {
+    throw new DecisionError("edited", "The comment timestamps are invalid, so Taskfeed cannot prove it is unedited.")
+  }
+  if (updated < created || updated - created > EDIT_TOLERANCE_MS) {
+    throw new DecisionError("edited", "The approval comment was edited; edited comments are never accepted.")
+  }
   if (!context.authorizedUsers.map((value) => value.toLowerCase()).includes(comment.author.toLowerCase())) {
     throw new DecisionError("unauthorized", "The commenter is not authorized to decide this gate.")
   }
@@ -103,23 +117,42 @@ export function validateDecision(context: DecisionContext): {
   if (gate.status !== "open") throw new DecisionError("duplicate", "This gate has already been decided.")
   if (gate.id !== command.gateID) throw new DecisionError("stale", "The gate ID does not match the pending gate.")
   if (command.revision !== gate.revision) throw new DecisionError("stale", "The approval revision is stale.")
-  const created = Date.parse(comment.createdAt)
-  if (!Number.isFinite(created) || created < gate.createdAt - 1_000) {
+  if (created < gate.createdAt - 1_000) {
     throw new DecisionError("stale", "The approval comment predates the gate.")
   }
   if (gate.decisionCommentID !== undefined) {
     throw new DecisionError("duplicate", "A decision has already been recorded for this gate.")
   }
-  if (gate.kind === "native_review" && (!gate.pullRequestURL || !gate.remoteHeadSHA)) {
+  if (!gate.pullRequestNumber || !gate.pullRequestURL || !gate.remoteHeadSHA || !gate.commitSHA) {
     throw new DecisionError(
       "missing_remote_artifact",
-      "This gate has no remotely accessible pull request and commit, so it cannot be approved externally.",
+      "This gate has no remotely accessible pull request and reviewed commit, so it cannot be approved externally.",
     )
   }
-  if (gate.remoteHeadSHA) {
-    if (!context.currentHeadSHA || context.currentHeadSHA !== gate.remoteHeadSHA) {
-      throw new DecisionError("stale", "The worktree HEAD no longer matches the remotely reviewed commit.")
-    }
+  const pull = context.currentPullRequest
+  if (!pull) {
+    throw new DecisionError(
+      "artifact_changed",
+      "Taskfeed could not verify the current GitHub pull request, so the decision is not accepted.",
+    )
+  }
+  if (pull.number !== gate.pullRequestNumber || pull.url !== gate.pullRequestURL) {
+    throw new DecisionError("artifact_changed", "The review gate no longer points at the current pull request.")
+  }
+  if (pull.state !== "open") {
+    throw new DecisionError("artifact_changed", "The reviewed pull request is no longer open.")
+  }
+  if (pull.draft !== true) {
+    throw new DecisionError("artifact_changed", "The reviewed pull request is not a draft; Taskfeed will not continue.")
+  }
+  if (gate.commitSHA !== gate.remoteHeadSHA) {
+    throw new DecisionError("artifact_changed", "The recorded local and remote reviewed commits disagree.")
+  }
+  if (!context.currentHeadSHA || context.currentHeadSHA !== gate.commitSHA) {
+    throw new DecisionError("artifact_changed", "The worktree HEAD no longer matches the reviewed commit.")
+  }
+  if (pull.headSHA !== gate.remoteHeadSHA) {
+    throw new DecisionError("artifact_changed", "The GitHub pull request head no longer matches the reviewed commit.")
   }
   const decision = decisionFromCommand(command, gate)
   if (!decision) {

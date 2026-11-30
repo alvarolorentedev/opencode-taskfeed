@@ -7,6 +7,7 @@ import type {
   IssueTask,
   LinkedPullRequest,
   PublishedComment,
+  PullRequestInfo,
 } from "../../core/types.js"
 import type { ReadyListing, SourceValidation, WorkSource } from "../../core/ports.js"
 import { GitHubClient, GitHubError, issuePath, repositoryPath } from "./client.js"
@@ -20,9 +21,19 @@ interface GhIssue {
   readonly title: string
   readonly html_url: string
   readonly body?: string | null
+  readonly state?: string
   readonly updated_at: string
   readonly labels: readonly (GhLabel | string)[]
   readonly pull_request?: unknown
+}
+
+interface GhPullRequest {
+  readonly number: number
+  readonly html_url: string
+  readonly state?: string
+  readonly merged_at?: string | null
+  readonly draft?: boolean
+  readonly head?: { readonly sha?: string }
 }
 
 interface GhComment {
@@ -46,6 +57,57 @@ interface TimelineEvent {
       readonly pull_request?: unknown
     }
   }
+}
+
+interface ReadyAuthorization {
+  readonly ok: boolean
+  readonly reason?: string
+  readonly actor?: string
+  readonly at?: string
+}
+
+/**
+ * Authorization is evaluated from timeline state, not from discovery output.
+ * A label only counts while its latest event is an authorized application.
+ */
+function authorizeReady(input: {
+  timeline: readonly TimelineEvent[]
+  currentLabels: readonly string[]
+  triggerLabels: readonly string[]
+  enqueueUsers: readonly string[]
+}): ReadyAuthorization {
+  const allowed = new Set(input.enqueueUsers.map((value) => value.toLowerCase()))
+  const active = new Map<string, { actor: string; at: string }>()
+  for (const event of input.timeline) {
+    const label = event.label?.name
+    if (!label || !input.triggerLabels.includes(label)) continue
+    if (event.event === "labeled") {
+      if (typeof event.actor?.login === "string" && typeof event.created_at === "string") {
+        active.set(label, { actor: event.actor.login, at: event.created_at })
+      }
+      continue
+    }
+    if (event.event === "unlabeled") active.delete(label)
+  }
+  for (const label of input.triggerLabels) {
+    if (!input.currentLabels.includes(label)) {
+      return { ok: false, reason: `ready label ${label} is no longer present` }
+    }
+    const applied = active.get(label)
+    if (!applied) {
+      return { ok: false, reason: `no active ready-label history for ${label}` }
+    }
+    if (!allowed.has(applied.actor.toLowerCase())) {
+      return { ok: false, reason: `ready label ${label} was applied by unauthorized user ${applied.actor}` }
+    }
+  }
+  const values = [...active.values()]
+  if (values.some((value) => !Number.isFinite(Date.parse(value.at)))) {
+    return { ok: false, reason: "the active ready-label timestamp is invalid" }
+  }
+  const latest = values.sort((left, right) => Date.parse(right.at) - Date.parse(left.at))[0]
+  if (!latest) return { ok: false, reason: "no active ready-label application" }
+  return { ok: true, actor: latest.actor, at: latest.at }
 }
 
 const LABEL_COLORS: Record<string, string> = {
@@ -130,7 +192,6 @@ export class GitHubSource implements WorkSource {
     enqueueUsers: readonly string[]
     signal?: AbortSignal
   }): Promise<ReadyListing> {
-    const allowed = new Set(input.enqueueUsers.map((value) => value.toLowerCase()))
     const issues: IssueSummary[] = []
     const skipped: { number: number; reason: string }[] = []
     for (let page = 1; page <= this.maxPages; page++) {
@@ -146,27 +207,17 @@ export class GitHubSource implements WorkSource {
       const batch = await this.client.api<GhIssue[]>(`${repositoryPath(this.repository)}/issues?${query.toString()}`)
       for (const issue of batch) {
         if (issue.pull_request) continue
+        const labels = issue.labels.map((label) => (typeof label === "string" ? label : label.name))
         const timeline = await this.timeline(issue.number)
-        const event = [...timeline]
-          .reverse()
-          .find(
-            (item): item is TimelineEvent & { actor: { login: string }; created_at: string } =>
-              item.event === "labeled" &&
-              typeof item.label?.name === "string" &&
-              input.triggerLabels.includes(item.label.name) &&
-              typeof item.actor?.login === "string" &&
-              typeof item.created_at === "string",
-          )
-        if (!event) {
-          skipped.push({ number: issue.number, reason: "no ready-label history" })
-          continue
-        }
-        if (!allowed.has(event.actor.login.toLowerCase())) {
-          skipped.push({ number: issue.number, reason: `ready label was applied by unauthorized user ${event.actor.login}` })
-          this.logger.warn("ignored unauthorized ready label", {
-            issue: issue.number,
-            actor: event.actor.login,
-          })
+        const authorization = authorizeReady({
+          timeline,
+          currentLabels: labels,
+          triggerLabels: input.triggerLabels,
+          enqueueUsers: input.enqueueUsers,
+        })
+        if (!authorization.ok) {
+          skipped.push({ number: issue.number, reason: authorization.reason ?? "unauthorized ready label" })
+          this.logger.warn("ignored ready label", { issue: issue.number, reason: authorization.reason })
           continue
         }
         issues.push({
@@ -175,7 +226,7 @@ export class GitHubSource implements WorkSource {
           title: issue.title,
           url: issue.html_url,
           updatedAt: issue.updated_at,
-          labels: issue.labels.map((label) => (typeof label === "string" ? label : label.name)),
+          labels,
         })
       }
       if (batch.length < 100) break
@@ -183,24 +234,34 @@ export class GitHubSource implements WorkSource {
     return { issues, skipped }
   }
 
-  async loadIssue(summary: IssueSummary, signal?: AbortSignal): Promise<IssueTask> {
+  async loadIssue(
+    summary: IssueSummary,
+    policy: { triggerLabels: readonly string[]; enqueueUsers: readonly string[] },
+    signal?: AbortSignal,
+  ): Promise<IssueTask> {
     if (signal?.aborted) throw new Error("issue load cancelled")
     const issue = await this.client.api<GhIssue>(issuePath(this.repository, summary.number))
+    if (issue.pull_request) throw new GitHubError(`issue #${summary.number} is a pull request`, "forbidden")
+    if (issue.state !== undefined && issue.state !== "open") {
+      throw new GitHubError(`issue #${summary.number} is not open`, "forbidden")
+    }
+    const labels = issue.labels.map((label) => (typeof label === "string" ? label : label.name))
     const timeline = await this.timeline(summary.number)
-    const labeled = [...timeline]
-      .reverse()
-      .find(
-        (item): item is TimelineEvent & { actor: { login: string }; created_at: string } =>
-          item.event === "labeled" &&
-          typeof item.label?.name === "string" &&
-          summary.labels.includes(item.label.name) &&
-          typeof item.actor?.login === "string" &&
-          typeof item.created_at === "string",
+    const authorization = authorizeReady({
+      timeline,
+      currentLabels: labels,
+      triggerLabels: policy.triggerLabels,
+      enqueueUsers: policy.enqueueUsers,
+    })
+    if (!authorization.ok || !authorization.actor || !authorization.at) {
+      throw new GitHubError(
+        `issue #${summary.number} is not authorized for enqueue: ${authorization.reason ?? "unknown reason"}`,
+        "forbidden",
       )
-    if (!labeled) throw new GitHubError(`issue #${summary.number} has no authorized ready-label history`, "forbidden")
+    }
     const comments = await this.comments(summary.number)
     const body = issue.body ?? ""
-    const enqueuedAt = Date.parse(labeled.created_at)
+    const enqueuedAt = Date.parse(authorization.at)
     if (!Number.isFinite(enqueuedAt)) throw new GitHubError(`issue #${summary.number} has an invalid ready-label timestamp`, "unknown")
     return {
       repository: this.repository,
@@ -209,9 +270,9 @@ export class GitHubSource implements WorkSource {
       url: issue.html_url,
       body: body.slice(0, 32_000),
       bodyHash: bodyHash(body),
-      labels: summary.labels,
+      labels,
       updatedAt: issue.updated_at,
-      enqueuedBy: labeled.actor.login,
+      enqueuedBy: authorization.actor,
       enqueuedAt,
       comments: this.relevantComments(comments),
       linkedPullRequests: this.linkedPullRequestsFrom(timeline),
@@ -273,21 +334,31 @@ export class GitHubSource implements WorkSource {
     const timeline = await this.timeline(issueNumber)
     const found = this.linkedPullRequestsFrom(timeline)
     return await Promise.all(
-      found.map(async (pull) => {
-        try {
-          const detail = await this.client.api<{ head?: { sha?: string }; state?: string }>(
-            `${repositoryPath(repository)}/pulls/${pull.number}`,
-          )
-          return {
-            ...pull,
-            state: detail.state === "closed" ? ("closed" as const) : pull.state,
-            ...(typeof detail.head?.sha === "string" ? { headSHA: detail.head.sha } : {}),
-          }
-        } catch {
-          return pull
-        }
-      }),
+      found.map(async (pull) => (await this.getPullRequest(repository, pull.number).catch(() => undefined)) ?? pull),
     )
+  }
+
+  async getPullRequest(
+    repository: string,
+    pullRequestNumber: number,
+  ): Promise<PullRequestInfo | undefined> {
+    if (!Number.isSafeInteger(pullRequestNumber) || pullRequestNumber <= 0) {
+      throw new Error("invalid pull request number")
+    }
+    try {
+      const detail = await this.client.api<GhPullRequest>(`${repositoryPath(repository)}/pulls/${pullRequestNumber}`)
+      if (typeof detail.head?.sha !== "string" || !detail.head.sha) return undefined
+      return {
+        number: detail.number,
+        url: detail.html_url,
+        state: detail.merged_at ? "merged" : detail.state === "closed" ? "closed" : "open",
+        headSHA: detail.head.sha,
+        draft: detail.draft === true,
+      }
+    } catch (error) {
+      if (error instanceof GitHubError && error.code === "not_found") return undefined
+      throw error
+    }
   }
 
   private async timeline(issueNumber: number): Promise<TimelineEvent[]> {
