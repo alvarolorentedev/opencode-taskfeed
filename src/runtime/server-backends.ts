@@ -104,6 +104,7 @@ export class ServerBackendsProvider implements BackendsProvider {
         }
         return snapshot
       },
+      configSnapshot: (directory: string) => this.options.bridge.executionConfig(directory),
     }
     const workerFlowgraph = new WorkerFlowgraphClient({
       kv: this.options.kv,
@@ -115,7 +116,7 @@ export class ServerBackendsProvider implements BackendsProvider {
       trust: () => trust.snapshot(this.options.canonicalDirectory),
     }) as unknown as FlowgraphClient
     const executors = {
-      agent: new NativeExecutor(this.options.bridge, this.options.logger),
+      agent: new NativeExecutor(this.options.bridge, this.options.logger, trust),
       workflow: new LazyFlowgraphExecutor(
         async () => workerFlowgraph,
         this.options.bridge,

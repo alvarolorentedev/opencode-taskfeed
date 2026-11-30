@@ -1,5 +1,66 @@
+import { lstat, readdir, readFile } from "node:fs/promises"
+import path from "node:path"
+import { stableHash } from "../../util/ids.js"
+
 export function trustedAgentsKey(projectKey: string): string {
   return `${projectKey}/trusted-agents`
+}
+
+/** Hashes project-controlled executable policy before a worktree location is activated. */
+export async function hashExecutionConfig(directory: string): Promise<string> {
+  const entries: Array<{ path: string; kind: string; mode: number; value: string }> = []
+  let bytes = 0
+  let count = 0
+  const addFile = async (file: string, relative: string) => {
+    const info = await lstat(file)
+    if (info.isSymbolicLink()) throw new Error(`Execution policy symlinks are not supported: ${relative}`)
+    if (!info.isFile()) throw new Error(`Unsupported execution policy file: ${relative}`)
+    if (info.size > 2 * 1024 * 1024) throw new Error(`Execution policy file is too large: ${relative}`)
+    bytes += info.size
+    count++
+    if (bytes > 16 * 1024 * 1024 || count > 2_000) throw new Error("Execution policy tree is too large to verify")
+    entries.push({ path: relative, kind: "file", mode: info.mode & 0o777, value: await readFile(file, "base64") })
+  }
+  for (const name of ["opencode.json", "opencode.jsonc"]) {
+    const file = path.join(directory, name)
+    const info = await lstat(file).catch((error: NodeJS.ErrnoException) => {
+      if (error.code === "ENOENT" || error.code === "ENOTDIR") return undefined
+      throw error
+    })
+    if (info) await addFile(file, name)
+  }
+  const root = path.join(directory, ".opencode")
+  const rootInfo = await lstat(root).catch((error: NodeJS.ErrnoException) => {
+    if (error.code === "ENOENT" || error.code === "ENOTDIR") return undefined
+    throw error
+  })
+  const visit = async (current: string, relative: string): Promise<void> => {
+    for (const entry of await readdir(current, { withFileTypes: true })) {
+      if (entry.name === "node_modules" || entry.name === ".git") continue
+      const file = path.join(current, entry.name)
+      const child = relative ? `${relative}/${entry.name}` : entry.name
+      const info = await lstat(file)
+      if (info.isSymbolicLink()) {
+        throw new Error(`Execution policy symlinks are not supported: ${child}`)
+      } else if (info.isDirectory()) {
+        await visit(file, child)
+      } else if (info.isFile()) {
+        if (info.size > 2 * 1024 * 1024) throw new Error(`Execution policy file is too large: ${child}`)
+        bytes += info.size
+        count++
+        if (bytes > 16 * 1024 * 1024 || count > 2_000) throw new Error("Execution policy tree is too large to verify")
+        entries.push({ path: child, kind: "file", mode: info.mode & 0o777, value: await readFile(file, "base64") })
+      } else {
+        throw new Error(`Unsupported execution policy entry: ${child}`)
+      }
+    }
+  }
+  if (rootInfo) {
+    if (rootInfo.isSymbolicLink() || !rootInfo.isDirectory()) throw new Error(".opencode must be a real directory")
+    await visit(root, ".opencode")
+  }
+  entries.sort((left, right) => left.path.localeCompare(right.path))
+  return stableHash(JSON.stringify(entries), 64)
 }
 
 export interface AgentEditorLike {

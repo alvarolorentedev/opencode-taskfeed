@@ -1,0 +1,266 @@
+import { mkdtemp, rm } from "node:fs/promises"
+import os from "node:os"
+import path from "node:path"
+import { afterEach, describe, expect, it } from "vitest"
+import { TaskfeedConfigSchema } from "../../src/config/schema.js"
+import type { LoadedConfig } from "../../src/config/load.js"
+import { approvalCommand, changesCommand } from "../../src/core/approval.js"
+import type { Executor as ExecutorPort, PublicationInput, Publisher as PublisherPort, WorkspaceProvider } from "../../src/core/ports.js"
+import type { ExecutionObservation, Workspace as WorkspaceInfo } from "../../src/core/types.js"
+import { TaskfeedEngine } from "../../src/runtime/engine.js"
+import type { BackendsProvider, ReadyBackends } from "../../src/runtime/backends.js"
+import { CapacityManager } from "../../src/storage/capacity.js"
+import { MemoryKV, ProjectStore } from "../../src/storage/jobs.js"
+import { FileMutex } from "../../src/storage/locks.js"
+import { GitHubSource } from "../../src/sources/github/source.js"
+import { GitHubClient } from "../../src/sources/github/client.js"
+import { MemoryLogger } from "../../src/util/logger.js"
+import { StatefulGitHub } from "../helpers/stateful-github.js"
+
+const dirs: string[] = []
+async function temp(): Promise<string> {
+  const dir = await mkdtemp(path.join(os.tmpdir(), "taskfeed-enqueue-"))
+  dirs.push(dir)
+  return dir
+}
+afterEach(async () => {
+  await Promise.all(dirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true })))
+})
+
+class FakeExecutor implements ExecutorPort {
+  readonly mode = "agent" as const
+  starts = 0
+  submits = 0
+  responds: string[] = []
+  state: ExecutionObservation = { state: "running" }
+  async validate() {}
+  async start() {
+    this.starts++
+    return { sessionID: "sess_1" }
+  }
+  async submit() {
+    this.submits++
+    return { promptMessageID: "msg_1" }
+  }
+  async inspect() {
+    return this.state
+  }
+  async respond(input: { decision: { kind: string } }) {
+    this.responds.push(input.decision.kind)
+    this.state = { state: "running", sessionID: "sess_1" }
+    return { sessionID: "sess_1", promptMessageID: "msg_2" }
+  }
+  async cancel() {
+    return { confirmed: true }
+  }
+  async recover() {
+    return this.starts > 0 ? { sessionID: "sess_1", promptMessageID: "msg_1" } : undefined
+  }
+}
+
+class FakeWorkspace implements WorkspaceProvider {
+  async prepare(input: { jobID: string; issueNumber: number }): Promise<WorkspaceInfo> {
+    return {
+      directory: `/tmp/worktree-${input.jobID}`,
+      branch: `taskfeed/issue-${input.issueNumber}`,
+      baseSHA: "base",
+      strategy: "git",
+      createdAt: 1,
+    }
+  }
+  async state() {
+    return { exists: true, clean: true, headSHA: "abc123", dirtyFiles: [] }
+  }
+  async cleanup() {}
+}
+
+class FakePublisher implements PublisherPort {
+  readonly enabled = true
+  async publish(input: PublicationInput) {
+    return {
+      status: "published" as const,
+      branch: input.branch,
+      pullRequestNumber: 9,
+      pullRequestURL: "https://github.com/owner/repo/pull/9",
+      headSHA: input.headSHA,
+    }
+  }
+}
+
+function loaded(): LoadedConfig {
+  const config = TaskfeedConfigSchema.parse({
+    version: 1,
+    source: { type: "github", repository: "owner/repo", labels: ["agent-ready"] },
+    execution: { type: "agent", name: "build" },
+    scheduler: { enabled: true, poll_interval_seconds: 5, concurrency: 1 },
+    approvals: { authorized_users: ["alice"], enqueue_users: ["alice"] },
+    publication: { enabled: true },
+  })
+  return {
+    status: "valid",
+    path: "/tmp/.taskfeed/config.yaml",
+    canonicalDirectory: "/tmp/canonical",
+    contentHash: "config",
+    repository: "owner/repo",
+    config,
+    enqueueUsers: ["alice"],
+  }
+}
+
+async function setup(input: {
+  github: StatefulGitHub
+  executor?: FakeExecutor
+  store?: ProjectStore
+  capacity?: CapacityManager
+}) {
+  const source = new GitHubSource({
+    client: new GitHubClient({ runner: input.github, cwd: "/tmp" }),
+    repository: "owner/repo",
+    logger: new MemoryLogger(),
+  })
+  const executor = input.executor ?? new FakeExecutor()
+  const workspace = new FakeWorkspace()
+  const publisher = new FakePublisher()
+  const config = loaded()
+  const backend: ReadyBackends = {
+    config,
+    source,
+    executors: { agent: executor, workflow: executor } as never,
+    workspace,
+    publisher,
+    defaultBranch: "main",
+  }
+  const provider: BackendsProvider = {
+    async get() {
+      return { kind: "ready", configState: config, backends: backend }
+    },
+  }
+  const store =
+    input.store ??
+    new ProjectStore({
+      kv: new MemoryKV(),
+      projectKey: "project",
+      lock: new FileMutex(path.join(await temp(), "state.lock")),
+    })
+  const capacity = input.capacity ?? new CapacityManager(1, path.join(await temp(), "capacity"))
+  const engine = new TaskfeedEngine({
+    projectID: "project-id",
+    canonicalDirectory: "/tmp/canonical",
+    projectKey: "project",
+    store,
+    capacity,
+    leader: { async isLeader() { return true }, async heartbeat() { return true } },
+    provider,
+    logger: new MemoryLogger(),
+    decisionPollMs: 0,
+  })
+  return { engine, source, executor, store, capacity, github: input.github }
+}
+
+describe("enqueue authorization lifecycle", () => {
+  it("executes authorized work after Taskfeed consumes the ready label", async () => {
+    const github = new StatefulGitHub()
+    github.label("alice")
+    const context = await setup({ github })
+    await context.engine.tick()
+    expect(context.executor.starts).toBe(1)
+    expect(context.executor.submits).toBe(1)
+    expect(github.issue.labels.some((label) => label.name === "agent-ready")).toBe(false)
+    expect((await context.engine.snapshot()).jobs[0]?.status).toBe("running")
+  })
+
+  it("prevents admission when the ready label is removed immediately before authorization", async () => {
+    const github = new StatefulGitHub()
+    github.label("alice")
+    github.onIssueRead = (read) => {
+      if (read === 2) github.unlabel("alice")
+    }
+    const context = await setup({ github })
+    await context.engine.tick()
+    expect(context.executor.starts).toBe(0)
+    expect((await context.store.list())).toHaveLength(0)
+  })
+
+  it("rejects unauthorized reapplication and unauthorized new work", async () => {
+    const github = new StatefulGitHub()
+    github.label("alice")
+    github.unlabel("alice")
+    github.label("mallory")
+    const context = await setup({ github })
+    await context.engine.tick()
+    expect(context.executor.starts).toBe(0)
+    expect((await context.store.list())).toHaveLength(0)
+  })
+
+  it("resumes changes-requested work and restart recovery without the consumed ready label", async () => {
+    const github = new StatefulGitHub()
+    github.label("alice")
+    github.pulls.push({
+      number: 9,
+      html_url: "https://github.com/owner/repo/pull/9",
+      state: "open",
+      draft: true,
+      head: { ref: "taskfeed/issue-1", sha: "abc123" },
+      base: { ref: "main" },
+    })
+    const context = await setup({ github })
+    await context.engine.tick()
+    expect(github.issue.labels.some((label) => label.name === "agent-ready")).toBe(false)
+    context.executor.state = { state: "completed", sessionID: "sess_1", summary: "done", evidence: [] }
+    await context.engine.tick()
+    const waiting = (await context.engine.snapshot()).jobs[0]!
+    expect(waiting.status).toBe("awaiting_approval")
+    const at = new Date().toISOString()
+    github.comments.push({
+      id: 600,
+      user: { login: "alice" },
+      body: `${changesCommand(waiting.gate!.id, waiting.gate!.revision).split("\n")[0]}\n\nAdd a test.`,
+      created_at: at,
+      updated_at: at,
+    })
+    await context.engine.tick()
+    expect(context.executor.responds.at(-1)).toBe("changes_requested")
+    expect((await context.engine.snapshot()).jobs[0]?.status).toBe("running")
+
+    const restartedExecutor = new FakeExecutor()
+    restartedExecutor.starts = 1
+    const restarted = await setup({
+      github,
+      executor: restartedExecutor,
+      store: context.store,
+      capacity: context.capacity,
+    })
+    await restarted.engine.tick()
+    expect(restartedExecutor.starts).toBe(1)
+    expect((await restarted.engine.snapshot()).jobs[0]?.status).toBe("running")
+    expect(github.issue.labels.some((label) => label.name === "agent-ready")).toBe(false)
+  })
+
+  it("keeps approval bound to the exact comment after label consumption", async () => {
+    const github = new StatefulGitHub()
+    github.label("alice")
+    github.pulls.push({
+      number: 9,
+      html_url: "https://github.com/owner/repo/pull/9",
+      state: "open",
+      draft: true,
+      head: { ref: "taskfeed/issue-1", sha: "abc123" },
+      base: { ref: "main" },
+    })
+    const context = await setup({ github })
+    await context.engine.tick()
+    context.executor.state = { state: "completed", sessionID: "sess_1", summary: "done", evidence: [] }
+    await context.engine.tick()
+    const waiting = (await context.engine.snapshot()).jobs[0]!
+    const at = new Date().toISOString()
+    github.comments.push({
+      id: 601,
+      user: { login: "alice" },
+      body: approvalCommand(waiting.gate!.id, waiting.gate!.revision),
+      created_at: at,
+      updated_at: at,
+    })
+    await context.engine.tick()
+    expect((await context.engine.snapshot()).jobs[0]?.status).toBe("completed")
+  })
+})

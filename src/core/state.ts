@@ -1,4 +1,4 @@
-import type { IssueTask } from "./types.js"
+import type { AdmissionAuthorization, IssueTask } from "./types.js"
 import { JobSchema, type ExecutionMode, type Job, type JobStatus, type JobView, type StatusLabels } from "./types.js"
 
 const ALLOWED: Readonly<Record<JobStatus, readonly JobStatus[]>> = {
@@ -61,6 +61,7 @@ export function createJob(input: {
   issue: IssueTask
   execution: ExecutionMode
   idempotencyKey: string
+  admission?: AdmissionAuthorization
   statusLabels: StatusLabels
   now: number
   jobID: string
@@ -88,6 +89,7 @@ export function createJob(input: {
     feedbackIterations: 0,
     idempotencyKey: input.idempotencyKey,
     execution: input.execution,
+    ...(input.admission === undefined ? {} : { admission: input.admission }),
     workspace: null,
     executionRef: null,
     gate: null,

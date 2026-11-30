@@ -11,8 +11,8 @@ export type DecisionErrorCode =
   | "forbidden"
   | "missing_remote_artifact"
 
-/** GitHub REST timestamps have second precision. */
-const EDIT_TOLERANCE_MS = 1_000
+/** GitHub REST timestamps have second precision; any difference is treated as an edit. */
+const EDIT_TOLERANCE_MS = 0
 
 export class DecisionError extends Error {
   constructor(
@@ -39,6 +39,7 @@ export interface DecisionContext {
   readonly authorizedUsers: readonly string[]
   readonly currentHeadSHA: string | undefined
   readonly currentPullRequest: PullRequestInfo | undefined
+  readonly currentContentHash?: string
   readonly processedCommentIDs?: readonly number[]
 }
 
@@ -123,36 +124,45 @@ export function validateDecision(context: DecisionContext): {
   if (gate.decisionCommentID !== undefined) {
     throw new DecisionError("duplicate", "A decision has already been recorded for this gate.")
   }
-  if (!gate.pullRequestNumber || !gate.pullRequestURL || !gate.remoteHeadSHA || !gate.commitSHA) {
-    throw new DecisionError(
-      "missing_remote_artifact",
-      "This gate has no remotely accessible pull request and reviewed commit, so it cannot be approved externally.",
-    )
-  }
-  const pull = context.currentPullRequest
-  if (!pull) {
-    throw new DecisionError(
-      "artifact_changed",
-      "Taskfeed could not verify the current GitHub pull request, so the decision is not accepted.",
-    )
-  }
-  if (pull.number !== gate.pullRequestNumber || pull.url !== gate.pullRequestURL) {
-    throw new DecisionError("artifact_changed", "The review gate no longer points at the current pull request.")
-  }
-  if (pull.state !== "open") {
-    throw new DecisionError("artifact_changed", "The reviewed pull request is no longer open.")
-  }
-  if (pull.draft !== true) {
-    throw new DecisionError("artifact_changed", "The reviewed pull request is not a draft; Taskfeed will not continue.")
-  }
-  if (gate.commitSHA !== gate.remoteHeadSHA) {
-    throw new DecisionError("artifact_changed", "The recorded local and remote reviewed commits disagree.")
-  }
-  if (!context.currentHeadSHA || context.currentHeadSHA !== gate.commitSHA) {
-    throw new DecisionError("artifact_changed", "The worktree HEAD no longer matches the reviewed commit.")
-  }
-  if (pull.headSHA !== gate.remoteHeadSHA) {
-    throw new DecisionError("artifact_changed", "The GitHub pull request head no longer matches the reviewed commit.")
+  if (gate.artifact?.type === "content") {
+    if (!gate.artifact.commentID || !gate.artifact.url || !gate.artifact.contentHash) {
+      throw new DecisionError("missing_remote_artifact", "The content review artifact has no GitHub representation.")
+    }
+    if (!context.currentContentHash || context.currentContentHash !== gate.artifact.contentHash) {
+      throw new DecisionError("artifact_changed", "The published review content no longer matches the approved artifact.")
+    }
+  } else {
+    if (!gate.pullRequestNumber || !gate.pullRequestURL || !gate.remoteHeadSHA || !gate.commitSHA) {
+      throw new DecisionError(
+        "missing_remote_artifact",
+        "This gate has no remotely accessible pull request and reviewed commit, so it cannot be approved externally.",
+      )
+    }
+    const pull = context.currentPullRequest
+    if (!pull) {
+      throw new DecisionError(
+        "artifact_changed",
+        "Taskfeed could not verify the current GitHub pull request, so the decision is not accepted.",
+      )
+    }
+    if (pull.number !== gate.pullRequestNumber || pull.url !== gate.pullRequestURL) {
+      throw new DecisionError("artifact_changed", "The review gate no longer points at the current pull request.")
+    }
+    if (pull.state !== "open") {
+      throw new DecisionError("artifact_changed", "The reviewed pull request is no longer open.")
+    }
+    if (pull.draft !== true) {
+      throw new DecisionError("artifact_changed", "The reviewed pull request is not a draft; Taskfeed will not continue.")
+    }
+    if (gate.commitSHA !== gate.remoteHeadSHA) {
+      throw new DecisionError("artifact_changed", "The recorded local and remote reviewed commits disagree.")
+    }
+    if (!context.currentHeadSHA || context.currentHeadSHA !== gate.commitSHA) {
+      throw new DecisionError("artifact_changed", "The worktree HEAD no longer matches the reviewed commit.")
+    }
+    if (pull.headSHA !== gate.remoteHeadSHA) {
+      throw new DecisionError("artifact_changed", "The GitHub pull request head no longer matches the reviewed commit.")
+    }
   }
   const decision = decisionFromCommand(command, gate)
   if (!decision) {

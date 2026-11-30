@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process"
 import { createServer } from "node:http"
-import { chmod, mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises"
+import { chmod, cp, mkdtemp, mkdir, readFile, rm, symlink, writeFile } from "node:fs/promises"
 import net from "node:net"
 import os from "node:os"
 import path from "node:path"
@@ -9,7 +9,6 @@ import { spawn, type ChildProcess } from "node:child_process"
 import { afterAll, describe, expect, it } from "vitest"
 import { OpenCode } from "@opencode/client"
 import { TaskfeedRpc } from "../../src/rpc.js"
-import { projectKeyFor } from "../../src/storage/jobs.js"
 
 const exec = promisify(execFile)
 const enabled = process.env.RUN_REAL_OPENCODE === "1"
@@ -56,11 +55,28 @@ function opencodeBin(): string {
 }
 
 const fakeGh = `#!/usr/bin/env python3
-import json, os, sys
+import json, os, sys, subprocess
 from datetime import datetime, timezone
 args = sys.argv[1:]
 root = os.environ["FAKE_GH_ROOT"]
 base_sha = open(os.path.join(root, "base-sha")).read().strip()
+project = os.environ.get("FAKE_PROJECT", "")
+def worktree_head():
+    if project:
+        try:
+            listing = subprocess.check_output(["git", "-C", project, "worktree", "list", "--porcelain"], text=True)
+            for line in listing.splitlines():
+                if line.startswith("worktree "):
+                    candidate = line[len("worktree "):]
+                    if candidate != project:
+                        sha = subprocess.check_output(["git", "-C", candidate, "rev-parse", "HEAD"], text=True).strip()
+                        ref = subprocess.check_output(["git", "-C", candidate, "branch", "--show-current"], text=True).strip()
+                        return sha, ref
+        except Exception:
+            pass
+    return base_sha, "taskfeed/issue-1"
+def head_sha():
+    return worktree_head()[0]
 now = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
 def out(v):
     print(json.dumps(v) if not isinstance(v, str) else v); sys.exit(0)
@@ -79,15 +95,36 @@ if ep == "repos/owner/repo":
 if ep.startswith("repos/owner/repo/issues?"):
     out([{"number":1,"title":"Taskfeed fixture","html_url":"https://github.com/owner/repo/issues/1","updated_at":now,"labels":[{"name":"agent-ready"}]}])
 if ep.startswith("repos/owner/repo/issues/1/timeline"):
-    out([{"event":"labeled","actor":{"login":"alice"},"label":{"name":"agent-ready"},"created_at":now},
-         {"event":"cross-referenced","source":{"issue":{"number":9,"html_url":"https://github.com/owner/repo/pull/9","state":"open","pull_request":{}}}}])
+    events = [{"event":"labeled","actor":{"login":"alice"},"label":{"name":"agent-ready"},"created_at":now}]
+    if not os.path.exists(os.path.join(root, "no-link")):
+        events.append({"event":"cross-referenced","source":{"issue":{"number":9,"html_url":"https://github.com/owner/repo/pull/9","state":"open","pull_request":{}}}})
+    out(events)
 if ep.startswith("repos/owner/repo/pulls/9"):
-    out({"number":9,"html_url":"https://github.com/owner/repo/pull/9","state":"open","draft":True,"head":{"sha":base_sha}})
+    sha, ref = worktree_head()
+    store = os.path.join(root, "pulls.json")
+    if os.path.exists(store):
+        pull = json.load(open(store))[0]
+        pull["head"]["sha"] = sha
+        out(pull)
+    out({"number":9,"html_url":"https://github.com/owner/repo/pull/9","state":"open","draft":True,"head":{"ref":ref,"sha":sha},"base":{"ref":"main"}})
 if ep.startswith("repos/owner/repo/pulls"):
+    store = os.path.join(root, "pulls.json")
+    pulls = json.load(open(store)) if os.path.exists(store) else []
     if method == "POST":
         body = json.loads(sys.stdin.read() or "{}")
-        out({"number":9,"html_url":"https://github.com/owner/repo/pull/9","draft":True,"head":{"ref":body.get("head",""),"sha":base_sha},"base":{"ref":body.get("base","main")}})
-    out([])
+        pull = {"number":9,"html_url":"https://github.com/owner/repo/pull/9","state":"open","draft":True,"head":{"ref":body.get("head",""),"sha":head_sha()},"base":{"ref":body.get("base","main")}}
+        pulls = [pull]
+        json.dump(pulls, open(store, "w"))
+        out(pull)
+    out(pulls)
+if ep.startswith("repos/owner/repo/issues/comments/"):
+    cid = ep.rsplit("/", 1)[-1]
+    stored = os.path.join(root, "approval.json")
+    if os.path.exists(stored):
+        comment = json.load(open(stored))
+        if str(comment["id"]) == cid:
+            out(comment)
+    out({})
 if ep.startswith("repos/owner/repo/issues/1/comments"):
     if method == "POST":
         body = sys.stdin.read()
@@ -96,8 +133,14 @@ if ep.startswith("repos/owner/repo/issues/1/comments"):
     if method == "PATCH": out({"id":501})
     comments = []
     approval = os.path.join(root, "approval.txt")
+    stored = os.path.join(root, "approval.json")
     if os.path.exists(approval):
-        comments.append({"id":601,"user":{"login":"alice"},"body":open(approval).read(),"created_at":now,"updated_at":now})
+        if os.path.exists(stored):
+            comment = json.load(open(stored))
+        else:
+            comment = {"id":601,"user":{"login":"alice"},"body":open(approval).read(),"created_at":now,"updated_at":now}
+            json.dump(comment, open(stored, "w"))
+        comments.append(comment)
     out(comments)
 if ep.startswith("repos/owner/repo/issues/1"):
     out({"number":1,"title":"Taskfeed fixture","html_url":"https://github.com/owner/repo/issues/1","body":"Implement this in an isolated worktree.","updated_at":now,"labels":[{"name":"agent-ready"}]})
@@ -112,6 +155,7 @@ interface ServerHandle {
   rpc(id: string, method: string, input?: unknown, location?: string): Promise<any>
   session(location: string): Promise<any>
   close(): Promise<void>
+  crash(): Promise<void>
 }
 
 async function startServer(input: {
@@ -139,6 +183,7 @@ async function startServer(input: {
       XDG_RUNTIME_DIR: path.join(input.root, "runtime"),
       OPENCODE_SERVER_PASSWORD: "",
       FAKE_GH_ROOT: input.fakeRoot,
+      FAKE_PROJECT: input.project,
       MOCK_API_KEY: "test",
     },
     stdio: ["ignore", "pipe", "pipe"],
@@ -182,6 +227,10 @@ async function startServer(input: {
       if (!value.data) throw new Error(JSON.stringify(value))
       return value.data
     },
+    async crash() {
+      child.kill("SIGKILL")
+      await new Promise((resolve) => setTimeout(resolve, 500))
+    },
     async close() {
       child.kill("SIGTERM")
       await new Promise((resolve) => setTimeout(resolve, 1_000))
@@ -195,6 +244,15 @@ async function startServer(input: {
   return handle
 }
 
+async function copyPlugin(root: string, source: string, name: string): Promise<string> {
+  const destination = path.join(root, "plugins", name)
+  await mkdir(destination, { recursive: true })
+  await cp(path.join(source, "src"), path.join(destination, "src"), { recursive: true })
+  await cp(path.join(source, "package.json"), path.join(destination, "package.json"))
+  await symlink(path.join(source, "node_modules"), path.join(destination, "node_modules"), "dir")
+  return destination
+}
+
 async function writeFakeGh(root: string): Promise<{ bin: string; fakeRoot: string }> {
   const bin = path.join(root, "bin")
   const fakeRoot = path.join(root, "fake")
@@ -203,6 +261,11 @@ async function writeFakeGh(root: string): Promise<{ bin: string; fakeRoot: strin
   await writeFile(path.join(bin, "gh"), fakeGh)
   await chmod(path.join(bin, "gh"), 0o755)
   return { bin, fakeRoot }
+}
+
+async function writeApproval(root: string, body: string): Promise<void> {
+  await rm(path.join(root, "approval.json"), { force: true })
+  await writeFile(path.join(root, "approval.txt"), body)
 }
 
 async function cleanup(): Promise<void> {
@@ -218,15 +281,10 @@ async function cleanup(): Promise<void> {
 
 afterAll(cleanup)
 
-async function clearLocks(projectID: string, project: string, runtime: string): Promise<void> {
-  const projectKey = projectKeyFor(projectID, project)
-  const root = path.join(runtime, "opencode-taskfeed")
-  await rm(path.join(root, "scheduler", `${projectKey}.lock`), { recursive: true, force: true }).catch(() => undefined)
-  await rm(path.join(root, "state", `${projectKey}.lock`), { recursive: true, force: true }).catch(() => undefined)
-}
-
 function mockModelServer() {
   let calls = 0
+  let toolCalls = 0
+  const commands: string[] = []
   const server = createServer((request, response) => {
     if (request.method === "GET" && request.url?.endsWith("/models")) {
       response.writeHead(200, { "content-type": "application/json" })
@@ -242,12 +300,59 @@ function mockModelServer() {
     request.on("data", (chunk) => (body += chunk))
     request.on("end", () => {
       calls++
+      const payload = JSON.parse(body) as { messages?: Array<{ role?: string; content?: unknown }> }
+      const messages = payload.messages ?? []
+      let lastUser = -1
+      for (let index = 0; index < messages.length; index++) if (messages[index]?.role === "user") lastUser = index
+      const hasToolResult = messages.slice(lastUser + 1).some((message) => message.role === "tool")
+      const rework = commands.length > 0 || /changes requested|requested changes|changes_requested/iu.test(JSON.stringify(messages))
+      const flowgraph = JSON.stringify(messages).includes("Workflow node:")
       const id = `chatcmpl-${calls}`
       const created = Math.floor(Date.now() / 1000)
       response.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache" })
       const send = (value: unknown) => response.write(`data: ${JSON.stringify(value)}\n\n`)
-      send({ id, object: "chat.completion.chunk", created, model: "mock", choices: [{ index: 0, delta: { role: "assistant", content: "Acknowledged without using a paid provider." }, finish_reason: null }] })
-      send({ id, object: "chat.completion.chunk", created, model: "mock", choices: [{ index: 0, delta: {}, finish_reason: "stop" }], usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 } })
+      if (!hasToolResult) {
+        toolCalls++
+        const command = rework
+          ? "printf 'reworked by mock agent\\n' >> taskfeed-result.txt && git add taskfeed-result.txt && git commit -m 'mock rework'"
+          : "printf 'created by mock agent\\n' > taskfeed-result.txt && git add taskfeed-result.txt && git commit -m 'mock implementation'"
+        commands.push(command)
+        send({
+          id,
+          object: "chat.completion.chunk",
+          created,
+          model: "mock",
+          choices: [{
+            index: 0,
+            delta: {
+              role: "assistant",
+              tool_calls: [{ index: 0, id: `call_${toolCalls}`, type: "function", function: { name: "bash", arguments: JSON.stringify({ command, description: "Create and commit the Taskfeed fixture change" }) } }],
+            },
+            finish_reason: null,
+          }],
+        })
+        send({ id, object: "chat.completion.chunk", created, model: "mock", choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }], usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 } })
+      } else if (flowgraph && !messages.some((message) => message.role === "tool" && JSON.stringify(message).includes("Workflow outcome recorded"))) {
+        toolCalls++
+        send({
+          id,
+          object: "chat.completion.chunk",
+          created,
+          model: "mock",
+          choices: [{
+            index: 0,
+            delta: {
+              role: "assistant",
+              tool_calls: [{ index: 0, id: `call_${toolCalls}`, type: "function", function: { name: "flowgraph_report", arguments: JSON.stringify({ outcome: "done", summary: "Mock workflow node completed in the Taskfeed worktree.", feedback: "", evidence: [] }) } }],
+            },
+            finish_reason: null,
+          }],
+        })
+        send({ id, object: "chat.completion.chunk", created, model: "mock", choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }], usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 } })
+      } else {
+        send({ id, object: "chat.completion.chunk", created, model: "mock", choices: [{ index: 0, delta: { role: "assistant", content: rework ? "Rework committed in the Taskfeed worktree." : "Implementation committed in the Taskfeed worktree." }, finish_reason: null }] })
+        send({ id, object: "chat.completion.chunk", created, model: "mock", choices: [{ index: 0, delta: {}, finish_reason: "stop" }], usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 } })
+      }
       response.write("data: [DONE]\n\n")
       response.end()
     })
@@ -255,7 +360,7 @@ function mockModelServer() {
   return {
     start: async (port: number) => {
       await new Promise<void>((resolve) => server.listen(port, "127.0.0.1", resolve))
-      return { url: `http://127.0.0.1:${port}/v1`, calls: () => calls }
+      return { url: `http://127.0.0.1:${port}/v1`, calls: () => calls, commands: () => [...commands] }
     },
     close: () => new Promise<void>((resolve) => server.close(() => resolve())),
   }
@@ -265,6 +370,7 @@ async function makeRepo(input: {
   execution: "agent" | "workflow"
   publication: boolean
   workflow?: boolean
+  workflowKind?: "plan" | "implementation"
   modelBaseUrl?: string
 }): Promise<{ root: string; project: string; xdg: string; baseSHA: string; fake: { bin: string; fakeRoot: string } }> {
   const root = await mkdtemp(path.join(os.tmpdir(), "taskfeed-real-"))
@@ -285,20 +391,52 @@ async function makeRepo(input: {
   await writeFile(path.join(project, "README.md"), "fixture\n")
   if (input.workflow) {
     await writeFile(
-      path.join(project, ".flowgraph", "workflows", "taskfeed-gate.yaml"),
+      path.join(project, ".flowgraph", "workflows", "taskfeed-plan.yaml"),
       `version: 1
-name: taskfeed-gate
-entry: signoff
+name: taskfeed-plan
+entry: plan
 limits:
-  max_steps: 3
+  max_steps: 8
   timeout_seconds: 300
 nodes:
-  signoff:
+  plan:
+    agent: build
+    next: plan_review
+  plan_review:
     human: true
-    label: Review
+    label: Review the technical plan
+    routes:
+      approved: implement
+      changes_requested: plan
+  implement:
+    agent: build
+    next: implementation_review
+  implementation_review:
+    human: true
+    label: Review the implementation
     routes:
       approved: complete
-      changes_requested: complete
+      changes_requested: implement
+`,
+    )
+    await writeFile(
+      path.join(project, ".flowgraph", "workflows", "taskfeed-implementation.yaml"),
+      `version: 1
+name: taskfeed-implementation
+entry: implement
+limits:
+  max_steps: 6
+  timeout_seconds: 300
+nodes:
+  implement:
+    agent: build
+    next: implementation_review
+  implementation_review:
+    human: true
+    label: Review the implementation
+    routes:
+      approved: complete
+      changes_requested: implement
 `,
     )
   }
@@ -311,7 +449,7 @@ source:
   labels: [agent-ready]
 execution:
   type: ${input.execution}
-  name: ${input.execution === "agent" ? "build" : "taskfeed-gate"}
+  name: ${input.execution === "agent" ? "build" : input.workflowKind === "plan" ? "taskfeed-plan" : "taskfeed-implementation"}
 scheduler:
   enabled: true
   poll_interval_seconds: 5
@@ -323,7 +461,9 @@ publication:
   enabled: ${input.publication}
 `,
   )
-  const plugins = [...(input.workflow ? [flowgraphPlugin] : []), taskfeedPlugin]
+  const taskfeedCopy = await copyPlugin(root, taskfeedPlugin, "taskfeed")
+  const flowgraphCopy = input.workflow ? await copyPlugin(root, flowgraphPlugin, "flowgraph") : undefined
+  const plugins = [...(flowgraphCopy ? [flowgraphCopy] : []), taskfeedCopy]
   const config: Record<string, unknown> = {
     $schema: "https://opencode.ai/config.json",
     plugin: plugins,
@@ -346,6 +486,14 @@ publication:
   await git(project, "add", ".")
   await git(project, "commit", "-qm", "fixture")
   const baseSHA = await git(project, "rev-parse", "HEAD")
+  if (input.publication) {
+    const remote = path.join(root, "remote.git")
+    await mkdir(remote)
+    await git(remote, "init", "--bare", "-q")
+    await git(project, "remote", "add", "origin", remote)
+    await git(project, "push", "-q", "-u", "origin", "main")
+    await git(project, "remote", "set-head", "origin", "main")
+  }
   const fake = await writeFakeGh(root)
   await writeFile(path.join(fake.fakeRoot, "base-sha"), baseSHA)
   return { root, project, xdg, baseSHA, fake }
@@ -385,10 +533,13 @@ describe.skipIf(!enabled)("real OpenCode runtime", () => {
       )) as any
       expect(session.data.location.directory).not.toBe(repo.project)
       expect(session.data.outcome).toBe("succeeded")
+      const worktree = session.data.location.directory as string
+      expect(await readFile(path.join(worktree, "taskfeed-result.txt"), "utf8")).toContain("created by mock agent")
+      expect(await git(worktree, "log", "-1", "--pretty=%s")).toContain("mock implementation")
+      expect(model.commands()).toHaveLength(1)
       const callsBeforeRestart = model.calls()
       expect(callsBeforeRestart).toBeGreaterThan(0)
-      await server.close()
-      await clearLocks(first.snapshot.project.id, repo.project, path.join(repo.root, "runtime"))
+      await server.crash()
       const restarted = await startServer({
         root: repo.root,
         project: repo.project,
@@ -414,65 +565,178 @@ describe.skipIf(!enabled)("real OpenCode runtime", () => {
     }
   }, 180_000)
 
-  it("runs a Flowgraph human gate in a real worktree and relays an authorized approval", async () => {
-    const repo = await makeRepo({ execution: "workflow", publication: false, workflow: true })
-    const port = await freePort()
+  it("publishes a real draft PR, reworks the same session and approves the exact new commit", async () => {
+    const modelPort = await freePort()
+    const modelServer = mockModelServer()
+    const model = await modelServer.start(modelPort)
+    const repo = await makeRepo({ execution: "agent", publication: true, modelBaseUrl: model.url })
     const server = await startServer({
       root: repo.root,
       project: repo.project,
       xdg: repo.xdg,
       fakeRoot: repo.fake.fakeRoot,
-      port,
+      port: await freePort(),
     })
     try {
       await new Promise((resolve) => setTimeout(resolve, 8_000))
       await server.session(repo.project)
-      let waiting
-      try {
-        waiting = await waitFor(async () => {
-          const snapshot = await server.rpc("taskfeed", "getSnapshot", {}, repo.project)
-          const job = snapshot.jobs[0]
-          return job?.gate?.pullRequestURL ? { snapshot, job } : undefined
-        }, 90_000, "Flowgraph approval gate")
-      } catch (error) {
-        const snapshot = await server.rpc("taskfeed", "getSnapshot", {}, repo.project).catch((failure) => failure)
-        console.error(JSON.stringify(snapshot, null, 2).slice(0, 4_000))
-        console.error(
-          server
-            .output()
-            .split("\n")
-            .filter((line) => /taskfeed|flowgraph|warning|error|failed|prepare/i.test(line))
-            .slice(-80)
-            .join("\n"),
-        )
+      const waiting = await waitFor(async () => {
+        const snapshot = await server.rpc("taskfeed", "getSnapshot", {}, repo.project)
+        const job = snapshot.jobs[0]
+        return job?.gate?.pullRequestURL ? { snapshot, job } : undefined
+      }, 90_000, "native review gate")
+      expect(waiting.job.status).toBe("awaiting_approval")
+      expect(waiting.job.gate?.pullRequestURL).toContain("/pull/9")
+      expect(await git(repo.project, "ls-remote", "--heads", "origin", waiting.job.branch!)).toContain(waiting.job.commitSHA!)
+      const auth = { authorization: `Basic ${Buffer.from(`opencode:${server.password}`).toString("base64")}` }
+      const session = (await fetch(`${server.base}/api/session/${waiting.job.sessionID}`, { headers: auth }).then((response) => response.json())) as any
+      const worktree = session.data.location.directory as string
+      expect(await readFile(path.join(worktree, "taskfeed-result.txt"), "utf8")).toContain("created by mock agent")
+
+      await writeApproval(
+        repo.fake.fakeRoot,
+        `/taskfeed request-changes ${waiting.job.gate!.id} ${waiting.job.gate!.revision}\n\nAdd the rework marker.\n`,
+      )
+      const reworked = await waitFor(async () => {
+        const snapshot = await server.rpc("taskfeed", "getSnapshot", {}, repo.project)
+        const job = snapshot.jobs[0]
+        return job?.gate?.id !== waiting.job.gate?.id && job.gate?.pullRequestURL && job.commitSHA !== waiting.job.commitSHA
+          ? { snapshot, job }
+          : undefined
+      }, 90_000, "reworked review gate").catch(async (error) => {
+        console.error("original gate", JSON.stringify(waiting.job.gate))
+        console.error("rework snapshot", JSON.stringify(await server.rpc("taskfeed", "getSnapshot", {}, repo.project), null, 2).slice(0, 5000))
+        console.error(server.output().split("\n").filter((line) => /taskfeed|flowgraph|warning|error|failed|prepare/i.test(line)).slice(-80).join("\n"))
         throw error
-      }
+      })
+      expect(reworked.job.sessionID).toBe(waiting.job.sessionID)
+      expect(reworked.job.commitSHA).not.toBe(waiting.job.commitSHA)
+      expect(await readFile(path.join(worktree, "taskfeed-result.txt"), "utf8")).toContain("reworked by mock agent")
+      expect(model.commands()).toHaveLength(2)
+
+      await writeApproval(
+        repo.fake.fakeRoot,
+        `/taskfeed approve ${reworked.job.gate!.id} ${reworked.job.gate!.revision}\n\nApproved.\n`,
+      )
+      const completed = await waitFor(async () => {
+        const snapshot = await server.rpc("taskfeed", "getSnapshot", {}, repo.project)
+        return snapshot.jobs[0]?.status === "completed" ? snapshot : undefined
+      }, 60_000, "native approval completion")
+      expect(completed.jobs[0]?.status).toBe("completed")
+    } finally {
+      await server.close()
+      await modelServer.close()
+    }
+  }, 240_000)
+
+  it("executes a real Flowgraph planning agent and fails closed at the missing content-artifact contract", async () => {
+    const modelPort = await freePort()
+    const modelServer = mockModelServer()
+    const model = await modelServer.start(modelPort)
+    const repo = await makeRepo({ execution: "workflow", publication: false, workflow: true, workflowKind: "plan", modelBaseUrl: model.url })
+    await writeFile(path.join(repo.fake.fakeRoot, "no-link"), "")
+    const server = await startServer({
+      root: repo.root,
+      project: repo.project,
+      xdg: repo.xdg,
+      fakeRoot: repo.fake.fakeRoot,
+      port: await freePort(),
+    })
+    try {
+      await new Promise((resolve) => setTimeout(resolve, 8_000))
+      await server.session(repo.project)
+      const blocked = await waitFor(async () => {
+        const snapshot = await server.rpc("taskfeed", "getSnapshot", {}, repo.project)
+        const job = snapshot.jobs[0]
+        return job?.status === "blocked" && job.blocker?.code === "remote_artifact_missing" ? { snapshot, job } : undefined
+      }, 90_000, "Flowgraph plan review blocker")
+      expect(blocked.job.gate?.kind).toBe("workflow_human")
+      expect(blocked.job.gate?.pullRequestURL).toBeUndefined()
+      const session = await fetch(`${server.base}/api/session/${blocked.job.sessionID}`, {
+        headers: { authorization: `Basic ${Buffer.from(`opencode:${server.password}`).toString("base64")}` },
+      }).then((response) => response.json() as Promise<any>)
+      expect(session.data.metadata?.plugin).toBe("flowgraph")
+      const worktree = session.data.location.directory as string
+      expect(worktree).not.toBe(repo.project)
+      expect(await readFile(path.join(worktree, "taskfeed-result.txt"), "utf8")).toContain("created by mock agent")
+      expect(model.commands().length).toBeGreaterThan(0)
+    } finally {
+      await server.close()
+      await modelServer.close()
+    }
+  }, 180_000)
+
+  it("runs a real Flowgraph implementation agent and relays an authorized draft-PR approval", async () => {
+    const modelPort = await freePort()
+    const modelServer = mockModelServer()
+    const model = await modelServer.start(modelPort)
+    const repo = await makeRepo({ execution: "workflow", publication: false, workflow: true, workflowKind: "implementation", modelBaseUrl: model.url })
+    const server = await startServer({
+      root: repo.root,
+      project: repo.project,
+      xdg: repo.xdg,
+      fakeRoot: repo.fake.fakeRoot,
+      port: await freePort(),
+    })
+    try {
+      await new Promise((resolve) => setTimeout(resolve, 8_000))
+      await server.session(repo.project)
+      const waiting = await waitFor(async () => {
+        const snapshot = await server.rpc("taskfeed", "getSnapshot", {}, repo.project)
+        const job = snapshot.jobs[0]
+        return job?.gate?.pullRequestURL ? { snapshot, job } : undefined
+      }, 90_000, "Flowgraph implementation review gate").catch(async (error) => {
+        console.error("flowgraph snapshot", JSON.stringify(await server.rpc("taskfeed", "getSnapshot", {}, repo.project), null, 2).slice(0, 5000))
+        console.error(server.output().split("\n").filter((line) => /taskfeed|flowgraph|warning|error|failed|prepare/i.test(line)).slice(-100).join("\n"))
+        throw error
+      })
       expect(waiting.job.status).toBe("awaiting_approval")
       expect(waiting.job.gate?.pullRequestURL).toContain("/pull/9")
       const session = await fetch(`${server.base}/api/session/${waiting.job.sessionID}`, {
         headers: { authorization: `Basic ${Buffer.from(`opencode:${server.password}`).toString("base64")}` },
       }).then((response) => response.json() as Promise<any>)
-      expect(session.data.location.directory).not.toBe(repo.project)
       expect(session.data.metadata?.plugin).toBe("flowgraph")
       const worktree = session.data.location.directory as string
+      expect(worktree).not.toBe(repo.project)
+      expect(await readFile(path.join(worktree, "taskfeed-result.txt"), "utf8")).toContain("created by mock agent")
       const observer = await server.rpc("taskfeed", "getSnapshot", {}, worktree)
       expect(observer.scheduler.leader).toBe(false)
-      await writeFile(
-        path.join(repo.fake.fakeRoot, "approval.txt"),
-        `/taskfeed approve ${waiting.job.gate.id} ${waiting.job.gate.revision}\n\nApproved by external reviewer.\n`,
+      await writeApproval(
+        repo.fake.fakeRoot,
+        `/taskfeed request-changes ${waiting.job.gate.id} ${waiting.job.gate.revision}\n\nAdd the rework marker.\n`,
+      )
+      const reworked = await waitFor(async () => {
+        const snapshot = await server.rpc("taskfeed", "getSnapshot", {}, repo.project)
+        const job = snapshot.jobs[0]
+        return job?.gate?.id !== waiting.job.gate?.id && job.gate?.pullRequestURL && job.commitSHA !== waiting.job.commitSHA
+          ? { snapshot, job }
+          : undefined
+      }, 120_000, "Flowgraph reworked review gate").catch(async (error) => {
+        console.error("flowgraph rework snapshot", JSON.stringify(await server.rpc("taskfeed", "getSnapshot", {}, repo.project), null, 2).slice(0, 5000))
+        console.error(server.output().split("\n").filter((line) => /taskfeed|flowgraph|warning|error|failed|prepare/i.test(line)).slice(-100).join("\n"))
+        throw error
+      })
+      expect(reworked.job.runID).toBe(waiting.job.runID)
+      expect(reworked.job.sessionID).toBe(waiting.job.sessionID)
+      expect(await readFile(path.join(worktree, "taskfeed-result.txt"), "utf8")).toContain("reworked by mock agent")
+      expect(model.commands().length).toBeGreaterThanOrEqual(2)
+
+      await writeApproval(
+        repo.fake.fakeRoot,
+        `/taskfeed approve ${reworked.job.gate.id} ${reworked.job.gate.revision}\n\nApproved by external reviewer.\n`,
       )
       const completed = await waitFor(async () => {
         const snapshot = await server.rpc("taskfeed", "getSnapshot", {}, repo.project)
         return snapshot.jobs[0]?.status === "completed" ? snapshot : undefined
-      }, 60_000, "Flowgraph approval completion")
+      }, 120_000, "Flowgraph approval completion").catch(async (error) => {
+        console.error("flowgraph completion snapshot", JSON.stringify(await server.rpc("taskfeed", "getSnapshot", {}, repo.project), null, 2).slice(0, 5000))
+        console.error(server.output().split("\n").filter((line) => /taskfeed|flowgraph|warning|error|failed|prepare/i.test(line)).slice(-100).join("\n"))
+        throw error
+      })
       expect(completed.jobs[0]?.status).toBe("completed")
-      const comment = await waitFor(async () => {
-        const value = await readFile(path.join(repo.fake.fakeRoot, "last-comment"), "utf8").catch(() => undefined)
-        return value?.includes("Taskfeed completed") ? value : undefined
-      }, 15_000, "result comment")
-      expect(comment).toContain("Taskfeed completed")
     } finally {
       await server.close()
+      await modelServer.close()
     }
-  }, 180_000)
+  }, 240_000)
 })

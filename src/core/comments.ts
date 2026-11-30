@@ -21,6 +21,36 @@ export function resultMarker(jobID: string): string {
   return `<!-- taskfeed:result:${jobID} -->`
 }
 
+export function artifactMarker(gateID: string): string {
+  return `<!-- taskfeed:artifact:${gateID} -->`
+}
+
+export function contentArtifactBody(input: {
+  job: Job
+  gate: Gate
+  content: string
+}): string {
+  const { job, gate } = input
+  return [
+    `## Taskfeed content review for #${job.task.issueNumber}`,
+    "",
+    `**${job.task.title}**`,
+    "",
+    `- Gate: \`${gate.id}\``,
+    `- Revision: \`${gate.revision}\``,
+    ...(gate.runID ? [`- Run: \`${gate.runID}\``] : []),
+    "",
+    "<taskfeed-artifact>",
+    input.content,
+    "</taskfeed-artifact>",
+  ].join("\n")
+}
+
+export function extractContentArtifact(body: string): string | undefined {
+  const match = /<taskfeed-artifact>\n([\s\S]*?)\n<\/taskfeed-artifact>/u.exec(body)
+  return match?.[1]
+}
+
 export function gateComment(input: {
   job: Job
   gate: Gate
@@ -48,9 +78,14 @@ export function gateComment(input: {
     "",
     `- Execution: ${job.execution.type} \`${job.execution.name}\``,
     ...(job.workspace ? [`- Branch: \`${job.workspace.branch}\``] : []),
-    ...(gate.pullRequestURL
-      ? [`- Draft pull request: ${gate.pullRequestURL}`]
-      : ["- Remote review artifact: **unavailable**"]),
+    ...(gate.artifact?.type === "content"
+      ? [
+          `- Content review artifact: ${gate.artifact.url ?? "publishing"}`,
+          `- Content digest: \`${gate.artifact.contentHash}\``,
+        ]
+      : gate.pullRequestURL
+        ? [`- Draft pull request: ${gate.pullRequestURL}`]
+        : ["- Remote review artifact: **unavailable**"]),
     ...(gate.remoteHeadSHA
       ? [`- Reviewed commit: \`${gate.remoteHeadSHA}\``]
       : gate.commitSHA

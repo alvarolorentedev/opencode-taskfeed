@@ -1,10 +1,11 @@
-import { lstat, readdir, readFile, readlink } from "node:fs/promises"
+import { lstat, readdir, readFile } from "node:fs/promises"
 import path from "node:path"
 import type { Plugin as PluginType } from "@opencode/plugin"
 import type { Agent } from "@opencode/schema/agent"
 import type { Session } from "@opencode/schema/session"
 import type { Logger } from "../../util/logger.js"
 import { stableHash } from "../../util/ids.js"
+import { hashExecutionConfig } from "./trust.js"
 
 function errorText(error: unknown): string {
   if (error instanceof Error) return error.message
@@ -14,35 +15,76 @@ function errorText(error: unknown): string {
   return String(error)
 }
 
+const localSourceHashCache = new Map<string, { signature: string; hash: string }>()
+
 async function hashLocalSource(root: string): Promise<string> {
-  const files: Array<{ relative: string; content: string }> = []
+  const info = await lstat(root)
+  if (info.isFile()) {
+    return stableHash(JSON.stringify({ mode: info.mode & 0o777, content: await readFile(root, "base64") }), 64)
+  }
+  const files: Array<{ relative: string; mode: number; size: number; mtimeMs: number }> = []
+  const visited = new Set<string>()
   let bytes = 0
-  const visit = async (directory: string, relative: string): Promise<void> => {
-    for (const entry of await readdir(directory, { withFileTypes: true })) {
-      if (entry.name === "node_modules" || entry.name === ".git" || entry.name === ".taskfeed") continue
-      const full = path.join(directory, entry.name)
-      const child = relative ? `${relative}/${entry.name}` : entry.name
-      const info = await lstat(full)
-      if (info.isSymbolicLink()) {
-        files.push({ relative: child, content: `symlink:${await readlink(full)}` })
-        continue
+  const add = async (full: string, relative: string): Promise<void> => {
+    if (visited.has(relative)) return
+    visited.add(relative)
+    const stat = await lstat(full)
+    if (stat.isSymbolicLink()) throw new Error(`Trusted plugin source symlinks are not supported: ${relative}`)
+    if (stat.isDirectory()) {
+      for (const entry of await readdir(full, { withFileTypes: true })) {
+        if (["node_modules", ".git", ".taskfeed", "dist", "test", "tests", "docs", "examples", "spikes", "coverage"].includes(entry.name)) continue
+        await add(path.join(full, entry.name), relative ? `${relative}/${entry.name}` : entry.name)
       }
-      if (info.isDirectory()) {
-        await visit(full, child)
-        continue
-      }
-      if (!info.isFile()) continue
-      if (files.length >= 2_000) throw new Error(`trusted plugin source ${root} contains too many files to verify`)
-      bytes += info.size
-      if (bytes > 16 * 1024 * 1024) throw new Error(`trusted plugin source ${root} is too large to verify`)
-      files.push({ relative: child, content: await readFile(full, "base64") })
+      return
+    }
+    if (!stat.isFile()) return
+    if (files.length >= 2_000) throw new Error(`trusted plugin source ${root} contains too many files to verify`)
+    bytes += stat.size
+    if (bytes > 16 * 1024 * 1024) throw new Error(`trusted plugin source ${root} is too large to verify`)
+    files.push({ relative, mode: stat.mode & 0o777, size: stat.size, mtimeMs: stat.mtimeMs })
+  }
+  await add(path.join(root, "package.json"), "package.json").catch((error: NodeJS.ErrnoException) => {
+    if (error.code !== "ENOENT") throw error
+  })
+  for (const name of ["index.ts", "index.js", "index.mjs", "index.cjs", "server.ts", "server.js", "rpc.ts", "rpc.js"]) {
+    await add(path.join(root, name), name).catch((error: NodeJS.ErrnoException) => {
+      if (error.code !== "ENOENT") throw error
+    })
+  }
+  await add(root, "")
+  const manifest = await readFile(path.join(root, "package.json"), "utf8").catch(() => undefined)
+  if (manifest) {
+    const targets: string[] = []
+    const collect = (value: unknown): void => {
+      if (typeof value === "string" && value.startsWith("./")) targets.push(value.slice(2))
+      else if (Array.isArray(value)) for (const item of value) collect(item)
+      else if (value !== null && typeof value === "object") for (const item of Object.values(value)) collect(item)
+    }
+    const exportsValue = (JSON.parse(manifest) as { exports?: unknown }).exports
+    if (exportsValue !== null && typeof exportsValue === "object" && !Array.isArray(exportsValue)) {
+      const record = exportsValue as Record<string, unknown>
+      collect(record["."])
+      collect(record["./server"])
+      collect(record["./rpc"])
+    } else {
+      collect(exportsValue)
+    }
+    for (const target of targets) {
+      await add(path.resolve(root, target), target).catch((error: NodeJS.ErrnoException) => {
+        if (error.code !== "ENOENT") throw error
+      })
     }
   }
-  const info = await lstat(root)
-  if (info.isFile()) return stableHash(await readFile(root, "base64"), 64)
-  await visit(root, "")
   files.sort((left, right) => left.relative.localeCompare(right.relative))
-  return stableHash(JSON.stringify(files), 64)
+  const signature = stableHash(JSON.stringify(files), 64)
+  const cached = localSourceHashCache.get(root)
+  if (cached?.signature === signature) return cached.hash
+  const content = await Promise.all(
+    files.map(async (file) => ({ relative: file.relative, mode: file.mode, content: await readFile(path.join(root, file.relative), "base64") })),
+  )
+  const hash = stableHash(JSON.stringify(content), 64)
+  localSourceHashCache.set(root, { signature, hash })
+  return hash
 }
 
 function normalizeAgent(agent: unknown): Record<string, unknown> {
@@ -123,6 +165,7 @@ export interface NativeAgentInfo {
 export interface TrustedContextSnapshot {
   readonly agents: Readonly<Record<string, string>>
   readonly plugins: Readonly<Record<string, string>>
+  readonly configHash: string
   readonly agentDefinitions?: Readonly<Record<string, unknown>>
 }
 
@@ -136,6 +179,7 @@ export interface NativeBridge {
     attempt: number
   }): Promise<NativeSession>
   ensureLocation(directory: string): Promise<void>
+  executionConfig(directory: string): Promise<string>
   trustedContext(directory: string): Promise<TrustedContextSnapshot>
   prompt(input: {
     sessionID: string
@@ -250,10 +294,15 @@ export class OpenCodeNativeBridge implements NativeBridge {
     }
   }
 
+  async executionConfig(directory: string): Promise<string> {
+    return await hashExecutionConfig(directory)
+  }
+
   async trustedContext(directory: string): Promise<TrustedContextSnapshot> {
-    const [agents, plugins] = await Promise.all([
+    const [agents, plugins, configHash] = await Promise.all([
       this.ctx.agent.list({ location: { directory } }),
       this.ctx.plugin.list({ location: { directory } }),
+      this.executionConfig(directory),
     ])
     const pluginEntries = await Promise.all(
       plugins.data.map(async (plugin) => {
@@ -271,14 +320,7 @@ export class OpenCodeNativeBridge implements NativeBridge {
                   ? source.target
                   : "plugin"
             }`,
-          stableHash(
-            stableJson({
-              source: trustedSource,
-              features: plugin.features,
-              state: plugin.state,
-            }),
-            64,
-          ),
+          stableHash(stableJson({ source: trustedSource }), 64),
         ] as const
       }),
     )
@@ -289,6 +331,7 @@ export class OpenCodeNativeBridge implements NativeBridge {
           .sort(([left], [right]) => left.localeCompare(right)),
       ),
       plugins: Object.fromEntries(pluginEntries.sort(([left], [right]) => left.localeCompare(right))),
+      configHash,
       agentDefinitions: Object.fromEntries(
         agents.data.map((agent) => [agent.id, normalizeAgent(agent)]),
       ),

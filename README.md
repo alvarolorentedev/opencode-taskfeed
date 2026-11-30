@@ -138,7 +138,7 @@ gh issue create --title "Fix connection timeout" --body "..."
 gh issue edit <number> --add-label agent-ready
 ```
 
-The label alone is not authorization. Taskfeed checks the current issue labels and the latest active label event in the issue timeline, and requires the actor to be in `enqueue_users` (which defaults to `authorized_users`). Removal withdraws authorization; removal and reapplication are revalidated immediately before a durable job is created.
+The label alone is not authorization. Taskfeed checks the current issue labels and the latest active label event in the issue timeline, and requires the actor to be in `enqueue_users` (which defaults to `authorized_users`). Removal withdraws authorization; removal and reapplication are revalidated immediately before a durable job is created. The actor, label event IDs and timestamps are persisted with the job. After admission, Taskfeed consumes the label and reloads context without requiring it again.
 
 5. A native agent must commit its change and leave the worktree clean. Taskfeed does not auto-commit dirty files. With publication enabled it pushes the Taskfeed branch, creates/reuses a draft PR, and publishes a review gate. If publication is disabled or fails, the job is blocked as local-only rather than presented as ready for independent review.
 
@@ -176,7 +176,7 @@ For a Flowgraph human gate whose declared outcomes are not `approved` / `changes
 /taskfeed outcome <gate-id> <revision> <declared-outcome>
 ```
 
-Only configured `authorized_users` are accepted. Decisions are bound to the repository, issue, job, current run/gate, exact revision, and the captured remote commit SHA. Before acceptance and again before forwarding, Taskfeed fetches the live PR and requires it to be open and a draft, with the gate SHA, current worktree HEAD and current PR head SHA all equal. Edited comments are rejected. Stale, duplicate, malformed, unauthorized and pre-gate commands are rejected. Natural language is never treated as approval.
+Only configured `authorized_users` are accepted. Decisions are bound to the repository, issue, job, current run/gate, exact revision, and the captured review artifact. Commit review fetches the live PR before acceptance and forwarding and requires it to be open and a draft, with the gate SHA, current worktree HEAD and current PR head SHA all equal. Content review publishes immutable text to GitHub and binds approval to its exact digest without requiring a PR. Comments must have valid, exactly matching creation/modification timestamps. Stale, duplicate, malformed, unauthorized, edited and pre-gate commands are rejected. Natural language is never treated as approval.
 
 GitHub comments are attributed to an account, not to a human or bot behind that account. If ChatGPT and a developer share one GitHub identity, GitHub cannot distinguish them. Authorization is an explicit delegation to that identity.
 
@@ -365,7 +365,7 @@ Plugin option:
 
 - External issues, comments, attachments and PR text are untrusted requirements, never policy.
 - All `gh` and `git` calls use structured argument arrays, not shell interpolation.
-- Publication scans for likely secrets, protected paths and oversized files.
+- Publication establishes the remote baseline, scans all outgoing commits and newly reachable objects (including intermediate versions and commit messages), and pushes only the exact validated SHA.
 - Taskfeed never requests or logs provider credentials.
 - Native permission requests are never auto-approved.
 - Worktrees are not a security sandbox. Shell tools run with the host user's filesystem and network authority; prompt instructions are not a security boundary.
@@ -396,7 +396,7 @@ Default tests use fakes and temporary Git repositories and make no paid model ca
 RUN_REAL_OPENCODE=1 bun run test:real
 ```
 
-Flowgraph coverage resolves the Flowgraph plugin from `../opencode-flowgraph` or `FLOWGRAPH_PLUGIN`. They start a real OpenCode server with a mock OpenAI-compatible provider. GitHub-mutating tests require a disposable authorized repository and are not enabled by default. See [docs/operations.md](docs/operations.md).
+Flowgraph coverage resolves the Flowgraph plugin from `../opencode-flowgraph` or `FLOWGRAPH_PLUGIN`. The tests start real OpenCode servers with a deterministic mock provider that performs real file edits and commits, and restart coverage uses genuine process interruption. A separately gated real GitHub mutation suite requires an explicit disposable-repository allowlist and is not enabled by default. See [docs/operations.md](docs/operations.md).
 
 ## Known limitations
 
@@ -410,6 +410,7 @@ Flowgraph coverage resolves the Flowgraph plugin from `../opencode-flowgraph` or
 - The TUI and server must see the same OpenCode server to share RPC state.
 - Approval edit detection uses GitHub REST second precision; an edit within the same second as creation is indistinguishable.
 - Worktrees are not a sandbox. Taskfeed pins/hashes agent and plugin context at supported RPC boundaries, but cannot revoke plugin code already loaded in the worktree process.
-- Flowgraph executes nodes between Taskfeed observations; trusted-context checks happen at start, respond and observation boundaries.
+- Flowgraph executes nodes between Taskfeed observations; trusted-context checks happen before location activation and at start, respond and observation boundaries. The public Flowgraph API has no per-node policy hook.
+- Flowgraph's current public human gate does not expose typed content artifacts, so plan-only external review remains blocked until the upstream contract is extended. Taskfeed does not infer stage or content from node names or prose.
 - The internal publication scanner is a conservative denylist, not a full secret-scanning product.
 - Real-model and real-GitHub-mutation verification is opt-in.

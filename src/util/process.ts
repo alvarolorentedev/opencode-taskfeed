@@ -6,6 +6,7 @@ export interface CommandResult {
   readonly exitCode: number
   readonly stdout: string
   readonly stderr: string
+  readonly truncated?: boolean
 }
 
 export interface CommandOptions {
@@ -90,6 +91,7 @@ export class NodeCommandRunner implements CommandRunner {
           exitCode: code ?? 1,
           stdout: Buffer.concat(stdout).toString("utf8"),
           stderr: total > maxBytes ? `${Buffer.concat(stderr).toString("utf8")}\n[output truncated]` : Buffer.concat(stderr).toString("utf8"),
+          truncated: total > maxBytes,
         }
         finish(result)
       })

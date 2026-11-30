@@ -5,7 +5,7 @@ import path from "node:path"
 import { promisify } from "node:util"
 import { afterEach, describe, expect, it } from "vitest"
 import { GitHubPublisher } from "../../src/workspaces/publication.js"
-import { NodeCommandRunner } from "../../src/util/process.js"
+import { NodeCommandRunner, type CommandRunner } from "../../src/util/process.js"
 import { MemoryLogger } from "../../src/util/logger.js"
 import type { GitHubClient } from "../../src/sources/github/client.js"
 import type { Workspace } from "../../src/core/types.js"
@@ -194,8 +194,157 @@ describe("GitHub publication", () => {
     expect(linked.error).toMatch(/symbolic link/i)
   })
 
-  it("refuses an existing pull request that is no longer a draft", async () => {
-    const { workspace, headSHA, publisher, client } = await fixture()
+  it("rejects secrets and generated artifacts removed before the final commit", async () => {
+    const { workspace, headSHA, publisher, tree, repo } = await fixture()
+    const publish = async (sha: string) =>
+      await publisher.publish({
+        jobID: "job-history",
+        repository: "owner/repo",
+        issueNumber: 1,
+        issueURL: "https://github.com/owner/repo/issues/1",
+        title: "History",
+        branch: workspace.branch,
+        baseSHA: workspace.baseSHA,
+        headSHA: sha,
+        workspace,
+        summary: "history",
+        evidence: [],
+      })
+    await writeFile(path.join(tree, "intermediate.key"), "-----BEGIN PRIVATE KEY-----\nMIIE\n")
+    await git(tree, "add", ".")
+    await git(tree, "commit", "-qm", "unsafe intermediate")
+    await git(tree, "rm", "-q", "intermediate.key")
+    await git(tree, "commit", "-qm", "remove intermediate")
+    const secret = await publish(await git(tree, "rev-parse", "HEAD"))
+    expect(secret.status).toBe("local_only")
+    expect(secret.error).toMatch(/secret|protected/i)
+    expect(await git(repo, "ls-remote", "--heads", "origin", workspace.branch)).toBe("")
+
+    await git(tree, "reset", "--hard", headSHA)
+    await mkdir(path.join(tree, "dist"), { recursive: true })
+    await writeFile(path.join(tree, "dist", "bundle.js"), "generated\n")
+    await git(tree, "add", ".")
+    await git(tree, "commit", "-qm", "generated intermediate")
+    await git(tree, "rm", "-q", "dist/bundle.js")
+    await git(tree, "commit", "-qm", "remove generated")
+    const generated = await publish(await git(tree, "rev-parse", "HEAD"))
+    expect(generated.status).toBe("local_only")
+    expect(generated.error).toMatch(/generated artifacts/i)
+    expect(await git(repo, "ls-remote", "--heads", "origin", workspace.branch)).toBe("")
+  })
+
+  it("publishes normal multi-commit history and pushes only the validated SHA", async () => {
+    const { workspace, publisher, tree, remote, repo } = await fixture()
+    await writeFile(path.join(tree, "one.txt"), "one\n")
+    await git(tree, "add", ".")
+    await git(tree, "commit", "-qm", "one")
+    await writeFile(path.join(tree, "two.txt"), "two\n")
+    await git(tree, "add", ".")
+    await git(tree, "commit", "-qm", "two")
+    const candidate = await git(tree, "rev-parse", "HEAD")
+    const base = await git(repo, "rev-parse", "main")
+    ;(globalThis as { head?: string }).head = candidate
+    const result = await publisher.publish({
+      jobID: "job-multi",
+      repository: "owner/repo",
+      issueNumber: 1,
+      issueURL: "https://github.com/owner/repo/issues/1",
+      title: "Multi",
+      branch: workspace.branch,
+      baseSHA: workspace.baseSHA,
+      headSHA: candidate,
+      workspace,
+      summary: "multi",
+      evidence: [],
+    })
+    expect(result.status).toBe("published")
+    expect(await git(repo, "ls-remote", "--heads", "origin", workspace.branch)).toContain(candidate)
+    expect((await git(repo, "rev-list", "--count", `${base}..${candidate}`)).trim()).toBe("3")
+  })
+
+  it("does not publish a HEAD that changes after validation", async () => {
+    const { workspace, headSHA, tree, repo, client } = await fixture()
+    const delegate = new NodeCommandRunner()
+    const runner: CommandRunner = {
+      async run(command, args, options) {
+        if (command === "git" && args[0] === "push") {
+          await writeFile(path.join(tree, "after-validation.txt"), "not validated\n")
+          await exec("git", ["add", "."], { cwd: tree })
+          await exec("git", ["commit", "-qm", "after validation"], { cwd: tree })
+        }
+        return await delegate.run(command, args, options)
+      },
+    }
+    const guarded = new GitHubPublisher({
+      enabled: true,
+      runner,
+      client: client as unknown as GitHubClient,
+      logger: new MemoryLogger(),
+      repository: "owner/repo",
+      canonicalDirectory: repo,
+      remote: "origin",
+      branchPrefix: "taskfeed/",
+      protectedPaths: [".env", "**/.env"],
+      generatedArtifacts: [],
+    })
+    const result = await guarded.publish({
+      jobID: "job-head-race",
+      repository: "owner/repo",
+      issueNumber: 1,
+      issueURL: "https://github.com/owner/repo/issues/1",
+      title: "HEAD race",
+      branch: workspace.branch,
+      baseSHA: workspace.baseSHA,
+      headSHA,
+      workspace,
+      summary: "race",
+      evidence: [],
+    })
+    expect(result.status).toBe("published")
+    expect(result.headSHA).toBe(headSHA)
+    expect(await git(repo, "ls-remote", "--heads", "origin", workspace.branch)).toContain(headSHA)
+    expect(await git(tree, "rev-parse", "HEAD")).not.toBe(headSHA)
+  })
+
+  it("fails closed when scanner output is truncated", async () => {
+    const { workspace, headSHA, tree, repo, client } = await fixture()
+    const runner: CommandRunner = {
+      async run(command, args, options) {
+        const result = await new NodeCommandRunner().run(command, args, options)
+        return args[0] === "rev-list" ? { ...result, truncated: true } : result
+      },
+    }
+    const guarded = new GitHubPublisher({
+      enabled: true,
+      runner,
+      client: client as unknown as GitHubClient,
+      logger: new MemoryLogger(),
+      repository: "owner/repo",
+      canonicalDirectory: repo,
+      remote: "origin",
+      branchPrefix: "taskfeed/",
+      protectedPaths: [".env", "**/.env"],
+      generatedArtifacts: [],
+    })
+    const result = await guarded.publish({
+      jobID: "job-truncated",
+      repository: "owner/repo",
+      issueNumber: 1,
+      issueURL: "https://github.com/owner/repo/issues/1",
+      title: "Truncated",
+      branch: workspace.branch,
+      baseSHA: workspace.baseSHA,
+      headSHA,
+      workspace,
+      summary: "truncated",
+      evidence: [],
+    })
+    expect(result.status).toBe("failed")
+    expect(result.error).toMatch(/truncated/i)
+  })
+
+  it("refuses an existing pull request that is no longer a draft before changing the remote branch", async () => {
+    const { workspace, headSHA, publisher, client, tree, repo } = await fixture()
     const input = {
       jobID: "job-draft",
       repository: "owner/repo",
@@ -211,9 +360,15 @@ describe("GitHub publication", () => {
     }
     expect((await publisher.publish(input)).status).toBe("published")
     client.pulls[0]!.draft = false
-    const reused = await publisher.publish(input)
+    await writeFile(path.join(tree, "next.txt"), "next\n")
+    await git(tree, "add", ".")
+    await git(tree, "commit", "-qm", "next")
+    const next = await git(tree, "rev-parse", "HEAD")
+    const reused = await publisher.publish({ ...input, headSHA: next })
     expect(reused.status).toBe("failed")
     expect(reused.error).toMatch(/not a draft/i)
+    expect(await git(repo, "ls-remote", "--heads", "origin", workspace.branch)).toContain(headSHA)
+    expect(await git(repo, "ls-remote", "--heads", "origin", workspace.branch)).not.toContain(next)
   })
 
   it("reuses the existing draft PR and refuses protected paths", async () => {

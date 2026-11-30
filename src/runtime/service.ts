@@ -97,6 +97,7 @@ export class TaskfeedService {
           directory: options.ctx.location.directory,
           client: options.ctx.rpc(FlowgraphRpc) as never,
           trust: () => bridge.trustedContext(options.ctx.location.directory),
+          capacity,
           logger: options.logger,
         })
     let disposeTrust: (() => Promise<void>) | undefined

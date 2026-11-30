@@ -33,7 +33,10 @@ import type { ReadyBackends, BackendsProvider } from "./backends.js"
 import { createJob, isTerminal, labelPlan, taskKeyFor, toJobView, transition } from "../core/state.js"
 import { DecisionError, validateDecision, type ParsedCommand } from "../core/approval.js"
 import {
+  artifactMarker,
   blockerComment,
+  contentArtifactBody,
+  extractContentArtifact,
   gateComment,
   gateMarker,
   resultComment,
@@ -59,6 +62,10 @@ export interface EngineOptions {
   readonly newID?: () => string
   readonly decisionPollMs?: number
 }
+
+type ArtifactState =
+  | { kind: "content"; contentHash: string }
+  | { kind: "commit"; localHeadSHA: string; pull: PullRequestInfo }
 
 interface BackendState {
   readonly config: LoadedConfig
@@ -337,6 +344,21 @@ export class TaskfeedEngine {
     if (isTerminal(job.status)) return
     const backend = this.backend
     if (!backend) throw new Error("Taskfeed configuration is not ready")
+    if (!job.executionRef && (job.status === "starting" || job.status === "running")) {
+      await this.markAmbiguous(job)
+      await this.options.store.mutate(job.jobID, (current) =>
+        transition(current, "blocked", "Cancellation cannot be proven without an execution reference", this.now(), {
+          capacity: current.capacity,
+          blocker: {
+            code: "cancel_unproven",
+            message: "The job has no durable execution reference, so Taskfeed cannot prove cancellation",
+            at: this.now(),
+            action: "Inspect the provider and worktree before retrying or cancelling.",
+          },
+        }),
+      )
+      return
+    }
     if (job.executionRef) {
       const result = await this.executorFor(backend, job).cancel({
         jobID: job.jobID,
@@ -522,15 +544,18 @@ export class TaskfeedEngine {
         await this.releaseCapacity(job)
         continue
       }
-      this.addWarning(`Capacity ownership was lost for ${job.taskKey}; marking the job blocked`)
+      if (!(await this.options.leader.isLeader())) return
+      const adopted = await this.acquire(job, job.capacity.state, true)
+      if (adopted) continue
+      this.addWarning(`Capacity ownership could not be re-established for ${job.taskKey}; retaining the obligation`)
       await this.options.store.mutate(job.jobID, (current) =>
         transition(current, "blocked", "Execution capacity ownership was lost", this.now(), {
-          capacity: null,
+          capacity: current.capacity,
           blocker: {
             code: "capacity_lost",
-            message: "The local capacity lease no longer belongs to this scheduler",
+            message: "The local capacity lease no longer belongs to this scheduler and could not be adopted",
             at: this.now(),
-            action: "Inspect the job and explicitly retry or cancel it",
+            action: "Inspect the job and explicitly retry or cancel it; capacity remains reserved.",
           },
         }),
       )
@@ -546,12 +571,24 @@ export class TaskfeedEngine {
       }
       job = (await this.options.store.get(job.jobID)) ?? job
     } else {
-      await this.options.capacity.heartbeat({
+      const owned = await this.options.capacity.heartbeat({
         projectKey: this.options.projectKey,
         jobID: job.jobID,
         token: job.capacity.token,
         generation: job.capacity.generation,
       })
+      if (!owned) {
+        const adopted = await this.acquire(job, job.capacity.state, true)
+        if (!adopted) {
+          await this.blockAmbiguous(job, {
+            code: "capacity_lost",
+            message: "Taskfeed could not prove or re-establish execution capacity ownership",
+            action: "Inspect the execution provider; capacity remains reserved.",
+          })
+          return
+        }
+        job = (await this.options.store.get(job.jobID)) ?? job
+      }
     }
     const workspace = job.workspace
     if (!workspace) {
@@ -624,10 +661,11 @@ export class TaskfeedEngine {
         runID: job.executionRef?.runID,
         workspaceDirectory: workspace.directory,
       })
-      await this.releaseCapacity(job)
+      if (cancelled.confirmed) await this.releaseCapacity(job)
+      else await this.markAmbiguous(job)
       await this.options.store.mutate(job.jobID, (current) =>
         transition(current, cancelled.confirmed ? "failed" : "blocked", "Execution timeout reached", this.now(), {
-          capacity: null,
+          capacity: cancelled.confirmed ? null : current.capacity,
           executionRef: current.executionRef,
           blocker: cancelled.confirmed
             ? null
@@ -635,7 +673,7 @@ export class TaskfeedEngine {
                 code: "timeout_cancel_unconfirmed",
                 message: "Execution timed out and cancellation could not be confirmed",
                 at: this.now(),
-                action: "Inspect the native session before retrying",
+                action: "Inspect the native session before retrying; capacity remains reserved.",
               },
           lastError: "Execution timeout",
         }),
@@ -784,13 +822,26 @@ export class TaskfeedEngine {
       title: job.task.title,
       url: job.task.issueURL,
       updatedAt: job.task.updatedAt,
-      labels: backend.config.config.source.labels,
+      labels: job.labels.ready,
     }
     try {
-      return await backend.source.loadIssue(summary, {
-        triggerLabels: backend.config.config.source.labels,
-        enqueueUsers: backend.config.enqueueUsers,
-      })
+      const context = await backend.source.loadContext(summary)
+      if (
+        context.repository !== job.task.repository ||
+        context.number !== job.task.issueNumber ||
+        context.url !== job.task.issueURL
+      ) {
+        throw new Error("Reloaded issue context does not match the admitted repository and issue")
+      }
+      const admission = job.admission ?? {
+        repository: job.task.repository,
+        issueNumber: job.task.issueNumber,
+        issueURL: job.task.issueURL,
+        actor: job.task.enqueuedBy,
+        admittedAt: job.task.enqueuedAt,
+        labels: [],
+      }
+      return { ...context, enqueuedBy: admission.actor, enqueuedAt: admission.admittedAt }
     } catch (error) {
       const message = `Could not reload GitHub issue #${job.task.issueNumber}: ${errorMessage(error)}`
       this.addWarning(message)
@@ -835,20 +886,34 @@ export class TaskfeedEngine {
       for (const issue of listing.issues) {
         const taskKey = taskKeyFor(issue.repository, issue.number)
         if (jobs.some((job) => job.taskKey === taskKey)) continue
-        const task = await backend.source
-          .loadIssue(issue, {
+        const context = await backend.source.loadContext(issue).catch((error) => {
+          this.addWarning(`Could not load #${issue.number}: ${errorMessage(error)}`)
+          return undefined
+        })
+        if (!context) continue
+        if (
+          context.repository !== issue.repository ||
+          context.number !== issue.number ||
+          context.url !== issue.url
+        ) {
+          this.addWarning(`Could not admit #${issue.number}: issue identity changed during loading`)
+          continue
+        }
+        const admission = await backend.source
+          .authorizeAdmission(issue, {
             triggerLabels: backend.config.config.source.labels,
             enqueueUsers: backend.config.enqueueUsers,
           })
           .catch((error) => {
-            this.addWarning(`Could not load #${issue.number}: ${errorMessage(error)}`)
+            this.addWarning(`Could not authorize #${issue.number}: ${errorMessage(error)}`)
             return undefined
           })
-        if (!task) continue
+        if (!admission) continue
         await this.options.store.create(
           createJob({
             projectKey: this.options.projectKey,
-            issue: task,
+            issue: { ...context, enqueuedBy: admission.actor, enqueuedAt: admission.admittedAt },
+            admission,
             execution: backend.config.config.execution,
             idempotencyKey: `github:${issue.repository}#${issue.number}`,
             statusLabels: backend.config.config.source.status_labels,
@@ -921,6 +986,7 @@ export class TaskfeedEngine {
       }),
     )
     await this.syncLabels(current, backend)
+    let admissionPossible = false
     try {
       if (!current.workspace) {
         const workspace = await backend.workspace.prepare({
@@ -947,6 +1013,7 @@ export class TaskfeedEngine {
       })
       // Re-check ownership immediately before the provider side effect.
       if (!(await this.options.leader.isLeader())) return false
+      admissionPossible = true
       const started = await executor.start({
         jobID: current.jobID,
         task,
@@ -997,7 +1064,7 @@ export class TaskfeedEngine {
       return true
     } catch (error) {
       const message = errorMessage(error)
-      const partial = current.executionRef !== null
+      const partial = current.executionRef !== null || admissionPossible
       if (partial) {
         await this.markAmbiguous(current)
         await this.options.store.mutate(current.jobID, (value) =>
@@ -1194,12 +1261,17 @@ export class TaskfeedEngine {
           return
         }
         if (code === "session_missing" || code === "run_missing" || code === "workspace_isolation_failed") {
-          await this.releaseCapacity(job)
+          await this.markAmbiguous(job)
           await this.options.store.mutate(job.jobID, (current) =>
             transition(current, "blocked", message, this.now(), {
               ...withRef(current),
-              capacity: null,
-              blocker: { code, message, at: this.now(), action: observation.error?.action },
+              capacity: current.capacity,
+              blocker: {
+                code,
+                message,
+                at: this.now(),
+                action: "Inspect the provider before retrying; capacity remains reserved because inactivity is not proven.",
+              },
               lastError: message,
             }),
           )
@@ -1323,6 +1395,87 @@ export class TaskfeedEngine {
     }
   }
 
+  private async handleContentGate(
+    job: Job,
+    external: ExternalGate,
+    backend: BackendState,
+  ): Promise<void> {
+    const artifact = external.artifact
+    if (artifact?.type !== "content") return
+    const existing =
+      job.gate?.kind === "workflow_human" &&
+      job.gate.status === "open" &&
+      job.gate.nodeID === external.nodeID &&
+      job.gate.artifact?.type === "content"
+        ? job.gate
+        : undefined
+    const contentHash = artifact.contentHash ?? stableHash(artifact.content, 64)
+    const contentChanged =
+      existing?.artifact?.type === "content" &&
+      (existing.artifact.content !== artifact.content || existing.artifact.contentHash !== contentHash)
+    const revisionChanged =
+      existing !== undefined && (existing.providerRevision !== external.providerRevision || contentChanged)
+    const gate: Gate = existing && !contentChanged ? existing : {
+      id: this.gateID(
+        job,
+        "workflow",
+        `${external.nodeID ?? "human"}:${external.providerRevision ?? "unknown"}:${contentHash}`,
+      ),
+      kind: "workflow_human",
+      createdAt: this.now(),
+      revision: job.revision + 1,
+      ...(external.providerRevision === undefined ? {} : { providerRevision: external.providerRevision }),
+      ...(external.nodeID === undefined ? {} : { nodeID: external.nodeID }),
+      ...(external.outcomes === undefined ? {} : { outcomes: [...external.outcomes] }),
+      artifact: {
+        type: "content",
+        content: artifact.content,
+        contentHash,
+        executionID: job.executionRef?.runID,
+      },
+      runID: job.executionRef?.runID,
+      summary: external.summary,
+      evidence: [...external.evidence],
+      status: "open",
+    }
+    await this.releaseCapacity(job)
+    await this.options.store.mutate(job.jobID, (current) => {
+      const nextGate: Gate = {
+        ...gate,
+        ...(revisionChanged ? { revision: current.revision + 1, providerRevision: external.providerRevision } : {}),
+        artifact:
+          gate.artifact?.type === "content"
+            ? { ...gate.artifact, ...(gate.artifact.commentID ? { commentID: gate.artifact.commentID } : {}) }
+            : undefined,
+        runID: job.executionRef?.runID,
+        summary: external.summary,
+        evidence: [...external.evidence],
+      }
+      if (current.status === "awaiting_approval") {
+        return {
+          ...current,
+          gate: nextGate,
+          blocker: null,
+          lastError: undefined,
+          pendingDecision: revisionChanged ? null : current.pendingDecision,
+          updatedAt: this.now(),
+        }
+      }
+      return transition(current, "awaiting_approval", "Content review artifact is awaiting external review", this.now(), {
+        capacity: null,
+        gate: nextGate,
+        blocker: null,
+        lastError: undefined,
+        pendingDecision: null,
+      })
+    })
+    const awaiting = await this.options.store.get(job.jobID)
+    if (awaiting) {
+      await this.publishGate(awaiting, backend, revisionChanged)
+      await this.syncLabels(awaiting, backend)
+    }
+  }
+
   private async handleFlowgraphGate(
     job: Job,
     external: ExternalGate,
@@ -1330,6 +1483,10 @@ export class TaskfeedEngine {
     backend: BackendState,
   ): Promise<void> {
     if (!(await this.options.leader.isLeader())) return
+    if (external.artifact?.type === "content") {
+      await this.handleContentGate(job, external, backend)
+      return
+    }
     if (!job.workspace) {
       await this.releaseCapacity(job)
       await this.blockAmbiguous(job, { code: "workspace_missing", message: "Flowgraph approval has no worktree" })
@@ -1471,6 +1628,15 @@ export class TaskfeedEngine {
       remoteHeadSHA: pull.headSHA,
       pullRequestNumber: pull.number,
       pullRequestURL: pull.url,
+      artifact: {
+        type: "commit",
+        repository: job.task.repository,
+        pullRequestNumber: pull.number,
+        url: pull.url,
+        headSHA: pull.headSHA,
+        executionID: job.executionRef?.runID,
+      },
+      runID: job.executionRef?.runID,
       summary: external.summary,
       evidence: [...external.evidence],
       status: "open",
@@ -1563,6 +1729,20 @@ export class TaskfeedEngine {
       remoteHeadSHA: input.remoteHeadSHA,
       pullRequestNumber: input.pullRequestNumber,
       pullRequestURL: input.pullRequestURL,
+      ...(input.pullRequestNumber === undefined
+        ? {}
+        : {
+            artifact: {
+              type: "commit" as const,
+              repository: job.task.repository,
+              pullRequestNumber: input.pullRequestNumber,
+              url: input.pullRequestURL,
+              headSHA: input.remoteHeadSHA,
+              executionID: job.executionRef?.sessionID,
+            },
+          }),
+      runID: job.executionRef?.runID,
+      sessionID: job.executionRef?.sessionID ?? job.executionRef?.rootSessionID,
       summary: input.summary,
       evidence: [...input.evidence],
       status: "open",
@@ -1600,10 +1780,34 @@ export class TaskfeedEngine {
 
   private async publishGate(job: Job, backend: BackendState, force = false): Promise<void> {
     if (!(await this.options.leader.isLeader())) return
-    const gate = job.gate
-    if (!gate || gate.status !== "open" || !gate.pullRequestURL) return
-    if (gate.commentID !== undefined && !force) return
+    let gate = job.gate
+    if (!gate || gate.status !== "open") return
     try {
+      if (gate.artifact?.type === "content" && gate.artifact.commentID === undefined) {
+        const published = await backend.source.upsertComment({
+          repository: job.task.repository,
+          issueNumber: job.task.issueNumber,
+          marker: artifactMarker(gate.id),
+          body: contentArtifactBody({ job, gate, content: gate.artifact.content }),
+        })
+        const contentArtifact = gate.artifact
+        gate = {
+          ...gate,
+          artifact: {
+            ...contentArtifact,
+            commentID: published.commentID,
+            ...(published.url === undefined ? {} : { url: published.url }),
+          },
+        }
+        await this.options.store.mutate(job.jobID, (current) => ({
+          ...current,
+          gate: current.gate ? { ...current.gate, artifact: gate?.artifact } : null,
+          updatedAt: this.now(),
+        }))
+        job = (await this.options.store.get(job.jobID)) ?? { ...job, gate }
+      }
+      if (!gate.pullRequestURL && gate.artifact?.type !== "content") return
+      if (gate.commentID !== undefined && !force) return
       const published = await backend.source.upsertComment({
         repository: job.task.repository,
         issueNumber: job.task.issueNumber,
@@ -1642,9 +1846,9 @@ export class TaskfeedEngine {
       this.addWarning(`Could not read approval comments: ${errorMessage(error)}`)
       return
     }
-    let artifact: { localHeadSHA: string; pull: PullRequestInfo }
+    let artifact: ArtifactState
     try {
-      artifact = await this.currentReviewArtifact(job, gate, backend)
+      artifact = await this.currentArtifact(job, gate, backend)
     } catch (error) {
       if (error instanceof DecisionError && error.code === "artifact_changed") {
         await this.invalidateReviewGate(job, gate, error.message, backend)
@@ -1660,8 +1864,9 @@ export class TaskfeedEngine {
           gate,
           comment,
           authorizedUsers: backend.config.config.approvals.authorized_users,
-          currentHeadSHA: artifact.localHeadSHA,
-          currentPullRequest: artifact.pull,
+          currentHeadSHA: artifact.kind === "commit" ? artifact.localHeadSHA : undefined,
+          currentPullRequest: artifact.kind === "commit" ? artifact.pull : undefined,
+          ...(artifact.kind === "content" ? { currentContentHash: artifact.contentHash } : {}),
         })
         if (
           validated.decision.kind !== "approved" &&
@@ -1695,7 +1900,9 @@ export class TaskfeedEngine {
             gateRevision: gate.revision,
             commentID: comment.id,
             receivedAt: now,
-            reviewedSHA: artifact.pull.headSHA,
+            commentAuthor: comment.author,
+            commentBodyHash: stableHash(comment.body, 64),
+            ...(artifact.kind === "commit" ? { reviewedSHA: artifact.pull.headSHA } : { reviewedContentHash: artifact.contentHash }),
           },
         }))
         await this.resumePendingDecision(updated, backend)
@@ -1723,6 +1930,33 @@ export class TaskfeedEngine {
     }
   }
 
+  private async currentArtifact(
+    job: Job,
+    gate: Gate,
+    backend: BackendState,
+  ): Promise<ArtifactState> {
+    if (gate.artifact?.type === "content") {
+      if (!gate.artifact.commentID) {
+        throw new DecisionError("missing_remote_artifact", "The content review artifact has not been published.")
+      }
+      const comment = await backend.source.getComment(
+        job.task.repository,
+        job.task.issueNumber,
+        gate.artifact.commentID,
+      )
+      const content = comment ? extractContentArtifact(comment.body) : undefined
+      if (content === undefined) {
+        throw new DecisionError("artifact_changed", "The published content review artifact was deleted or changed.")
+      }
+      const contentHash = stableHash(content, 64)
+      if (contentHash !== gate.artifact.contentHash) {
+        throw new DecisionError("artifact_changed", "The published content review artifact no longer matches its digest.")
+      }
+      return { kind: "content", contentHash }
+    }
+    return { kind: "commit", ...(await this.currentReviewArtifact(job, gate, backend)) }
+  }
+
   private async currentReviewArtifact(
     job: Job,
     gate: Gate,
@@ -1746,6 +1980,7 @@ export class TaskfeedEngine {
     reason: string,
     backend: BackendState,
   ): Promise<void> {
+    this.options.logger.info("invalidated review artifact", { jobID: job.jobID, gateID: gate.id, reason })
     await this.releaseCapacity(job)
     await this.options.store.mutate(job.jobID, (current) => {
       const patch = {
@@ -1770,13 +2005,14 @@ export class TaskfeedEngine {
 
   private async finalizeApproval(job: Job, gate: Gate, backend: BackendState): Promise<void> {
     try {
-      const artifact = await this.currentReviewArtifact(job, gate, backend)
+      const artifact = await this.currentArtifact(job, gate, backend)
       if (
-        artifact.pull.state !== "open" ||
-        artifact.pull.draft !== true ||
-        artifact.pull.headSHA !== gate.remoteHeadSHA ||
-        artifact.localHeadSHA !== gate.commitSHA ||
-        gate.commitSHA !== gate.remoteHeadSHA
+        artifact.kind === "commit" &&
+        (artifact.pull.state !== "open" ||
+          artifact.pull.draft !== true ||
+          artifact.pull.headSHA !== gate.remoteHeadSHA ||
+          artifact.localHeadSHA !== gate.commitSHA ||
+          gate.commitSHA !== gate.remoteHeadSHA)
       ) {
         throw new DecisionError("artifact_changed", "The reviewed pull request changed before approval was finalized.")
       }
@@ -1820,22 +2056,49 @@ export class TaskfeedEngine {
       await this.releaseCapacity(latest)
       return
     }
+    let forwarding = false
     try {
-      const artifact = await this.currentReviewArtifact(latest, gate, backend)
+      const original = await backend.source.getComment(
+        latest.task.repository,
+        latest.task.issueNumber,
+        decision.commentID,
+      )
       if (
-        artifact.pull.state !== "open" ||
-        artifact.pull.draft !== true ||
-        artifact.pull.headSHA !== gate.remoteHeadSHA ||
-        artifact.localHeadSHA !== gate.commitSHA ||
-        gate.commitSHA !== gate.remoteHeadSHA ||
-        (decision.reviewedSHA !== undefined && decision.reviewedSHA !== artifact.pull.headSHA)
+        !original ||
+        (decision.commentAuthor !== undefined && original.author !== decision.commentAuthor) ||
+        (decision.commentBodyHash !== undefined && stableHash(original.body, 64) !== decision.commentBodyHash) ||
+        original.createdAt !== original.updatedAt ||
+        (gate.decisionCommentUpdatedAt !== undefined && original.updatedAt !== gate.decisionCommentUpdatedAt) ||
+        !backend.config.config.approvals.authorized_users
+          .map((user) => user.toLowerCase())
+          .includes(original.author.toLowerCase())
+      ) {
+        throw new DecisionError("artifact_changed", "The original approval comment was deleted, edited or is no longer authorized.")
+      }
+      const artifact = await this.currentArtifact(latest, gate, backend)
+      if (
+        artifact.kind === "commit" &&
+        (artifact.pull.state !== "open" ||
+          artifact.pull.draft !== true ||
+          artifact.pull.headSHA !== gate.remoteHeadSHA ||
+          artifact.localHeadSHA !== gate.commitSHA ||
+          gate.commitSHA !== gate.remoteHeadSHA ||
+          (decision.reviewedSHA !== undefined && decision.reviewedSHA !== artifact.pull.headSHA))
       ) {
         throw new DecisionError("artifact_changed", "The reviewed pull request changed before the decision could be forwarded.")
+      }
+      if (
+        artifact.kind === "content" &&
+        decision.reviewedContentHash !== undefined &&
+        decision.reviewedContentHash !== artifact.contentHash
+      ) {
+        throw new DecisionError("artifact_changed", "The reviewed content changed before the decision could be forwarded.")
       }
       if (!(await this.options.leader.isLeader())) {
         await this.releaseCapacity(latest)
         return
       }
+      forwarding = true
       const started = await this.executorFor(backend, latest).respond({
         jobID: latest.jobID,
         task,
@@ -1848,7 +2111,10 @@ export class TaskfeedEngine {
           ...(decision.outcome === undefined ? {} : { outcome: decision.outcome }),
           feedback: decision.feedback,
         },
-        requestID: `msg_tf-${stableHash(`${gate.id}:${decision.commentID}`, 32)}`,
+        requestID:
+          latest.execution.type === "workflow"
+            ? `tf:${latest.jobID}:${latest.attempts}:decision:${stableHash(`${gate.id}:${decision.commentID}`, 32)}`
+            : `msg_tf-${stableHash(`${gate.id}:${decision.commentID}`, 32)}`,
         attempt: latest.attempts,
       })
       await this.options.store.mutate(job.jobID, (current) =>
@@ -1874,7 +2140,6 @@ export class TaskfeedEngine {
       const running = await this.options.store.get(job.jobID)
       if (running) await this.syncLabels(running, backend)
     } catch (error) {
-      await this.releaseCapacity(latest)
       const message = errorMessage(error)
       if (error instanceof DecisionError && error.code === "artifact_changed") {
         await this.invalidateReviewGate(latest, gate, message, backend)
@@ -1882,6 +2147,7 @@ export class TaskfeedEngine {
       }
       const stale = /stale|revision|not resumable|no human step/iu.test(message)
       if (stale) {
+        await this.releaseCapacity(latest)
         await this.options.store.mutate(job.jobID, (current) =>
           transition(current, "blocked", "External decision became stale", this.now(), {
             gate: { ...gate, status: "stale" },
@@ -1897,21 +2163,36 @@ export class TaskfeedEngine {
           }),
         )
         this.retryAfter.delete(gate.id)
+      } else if (!forwarding) {
+        await this.releaseCapacity(latest)
+        this.addWarning(`Could not prepare external decision: ${message}`)
+        await this.options.store.mutate(job.jobID, (current) =>
+          transition(current, "blocked", "External decision precheck failed", this.now(), {
+            capacity: null,
+            blocker: {
+              code: "decision_precheck_failed",
+              message,
+              at: this.now(),
+              action: "Taskfeed will recheck the persisted decision and artifact before forwarding.",
+            },
+            lastError: message,
+          }),
+        )
       } else {
-        this.retryAfter.set(gate.id, this.now() + 30_000)
-        this.addWarning(`Could not forward external decision: ${message}`)
-        await this.options.store.mutate(job.jobID, (current) => ({
-          ...current,
-          capacity: null,
-          blocker: {
-            code: "decision_forward_failed",
-            message,
-            at: this.now(),
-            action: "Taskfeed will retry forwarding the persisted decision.",
-          },
-          lastError: message,
-          updatedAt: this.now(),
-        }))
+        await this.markAmbiguous(latest)
+        this.addWarning(`External decision admission is ambiguous: ${message}`)
+        await this.options.store.mutate(job.jobID, (current) =>
+          transition(current, "blocked", "External decision admission is ambiguous", this.now(), {
+            capacity: current.capacity ? { ...current.capacity, state: "ambiguous" } : null,
+            blocker: {
+              code: "decision_forward_ambiguous",
+              message,
+              at: this.now(),
+              action: "Inspect the execution provider; Taskfeed will not replay a potentially admitted decision automatically.",
+            },
+            lastError: message,
+          }),
+        )
       }
     }
   }

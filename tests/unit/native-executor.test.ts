@@ -54,8 +54,11 @@ class FakeBridge implements NativeBridge {
     return session
   }
   async ensureLocation(): Promise<void> {}
+  async executionConfig(): Promise<string> {
+    return "config"
+  }
   async trustedContext(): Promise<TrustedContextSnapshot> {
-    return { agents: {}, plugins: {} }
+    return { agents: {}, plugins: {}, configHash: "config" }
   }
   async prompt(input: {
     sessionID: string
@@ -188,6 +191,60 @@ describe("native executor idempotency", () => {
       attempt: 1,
     })
     expect(recovered?.promptMessageID).toBe("tf-primary")
+  })
+
+  it("does not treat the previous turn's success as completion of a newly submitted prompt", async () => {
+    const bridge = new FakeBridge()
+    const session = await bridge.createSession()
+    bridge.sessions[0] = { ...session, outcome: "succeeded", time: { idle: 1 } }
+    bridge.messagesBySession.set(session.id, [
+      { id: "old-assistant", type: "assistant", content: [{ type: "text", text: "old done" }] },
+      { id: "msg-new", type: "user", metadata: { taskfeed: { jobID: "job1", attempt: 1, kind: "rework" } } },
+    ])
+    const executor = new NativeExecutor(bridge, new MemoryLogger())
+    const observation = await executor.inspect({ jobID: "job1", sessionID: session.id, promptMessageID: "msg-new" })
+    expect(observation.state).toBe("running")
+  })
+
+  it("refuses native admission when worktree executable policy differs from canonical", async () => {
+    const bridge = new FakeBridge()
+    const executor = new NativeExecutor(bridge, new MemoryLogger(), {
+      snapshot: async () => ({ agents: { build: "agent" }, plugins: { taskfeed: "plugin" }, configHash: "canonical" }),
+      configSnapshot: async () => "changed",
+    })
+    await executor.validate({ name: "build", canonicalDirectory: "/tmp/canonical" })
+    await expect(
+      executor.start({
+        jobID: "job1",
+        task,
+        workspace,
+        prompt: "do it",
+        idempotencyKey: "idem",
+        execution: { type: "agent", name: "build" },
+        attempt: 1,
+      }),
+    ).rejects.toThrow(/executable policy differs/)
+    expect(bridge.sessions).toHaveLength(0)
+  })
+
+  it("rechecks the effective native context after worktree activation", async () => {
+    const bridge = new FakeBridge()
+    const executor = new NativeExecutor(bridge, new MemoryLogger(), {
+      snapshot: async (directory) => directory === "/tmp/canonical"
+        ? { agents: { build: "agent" }, plugins: { taskfeed: "plugin" }, configHash: "config" }
+        : { agents: { build: "changed" }, plugins: { taskfeed: "plugin" }, configHash: "config" },
+      configSnapshot: async () => "config",
+    })
+    await executor.validate({ name: "build", canonicalDirectory: "/tmp/canonical" })
+    await expect(executor.start({
+      jobID: "job1",
+      task,
+      workspace,
+      prompt: "do it",
+      idempotencyKey: "idem",
+      execution: { type: "agent", name: "build" },
+      attempt: 1,
+    })).rejects.toThrow(/execution context no longer matches/)
   })
 
   it("uses the stable decision request ID for native continuations", async () => {

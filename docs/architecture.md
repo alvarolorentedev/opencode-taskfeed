@@ -63,7 +63,9 @@ discovered → queued → starting → running → awaiting_approval → complet
                            └─ cancelled
 ```
 
-Jobs store stable task identity, idempotency key, execution provider, attempts, workspace/branch, native session or Flowgraph run identity, gate identity and revision, reviewed commit SHA, capacity token and recovery errors. Native storage is the durable source of truth for execution ownership. GitHub is the source of truth for requirements and external decisions.
+Jobs store stable task identity, admission authorization evidence, idempotency key, execution provider, attempts, workspace/branch, native session or Flowgraph run identity, gate identity and revision, reviewed artifact, capacity token+generation and recovery errors. Native storage is the durable source of truth for execution ownership. GitHub is the source of truth for requirements and external decisions.
+
+Discovery, admission and context loading are separate contracts. `listReady` discovers candidates. `authorizeAdmission` re-reads the open issue, current labels and active timeline immediately before the durable admission boundary and returns actor/label-event evidence. `loadContext` reloads an already admitted issue without requiring the consumed ready label. Label consumption therefore cannot revoke the job's own authorization. Queued work is withdrawn when eligibility disappears; admitted work keeps its provenance and is blocked if its issue closes or context identity changes. Legacy jobs created before admission evidence was persisted are treated as previously admitted from their durable task fields; new jobs always store the full evidence.
 
 Labels are a synchronization surface, not a lock.
 
@@ -89,23 +91,33 @@ Taskfeed uses OpenCode's native worktree API, then creates/records a Taskfeed br
 
 The Flowgraph worktree location worker invokes location-scoped RPC through the Taskfeed plugin instance at that location. This avoids using the canonical location for sessions that must run in isolation.
 
-The canonical Flowgraph executor captures effective agent/plugin snapshots and publishes the canonical agent definitions to shared Taskfeed storage. The worktree Taskfeed plugin pins those definitions with OpenCode's agent transform. Worker requests carry the expected trusted-context snapshot, scheduler generation and expiry. The worker verifies trust, generation and cancellation immediately before each side-effecting RPC; stale or untrusted requests are answered without execution.
+Before activating a worktree location, Taskfeed hashes the project-controlled executable policy (`opencode.json`, `opencode.jsonc` and `.opencode/**`) and compares it with the canonical checkout. The canonical Flowgraph executor and native executor also capture effective agent/plugin snapshots and publish canonical agent definitions to shared Taskfeed storage. The worktree Taskfeed plugin pins those definitions with OpenCode's agent transform. Worker requests carry the expected trusted-context snapshot, scheduler generation and expiry. Immediately before a side effect, the worker re-reads the request, cancellation tombstone, live scheduler generation and lease, claim, job/attempt/run identity and capacity reservation. A durable admission record distinguishes cancellation before admission from an operation already in flight.
 
-Native execution uses a deterministic OpenCode message ID for each job/attempt prompt and each decision continuation. Recovery requires exact job/attempt/worktree metadata and never adopts an arbitrary session.
+Native execution uses a deterministic OpenCode message ID for each job/attempt prompt and each decision continuation. Recovery requires exact job/attempt/worktree metadata and never adopts an arbitrary session. A newly submitted prompt is not considered complete until a later assistant/idle message is visible, preventing the previous turn's success from satisfying a rework.
 
 ## Publication
 
-Native success requires a clean committed worktree; Taskfeed never creates a snapshot commit and never bypasses hooks. When publication is enabled, only a recorded Taskfeed branch is pushed (no force), a draft PR is created or reused, and the remote head SHA is verified. Draft status is mandatory and cannot be disabled by configuration. Review approval binds to that remote SHA and re-verifies the live PR and worktree immediately before acceptance and forwarding.
+Native success requires a clean committed worktree; Taskfeed never creates a snapshot commit and never bypasses hooks. Publication resolves an immutable candidate SHA and establishes the trusted baseline from the remote branch, or the remote base branch when the Taskfeed branch does not yet exist. It verifies fast-forward ancestry, enumerates every outgoing commit and newly reachable object, scans intermediate file versions and commit messages, and fails closed on truncated or unsupported output. Only the validated SHA is pushed; symbolic `HEAD` is never pushed.
 
-Publication inspects committed changes, not an unstructured textual diff: added/modified/renamed paths, protected/generated paths, symlinks, submodules, sizes and file content.
+Before any push, an existing PR must be open, a draft, and target the expected repository branch/base. Draft status is mandatory and cannot be disabled by configuration. Review approval binds to the remote SHA and re-verifies the live PR and worktree immediately before acceptance and forwarding.
 
-Flowgraph publication remains Flowgraph's responsibility. Taskfeed requires a linked draft PR with a matching head SHA and does not create a competing PR.
+Flowgraph publication remains Flowgraph's responsibility. Taskfeed requires a linked draft PR with a matching head SHA for commit-based review and does not create a competing PR.
+
+## Review artifacts
+
+Taskfeed supports two typed external review artifacts:
+
+- **Content artifact:** immutable text plus a canonical digest, published as a GitHub issue comment. Approval is bound to the gate, revision, run and exact published content digest. It requires no branch or PR.
+- **Commit artifact:** repository, draft PR number/URL and exact reviewed commit SHA, with the existing live local/remote SHA checks.
+
+Flowgraph's current public `human_input` blocker does not expose a typed content artifact. Taskfeed therefore fails closed for plan-style gates until Flowgraph exposes the generic artifact contract; it does not infer stage or content from node names or prose. The minimal upstream extension is an optional `artifact` field on the human blocker using the same `{ type: "content", content, contentHash }` / `{ type: "commit", repository, pullRequestNumber, url, headSHA }` shape. Taskfeed's RPC schema already accepts and maps that field.
 
 ## Failure semantics
 
-- Ambiguous admission/outcome → blocked, capacity retained.
+- Capacity is released only after confirmed completion, cancellation or proven pre-admission rejection.
+- Ambiguous admission/outcome, missing session/run, unconfirmed cancellation or lost provider response → blocked, capacity retained in `ambiguous` state.
 - Native permission pending → blocked, capacity retained.
-- Publication disabled/failed → local-only/blocked, no external gate.
+- Publication disabled/failed after confirmed completion → local-only/blocked, no external gate.
 - Awaiting approval → capacity released, workspace retained.
-- Approval resume → capacity acquired before forwarding.
-- Restart → observe, adopt, never blindly replay.
+- Approval resume → capacity acquired before forwarding; a lost response retains capacity and is never automatically replayed.
+- Restart → observe, adopt with a new capacity generation, never blindly replay.

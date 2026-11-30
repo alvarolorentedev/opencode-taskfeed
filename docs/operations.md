@@ -38,7 +38,7 @@ Supported boundary: one local OpenCode server/user on one machine. Cross-host ex
 
 ## Global capacity
 
-Capacity slots are file-backed and shared across projects in the local server boundary. Every adoption, heartbeat, ambiguous mark and release is serialized by a capacity mutex and fenced by token+generation, so a former owner cannot overwrite a newer adoption. A slot is created before workspace/session admission and released only when execution is complete, cancelled, or proven inactive. Adopting an existing slot requires explicit recovery and increments its generation.
+Capacity slots are file-backed and shared across projects in the local server boundary. Every adoption, heartbeat, ambiguous mark and release is serialized by a capacity mutex and fenced by token+generation, so a former owner cannot overwrite a newer adoption. A slot is created before workspace/session admission and released only after confirmed completion, confirmed cancellation or proven rejection before admission. Timeouts, missing sessions/runs, failed cancellation and lost provider responses retain the slot in `ambiguous` state. Adopting an existing slot requires explicit recovery and increments its generation.
 
 - Awaiting external approval: capacity released, workspace retained.
 - Native permission pending: capacity retained.
@@ -57,7 +57,8 @@ On restart Taskfeed observes rather than replays:
 - A starting job with no execution reference tries provider recovery; if it cannot prove admission, it blocks.
 - A running job with an unprovable outcome blocks instead of launching a duplicate.
 - Existing capacity obligations are adopted with a new generation; old tokens cannot heartbeat or release them.
-- Queued Flowgraph worker requests expire and are cancellable; a worker restart does not revive an expired or cancelled request.
+- Native completion is tied to the latest prompt message; the previous turn's success cannot complete a newly submitted rework.
+- Queued Flowgraph worker requests expire and are cancellable. Immediately before admission the worker rechecks the live lease, generation, claim, job/run identity and capacity. A worker restart does not revive an expired or cancelled request.
 - Dirty worktrees are preserved and block publication/cleanup.
 
 A blocked job exposes the recovery action in the TUI. Use retry only when the blocker says it is safe, or cancel and inspect the worktree.
@@ -70,12 +71,13 @@ A blocked job exposes the recovery action in the TUI. Use retry only when the bl
 | `publication_disabled` | Enable publication and retry; or accept local-only. |
 | `publication_failed` | Fix remote/auth/scan failure and use retry to publish the existing completed session. |
 | `dirty_worktree` | Review/commit manually; retry publication. |
-| `remote_artifact_missing` (Flowgraph) | Publish the workflow PR through the workflow's own publication step; Taskfeed rechecks. |
+| `remote_artifact_missing` (Flowgraph) | Publish the workflow PR through the workflow's own publication step, or expose a typed content artifact for plan review. Taskfeed rechecks. |
 | `remote_sha_mismatch` | Update the PR or rerun explicitly. |
 | `decision_stale` | Wait for a fresh gate and decide the new revision. |
-| `review_artifact_changed` | The PR, its draft state, or the worktree HEAD changed. Review the current artifact and start a fresh review; the old decision is not replayed. |
-| `trusted_context_changed` | Worktree agent/plugin definitions no longer match the canonical snapshot. Restore them and start a fresh workflow; the run is cancelled. |
-| `decision_forward_failed` | Taskfeed persists the decision and retries forwarding, but only after re-verifying capacity, PR SHA and worktree HEAD. |
+| `review_artifact_changed` | The PR/draft state, worktree HEAD, content digest or original approval comment changed. Review the current artifact and start a fresh review; the old decision is not replayed. |
+| `trusted_context_changed` | Worktree executable policy, agent definitions or plugins no longer match the canonical snapshot. Restore them and start a fresh workflow; the run is cancelled. |
+| `decision_precheck_failed` | No provider side effect occurred. Taskfeed rechecks the persisted decision/artifact before forwarding. |
+| `decision_forward_ambiguous` | The provider may have admitted the decision. Capacity is retained; inspect the provider and do not replay automatically. |
 | `execution_ambiguous` / `provider_error` | Inspect the native session/run; cancel or explicitly retry only after proving state. |
 | `workspace_isolation_failed` | The run was cancelled; inspect Flowgraph and fix location/plugin configuration. |
 
@@ -108,7 +110,20 @@ Opt-in real tests:
 RUN_REAL_OPENCODE=1 bun run test:real
 ```
 
-Flowgraph coverage resolves the Flowgraph plugin from `../opencode-flowgraph` or `FLOWGRAPH_PLUGIN`. They start a real OpenCode service with controlled temporary repositories and a mock OpenAI-compatible model endpoint. Real GitHub mutation tests are not enabled by default. The test report distinguishes unit/fake, real-runtime, and opt-in real-provider verification.
+Flowgraph coverage resolves the Flowgraph plugin from `../opencode-flowgraph` or `FLOWGRAPH_PLUGIN`. The tests start real OpenCode services with controlled temporary repositories and a deterministic mock OpenAI-compatible model that performs real file edits and commits. Native restart coverage uses a killed process and genuine stale-lease recovery; it does not delete locks.
+
+The plan-review real test demonstrates the current upstream blocker: Flowgraph executes a real planning agent, but its public human gate does not expose a typed content artifact, so Taskfeed blocks instead of inferring a plan from prose.
+
+A separately gated real GitHub mutation suite is available but is not run without explicit authorization:
+
+```sh
+RUN_REAL_GITHUB=1 \
+TASKFEED_TEST_REPOSITORY=owner/disposable-repo \
+TASKFEED_GITHUB_ALLOWLIST=owner/disposable-repo \
+bun run test:real
+```
+
+The suite refuses the production Taskfeed repository, requires an exact allowlist match, and cleans up its test issue, label (if created), branch and PR. It is reported as pending until actually executed.
 
 ## Troubleshooting
 

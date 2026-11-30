@@ -13,11 +13,17 @@ import {
   type WorkerRequest,
 } from "../../src/executors/flowgraph/worker.js"
 import { MemoryKV } from "../../src/storage/jobs.js"
+import { CapacityManager } from "../../src/storage/capacity.js"
 import { MemoryLogger } from "../../src/util/logger.js"
+import { createJob } from "../../src/core/state.js"
+import { JobSchema } from "../../src/core/types.js"
+import { stableHash } from "../../src/util/ids.js"
 
 const projectKey = "project"
+const jobID = "job_1"
 const directory = "/tmp/taskfeed-worktree"
-const trust = { agents: { build: "a" }, plugins: { taskfeed: "p" } }
+const trust = { agents: { build: "a" }, plugins: { taskfeed: "p" }, configHash: "config" }
+const labels = { running: "agent-running", review: "agent-review", blocked: "agent-blocked", completed: "agent-completed" }
 
 const dirs: string[] = []
 async function temp(): Promise<string> {
@@ -29,17 +35,59 @@ afterEach(async () => {
   await Promise.all(dirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true })))
 })
 
+async function setup(kv: MemoryKV, root: string) {
+  const capacity = new CapacityManager(1, path.join(root, "capacity"))
+  const slot = await capacity.acquire({ projectKey, jobID })
+  const issue = {
+    repository: "owner/repo",
+    number: 1,
+    title: "Task",
+    url: "https://github.com/owner/repo/issues/1",
+    body: "body",
+    bodyHash: "hash",
+    labels: ["agent-ready"],
+    updatedAt: new Date().toISOString(),
+    enqueuedBy: "alice",
+    enqueuedAt: Date.now(),
+    comments: [],
+    linkedPullRequests: [],
+  }
+  const base = createJob({
+    projectKey,
+    issue,
+    execution: { type: "workflow", name: "wf" },
+    idempotencyKey: "idem",
+    statusLabels: labels,
+    now: Date.now(),
+    jobID,
+  })
+  const job = JobSchema.parse({
+    ...base,
+    status: "starting",
+    attempts: 1,
+    workspace: { directory, branch: "taskfeed/issue-1", baseSHA: "base", strategy: "git", createdAt: 1 },
+    executionRef: { mode: "workflow", runID: "run_1", runRevision: 1, startedAt: Date.now() },
+    capacity: { token: slot!.token, generation: slot!.generation, state: "active" },
+  })
+  await kv.set(`${projectKey}/jobs/${jobID}`, job as never)
+  return capacity
+}
+
 async function worker(input: {
   kv: MemoryKV
   calls: string[]
   claimRoot: string
+  capacity: CapacityManager
   trust?: () => Promise<typeof trust>
+  leaseGeneration?: () => string
 }) {
   const instance = new FlowgraphWorker({
     kv: input.kv,
     projectKey,
     directory,
     claimRoot: input.claimRoot,
+    capacity: input.capacity,
+    schedulerLease: async (generation) => generation === (input.leaseGeneration?.() ?? "gen1"),
     trust: input.trust ?? (async () => trust),
     logger: new MemoryLogger(),
     client: {
@@ -50,6 +98,10 @@ async function worker(input: {
       respondRun: async () => {
         input.calls.push("respondRun")
         return { run: { runID: "run_1", status: "running", revision: 2 } }
+      },
+      cancelRun: async () => {
+        input.calls.push("cancelRun")
+        return { run: { runID: "run_1", status: "cancelled", revision: 2 } }
       },
     },
   })
@@ -62,7 +114,7 @@ async function request(kv: MemoryKV, input: Partial<WorkerRequest> = {}): Promis
     version: 1,
     id: "req_1",
     method: "startRun",
-    input: { workflowID: "wf", objective: "x", requestID: "tf-run", },
+    input: { workflowID: "wf", objective: "x", requestID: "tf:job_1:1" },
     directory,
     createdAt: Date.now(),
     expiresAt: Date.now() + 10_000,
@@ -79,11 +131,12 @@ describe("Flowgraph worker lifecycle", () => {
     const kv = new MemoryKV()
     const calls: string[] = []
     const root = await temp()
+    const capacity = await setup(kv, root)
     await kv.set(workerSchedulerGenerationKey(projectKey), "gen1" as never)
     const expired = await request(kv, { id: "expired", expiresAt: Date.now() - 1 })
     const cancelled = await request(kv, { id: "cancelled" })
     await kv.set(workerCancelKey(projectKey, directory, cancelled.id), { at: Date.now() } as never)
-    const instance = await worker({ kv, calls, claimRoot: root })
+    const instance = await worker({ kv, calls, claimRoot: root, capacity })
     await instance.tick()
     expect(calls).toEqual([])
     expect((await kv.get(workerResponseKey(projectKey, directory, expired.id))) as { errorCode?: string }).toMatchObject({
@@ -98,6 +151,7 @@ describe("Flowgraph worker lifecycle", () => {
     const kv = new MemoryKV()
     const calls: string[] = []
     const root = await temp()
+    const capacity = await setup(kv, root)
     await kv.set(workerSchedulerGenerationKey(projectKey), "gen1" as never)
     await kv.set(workerReadyKey(projectKey, directory), { at: Date.now() } as never)
     const client = new WorkerFlowgraphClient({
@@ -110,11 +164,10 @@ describe("Flowgraph worker lifecycle", () => {
       trust: async () => trust,
       timeoutMs: 150,
     })
-    await expect(client.startRun({ workflowID: "wf", objective: "x", requestID: "tf-run" }, { location: { directory } })).rejects.toThrow(
-      /timed out/,
-    )
-    expect(await kv.get(workerCancelKey(projectKey, directory, "unknown"))).toBeUndefined()
-    const instance = await worker({ kv, calls, claimRoot: root })
+    await expect(
+      client.startRun({ workflowID: "wf", objective: "x", requestID: "tf:job_1:1" }, { location: { directory } }),
+    ).rejects.toThrow(/timed out/)
+    const instance = await worker({ kv, calls, claimRoot: root, capacity })
     await instance.tick()
     expect(calls).toEqual([])
   })
@@ -123,14 +176,15 @@ describe("Flowgraph worker lifecycle", () => {
     const kv = new MemoryKV()
     const calls: string[] = []
     const root = await temp()
+    const capacity = await setup(kv, root)
     await kv.set(workerSchedulerGenerationKey(projectKey), "gen2" as never)
     const obsolete = await request(kv, { id: "obsolete", generation: "gen1" })
     const untrusted = await request(kv, {
       id: "untrusted",
       generation: "gen2",
-      trust: { agents: { build: "changed" }, plugins: { taskfeed: "p" } },
+      trust: { agents: { build: "changed" }, plugins: { taskfeed: "p" }, configHash: "config" },
     })
-    const instance = await worker({ kv, calls, claimRoot: root })
+    const instance = await worker({ kv, calls, claimRoot: root, capacity })
     await instance.tick()
     expect(calls).toEqual([])
     expect((await kv.get(workerResponseKey(projectKey, directory, obsolete.id))) as { errorCode?: string }).toMatchObject({
@@ -145,31 +199,184 @@ describe("Flowgraph worker lifecycle", () => {
     const kv = new MemoryKV()
     const calls: string[] = []
     const root = await temp()
+    const capacity = await setup(kv, root)
     await kv.set(workerSchedulerGenerationKey(projectKey), "gen1" as never)
     await request(kv, { id: "queued-while-down" })
-    const first = await worker({ kv, calls, claimRoot: root })
+    const first = await worker({ kv, calls, claimRoot: root, capacity })
     await first.stop()
     expect(calls).toEqual(["startRun"])
-    const second = await worker({ kv, calls, claimRoot: root })
+    const second = await worker({ kv, calls, claimRoot: root, capacity })
     await second.tick()
     await second.stop()
     expect(calls).toEqual(["startRun"])
+  })
+
+  it("rechecks expiry, cancellation, ownership and claim after trust verification", async () => {
+    for (const scenario of ["expired", "cancelled", "generation", "claim"] as const) {
+      const kv = new MemoryKV()
+      const calls: string[] = []
+      const root = await temp()
+      const capacity = await setup(kv, root)
+      await kv.set(workerSchedulerGenerationKey(projectKey), "gen1" as never)
+      const queued = await request(kv, { id: scenario })
+      let release!: () => void
+      let entered!: () => void
+      const ready = new Promise<void>((resolve) => (entered = resolve))
+      const gate = new Promise<void>((resolve) => (release = resolve))
+      const instance = new FlowgraphWorker({
+        kv,
+        projectKey,
+        directory,
+        claimRoot: root,
+        capacity,
+        schedulerLease: async (generation) => generation === "gen1",
+        trust: async () => {
+          entered()
+          await gate
+          return trust
+        },
+        logger: new MemoryLogger(),
+        client: {
+          startRun: async () => {
+            calls.push("startRun")
+            return { runID: "run_1", status: "running", revision: 1 }
+          },
+        },
+      })
+      const starting = instance.start()
+      await ready
+      if (scenario === "expired") await kv.set(`${workerRequestPrefix(projectKey, directory)}${queued.id}`, { ...queued, expiresAt: Date.now() - 1 } as never)
+      if (scenario === "cancelled") await kv.set(workerCancelKey(projectKey, directory, queued.id), { at: Date.now() } as never)
+      if (scenario === "generation") await kv.set(workerSchedulerGenerationKey(projectKey), "gen2" as never)
+      if (scenario === "claim") {
+        const key = stableHash(`${projectKey}\0${directory}`, 40)
+        await rm(path.join(root, "flowgraph-worker", key, `${stableHash(queued.id, 40)}.lock`), { recursive: true, force: true })
+      }
+      release()
+      await starting
+      expect(calls).toEqual([])
+      const response = (await kv.get(workerResponseKey(projectKey, directory, queued.id))) as { errorCode?: string }
+      expect(response.errorCode).toBe(
+        scenario === "expired"
+          ? "expired"
+          : scenario === "cancelled"
+            ? "cancelled"
+            : scenario === "generation"
+              ? "obsolete_generation"
+              : "claim_lost",
+      )
+      await instance.stop()
+    }
+  }, 30_000)
+
+  it("rejects a request whose job, attempt, run or capacity no longer matches", async () => {
+    for (const scenario of ["attempt", "run", "capacity"] as const) {
+      const kv = new MemoryKV()
+      const calls: string[] = []
+      const root = await temp()
+      const capacity = await setup(kv, root)
+      await kv.set(workerSchedulerGenerationKey(projectKey), "gen1" as never)
+      const queued = await request(kv, {
+        id: scenario,
+        ...(scenario === "attempt" ? { input: { workflowID: "wf", objective: "x", requestID: "tf:job_1:2" } } : {}),
+        ...(scenario === "run" ? { method: "respondRun", input: { runID: "other", requestID: "tf:job_1:1", expectedRevision: 1, outcome: "approved" } } : {}),
+      })
+      if (scenario === "capacity") {
+        const slot = (await capacity.snapshot()).slots[0]!
+        await capacity.release(slot)
+      }
+      const instance = await worker({ kv, calls, claimRoot: root, capacity })
+      await instance.tick()
+      expect(calls).toEqual([])
+      const response = (await kv.get(workerResponseKey(projectKey, directory, queued.id))) as { errorCode?: string }
+      expect(response.errorCode).toBe(scenario === "capacity" ? "capacity_missing" : "job_mismatch")
+      await instance.stop()
+    }
+  })
+
+  it("allows authorized emergency cancellation after trust mismatch and capacity release", async () => {
+    const kv = new MemoryKV()
+    const calls: string[] = []
+    const root = await temp()
+    const capacity = await setup(kv, root)
+    await kv.set(workerSchedulerGenerationKey(projectKey), "gen1" as never)
+    const stored = (await kv.get(`${projectKey}/jobs/${jobID}`)) as Record<string, unknown>
+    await kv.set(`${projectKey}/jobs/${jobID}`, { ...stored, status: "awaiting_approval", capacity: null } as never)
+    await request(kv, {
+      id: "emergency-cancel",
+      method: "cancelRun",
+      input: { runID: "run_1", requestID: "tf:job_1:0:cancel:emergency", expectedRevision: 1 },
+      trust: { agents: { build: "changed" }, plugins: { taskfeed: "p" }, configHash: "changed" },
+    })
+    const instance = await worker({ kv, calls, claimRoot: root, capacity })
+    await instance.tick()
+    expect(calls).toEqual(["cancelRun"])
+    await instance.stop()
+  })
+
+  it("multiple workers cannot admit the same request independently", async () => {
+    const kv = new MemoryKV()
+    const calls: string[] = []
+    const root = await temp()
+    const capacity = await setup(kv, root)
+    await kv.set(workerSchedulerGenerationKey(projectKey), "gen1" as never)
+    await request(kv, { id: "contended" })
+    const first = new FlowgraphWorker({
+      kv,
+      projectKey,
+      directory,
+      claimRoot: root,
+      capacity,
+      schedulerLease: async () => true,
+      trust: async () => trust,
+      logger: new MemoryLogger(),
+      client: { startRun: async () => { calls.push("startRun"); return { runID: "run_1" } } },
+    })
+    const second = new FlowgraphWorker({
+      kv,
+      projectKey,
+      directory,
+      claimRoot: root,
+      capacity,
+      schedulerLease: async () => true,
+      trust: async () => trust,
+      logger: new MemoryLogger(),
+      client: { startRun: async () => { calls.push("startRun"); return { runID: "run_1" } } },
+    })
+    await Promise.all([first.start(), second.start()])
+    expect(calls).toHaveLength(1)
+    await first.stop()
+    await second.stop()
   })
 
   it("executes one duplicate request once and keeps a request across worker restart", async () => {
     const kv = new MemoryKV()
     const calls: string[] = []
     const root = await temp()
+    const capacity = await setup(kv, root)
     await kv.set(workerSchedulerGenerationKey(projectKey), "gen1" as never)
     const first = await request(kv, { id: "same" })
     await kv.set(`${workerRequestPrefix(projectKey, directory)}same-copy`, first as never)
-    const one = await worker({ kv, calls, claimRoot: root })
+    const one = await worker({ kv, calls, claimRoot: root, capacity })
     await one.tick()
     await one.stop()
     expect(calls).toEqual(["startRun"])
-    const two = await worker({ kv, calls, claimRoot: root })
+    const two = await worker({ kv, calls, claimRoot: root, capacity })
     await two.tick()
     await two.stop()
     expect(calls).toEqual(["startRun"])
+
+    await kv.remove(workerResponseKey(projectKey, directory, first.id))
+    await kv.set(`${workerRequestPrefix(projectKey, directory)}${first.id}`, {
+      ...first,
+      input: { workflowID: "other", objective: "changed", requestID: "tf:job_1:1" },
+    } as never)
+    const three = await worker({ kv, calls, claimRoot: root, capacity })
+    await three.tick()
+    await three.stop()
+    expect(calls).toEqual(["startRun"])
+    expect((await kv.get(workerResponseKey(projectKey, directory, first.id))) as { errorCode?: string }).toMatchObject({
+      errorCode: "job_mismatch",
+    })
   })
 })

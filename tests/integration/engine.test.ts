@@ -29,7 +29,9 @@ import { CapacityManager } from "../../src/storage/capacity.js"
 import { MemoryKV, ProjectStore } from "../../src/storage/jobs.js"
 import { FileMutex } from "../../src/storage/locks.js"
 import { MemoryLogger } from "../../src/util/logger.js"
+import { stableHash } from "../../src/util/ids.js"
 
+const decisionTime = new Date(Date.now() + 5_000).toISOString()
 const dirs: string[] = []
 async function temp(): Promise<string> {
   const dir = await mkdtemp(path.join(os.tmpdir(), "taskfeed-engine-"))
@@ -70,10 +72,33 @@ class FakeSource implements WorkSource {
       skipped: [],
     }
   }
-  async loadIssue(summary: IssueSummary) {
+  async authorizeAdmission(summary: IssueSummary, policy: { triggerLabels: readonly string[]; enqueueUsers: readonly string[] }) {
+    const issue = this.issues.find((item) => item.number === summary.number)
+    if (!issue) throw new Error("missing issue")
+    if (!policy.triggerLabels.every((label) => issue.labels.includes(label))) throw new Error("ready label missing")
+    if (!policy.enqueueUsers.map((user) => user.toLowerCase()).includes(issue.enqueuedBy.toLowerCase())) {
+      throw new Error("unauthorized enqueue")
+    }
+    return {
+      repository: issue.repository,
+      issueNumber: issue.number,
+      issueURL: issue.url,
+      actor: issue.enqueuedBy,
+      admittedAt: issue.enqueuedAt,
+      labels: policy.triggerLabels.map((name) => ({ name, actor: issue.enqueuedBy, at: new Date(issue.enqueuedAt).toISOString() })),
+    }
+  }
+  async loadContext(summary: IssueSummary) {
     const issue = this.issues.find((item) => item.number === summary.number)
     if (!issue) throw new Error("missing issue")
     return { ...issue, linkedPullRequests: this.links }
+  }
+  async getComment(_repository: string, _issueNumber: number, commentID: number) {
+    const published = this.comments.find((comment) => comment.id === commentID)
+    if (published) {
+      return { id: published.id, author: "taskfeed", body: published.body, createdAt: decisionTime, updatedAt: decisionTime }
+    }
+    return this.decisions.find((comment) => comment.id === commentID)
   }
   async getPullRequest(_repository: string, pullRequestNumber: number) {
     const link = this.links.find((item) => item.number === pullRequestNumber)
@@ -99,11 +124,11 @@ class FakeSource implements WorkSource {
     const existing = this.comments.find((comment) => comment.marker === input.marker)
     if (existing) {
       existing.body = input.body
-      return { commentID: existing.id }
+      return { commentID: existing.id, url: `https://github.com/owner/repo/issues/${issue().number}#issuecomment-${existing.id}` }
     }
     const item = { marker: input.marker, body: input.body, id: this.nextComment++ }
     this.comments.push(item)
-    return { commentID: item.id }
+    return { commentID: item.id, url: `https://github.com/owner/repo/issues/${issue().number}#issuecomment-${item.id}` }
   }
   async listLinkedPullRequests() {
     return this.links
@@ -116,6 +141,10 @@ class FakeExecutor implements Executor {
   submits = 0
   responds: Array<{ kind: string; feedback: string }> = []
   cancels = 0
+  cancelConfirmed = true
+  startError?: Error
+  submitError?: Error
+  respondError?: Error
   state: ExecutionObservation = { state: "running" }
   sessionID = "sess_1"
   runID = "run_1"
@@ -125,10 +154,12 @@ class FakeExecutor implements Executor {
   async validate() {}
   async start() {
     this.starts++
+    if (this.startError) throw this.startError
     return this.mode === "agent" ? { sessionID: this.sessionID } : { runID: this.runID, runRevision: 1 }
   }
   async submit() {
     this.submits++
+    if (this.submitError) throw this.submitError
     return { promptMessageID: "msg_1" }
   }
   async inspect() {
@@ -136,6 +167,7 @@ class FakeExecutor implements Executor {
   }
   async respond(input: { decision: { kind: string; feedback: string } }) {
     this.responds.push({ kind: input.decision.kind, feedback: input.decision.feedback })
+    if (this.respondError) throw this.respondError
     this.state = { state: "running", sessionID: this.sessionID, runID: this.runID, runRevision: 2 }
     return this.mode === "agent"
       ? { sessionID: this.sessionID, promptMessageID: "msg_2" }
@@ -143,7 +175,7 @@ class FakeExecutor implements Executor {
   }
   async cancel() {
     this.cancels++
-    return { confirmed: true, observation: { state: "cancelled" as const } }
+    return { confirmed: this.cancelConfirmed, observation: { state: "cancelled" as const } }
   }
   async recover() {
     return this.starts > 0 ? { sessionID: this.sessionID } : undefined
@@ -199,7 +231,7 @@ function issue(): IssueTask {
     body: "Please fix it.",
     bodyHash: "hash",
     labels: ["agent-ready"],
-    updatedAt: new Date().toISOString(),
+    updatedAt: decisionTime,
     enqueuedBy: "alice",
     enqueuedAt: Date.now(),
     comments: [],
@@ -310,8 +342,8 @@ describe("scheduler and approval flows", () => {
         id: 50,
         author: "alice",
         body: `${changesCommand(waiting.gate!.id, waiting.gate!.revision).split("\n")[0]}\n\nPlease add a test.`,
-        createdAt: new Date().toISOString(),
-        updatedAt: new Date().toISOString(),
+        createdAt: decisionTime,
+        updatedAt: decisionTime,
       },
     ]
     await engine.tick()
@@ -349,8 +381,8 @@ describe("scheduler and approval flows", () => {
         id: 70,
         author: "alice",
         body: `${changesCommand(waiting.gate!.id, waiting.gate!.revision).split("\n")[0]}\n\nAdd a regression test.`,
-        createdAt: new Date().toISOString(),
-        updatedAt: new Date().toISOString(),
+        createdAt: decisionTime,
+        updatedAt: decisionTime,
       },
     ]
     await engine.tick()
@@ -378,6 +410,123 @@ describe("scheduler and approval flows", () => {
     expect(snapshot.jobs[0]?.blocker?.code).toBe("provider_error")
     expect((await capacity.snapshot()).ambiguous).toBe(1)
     executor.inspect = original
+  })
+
+  it("retains capacity when cancellation times out or fails", async () => {
+    const first = await setup({ execution: "agent" })
+    await first.engine.tick()
+    first.executor.cancelConfirmed = false
+    const job = (await first.store.list())[0]!
+    await first.store.mutate(job.jobID, (current) => ({ ...current, startedAt: Date.now() - 7_200_000 }))
+    await first.engine.tick()
+    expect((await first.engine.snapshot()).jobs[0]?.status).toBe("blocked")
+    expect((await first.capacity.snapshot()).ambiguous).toBe(1)
+
+    const second = await setup({ execution: "agent" })
+    await second.engine.tick()
+    second.executor.cancelConfirmed = false
+    await second.engine.cancel((await second.store.list())[0]!.jobID)
+    expect((await second.engine.snapshot()).jobs[0]?.status).toBe("blocked")
+    expect((await second.capacity.snapshot()).used).toBe(1)
+  })
+
+  it("releases capacity after confirmed cancellation", async () => {
+    const { engine, executor, store, capacity } = await setup({ execution: "agent" })
+    await engine.tick()
+    await engine.cancel((await store.list())[0]!.jobID)
+    expect(executor.cancels).toBe(1)
+    expect((await engine.snapshot()).jobs[0]?.status).toBe("cancelled")
+    expect((await capacity.snapshot()).used).toBe(0)
+  })
+
+  it("retains capacity for lost native prompt and Flowgraph start responses", async () => {
+    const nativeExecutor = new FakeExecutor("agent")
+    nativeExecutor.submitError = new Error("response lost after admission")
+    const native = await setup({ execution: "agent", executor: nativeExecutor })
+    await native.engine.tick()
+    expect((await native.engine.snapshot()).jobs[0]?.status).toBe("blocked")
+    expect((await native.capacity.snapshot()).ambiguous).toBe(1)
+
+    const workflowExecutor = new FakeExecutor("workflow")
+    workflowExecutor.startError = new Error("response lost after admission")
+    const workflow = await setup({ execution: "workflow", executor: workflowExecutor })
+    await workflow.engine.tick()
+    expect((await workflow.engine.snapshot()).jobs[0]?.status).toBe("blocked")
+    expect((await workflow.capacity.snapshot()).ambiguous).toBe(1)
+  })
+
+  it("retains capacity and never automatically replays an ambiguous approval response", async () => {
+    const { engine, source, executor, capacity } = await setup({ execution: "workflow" })
+    source.links = [
+      { number: 7, url: "https://github.com/owner/repo/pull/7", state: "open", headSHA: "abc123", draft: true },
+    ]
+    await engine.tick()
+    executor.state = {
+      state: "awaiting_approval",
+      runID: executor.runID,
+      runRevision: 3,
+      gate: {
+        kind: "workflow_human",
+        providerRevision: 3,
+        nodeID: "review",
+        outcomes: ["approved", "changes_requested"],
+        summary: "Review",
+        evidence: [],
+      },
+    }
+    await engine.tick()
+    const waiting = (await engine.snapshot()).jobs[0]!
+    source.decisions = [
+      {
+        id: 95,
+        author: "alice",
+        body: approvalCommand(waiting.gate!.id, waiting.gate!.revision),
+        createdAt: decisionTime,
+        updatedAt: decisionTime,
+      },
+    ]
+    executor.state = { state: "running", runID: executor.runID, runRevision: 3 }
+    executor.respondError = new Error("response lost after admission")
+    await engine.tick()
+    expect((await engine.snapshot()).jobs[0]?.status).toBe("blocked")
+    expect((await engine.snapshot()).jobs[0]?.blocker?.code).toBe("decision_forward_ambiguous")
+    expect((await capacity.snapshot()).ambiguous).toBe(1)
+    await engine.tick()
+    expect(executor.responds).toHaveLength(1)
+  })
+
+  it("an ambiguous job prevents a second job from starting and survives restart", async () => {
+    const firstIssue = issue()
+    const secondIssue = { ...issue(), number: 13, title: "Second", url: "https://github.com/owner/repo/issues/13" }
+    const source = new FakeSource(firstIssue)
+    source.issues.push(secondIssue)
+    const executor = new FakeExecutor("agent")
+    executor.submitError = new Error("ambiguous")
+    const base = await setup({ execution: "agent", source, executor })
+    await base.engine.tick()
+    expect(executor.starts).toBe(1)
+    expect((await base.store.list()).filter((job) => job.status === "queued")).toHaveLength(1)
+    const restartedExecutor = new FakeExecutor("agent")
+    const restarted = await setup({
+      execution: "agent",
+      source,
+      executor: restartedExecutor,
+      store: base.store,
+      capacity: base.capacity,
+    })
+    await restarted.engine.tick()
+    expect(restartedExecutor.starts).toBe(0)
+    expect((await restarted.capacity.snapshot()).used).toBe(1)
+    expect((await restarted.capacity.snapshot()).ambiguous).toBe(1)
+  })
+
+  it("releases capacity when the provider proves execution inactive", async () => {
+    const { engine, executor, capacity } = await setup({ execution: "agent" })
+    await engine.tick()
+    executor.state = { state: "failed", sessionID: executor.sessionID, error: { code: "failed", message: "terminal" } }
+    await engine.tick()
+    expect((await engine.snapshot()).jobs[0]?.status).toBe("failed")
+    expect((await capacity.snapshot()).used).toBe(0)
   })
 
   it("a stale scheduler owner performs no dispatch", async () => {
@@ -418,8 +567,8 @@ describe("scheduler and approval flows", () => {
         id: 51,
         author: "alice",
         body: approvalCommand(waiting.gate!.id, waiting.gate!.revision),
-        createdAt: new Date().toISOString(),
-        updatedAt: new Date().toISOString(),
+        createdAt: decisionTime,
+        updatedAt: decisionTime,
       },
     ]
     await engine.tick()
@@ -457,8 +606,8 @@ describe("scheduler and approval flows", () => {
         id: 80,
         author: "alice",
         body: approvalCommand(waiting.gate!.id, waiting.gate!.revision),
-        createdAt: new Date().toISOString(),
-        updatedAt: new Date().toISOString(),
+        createdAt: decisionTime,
+        updatedAt: decisionTime,
       },
     ]
     await engine.tick()
@@ -496,14 +645,165 @@ describe("scheduler and approval flows", () => {
         id: 81,
         author: "alice",
         body: approvalCommand(waiting.gate!.id, waiting.gate!.revision),
-        createdAt: new Date().toISOString(),
-        updatedAt: new Date().toISOString(),
+        createdAt: decisionTime,
+        updatedAt: decisionTime,
       },
     ]
     workspace.stateValue = { exists: true, clean: true, headSHA: "local-moved", dirtyFiles: [] }
     await engine.tick()
     expect((await engine.snapshot()).jobs[0]?.status).toBe("blocked")
     expect(executor.responds).toHaveLength(0)
+  })
+
+  it("publishes and approves a content artifact without requiring a pull request", async () => {
+    const { engine, source, executor } = await setup({ execution: "workflow" })
+    await engine.tick()
+    const content = "Technical plan:\n1. Add the guard\n2. Add regression tests"
+    executor.state = {
+      state: "awaiting_approval",
+      runID: executor.runID,
+      runRevision: 3,
+      gate: {
+        kind: "workflow_human",
+        artifact: { type: "content", content, contentHash: stableHash(content, 64) },
+        providerRevision: 3,
+        nodeID: "plan-review",
+        outcomes: ["approved", "changes_requested"],
+        summary: "Review the technical plan",
+        evidence: [],
+      },
+    }
+    await engine.tick()
+    const waiting = (await engine.snapshot()).jobs[0]!
+    expect(waiting.status).toBe("awaiting_approval")
+    expect(waiting.gate?.artifact?.type).toBe("content")
+    expect(waiting.gate?.pullRequestURL).toBeUndefined()
+    expect(source.comments.some((comment) => comment.body.includes(content))).toBe(true)
+    source.decisions = [
+      {
+        id: 90,
+        author: "alice",
+        body: approvalCommand(waiting.gate!.id, waiting.gate!.revision),
+        createdAt: decisionTime,
+        updatedAt: decisionTime,
+      },
+    ]
+    await engine.tick()
+    expect(executor.responds.at(-1)?.kind).toBe("approved")
+    expect((await engine.snapshot()).jobs[0]?.status).toBe("running")
+  })
+
+  it("resumes the same workflow when changes are requested against a content artifact", async () => {
+    const { engine, source, executor } = await setup({ execution: "workflow" })
+    await engine.tick()
+    const content = "Plan requiring another pass"
+    executor.state = {
+      state: "awaiting_approval",
+      runID: executor.runID,
+      runRevision: 3,
+      gate: {
+        kind: "workflow_human",
+        artifact: { type: "content", content, contentHash: stableHash(content, 64) },
+        providerRevision: 3,
+        nodeID: "plan-review",
+        outcomes: ["approved", "changes_requested"],
+        summary: "Review the plan",
+        evidence: [],
+      },
+    }
+    await engine.tick()
+    const waiting = (await engine.snapshot()).jobs[0]!
+    source.decisions = [
+      {
+        id: 92,
+        author: "alice",
+        body: `${changesCommand(waiting.gate!.id, waiting.gate!.revision).split("\n")[0]}\n\nClarify the rollout.`,
+        createdAt: decisionTime,
+        updatedAt: decisionTime,
+      },
+    ]
+    await engine.tick()
+    expect(executor.responds.at(-1)).toEqual({ kind: "changes_requested", feedback: "Clarify the rollout." })
+    expect((await engine.snapshot()).jobs[0]?.runID).toBe(waiting.runID)
+  })
+
+  it("creates a fresh content gate when the provider changes the plan", async () => {
+    const { engine, executor } = await setup({ execution: "workflow" })
+    await engine.tick()
+    const firstContent = "Plan v1"
+    executor.state = {
+      state: "awaiting_approval",
+      runID: executor.runID,
+      runRevision: 3,
+      gate: {
+        kind: "workflow_human",
+        artifact: { type: "content", content: firstContent, contentHash: stableHash(firstContent, 64) },
+        providerRevision: 3,
+        nodeID: "plan-review",
+        outcomes: ["approved", "changes_requested"],
+        summary: "Review",
+        evidence: [],
+      },
+    }
+    await engine.tick()
+    const first = (await engine.snapshot()).jobs[0]!
+    const secondContent = "Plan v2"
+    executor.state = {
+      state: "awaiting_approval",
+      runID: executor.runID,
+      runRevision: 3,
+      gate: {
+        kind: "workflow_human",
+        artifact: { type: "content", content: secondContent, contentHash: stableHash(secondContent, 64) },
+        providerRevision: 3,
+        nodeID: "plan-review",
+        outcomes: ["approved", "changes_requested"],
+        summary: "Review changed plan",
+        evidence: [],
+      },
+    }
+    await engine.tick()
+    const second = (await engine.snapshot()).jobs[0]!
+    expect(second.gate?.id).not.toBe(first.gate?.id)
+    expect(second.gate?.artifact).toMatchObject({ type: "content", content: secondContent })
+  })
+
+  it("invalidates a content approval when the published plan changes", async () => {
+    const { engine, source, executor } = await setup({ execution: "workflow" })
+    await engine.tick()
+    const content = "Original plan"
+    executor.state = {
+      state: "awaiting_approval",
+      runID: executor.runID,
+      runRevision: 3,
+      gate: {
+        kind: "workflow_human",
+        artifact: { type: "content", content, contentHash: stableHash(content, 64) },
+        providerRevision: 3,
+        nodeID: "plan-review",
+        outcomes: ["approved", "changes_requested"],
+        summary: "Review the plan",
+        evidence: [],
+      },
+    }
+    await engine.tick()
+    const waiting = (await engine.snapshot()).jobs[0]!
+    const artifactComment = source.comments.find((comment) => comment.marker.includes("artifact"))
+    artifactComment!.body = artifactComment!.body.replace(content, "Changed plan")
+    source.decisions = [
+      {
+        id: 91,
+        author: "alice",
+        body: approvalCommand(waiting.gate!.id, waiting.gate!.revision),
+        createdAt: decisionTime,
+        updatedAt: decisionTime,
+      },
+    ]
+    executor.state = { state: "running", runID: executor.runID, runRevision: 3 }
+    await engine.tick()
+    expect(executor.responds).toHaveLength(0)
+    expect((await engine.snapshot()).jobs[0]?.status).toBe("blocked")
+    expect((await engine.snapshot()).jobs[0]?.blocker?.code).toBe("review_artifact_changed")
   })
 
   it("refuses a Flowgraph review artifact that is not a draft", async () => {
@@ -559,8 +859,8 @@ describe("scheduler and approval flows", () => {
         id: 82,
         author: "alice",
         body: approvalCommand(waiting.gate!.id, waiting.gate!.revision),
-        createdAt: new Date().toISOString(),
-        updatedAt: new Date().toISOString(),
+        createdAt: decisionTime,
+        updatedAt: decisionTime,
       },
     ]
     executor.state = { state: "running", runID: executor.runID, runRevision: 3 }
@@ -570,6 +870,48 @@ describe("scheduler and approval flows", () => {
     source.links = [
       { number: 7, url: "https://github.com/owner/repo/pull/7", state: "open", headSHA: "moved", draft: true },
     ]
+    await capacity.release(blocker!)
+    await engine.tick()
+    expect(executor.responds).toHaveLength(0)
+    expect((await engine.snapshot()).jobs[0]?.status).toBe("blocked")
+    expect((await engine.snapshot()).jobs[0]?.blocker?.code).toBe("review_artifact_changed")
+  })
+
+  it("rejects a persisted decision whose original comment was deleted or edited", async () => {
+    const { engine, source, executor, capacity } = await setup({ execution: "workflow" })
+    source.links = [
+      { number: 7, url: "https://github.com/owner/repo/pull/7", state: "open", headSHA: "abc123", draft: true },
+    ]
+    await engine.tick()
+    executor.state = {
+      state: "awaiting_approval",
+      runID: executor.runID,
+      runRevision: 3,
+      gate: {
+        kind: "workflow_human",
+        providerRevision: 3,
+        nodeID: "review",
+        outcomes: ["approved", "changes_requested"],
+        summary: "Review",
+        evidence: [],
+      },
+    }
+    await engine.tick()
+    const waiting = (await engine.snapshot()).jobs[0]!
+    const blocker = await capacity.acquire({ projectKey: "other", jobID: "other-job" })
+    source.decisions = [
+      {
+        id: 96,
+        author: "alice",
+        body: approvalCommand(waiting.gate!.id, waiting.gate!.revision),
+        createdAt: decisionTime,
+        updatedAt: decisionTime,
+      },
+    ]
+    executor.state = { state: "running", runID: executor.runID, runRevision: 3 }
+    await engine.tick()
+    expect((await engine.snapshot()).jobs[0]?.pendingDecision).not.toBeNull()
+    source.decisions = []
     await capacity.release(blocker!)
     await engine.tick()
     expect(executor.responds).toHaveLength(0)
@@ -631,8 +973,8 @@ describe("scheduler and approval flows", () => {
       id: 60,
       author: "alice",
       body: approvalCommand(waiting.gate!.id, waiting.gate!.revision + 1),
-      createdAt: new Date().toISOString(),
-      updatedAt: new Date().toISOString(),
+      createdAt: decisionTime,
+      updatedAt: decisionTime,
     }
     source.decisions = [stale]
     await engine.tick()

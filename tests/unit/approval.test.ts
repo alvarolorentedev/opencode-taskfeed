@@ -62,13 +62,10 @@ const pull = {
   draft: true,
 }
 
-const comment = (body: string, author = "alice") => ({
-  id: 99,
-  author,
-  body,
-  createdAt: new Date().toISOString(),
-  updatedAt: new Date().toISOString(),
-})
+const comment = (body: string, author = "alice") => {
+  const at = new Date().toISOString()
+  return { id: 99, author, body, createdAt: at, updatedAt: at }
+}
 
 describe("approval commands", () => {
   it("parses the documented commands strictly", () => {
@@ -191,6 +188,21 @@ describe("approval commands", () => {
         currentPullRequest: pull,
       }),
     ).toThrow()
+  })
+
+  it("rejects even a one-second creation/modification difference", () => {
+    const { job: current, gate } = awaiting()
+    const original = comment(approvalCommand(gate.id, gate.revision))
+    expect(() =>
+      validateDecision({
+        job: current,
+        gate,
+        comment: { ...original, updatedAt: new Date(Date.parse(original.createdAt) + 1_000).toISOString() },
+        authorizedUsers: ["alice"],
+        currentHeadSHA: "abc123",
+        currentPullRequest: pull,
+      }),
+    ).toThrow(/edited/)
   })
 
   it("requires the gate, worktree and current GitHub PR to agree", () => {

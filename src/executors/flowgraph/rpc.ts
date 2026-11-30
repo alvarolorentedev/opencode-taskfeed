@@ -1,5 +1,6 @@
 import { Rpc } from "@opencode/plugin/rpc"
 import { z } from "zod"
+import { ReviewArtifactSchema } from "../../core/types.js"
 
 const Empty = z.object({}).strict()
 
@@ -45,6 +46,7 @@ const Blocker = z
     message: z.string(),
     nodeID: z.string().optional(),
     outcomes: z.array(z.string()).optional(),
+    artifact: ReviewArtifactSchema.optional(),
   })
   .passthrough()
 

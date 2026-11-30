@@ -212,19 +212,6 @@ export class CapacityManager {
     }
   }
 
-  async releaseJob(projectKey: string, jobID: string): Promise<boolean> {
-    const lock = await this.mutex.acquire()
-    if (!lock) return false
-    try {
-      const file = this.fileFor(projectKey, jobID)
-      const current = await readSlot(file)
-      if (!current) return false
-      await rm(file, { force: true })
-      return true
-    } finally {
-      await lock.release()
-    }
-  }
 }
 
 function globalRootSafe(): string {

@@ -1,10 +1,11 @@
 import type { Logger } from "../../util/logger.js"
 import { stableHash } from "../../util/ids.js"
 import type {
+  AdmissionAuthorization,
   DecisionComment,
   IssueComment,
   IssueSummary,
-  IssueTask,
+  IssueContext,
   LinkedPullRequest,
   PublishedComment,
   PullRequestInfo,
@@ -45,6 +46,7 @@ interface GhComment {
 }
 
 interface TimelineEvent {
+  readonly id?: number | string
   readonly event?: string
   readonly actor?: { readonly login?: string }
   readonly label?: { readonly name?: string }
@@ -64,6 +66,12 @@ interface ReadyAuthorization {
   readonly reason?: string
   readonly actor?: string
   readonly at?: string
+  readonly labels?: ReadonlyArray<{
+    readonly name: string
+    readonly actor: string
+    readonly at: string
+    readonly eventID?: number | string
+  }>
 }
 
 /**
@@ -77,13 +85,20 @@ function authorizeReady(input: {
   enqueueUsers: readonly string[]
 }): ReadyAuthorization {
   const allowed = new Set(input.enqueueUsers.map((value) => value.toLowerCase()))
-  const active = new Map<string, { actor: string; at: string }>()
+  const active = new Map<
+    string,
+    { actor: string; at: string; eventID?: number | string }
+  >()
   for (const event of input.timeline) {
     const label = event.label?.name
     if (!label || !input.triggerLabels.includes(label)) continue
     if (event.event === "labeled") {
       if (typeof event.actor?.login === "string" && typeof event.created_at === "string") {
-        active.set(label, { actor: event.actor.login, at: event.created_at })
+        active.set(label, {
+          actor: event.actor.login,
+          at: event.created_at,
+          ...(event.id === undefined ? {} : { eventID: event.id }),
+        })
       }
       continue
     }
@@ -107,7 +122,15 @@ function authorizeReady(input: {
   }
   const latest = values.sort((left, right) => Date.parse(right.at) - Date.parse(left.at))[0]
   if (!latest) return { ok: false, reason: "no active ready-label application" }
-  return { ok: true, actor: latest.actor, at: latest.at }
+  return {
+    ok: true,
+    actor: latest.actor,
+    at: latest.at,
+    labels: input.triggerLabels.map((name) => {
+      const value = active.get(name)!
+      return { name, actor: value.actor, at: value.at, ...(value.eventID === undefined ? {} : { eventID: value.eventID }) }
+    }),
+  }
 }
 
 const LABEL_COLORS: Record<string, string> = {
@@ -234,12 +257,12 @@ export class GitHubSource implements WorkSource {
     return { issues, skipped }
   }
 
-  async loadIssue(
+  async authorizeAdmission(
     summary: IssueSummary,
     policy: { triggerLabels: readonly string[]; enqueueUsers: readonly string[] },
     signal?: AbortSignal,
-  ): Promise<IssueTask> {
-    if (signal?.aborted) throw new Error("issue load cancelled")
+  ): Promise<AdmissionAuthorization> {
+    if (signal?.aborted) throw new Error("issue admission cancelled")
     const issue = await this.client.api<GhIssue>(issuePath(this.repository, summary.number))
     if (issue.pull_request) throw new GitHubError(`issue #${summary.number} is a pull request`, "forbidden")
     if (issue.state !== undefined && issue.state !== "open") {
@@ -253,16 +276,40 @@ export class GitHubSource implements WorkSource {
       triggerLabels: policy.triggerLabels,
       enqueueUsers: policy.enqueueUsers,
     })
-    if (!authorization.ok || !authorization.actor || !authorization.at) {
+    if (!authorization.ok || !authorization.actor || !authorization.at || !authorization.labels) {
       throw new GitHubError(
         `issue #${summary.number} is not authorized for enqueue: ${authorization.reason ?? "unknown reason"}`,
         "forbidden",
       )
     }
+    const admittedAt = Date.parse(authorization.at)
+    if (!Number.isFinite(admittedAt)) {
+      throw new GitHubError(`issue #${summary.number} has an invalid ready-label timestamp`, "unknown")
+    }
+    return {
+      repository: this.repository,
+      issueNumber: issue.number,
+      issueURL: issue.html_url,
+      actor: authorization.actor,
+      admittedAt,
+      labels: [...authorization.labels],
+    }
+  }
+
+  async loadContext(summary: IssueSummary, signal?: AbortSignal): Promise<IssueContext> {
+    if (signal?.aborted) throw new Error("issue load cancelled")
+    const issue = await this.client.api<GhIssue>(issuePath(this.repository, summary.number))
+    if (issue.pull_request) throw new GitHubError(`issue #${summary.number} is a pull request`, "forbidden")
+    if (issue.state !== undefined && issue.state !== "open") {
+      throw new GitHubError(`issue #${summary.number} is not open`, "forbidden")
+    }
+    if (issue.number !== summary.number || issue.html_url !== summary.url) {
+      throw new GitHubError(`issue #${summary.number} context identity changed`, "unknown")
+    }
+    const labels = issue.labels.map((label) => (typeof label === "string" ? label : label.name))
+    const timeline = await this.timeline(summary.number)
     const comments = await this.comments(summary.number)
     const body = issue.body ?? ""
-    const enqueuedAt = Date.parse(authorization.at)
-    if (!Number.isFinite(enqueuedAt)) throw new GitHubError(`issue #${summary.number} has an invalid ready-label timestamp`, "unknown")
     return {
       repository: this.repository,
       number: issue.number,
@@ -272,8 +319,6 @@ export class GitHubSource implements WorkSource {
       bodyHash: bodyHash(body),
       labels,
       updatedAt: issue.updated_at,
-      enqueuedBy: authorization.actor,
-      enqueuedAt,
       comments: this.relevantComments(comments),
       linkedPullRequests: this.linkedPullRequestsFrom(timeline),
     }
@@ -288,6 +333,27 @@ export class GitHubSource implements WorkSource {
       createdAt: comment.created_at,
       updatedAt: comment.updated_at,
     }))
+  }
+
+  async getComment(
+    repository: string,
+    issueNumber: number,
+    commentID: number,
+  ): Promise<DecisionComment | undefined> {
+    if (repository !== this.repository) throw new Error("comment repository does not match the configured source")
+    try {
+      const comment = await this.client.api<GhComment>(`${repositoryPath(repository)}/issues/comments/${commentID}`)
+      return {
+        id: comment.id,
+        author: comment.user?.login ?? "unknown",
+        body: comment.body ?? "",
+        createdAt: comment.created_at,
+        updatedAt: comment.updated_at,
+      }
+    } catch (error) {
+      if (error instanceof GitHubError && error.code === "not_found") return undefined
+      throw error
+    }
   }
 
   async applyLabels(input: {

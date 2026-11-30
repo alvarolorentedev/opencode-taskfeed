@@ -1,10 +1,12 @@
 import type {
+  AdmissionAuthorization,
   DecisionComment,
   ExecutionEvidence,
   ExecutionMode,
   ExecutionObservation,
   Gate,
   IssueSummary,
+  IssueContext,
   IssueTask,
   LinkedPullRequest,
   PublicationResult,
@@ -28,12 +30,14 @@ export interface WorkSource {
   validate(signal?: AbortSignal): Promise<SourceValidation>
   ensureLabels(labels: readonly string[], signal?: AbortSignal): Promise<void>
   listReady(input: { triggerLabels: readonly string[]; enqueueUsers: readonly string[]; signal?: AbortSignal }): Promise<ReadyListing>
-  loadIssue(
+  authorizeAdmission(
     summary: IssueSummary,
     policy: { triggerLabels: readonly string[]; enqueueUsers: readonly string[] },
     signal?: AbortSignal,
-  ): Promise<IssueTask>
+  ): Promise<AdmissionAuthorization>
+  loadContext(summary: IssueSummary, signal?: AbortSignal): Promise<IssueContext>
   readDecisions(job: { task: { repository: string; issueNumber: number } }, signal?: AbortSignal): Promise<readonly DecisionComment[]>
+  getComment(repository: string, issueNumber: number, commentID: number, signal?: AbortSignal): Promise<DecisionComment | undefined>
   applyLabels(
     input: { repository: string; issueNumber: number; add: readonly string[]; remove: readonly string[] },
     signal?: AbortSignal,

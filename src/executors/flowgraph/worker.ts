@@ -2,14 +2,17 @@ import path from "node:path"
 import { z } from "zod"
 import type { Logger } from "../../util/logger.js"
 import type { KVPort } from "../../storage/jobs.js"
-import { FileMutex, taskfeedRoot } from "../../storage/locks.js"
+import { FileMutex, isLockOwnerCurrent, projectLockPath, taskfeedRoot } from "../../storage/locks.js"
 import { stableHash, uuid } from "../../util/ids.js"
 import type { TrustedContextSnapshot } from "../native/bridge.js"
+import type { CapacityPort } from "../../core/ports.js"
+import { JobSchema } from "../../core/types.js"
 
 const TrustSnapshot = z
   .object({
     agents: z.record(z.string(), z.string()),
     plugins: z.record(z.string(), z.string()),
+    configHash: z.string(),
   })
   .strict()
 
@@ -46,7 +49,9 @@ export const WorkerResponseSchema = z
     ok: z.boolean(),
     output: z.unknown().optional(),
     error: z.string().optional(),
-    errorCode: z.enum(["expired", "cancelled", "obsolete_generation", "untrusted_context", "failed"]).optional(),
+    errorCode: z
+      .enum(["expired", "cancelled", "obsolete_generation", "untrusted_context", "claim_lost", "job_mismatch", "capacity_missing", "failed"])
+      .optional(),
     completedAt: z.number().int().nonnegative(),
   })
   .strict()
@@ -92,8 +97,20 @@ export function workerSchedulerGenerationKey(projectKey: string): string {
   return `${projectKey}/scheduler-generation`
 }
 
+export function workerAdmissionKey(projectKey: string, directory: string, id: string): string {
+  return `flowgraph-worker/${projectKey}/admitted/${workerKey(projectKey, directory)}/${id}`
+}
+
+function requestFingerprint(request: WorkerRequest): string {
+  return stableHash(JSON.stringify({ method: request.method, input: request.input, directory: request.directory }), 64)
+}
+
 function sameTrust(left: TrustedContextSnapshot, right: TrustedContextSnapshot): boolean {
-  return JSON.stringify(left.agents) === JSON.stringify(right.agents) && JSON.stringify(left.plugins) === JSON.stringify(right.plugins)
+  return (
+    JSON.stringify(left.agents) === JSON.stringify(right.agents) &&
+    JSON.stringify(left.plugins) === JSON.stringify(right.plugins) &&
+    left.configHash === right.configHash
+  )
 }
 
 /**
@@ -122,6 +139,8 @@ export class FlowgraphWorker {
       readonly client: LocalClient
       readonly logger: Logger
       readonly trust?: () => Promise<TrustedContextSnapshot>
+      readonly capacity?: CapacityPort
+      readonly schedulerLease?: (generation: string) => Promise<boolean>
       readonly claimRoot?: string
       readonly now?: () => number
     },
@@ -164,14 +183,12 @@ export class FlowgraphWorker {
     this.running = true
     try {
       await this.heartbeat()
-      const generationValue = await this.options.kv.get(workerSchedulerGenerationKey(this.options.projectKey))
-      const schedulerGeneration = typeof generationValue === "string" ? generationValue : undefined
       const prefix = workerRequestPrefix(this.options.projectKey, this.options.directory)
       let after: string | undefined
       for (;;) {
         const page = await this.options.kv.scan({ prefix, ...(after === undefined ? {} : { after }), limit: 20 })
         for (const entry of page.entries) {
-          await this.process(entry.key, entry.value, schedulerGeneration)
+          await this.process(entry.key, entry.value)
         }
         if (page.next === undefined) break
         after = page.next
@@ -185,7 +202,7 @@ export class FlowgraphWorker {
     }
   }
 
-  private async process(key: string, value: unknown, schedulerGeneration: string | undefined): Promise<void> {
+  private async process(key: string, value: unknown): Promise<void> {
     const parsed = WorkerRequestSchema.safeParse(value)
     if (!parsed.success) {
       await this.options.kv.remove(key).catch(() => undefined)
@@ -201,14 +218,6 @@ export class FlowgraphWorker {
       await this.options.kv.remove(key).catch(() => undefined)
       return
     }
-    if (this.now() > request.expiresAt) {
-      await this.respond(key, request, this.failure(request, "expired", "Flowgraph worker request expired"))
-      return
-    }
-    if ((await this.options.kv.get(workerCancelKey(this.options.projectKey, this.options.directory, request.id))) !== undefined) {
-      await this.respond(key, request, this.failure(request, "cancelled", "Flowgraph worker request was cancelled"))
-      return
-    }
     const claim = await this.claim(request.id)
     if (!claim) return
     let heartbeat: ReturnType<typeof setInterval> | undefined
@@ -216,40 +225,39 @@ export class FlowgraphWorker {
       const current = WorkerRequestSchema.safeParse(await this.options.kv.get(key))
       if (!current.success) return
       const claimed = current.data
-      if (this.now() > claimed.expiresAt) {
-        await this.respond(key, claimed, this.failure(claimed, "expired", "Flowgraph worker request expired"))
-        return
-      }
-      if ((await this.options.kv.get(workerCancelKey(this.options.projectKey, this.options.directory, claimed.id))) !== undefined) {
-        await this.respond(key, claimed, this.failure(claimed, "cancelled", "Flowgraph worker request was cancelled"))
-        return
-      }
-      if (SIDE_EFFECTS.has(claimed.method)) {
-        if (!schedulerGeneration || claimed.generation !== schedulerGeneration) {
-          await this.respond(
-            key,
-            claimed,
-            this.failure(claimed, "obsolete_generation", "Flowgraph request belongs to an obsolete scheduler generation"),
-          )
+      const admissionKey = workerAdmissionKey(this.options.projectKey, this.options.directory, claimed.id)
+      const admissionValue = await this.options.kv.get(admissionKey)
+      const admitted = admissionValue !== undefined
+      if (admitted) {
+        const record = admissionValue as { fingerprint?: unknown }
+        if (record?.fingerprint !== requestFingerprint(claimed)) {
+          await this.respond(key, claimed, this.failure(claimed, "job_mismatch", "Flowgraph request ID was reused for a different operation"))
           return
         }
+      }
+      if (SIDE_EFFECTS.has(claimed.method) && claimed.method !== "cancelRun") {
         if (!claimed.trust || !this.options.trust) {
-          await this.respond(
-            key,
-            claimed,
-            this.failure(claimed, "untrusted_context", "Flowgraph side effects require a trusted context snapshot"),
-          )
+          await this.respond(key, claimed, this.failure(claimed, "untrusted_context", "Flowgraph side effects require a trusted context snapshot"))
           return
         }
         const currentTrust = await this.options.trust()
         if (!sameTrust(currentTrust, claimed.trust)) {
-          await this.respond(
-            key,
-            claimed,
-            this.failure(claimed, "untrusted_context", "Worktree agent or plugin definitions no longer match the canonical snapshot"),
-          )
+          await this.respond(key, claimed, this.failure(claimed, "untrusted_context", "Worktree agent or plugin definitions no longer match the canonical snapshot"))
           return
         }
+      }
+      const rejected = await this.preconditions(key, claimed, claim, admitted)
+      if (rejected) {
+        await this.respond(key, claimed, rejected)
+        return
+      }
+      if (!admitted && SIDE_EFFECTS.has(claimed.method)) {
+        await this.options.kv.set(admissionKey, {
+          id: claimed.id,
+          at: this.now(),
+          generation: claimed.generation,
+          fingerprint: requestFingerprint(claimed),
+        } as never)
       }
       heartbeat = setInterval(() => void claim.heartbeat(), 5_000)
       heartbeat.unref?.()
@@ -259,6 +267,74 @@ export class FlowgraphWorker {
       if (heartbeat) clearInterval(heartbeat)
       await claim.release().catch(() => undefined)
     }
+  }
+
+  private async preconditions(
+    key: string,
+    request: WorkerRequest,
+    claim: Awaited<ReturnType<FlowgraphWorker["claim"]>>,
+    admitted: boolean,
+  ): Promise<WorkerResponse | undefined> {
+    const current = WorkerRequestSchema.safeParse(await this.options.kv.get(key))
+    if (!current.success || current.data.id !== request.id) {
+      return this.failure(request, "job_mismatch", "Flowgraph request disappeared or changed before admission")
+    }
+    const latest = current.data
+    if (!admitted) {
+      if (this.now() > latest.expiresAt) return this.failure(request, "expired", "Flowgraph worker request expired")
+      if ((await this.options.kv.get(workerCancelKey(this.options.projectKey, this.options.directory, request.id))) !== undefined) {
+        return this.failure(request, "cancelled", "Flowgraph worker request was cancelled")
+      }
+    }
+    if (!(await claim?.isHeld())) return this.failure(request, "claim_lost", "Flowgraph worker claim was lost before admission")
+    const generation = await this.options.kv.get(workerSchedulerGenerationKey(this.options.projectKey))
+    if (generation !== request.generation) {
+      return this.failure(request, "obsolete_generation", "Flowgraph request belongs to an obsolete scheduler generation")
+    }
+    const leaseValid = this.options.schedulerLease
+      ? await this.options.schedulerLease(request.generation)
+      : await isLockOwnerCurrent(await projectLockPath(this.options.projectKey, "scheduler"), request.generation)
+    if (!leaseValid) {
+      return this.failure(request, "obsolete_generation", "The Taskfeed scheduler lease is no longer valid")
+    }
+    if (!SIDE_EFFECTS.has(request.method)) return undefined
+    const input = request.input !== null && typeof request.input === "object" ? (request.input as Record<string, unknown>) : {}
+    const requestID = typeof input.requestID === "string" ? input.requestID : ""
+    const match = /^tf:([^:]+):(\d+)(?::|$)/u.exec(requestID)
+    if (!match) return this.failure(request, "job_mismatch", "Flowgraph side effect has no Taskfeed job identity")
+    const jobID = match[1]!
+    const attempt = Number(match[2])
+    const stored = await this.options.kv.get(`${this.options.projectKey}/jobs/${jobID}`)
+    const job = JobSchema.safeParse(stored)
+    if (!job.success || job.data.workspace?.directory !== request.directory) {
+      return this.failure(request, "job_mismatch", "Flowgraph request does not match the admitted job and worktree")
+    }
+    if (attempt > 0 && job.data.attempts !== attempt) {
+      return this.failure(request, "job_mismatch", "Flowgraph request belongs to a different execution attempt")
+    }
+    if (request.method !== "startRun" && input.runID !== job.data.executionRef?.runID) {
+      return this.failure(request, "job_mismatch", "Flowgraph request does not match the recorded run")
+    }
+    if (request.method === "startRun" && !["starting", "running"].includes(job.data.status)) {
+      return this.failure(request, "job_mismatch", "Flowgraph start is not admissible for the current job state")
+    }
+    const capacity = job.data.capacity
+    if (!capacity) {
+      if (request.method === "cancelRun") return undefined
+      return this.failure(request, "capacity_missing", "Flowgraph side effect has no reserved execution capacity")
+    }
+    if (!this.options.capacity) {
+      return this.failure(request, "capacity_missing", "Flowgraph worker has no capacity verifier")
+    }
+    if (!(await this.options.capacity.heartbeat({
+      projectKey: this.options.projectKey,
+      jobID,
+      token: capacity.token,
+      generation: capacity.generation,
+    }))) {
+      return this.failure(request, "capacity_missing", "Flowgraph execution capacity reservation is no longer owned")
+    }
+    return undefined
   }
 
   private async claim(id: string) {
@@ -380,7 +456,7 @@ export class WorkerFlowgraphClient {
     const generation = this.generation()
     if (!generation) throw new Error("Taskfeed scheduler generation is unavailable; refusing a Flowgraph side effect")
     const snapshot = SIDE_EFFECTS.has(method) ? await this.trust?.() : undefined
-    const trust = snapshot ? { agents: snapshot.agents, plugins: snapshot.plugins } : undefined
+    const trust = snapshot ? { agents: snapshot.agents, plugins: snapshot.plugins, configHash: snapshot.configHash } : undefined
     if (SIDE_EFFECTS.has(method) && !trust) {
       throw new Error("Taskfeed cannot establish a canonical trusted context for the Flowgraph worker")
     }

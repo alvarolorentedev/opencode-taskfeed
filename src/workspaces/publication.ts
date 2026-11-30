@@ -1,4 +1,4 @@
-import type { CommandRunner } from "../util/process.js"
+import type { CommandOptions, CommandRunner, CommandResult } from "../util/process.js"
 import { CommandFailure } from "../util/process.js"
 import type { Logger } from "../util/logger.js"
 import type { ExecutionEvidence, PublicationResult, Workspace } from "../core/types.js"
@@ -37,6 +37,7 @@ interface ChangedFile {
   readonly oldPath?: string
 }
 
+const SHA = /^[0-9a-f]{40}$/u
 const SECRET_CONTENT = [
   /-----BEGIN (?:RSA |DSA |EC |OPENSSH |PGP )?PRIVATE KEY-----/u,
   /-----BEGIN CERTIFICATE-----/u,
@@ -86,11 +87,14 @@ export class GitHubPublisher implements Publisher {
     if (!this.enabled) {
       return { status: "disabled", branch: input.branch, error: "Taskfeed publication is disabled" }
     }
-    const baseBranch = await this.resolveBaseBranch()
-    if (!input.branch.startsWith(this.options.branchPrefix) || input.branch === baseBranch) {
-      return { status: "failed", branch: input.branch, error: "Branch is not a Taskfeed-owned branch" }
+    if (!SHA.test(input.headSHA)) {
+      return { status: "failed", branch: input.branch, error: "Candidate commit SHA is invalid" }
     }
     try {
+      const baseBranch = await this.resolveBaseBranch()
+      if (!input.branch.startsWith(this.options.branchPrefix) || input.branch === baseBranch) {
+        return { status: "failed", branch: input.branch, error: "Branch is not a Taskfeed-owned branch" }
+      }
       const state = await this.state(input)
       if (!state.clean) {
         return {
@@ -102,28 +106,31 @@ export class GitHubPublisher implements Publisher {
       if (state.headSHA !== input.headSHA) {
         return { status: "failed", branch: input.branch, error: "Workspace HEAD changed before publication" }
       }
-      const guard = await this.guardDiff(input, state.headSHA)
+      const candidate = input.headSHA
+      const baseline = await this.remoteBaseline(input, candidate, baseBranch)
+      const existing = await this.existingPullRequest(input, candidate, baseBranch)
+      const guard = await this.scanOutgoing(input, baseline, candidate)
       if (guard) return { status: "local_only", branch: input.branch, error: guard }
 
-      await this.push(input, state.headSHA)
+      await this.push(input, candidate)
       const remoteSHA = await this.remoteSHA(input.branch)
-      if (remoteSHA !== state.headSHA) {
+      if (remoteSHA !== candidate) {
         return {
           status: "failed",
           branch: input.branch,
           headSHA: remoteSHA,
-          error: "Remote branch does not point at the reviewed commit",
+          error: "Remote branch does not point at the validated commit",
         }
       }
 
-      const pullRequest = await this.ensurePullRequest(input, state.headSHA, baseBranch)
+      const pullRequest = await this.ensurePullRequest(input, candidate, baseBranch, existing)
       return {
         status: "published",
         branch: input.branch,
         remote: this.options.remote,
         pullRequestNumber: pullRequest.number,
         pullRequestURL: pullRequest.html_url,
-        headSHA: state.headSHA,
+        headSHA: candidate,
       }
     } catch (error) {
       this.options.logger.warn("publication failed", {
@@ -139,16 +146,27 @@ export class GitHubPublisher implements Publisher {
     }
   }
 
+  private async run(
+    cwd: string,
+    args: readonly string[],
+    options: CommandOptions = {},
+  ): Promise<CommandResult> {
+    const result = await this.options.runner.run("git", args, {
+      cwd,
+      timeoutMs: 30_000,
+      ...options,
+      env: { GIT_NO_REPLACE_OBJECTS: "1", ...options.env },
+    })
+    if (result.truncated === true) {
+      throw new Error(`Git publication scanner output was truncated while running ${args[0]}`)
+    }
+    return result
+  }
+
   private async state(input: PublicationInput): Promise<{ clean: boolean; headSHA: string; dirtyFiles: string[] }> {
-    const status = await this.options.runner.run("git", ["status", "--porcelain=v1", "--untracked-files=all"], {
-      cwd: input.workspace.directory,
-      timeoutMs: 20_000,
-    })
+    const status = await this.run(input.workspace.directory, ["status", "--porcelain=v1", "--untracked-files=all"])
     if (status.exitCode !== 0) throw new CommandFailure(status)
-    const head = await this.options.runner.run("git", ["rev-parse", "HEAD"], {
-      cwd: input.workspace.directory,
-      timeoutMs: 10_000,
-    })
+    const head = await this.run(input.workspace.directory, ["rev-parse", "HEAD"])
     if (head.exitCode !== 0) throw new CommandFailure(head)
     return {
       clean: status.stdout.trim() === "",
@@ -160,72 +178,134 @@ export class GitHubPublisher implements Publisher {
     }
   }
 
-  private async guardDiff(input: PublicationInput, headSHA: string): Promise<string | undefined> {
-    const changed = await this.changedFiles(input, headSHA)
+  private async ensureObject(sha: string): Promise<void> {
+    if (!SHA.test(sha)) throw new Error(`Invalid Git object SHA ${sha}`)
+    const local = await this.run(this.options.canonicalDirectory, ["cat-file", "-e", `${sha}^{commit}`])
+    if (local.exitCode === 0) return
+    const fetched = await this.run(this.options.canonicalDirectory, ["fetch", "--no-tags", "--no-write-fetch-head", this.options.remote, sha], {
+      timeoutMs: 120_000,
+      env: { GIT_TERMINAL_PROMPT: "0" },
+    })
+    if (fetched.exitCode !== 0) throw new CommandFailure(fetched)
+    const verified = await this.run(this.options.canonicalDirectory, ["cat-file", "-e", `${sha}^{commit}`])
+    if (verified.exitCode !== 0) throw new CommandFailure(verified)
+  }
+
+  private async isAncestor(ancestor: string, descendant: string): Promise<boolean> {
+    await this.ensureObject(ancestor)
+    await this.ensureObject(descendant)
+    const result = await this.run(this.options.canonicalDirectory, ["merge-base", "--is-ancestor", ancestor, descendant])
+    if (result.exitCode === 0) return true
+    if (result.exitCode === 1) return false
+    throw new CommandFailure(result)
+  }
+
+  private async remoteBaseline(input: PublicationInput, candidate: string, baseBranch: string): Promise<string> {
+    const branchSHA = await this.remoteSHA(input.branch)
+    const baseSHA = await this.remoteSHA(baseBranch)
+    if (!baseSHA) throw new Error(`Remote base branch ${baseBranch} does not exist`)
+    if (branchSHA) {
+      if (branchSHA === candidate) return branchSHA
+      if (!(await this.isAncestor(branchSHA, candidate))) {
+        throw new Error("Taskfeed branch is not a fast-forward of the current remote branch")
+      }
+      return branchSHA
+    }
+    if (!(await this.isAncestor(baseSHA, candidate))) {
+      throw new Error("Candidate commit is not a fast-forward of the remote base branch")
+    }
+    return baseSHA
+  }
+
+  private async scanOutgoing(input: PublicationInput, baseline: string, candidate: string): Promise<string | undefined> {
+    const commits = await this.run(this.options.canonicalDirectory, [
+      "rev-list",
+      "--reverse",
+      `${baseline}..${candidate}`,
+    ])
+    if (commits.exitCode !== 0) throw new CommandFailure(commits)
+    const commitIDs = commits.stdout.split(/\r?\n/u).filter(Boolean)
+    if (commitIDs.some((sha) => !SHA.test(sha))) throw new Error("Could not enumerate the complete outgoing commit history")
+    if (commitIDs.length === 0) return undefined
+    const objects = await this.run(
+      this.options.canonicalDirectory,
+      ["rev-list", "--objects", "--no-object-names", `${baseline}..${candidate}`],
+      { maxBytes: 16 * 1024 * 1024 },
+    )
+    if (objects.exitCode !== 0) throw new CommandFailure(objects)
+    const objectIDs = objects.stdout.split(/\r?\n/u).filter(Boolean)
+    if (objectIDs.some((sha) => !SHA.test(sha))) throw new Error("Could not enumerate all newly reachable Git objects")
+    const types = await this.run(
+      this.options.canonicalDirectory,
+      ["cat-file", "--batch-check=%(objectname) %(objecttype) %(objectsize)"],
+      { stdin: `${objectIDs.join("\n")}\n`, maxBytes: 16 * 1024 * 1024 },
+    )
+    if (types.exitCode !== 0) throw new CommandFailure(types)
+    const rows = types.stdout.split(/\r?\n/u).filter(Boolean)
+    if (rows.length !== objectIDs.length) throw new Error("Git object inspection was incomplete")
     const protectedPatterns = this.options.protectedPaths.map(globToRegExp)
     const generatedPatterns = (this.options.generatedArtifacts ?? []).map(globToRegExp)
-    const protectedFiles = changed.flatMap((file) => {
-      const paths = file.status === "D" ? [] : [file.path, ...(file.oldPath ? [file.oldPath] : [])]
-      return paths.filter((filePath) => protectedPatterns.some((pattern) => pattern.test(filePath)))
-    })
-    if (protectedFiles.length > 0) {
-      return `Publication blocked: protected paths changed (${[...new Set(protectedFiles)].slice(0, 10).join(", ")})`
-    }
-    const generated = changed.flatMap((file) => {
-      const paths = [file.path, ...(file.oldPath ? [file.oldPath] : [])]
-      return paths.filter((filePath) => generatedPatterns.some((pattern) => pattern.test(filePath)))
-    })
-    if (generated.length > 0) {
-      return `Publication blocked: generated artifacts changed (${[...new Set(generated)].slice(0, 10).join(", ")})`
-    }
     const maxFileBytes = this.options.maxFileBytes ?? 1_048_576
-    for (const file of changed) {
-      if (file.status === "D") continue
-      const tree = await this.options.runner.run("git", ["ls-tree", "-z", headSHA, "--", file.path], {
-        cwd: input.workspace.directory,
-        timeoutMs: 10_000,
-      })
-      if (tree.exitCode !== 0) throw new CommandFailure(tree)
-      const record = tree.stdout.split("\0").find((entry) => entry.length > 0)
-      if (!record) continue
-      const [meta] = record.split("\t")
-      const mode = meta?.split(" ")[0]
-      if (mode === "120000") {
-        return `Publication blocked: ${file.path} is a symbolic link`
+    const scannedBlobs = new Set<string>()
+    for (const row of rows) {
+      const [sha, type, sizeText] = row.split(" ")
+      if (!sha || !SHA.test(sha) || !type || !sizeText) throw new Error("Git object inspection returned an invalid record")
+      const size = Number(sizeText)
+      if (!Number.isSafeInteger(size) || size < 0) throw new Error(`Could not determine the size of Git object ${sha}`)
+      if (type === "tag") throw new Error("Annotated tags are not supported in Taskfeed publication history")
+      if (type !== "blob" && type !== "tree" && type !== "commit") {
+        throw new Error(`Unsupported Git object type ${type}`)
       }
-      if (mode === "160000") {
-        return `Publication blocked: ${file.path} is a Git submodule`
-      }
-      const size = await this.options.runner.run("git", ["cat-file", "-s", `${headSHA}:${file.path}`], {
-        cwd: input.workspace.directory,
-        timeoutMs: 10_000,
-      })
-      if (size.exitCode !== 0) throw new CommandFailure(size)
-      const bytes = Number(size.stdout.trim())
-      if (!Number.isSafeInteger(bytes) || bytes < 0) {
-        return `Publication blocked: could not determine the size of ${file.path}`
-      }
-      if (bytes > maxFileBytes) {
-        return `Publication blocked: ${file.path} exceeds the ${maxFileBytes} byte review file limit`
-      }
-      const content = await this.options.runner.run("git", ["cat-file", "-p", `${headSHA}:${file.path}`], {
-        cwd: input.workspace.directory,
-        timeoutMs: 20_000,
+      if (type !== "blob" || scannedBlobs.has(sha)) continue
+      scannedBlobs.add(sha)
+      if (size > maxFileBytes) return `Publication blocked: Git object ${sha} exceeds the ${maxFileBytes} byte review file limit`
+      const content = await this.run(this.options.canonicalDirectory, ["cat-file", "blob", sha], {
         maxBytes: maxFileBytes + 1,
       })
       if (content.exitCode !== 0) throw new CommandFailure(content)
       if (SECRET_CONTENT.some((pattern) => pattern.test(content.stdout))) {
-        return `Publication blocked: ${file.path} contains a probable secret`
+        return `Publication blocked: Git object ${sha} contains a probable secret`
+      }
+    }
+    for (const commit of commitIDs) {
+      const message = await this.run(this.options.canonicalDirectory, [
+        "show",
+        "-s",
+        "--format=%an%n%ae%n%cn%n%ce%n%B",
+        commit,
+      ])
+      if (message.exitCode !== 0) throw new CommandFailure(message)
+      if (SECRET_CONTENT.some((pattern) => pattern.test(message.stdout))) {
+        return `Publication blocked: commit ${commit} message contains a probable secret`
+      }
+      const changed = await this.changedFiles(commit)
+      for (const file of changed) {
+        const paths = file.status === "D" ? [] : [file.path, ...(file.oldPath ? [file.oldPath] : [])]
+        if (paths.some((filePath) => protectedPatterns.some((pattern) => pattern.test(filePath)))) {
+          return `Publication blocked: protected path changed in commit ${commit} (${paths.join(", ")})`
+        }
+        const allPaths = [file.path, ...(file.oldPath ? [file.oldPath] : [])]
+        if (allPaths.some((filePath) => generatedPatterns.some((pattern) => pattern.test(filePath)))) {
+          return `Publication blocked: generated artifacts changed in commit ${commit} (${allPaths.join(", ")})`
+        }
+        if (file.status === "D") continue
+        const tree = await this.run(this.options.canonicalDirectory, ["ls-tree", "-z", commit, "--", file.path])
+        if (tree.exitCode !== 0) throw new CommandFailure(tree)
+        const record = tree.stdout.split("\0").find((entry) => entry.length > 0)
+        if (!record) throw new Error(`Could not inspect ${file.path} in commit ${commit}`)
+        const mode = record.split("\t")[0]?.split(" ")[0]
+        if (mode === "120000") return `Publication blocked: ${file.path} is a symbolic link in commit ${commit}`
+        if (mode === "160000") return `Publication blocked: ${file.path} is a Git submodule in commit ${commit}`
       }
     }
     return undefined
   }
 
-  private async changedFiles(input: PublicationInput, headSHA: string): Promise<ChangedFile[]> {
-    const result = await this.options.runner.run(
-      "git",
-      ["diff", "--name-status", "-z", "--find-renames", `${input.baseSHA}...${headSHA}`],
-      { cwd: input.workspace.directory, timeoutMs: 20_000, maxBytes: 4 * 1024 * 1024 },
+  private async changedFiles(commit: string): Promise<ChangedFile[]> {
+    const result = await this.run(
+      this.options.canonicalDirectory,
+      ["diff-tree", "--no-commit-id", "--name-status", "-r", "-z", "-m", "--root", commit],
+      { maxBytes: 8 * 1024 * 1024 },
     )
     if (result.exitCode !== 0) throw new CommandFailure(result)
     const tokens = result.stdout.split("\0")
@@ -237,7 +317,8 @@ export class GitHubPublisher implements Publisher {
         const oldPath = tokens[index++]
         const newPath = tokens[index++]
         if (!oldPath || !newPath) throw new Error("Could not parse the renamed publication path")
-        for (const value of [oldPath, newPath]) this.assertSafePath(value)
+        this.assertSafePath(oldPath)
+        this.assertSafePath(newPath)
         files.push({ status: status[0]!, path: newPath, oldPath })
         continue
       }
@@ -255,26 +336,49 @@ export class GitHubPublisher implements Publisher {
     }
   }
 
-  private async push(input: PublicationInput, headSHA: string): Promise<void> {
+  private async existingPullRequest(
+    input: PublicationInput,
+    candidate: string,
+    baseBranch: string,
+  ): Promise<PullRequest | undefined> {
+    const pulls = await this.openPullRequests(input)
+    if (pulls.length === 0) return undefined
+    if (pulls.length > 1) throw new Error("Multiple open pull requests use the Taskfeed branch")
+    const found = await this.pullRequestDetail(input, pulls[0]!.number)
+    this.assertReusablePull(input, found, baseBranch)
+    if (found.head.sha !== candidate && !(await this.isAncestor(found.head.sha, candidate))) {
+      throw new Error("Existing pull request head is not a fast-forward ancestor of the validated commit")
+    }
+    return found
+  }
+
+  private assertReusablePull(input: PublicationInput, pull: PullRequest, baseBranch: string): void {
+    if (pull.state !== undefined && pull.state !== "open") {
+      throw new Error(`Existing pull request #${pull.number} is not open; Taskfeed will not modify its branch`)
+    }
+    if (pull.draft !== true) {
+      throw new Error(
+        `Existing pull request #${pull.number} is not a draft. Mark it as a draft or close it before Taskfeed can publish a review artifact.`,
+      )
+    }
+    if (pull.head.ref !== input.branch || pull.base.ref !== baseBranch) {
+      throw new Error(`Existing pull request #${pull.number} does not target the expected Taskfeed branch and base`)
+    }
+  }
+
+  private async push(input: PublicationInput, candidate: string): Promise<void> {
     const ref = `refs/heads/${input.branch}`
-    const result = await this.options.runner.run("git", ["push", this.options.remote, `HEAD:${ref}`], {
-      cwd: input.workspace.directory,
+    const result = await this.run(input.workspace.directory, ["push", this.options.remote, `${candidate}:${ref}`], {
       timeoutMs: 120_000,
       env: { GIT_TERMINAL_PROMPT: "0" },
     })
     if (result.exitCode !== 0) {
       throw new Error(`Git push failed; refusing to overwrite the remote branch: ${redact(result.stderr).trim()}`)
     }
-    const current = await this.remoteSHA(input.branch)
-    if (current !== undefined && current !== headSHA) {
-      throw new Error("Remote branch moved; refusing to overwrite a commit that was not reviewed")
-    }
   }
 
   private async remoteSHA(branch: string): Promise<string | undefined> {
-    const result = await this.options.runner.run("git", ["ls-remote", this.options.remote, `refs/heads/${branch}`], {
-      cwd: this.options.canonicalDirectory,
-      timeoutMs: 30_000,
+    const result = await this.run(this.options.canonicalDirectory, ["ls-remote", this.options.remote, `refs/heads/${branch}`], {
       env: { GIT_TERMINAL_PROMPT: "0" },
     })
     if (result.exitCode !== 0) throw new CommandFailure(result)
@@ -284,10 +388,7 @@ export class GitHubPublisher implements Publisher {
 
   private async resolveBaseBranch(): Promise<string> {
     if (this.options.baseBranch) return this.options.baseBranch
-    const local = await this.options.runner.run("git", ["symbolic-ref", "--short", "refs/remotes/origin/HEAD"], {
-      cwd: this.options.canonicalDirectory,
-      timeoutMs: 10_000,
-    })
+    const local = await this.run(this.options.canonicalDirectory, ["symbolic-ref", "--short", "refs/remotes/origin/HEAD"])
     if (local.exitCode === 0) {
       const ref = local.stdout.trim().replace(/^origin\//u, "")
       if (ref) return ref
@@ -299,29 +400,30 @@ export class GitHubPublisher implements Publisher {
     return repo.default_branch
   }
 
-  private async ensurePullRequest(input: PublicationInput, headSHA: string, baseBranch: string): Promise<PullRequest> {
+  private async openPullRequests(input: PublicationInput): Promise<readonly PullRequest[]> {
     const owner = this.options.repository.split("/")[0]!
-    const existing = await this.options.client.api<PullRequest[]>(
+    return await this.options.client.api<PullRequest[]>(
       `${repositoryPath(this.options.repository)}/pulls?state=open&head=${encodeURIComponent(`${owner}:${input.branch}`)}`,
     )
-    if (existing.length > 1) throw new Error("Multiple open pull requests use the Taskfeed branch")
-    if (existing.length === 1) {
-      const found = await this.options.client.api<PullRequest>(
-        `${repositoryPath(this.options.repository)}/pulls/${existing[0]!.number}`,
-      )
-      if (found.state !== undefined && found.state !== "open") {
-        throw new Error(`Existing pull request #${found.number} is not open; Taskfeed will not reuse it`)
-      }
-      if (found.draft !== true) {
-        throw new Error(
-          `Existing pull request #${found.number} is not a draft. Mark it as a draft or close it before Taskfeed can publish a review artifact.`,
-        )
-      }
-      if (found.head.sha !== headSHA) throw new Error("Open pull request head does not match the reviewed commit")
+  }
+
+  private async pullRequestDetail(input: PublicationInput, number: number): Promise<PullRequest> {
+    return await this.options.client.api<PullRequest>(`${repositoryPath(this.options.repository)}/pulls/${number}`)
+  }
+
+  private async ensurePullRequest(
+    input: PublicationInput,
+    headSHA: string,
+    baseBranch: string,
+    existing: PullRequest | undefined,
+  ): Promise<PullRequest> {
+    if (existing) {
+      const found = await this.pullRequestDetail(input, existing.number)
+      this.assertReusablePull(input, found, baseBranch)
+      if (found.head.sha !== headSHA) throw new Error("Updated pull request head does not match the validated commit")
       await this.updatePullRequestBody(found.number, this.body(input, found.number))
       return found
     }
-
     const created = await this.options.client.api<PullRequest>(`${repositoryPath(this.options.repository)}/pulls`, {
       method: "POST",
       body: {
@@ -333,7 +435,7 @@ export class GitHubPublisher implements Publisher {
       },
     })
     if (created.draft !== true) throw new Error("GitHub did not create the Taskfeed pull request as a draft")
-    if (created.head.sha !== headSHA) throw new Error("Created pull request head does not match the reviewed commit")
+    if (created.head.sha !== headSHA) throw new Error("Created pull request head does not match the validated commit")
     return created
   }
 

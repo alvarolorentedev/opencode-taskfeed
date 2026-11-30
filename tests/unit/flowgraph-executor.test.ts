@@ -3,6 +3,7 @@ import { FlowgraphExecutor } from "../../src/executors/flowgraph/executor.js"
 import type { TrustedContextSnapshot } from "../../src/executors/native/bridge.js"
 import type { IssueTask, Workspace } from "../../src/core/types.js"
 import { MemoryLogger } from "../../src/util/logger.js"
+import { stableHash } from "../../src/util/ids.js"
 
 const canonical = "/tmp/canonical"
 const worktree = "/tmp/worktree"
@@ -27,7 +28,7 @@ const workspace: Workspace = {
   strategy: "git",
   createdAt: 1,
 }
-const trusted: TrustedContextSnapshot = { agents: { build: "agent" }, plugins: { taskfeed: "plugin" } }
+const trusted: TrustedContextSnapshot = { agents: { build: "agent" }, plugins: { taskfeed: "plugin" }, configHash: "config" }
 
 function client(input: { hash?: string; sessionDirectory?: string } = {}) {
   const calls: string[] = []
@@ -87,6 +88,7 @@ function client(input: { hash?: string; sessionDirectory?: string } = {}) {
 async function executor(input: {
   client: ReturnType<typeof client>
   snapshot?: (directory: string) => Promise<TrustedContextSnapshot>
+  configSnapshot?: (directory: string) => Promise<string>
 }) {
   return new FlowgraphExecutor({
     client: input.client as never,
@@ -104,6 +106,9 @@ async function executor(input: {
       async snapshot(directory) {
         if (input.snapshot) return await input.snapshot(directory)
         return trusted
+      },
+      async configSnapshot(directory) {
+        return input.configSnapshot ? await input.configSnapshot(directory) : "config"
       },
     },
     logger: new MemoryLogger(),
@@ -131,6 +136,17 @@ describe("Flowgraph trusted execution context", () => {
     const started = await start(instance)
     expect(started.runID).toBe("run_1")
     expect(fake.calls).toEqual(["startRun"])
+  })
+
+  it("fails closed before location activation when worktree executable policy differs", async () => {
+    const fake = client()
+    const instance = await executor({
+      client: fake,
+      configSnapshot: async (directory) => (directory === canonical ? "config" : "changed"),
+    })
+    await instance.validate({ name: "wf", canonicalDirectory: canonical })
+    await expect(start(instance)).rejects.toThrow(/executable policy differs/)
+    expect(fake.calls).toEqual([])
   })
 
   it("fails closed when a worktree agent definition differs", async () => {
@@ -169,6 +185,27 @@ describe("Flowgraph trusted execution context", () => {
     await isolation.validate({ name: "wf", canonicalDirectory: canonical })
     await expect(start(isolation)).rejects.toThrow(/outside the Taskfeed worktree/)
     expect(outside.calls).toContain("cancelRun")
+  })
+
+  it("maps a provider-exposed content artifact into the external gate contract", async () => {
+    const fake = client()
+    const content = "Technical plan"
+    fake.getRun = async () => ({
+      run: { runID: "run_1", workflowID: "wf", status: "blocked", revision: 3, runSessionID: "sess_1", steps: [] },
+      pendingPermissions: [],
+      blockers: [{
+        type: "human_input",
+        message: "Review the plan",
+        nodeID: "plan-review",
+        outcomes: ["approved", "changes_requested"],
+        artifact: { type: "content" as const, content, contentHash: stableHash(content, 64) },
+      }],
+    })
+    const instance = await executor({ client: fake })
+    await instance.validate({ name: "wf", canonicalDirectory: canonical })
+    const observation = await instance.inspect({ jobID: "job_1", runID: "run_1", workspaceDirectory: worktree })
+    expect(observation.state).toBe("awaiting_approval")
+    expect(observation.gate?.artifact).toMatchObject({ type: "content", content, contentHash: stableHash(content, 64) })
   })
 
   it("blocks inspection when the trusted context changes mid-run", async () => {

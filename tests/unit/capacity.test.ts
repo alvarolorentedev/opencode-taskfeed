@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process"
-import { mkdtemp, rm, stat, utimes, writeFile } from "node:fs/promises"
+import { mkdir, mkdtemp, rm, stat, utimes, writeFile } from "node:fs/promises"
 import os from "node:os"
 import path from "node:path"
 import { promisify } from "node:util"
@@ -151,6 +151,9 @@ describe("locks and global capacity", () => {
     const staleHandle = await first.tryAcquire()
     const stale = new Date(Date.now() - 2_000)
     await utimes(path.join(lock, "owner.json"), stale, stale)
+    await mkdir(`${lock}.breaker`, { mode: 0o700 })
+    const staleBreaker = new Date(Date.now() - 10_000)
+    await utimes(`${lock}.breaker`, staleBreaker, staleBreaker)
     const contenders = [new FileMutex(lock, { staleMs: 30 }), new FileMutex(lock, { staleMs: 30 })]
     const handles = await Promise.all(contenders.map((contender) => contender.tryAcquire()))
     expect(handles.filter(Boolean)).toHaveLength(1)

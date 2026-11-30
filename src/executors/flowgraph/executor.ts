@@ -32,6 +32,7 @@ export class FlowgraphIsolationError extends Error {
 
 export interface TrustedContextProvider {
   snapshot(directory: string): Promise<TrustedContextSnapshot>
+  configSnapshot(directory: string): Promise<string>
 }
 
 export interface FlowgraphExecutorOptions {
@@ -141,8 +142,16 @@ export class FlowgraphExecutor implements Executor {
     // activated. Create an archived native session (no prompt, no model) to
     // activate the worktree, then confirm the location-scoped RPC is present.
     try {
+      if (!this.trusted) throw new FlowgraphIsolationError("Taskfeed has no canonical trusted execution snapshot")
+      const configHash = await this.trust.configSnapshot(input.workspace.directory)
+      if (configHash !== this.trusted.configHash) {
+        throw new FlowgraphIsolationError(
+          "Worktree executable policy differs from the canonical checkout before location activation",
+        )
+      }
       await this.sessions.ensureLocation(input.workspace.directory)
     } catch (error) {
+      if (error instanceof FlowgraphIsolationError) throw error
       throw new FlowgraphUnavailableError(
         `Could not activate the Taskfeed worktree location: ${errorText(error)}`,
       )
@@ -174,7 +183,7 @@ export class FlowgraphExecutor implements Executor {
         await new Promise((resolve) => setTimeout(resolve, 250))
       }
     }
-    const requestID = `tf-${stableHash(`${input.jobID}:${input.attempt}`, 32)}`
+    const requestID = `tf:${input.jobID}:${input.attempt}`
     let started: { runID: string; status: string; revision: number }
     try {
       started = await this.client.startRun(
@@ -359,6 +368,7 @@ export class FlowgraphExecutor implements Executor {
           providerRevision: run.revision,
           nodeID: human.nodeID,
           outcomes: human.outcomes,
+          ...(human.artifact === undefined ? {} : { artifact: human.artifact }),
           summary: human.message,
           evidence,
         }
@@ -445,7 +455,7 @@ export class FlowgraphExecutor implements Executor {
     await this.client.pauseRun(
       {
         runID: input.runID,
-        requestID: `tf-pause-${stableHash(`${input.jobID}:${detail.run.revision}`, 24)}`,
+        requestID: `tf:${input.jobID}:0:pause:${stableHash(`${detail.run.revision}`, 24)}`,
         expectedRevision: detail.run.revision,
       },
       callOptions(input.workspaceDirectory),
@@ -458,7 +468,7 @@ export class FlowgraphExecutor implements Executor {
     await this.client.resumeRun(
       {
         runID: input.runID,
-        requestID: `tf-resume-${stableHash(`${input.jobID}:${detail.run.revision}`, 24)}`,
+        requestID: `tf:${input.jobID}:0:resume:${stableHash(`${detail.run.revision}`, 24)}`,
         expectedRevision: detail.run.revision,
         confirmRetry: false,
       },
@@ -480,7 +490,7 @@ export class FlowgraphExecutor implements Executor {
     await this.client.cancelRun(
       {
         runID,
-        requestID: `tf-cancel-${stableHash(`${jobID}:${revision}`, 24)}`,
+        requestID: `tf:${jobID}:0:cancel:${stableHash(`${revision}`, 24)}`,
         expectedRevision: revision,
       },
       callOptions(directory),
@@ -508,6 +518,11 @@ export class FlowgraphExecutor implements Executor {
     if (agentDiff.length > 0) {
       throw new FlowgraphIsolationError(
         `Agent definitions at the worktree location do not match the canonical trusted definitions (${agentDiff.slice(0, 10).join(", ")})`,
+      )
+    }
+    if (current.configHash !== this.trusted.configHash) {
+      throw new FlowgraphIsolationError(
+        "Worktree executable policy no longer matches the canonical trusted configuration",
       )
     }
     const pluginDiff = changedKeys(this.trusted.plugins, current.plugins)

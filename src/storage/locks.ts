@@ -31,7 +31,7 @@ export interface LockHandle {
   release(): Promise<boolean>
 }
 
-interface LockOwner {
+export interface LockOwner {
   token: string
   generation: number
   pid: number
@@ -93,6 +93,17 @@ async function ageMs(file: string): Promise<number | undefined> {
   return info ? Date.now() - info.mtimeMs : undefined
 }
 
+export async function readLockOwner(path: string): Promise<LockOwner | undefined> {
+  return await readOwner(path)
+}
+
+export async function isLockOwnerCurrent(lockPath: string, token: string, staleMs = 30_000): Promise<boolean> {
+  const owner = await readOwner(lockPath)
+  if (!owner || owner.token !== token) return false
+  const age = await ageMs(path.join(lockPath, "owner.json"))
+  return age !== undefined && age <= staleMs
+}
+
 /**
  * Cross-process mutex implemented with an atomic directory create. Ownership
  * metadata is written before the lock is considered live; a fresh directory is
@@ -147,10 +158,15 @@ export class FileMutex {
     const deadline = Date.now() + Math.min(1_000, Math.max(100, this.options.waitMs ?? 1_000))
     for (;;) {
       if (await this.tryBreaker()) {
+        const breaker = `${this.path}.breaker`
+        const marker = path.join(breaker, `owner-${randomUUID()}`)
+        await writeFile(marker, "held", { mode: 0o600 }).catch(() => undefined)
         try {
           return await work()
         } finally {
-          await rm(`${this.path}.breaker`, { recursive: true, force: true }).catch(() => undefined)
+          // A stale former holder must never delete a replacement breaker.
+          const owned = await readFile(marker, "utf8").then((value) => value === "held").catch(() => false)
+          if (owned) await rm(breaker, { recursive: true, force: true }).catch(() => undefined)
         }
       }
       if (Date.now() >= deadline) return undefined

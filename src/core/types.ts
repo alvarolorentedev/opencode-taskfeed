@@ -36,6 +36,49 @@ export const WorkspaceSchema = z.object({
 })
 export type Workspace = z.infer<typeof WorkspaceSchema>
 
+export const AdmissionAuthorizationSchema = z.object({
+  repository: z.string(),
+  issueNumber: z.number().int().positive(),
+  issueURL: z.string().url(),
+  actor: z.string(),
+  admittedAt: z.number().int().nonnegative(),
+  labels: z.array(
+    z.object({
+      name: z.string(),
+      actor: z.string(),
+      at: z.string(),
+      eventID: z.union([z.string(), z.number()]).optional(),
+    }),
+  ),
+})
+export type AdmissionAuthorization = z.infer<typeof AdmissionAuthorizationSchema>
+
+export const ContentReviewArtifactSchema = z.object({
+  type: z.literal("content"),
+  content: z.string(),
+  contentHash: z.string(),
+  commentID: z.number().int().positive().optional(),
+  url: z.string().url().optional(),
+  executionID: z.string().optional(),
+})
+export type ContentReviewArtifact = z.infer<typeof ContentReviewArtifactSchema>
+
+export const CommitReviewArtifactSchema = z.object({
+  type: z.literal("commit"),
+  repository: z.string(),
+  pullRequestNumber: z.number().int().positive(),
+  url: z.string().url(),
+  headSHA: z.string(),
+  executionID: z.string().optional(),
+})
+export type CommitReviewArtifact = z.infer<typeof CommitReviewArtifactSchema>
+
+export const ReviewArtifactSchema = z.discriminatedUnion("type", [
+  ContentReviewArtifactSchema,
+  CommitReviewArtifactSchema,
+])
+export type ReviewArtifact = z.infer<typeof ReviewArtifactSchema>
+
 export const GateSchema = z.object({
   id: z.string().min(1),
   kind: z.enum(["native_review", "workflow_human"]),
@@ -57,6 +100,9 @@ export const GateSchema = z.object({
   pullRequestNumber: z.number().int().positive().optional(),
   pullRequestURL: z.string().url().optional(),
   remoteHeadSHA: z.string().optional(),
+  artifact: ReviewArtifactSchema.optional(),
+  runID: z.string().optional(),
+  sessionID: z.string().optional(),
   commentID: z.number().int().positive().optional(),
   status: z.enum(["open", "approved", "changes_requested", "cancelled", "stale"]).default("open"),
   decidedBy: z.string().optional(),
@@ -74,7 +120,10 @@ export const PendingDecisionSchema = z.object({
   gateRevision: z.number().int().nonnegative(),
   commentID: z.number().int().positive(),
   receivedAt: z.number().int().nonnegative(),
+  commentAuthor: z.string().optional(),
+  commentBodyHash: z.string().optional(),
   reviewedSHA: z.string().optional(),
+  reviewedContentHash: z.string().optional(),
 })
 export type PendingDecision = z.infer<typeof PendingDecisionSchema>
 
@@ -143,6 +192,7 @@ export const JobSchema = z.object({
   projectKey: z.string().min(1),
   taskKey: z.string().min(1),
   task: JobTaskSchema,
+  admission: AdmissionAuthorizationSchema.optional(),
   status: JobStatusSchema,
   revision: z.number().int().nonnegative(),
   attempts: z.number().int().nonnegative(),
@@ -274,7 +324,7 @@ export interface PullRequestInfo extends LinkedPullRequest {
   readonly draft: boolean
 }
 
-export interface IssueTask {
+export interface IssueContext {
   readonly repository: string
   readonly number: number
   readonly title: string
@@ -282,11 +332,14 @@ export interface IssueTask {
   readonly body: string
   readonly labels: readonly string[]
   readonly updatedAt: string
-  readonly enqueuedBy: string
-  readonly enqueuedAt: number
   readonly comments: readonly IssueComment[]
   readonly linkedPullRequests: readonly LinkedPullRequest[]
   readonly bodyHash: string
+}
+
+export interface IssueTask extends IssueContext {
+  readonly enqueuedBy: string
+  readonly enqueuedAt: number
 }
 
 export interface IssueSummary {
@@ -313,6 +366,7 @@ export interface PublishedComment {
 
 export interface ExternalGate {
   readonly kind: "native_review" | "workflow_human"
+  readonly artifact?: ReviewArtifact
   readonly providerRevision?: number
   readonly nodeID?: string
   readonly outcomes?: readonly string[]

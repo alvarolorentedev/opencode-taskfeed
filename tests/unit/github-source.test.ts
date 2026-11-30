@@ -117,11 +117,12 @@ describe("GitHub source", () => {
     const ready = await source.listReady({ triggerLabels: ["agent-ready"], enqueueUsers: ["alice"] })
     expect(ready.issues).toHaveLength(1)
     expect(ready.skipped).toHaveLength(0)
-    const issue = await source.loadIssue(ready.issues[0]!, {
+    const admission = await source.authorizeAdmission(ready.issues[0]!, {
       triggerLabels: ["agent-ready"],
       enqueueUsers: ["alice"],
     })
-    expect(issue.enqueuedBy).toBe("alice")
+    expect(admission.actor).toBe("alice")
+    const issue = await source.loadContext(ready.issues[0]!)
     expect(issue.comments[0]?.body).toContain("test")
     expect(issue.linkedPullRequests[0]?.number).toBe(9)
     const links = await source.listLinkedPullRequests("owner/repo", 1)
@@ -174,7 +175,7 @@ describe("GitHub source", () => {
     expect(ready.issues).toHaveLength(1)
     runner.issueLabels = []
     await expect(
-      source.loadIssue(ready.issues[0]!, { triggerLabels: ["agent-ready"], enqueueUsers: ["alice"] }),
+      source.authorizeAdmission(ready.issues[0]!, { triggerLabels: ["agent-ready"], enqueueUsers: ["alice"] }),
     ).rejects.toThrow(/no longer present/)
   })
 
