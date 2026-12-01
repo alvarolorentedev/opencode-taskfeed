@@ -201,13 +201,13 @@ A new trusted publisher must complete a successful OIDC publish within **2
 days**. Bump to the next prerelease, commit, tag, and push the tag:
 
 ```sh
-# edit package.json and src/version.ts to 0.1.0-alpha.6
+# edit package.json and src/version.ts to 0.1.0-alpha.7
 bun run check:version
 git add package.json src/version.ts docs/releases
-git commit -m "release: v0.1.0-alpha.6"
+git commit -m "release: v0.1.0-alpha.7"
 git push
-git tag v0.1.0-alpha.6
-git push origin v0.1.0-alpha.6
+git tag v0.1.0-alpha.7
+git push origin v0.1.0-alpha.7
 ```
 
 The tag must match both versions exactly:
@@ -224,6 +224,7 @@ The tag must match both versions exactly:
 | `0.1.0-alpha.4` | `next` | Prerelease |
 | `0.1.0-alpha.5` | `next` | Prerelease |
 | `0.1.0-alpha.6` | `next` | Prerelease |
+| `0.1.0-alpha.7` | `next` | Prerelease |
 | `0.1.0-beta.1` | `next` | Prerelease |
 | `0.1.0` | `latest` | Stable |
 | `0.1.1` | `latest` | Stable |

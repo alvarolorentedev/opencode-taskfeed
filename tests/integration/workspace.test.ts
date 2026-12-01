@@ -24,7 +24,7 @@ async function fixture(createdDirectory?: (repo: string, worktree: string) => Pr
   await mkdir(repo)
   await mkdir(trees)
   const removed: string[] = []
-  await git(repo, "init", "-q")
+  await git(repo, "init", "-q", "--initial-branch=main")
   await git(repo, "config", "user.name", "Test")
   await git(repo, "config", "user.email", "test@example.invalid")
   await writeFile(path.join(repo, "README.md"), "hello\n")
