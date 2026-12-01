@@ -113,12 +113,14 @@ class FakeSource implements WorkSource {
   }
   async getPullRequest(_repository: string, pullRequestNumber: number) {
     const link = this.links.find((item) => item.number === pullRequestNumber)
-    if (link?.headSHA) return { ...link, headSHA: link.headSHA, draft: link.draft ?? true }
+    const headRef = link?.headRef ?? `taskfeed/issue-${this.issues[0]?.number ?? 1}-abcdef12`
+    if (link?.headSHA) return { ...link, headSHA: link.headSHA, headRef, draft: link.draft ?? true }
     return {
       number: pullRequestNumber,
       url: `https://github.com/owner/repo/pull/${pullRequestNumber}`,
       state: "open" as const,
       headSHA: "abc123",
+      headRef,
       draft: true,
     }
   }
@@ -142,7 +144,8 @@ class FakeSource implements WorkSource {
     return { commentID: item.id, url: `https://github.com/owner/repo/issues/${issue().number}#issuecomment-${item.id}` }
   }
   async listLinkedPullRequests() {
-    return this.links
+    const branch = `taskfeed/issue-${this.issues[0]?.number ?? 1}-abcdef12`
+    return this.links.map((link) => ({ ...link, headRef: link.headRef ?? branch }))
   }
 }
 
@@ -1472,6 +1475,44 @@ describe("scheduler and approval flows", () => {
     expect((await engine.snapshot()).jobs[0]?.status).toBe("running")
   })
 
+  it("opens a fresh commit review when the linked draft PR moves on the assigned branch", async () => {
+    const { engine, source, executor, workspace } = await setup({ execution: "workflow" })
+    source.links = [
+      { number: 7, url: "https://github.com/owner/repo/pull/7", state: "open", headSHA: "abc123", draft: true },
+    ]
+    await engine.tick()
+    executor.state = {
+      state: "awaiting_approval",
+      runID: executor.runID,
+      runRevision: 3,
+      gate: {
+        kind: "workflow_human",
+        providerGateID: "fg_implementation_review",
+        reviewType: "commit",
+        providerRevision: 3,
+        nodeID: "implementation-review",
+        outcomes: ["approved", "changes_requested"],
+        summary: "Review the implementation",
+        evidence: [],
+      },
+    }
+    await engine.tick()
+    const first = (await engine.snapshot()).jobs[0]!
+    expect(first.status).toBe("awaiting_approval")
+
+    workspace.stateValue = { ...workspace.stateValue, headSHA: "new-commit" }
+    source.links = [
+      { number: 7, url: "https://github.com/owner/repo/pull/7", state: "open", headSHA: "new-commit", draft: true },
+    ]
+    await engine.tick()
+    const refreshed = (await engine.snapshot()).jobs[0]!
+    expect(refreshed.status).toBe("awaiting_approval")
+    expect(refreshed.gate?.id).not.toBe(first.gate?.id)
+    expect(refreshed.gate?.revision).toBeGreaterThan(first.gate!.revision)
+    expect(refreshed.gate?.artifact).toMatchObject({ type: "commit", headSHA: "new-commit" })
+    expect(source.comments.find((comment) => comment.id === refreshed.gate?.commentID)?.body).toContain(refreshed.gate?.id)
+  })
+
   it("invalidates approval when the remote PR head changes after the gate", async () => {
     const { engine, source, executor } = await setup({ execution: "workflow" })
     source.links = [
@@ -1633,6 +1674,8 @@ describe("scheduler and approval flows", () => {
       runRevision: 3,
       gate: {
         kind: "workflow_human",
+        providerGateID: "fg_review_v1",
+        reviewType: "content",
         artifact: { type: "content", content: firstContent, contentHash: stableHash(firstContent, 64) },
         providerRevision: 3,
         nodeID: "plan-review",
@@ -1650,6 +1693,8 @@ describe("scheduler and approval flows", () => {
       runRevision: 3,
       gate: {
         kind: "workflow_human",
+        providerGateID: "fg_review_v2",
+        reviewType: "content",
         artifact: { type: "content", content: secondContent, contentHash: stableHash(secondContent, 64) },
         providerRevision: 3,
         nodeID: "plan-review",
@@ -1661,7 +1706,64 @@ describe("scheduler and approval flows", () => {
     await engine.tick()
     const second = (await engine.snapshot()).jobs[0]!
     expect(second.gate?.id).not.toBe(first.gate?.id)
+    expect(second.gate?.providerGateID).toBe("fg_review_v2")
     expect(second.gate?.artifact).toMatchObject({ type: "content", content: secondContent })
+  })
+
+  it("keeps a content gate visible without publishing an approval command when content is missing", async () => {
+    const { engine, source, executor, capacity } = await setup({ execution: "workflow" })
+    await engine.tick()
+    executor.state = {
+      state: "awaiting_approval",
+      runID: executor.runID,
+      runRevision: 3,
+      gate: {
+        kind: "workflow_human",
+        providerGateID: "fg_missing_content",
+        reviewType: "content",
+        providerRevision: 3,
+        nodeID: "plan-review",
+        outcomes: ["approved", "changes_requested"],
+        summary: "Review the plan",
+        evidence: [],
+      },
+    }
+    await engine.tick()
+    const job = (await engine.snapshot()).jobs[0]!
+    expect(job.status).toBe("blocked")
+    expect(job.blocker?.code).toBe("review_content_missing")
+    expect(job.gate).toMatchObject({ providerGateID: "fg_missing_content", reviewType: "content" })
+    expect(job.gate?.artifact).toBeUndefined()
+    expect(source.comments).toHaveLength(0)
+    expect((await capacity.snapshot()).used).toBe(0)
+  })
+
+  it("does not expose a workflow commit gate for a PR on another branch", async () => {
+    const { engine, source, executor } = await setup({ execution: "workflow" })
+    source.links = [
+      { number: 7, url: "https://github.com/owner/repo/pull/7", state: "open", headSHA: "abc123", headRef: "other-branch", draft: true },
+    ]
+    await engine.tick()
+    executor.state = {
+      state: "awaiting_approval",
+      runID: executor.runID,
+      runRevision: 3,
+      gate: {
+        kind: "workflow_human",
+        providerGateID: "fg_commit_gate",
+        reviewType: "commit",
+        providerRevision: 3,
+        nodeID: "implementation-review",
+        outcomes: ["approved", "changes_requested"],
+        summary: "Review the PR",
+        evidence: [],
+      },
+    }
+    await engine.tick()
+    const job = (await engine.snapshot()).jobs[0]!
+    expect(job.status).toBe("blocked")
+    expect(job.blocker?.code).toBe("remote_branch_mismatch")
+    expect(job.gate?.pullRequestURL).toBeUndefined()
   })
 
   it("invalidates a content approval when the published plan changes", async () => {

@@ -1,0 +1,6 @@
+version: 1
+name: inventory
+entry: catalog
+limits: { max_steps: 3, timeout_seconds: 120 }
+nodes:
+  catalog: { agent: inventory-scout, next: complete }

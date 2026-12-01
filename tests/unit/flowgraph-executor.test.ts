@@ -30,8 +30,10 @@ const workspace: Workspace = {
 }
 const trusted: TrustedContextSnapshot = { agents: { build: "agent" }, plugins: { taskfeed: "plugin" }, configHash: "config" }
 
-function client(input: { hash?: string; sessionDirectory?: string } = {}) {
+function client(input: { hash?: string; sessionDirectory?: string; workflowID?: string } = {}) {
   const calls: string[] = []
+  const starts: unknown[] = []
+  const responses: unknown[] = []
   const detail = {
     run: {
       runID: "run_1",
@@ -45,6 +47,8 @@ function client(input: { hash?: string; sessionDirectory?: string } = {}) {
   }
   return {
     calls,
+    starts,
+    responses,
     async capabilities() {
       return { plugin: { name: "flowgraph", version: "1" }, rpc: { id: "flowgraph", version: 1 } }
     },
@@ -52,11 +56,12 @@ function client(input: { hash?: string; sessionDirectory?: string } = {}) {
       const hash = options?.location?.directory === canonical ? "hash" : input.hash ?? "hash"
       return {
         directory: options?.location?.directory ?? worktree,
-        workflows: [{ id: "wf", valid: true, hash, errors: [], warnings: [] }],
+        workflows: [{ id: input.workflowID ?? "wf", valid: true, hash, errors: [], warnings: [] }],
       }
     },
-    async startRun() {
+    async startRun(request: unknown) {
       calls.push("startRun")
+      starts.push(request)
       return { runID: "run_1", status: "running", revision: 1 }
     },
     async getRun() {
@@ -65,8 +70,9 @@ function client(input: { hash?: string; sessionDirectory?: string } = {}) {
     async getRunStep() {
       return { stepID: "step", result: {} }
     },
-    async respondRun() {
+    async respondRun(request: unknown) {
       calls.push("respondRun")
+      responses.push(request)
       return { run: { ...detail.run, revision: 2 } }
     },
     async pauseRun() {
@@ -116,14 +122,14 @@ async function executor(input: {
   })
 }
 
-async function start(instance: FlowgraphExecutor) {
+async function start(instance: FlowgraphExecutor, workflowName = "wf") {
   return await instance.start({
     jobID: "job_1",
     task,
     workspace,
     prompt: "implement",
     idempotencyKey: "idem",
-    execution: { type: "workflow", name: "wf" },
+    execution: { type: "workflow", name: workflowName },
     attempt: 1,
   })
 }
@@ -136,6 +142,14 @@ describe("Flowgraph trusted execution context", () => {
     const started = await start(instance)
     expect(started.runID).toBe("run_1")
     expect(fake.calls).toEqual(["startRun"])
+  })
+
+  it("delegates an unrelated configured workflow name to Flowgraph unchanged", async () => {
+    const fake = client({ workflowID: "inventory" })
+    const instance = await executor({ client: fake })
+    await instance.validate({ name: "inventory", canonicalDirectory: canonical })
+    await start(instance, "inventory")
+    expect(fake.starts).toEqual([expect.objectContaining({ workflowID: "inventory" })])
   })
 
   it("fails closed before location activation when worktree executable policy differs", async () => {
@@ -192,6 +206,7 @@ describe("Flowgraph trusted execution context", () => {
     const content = "Technical plan"
     fake.getRun = async () => ({
       run: { runID: "run_1", workflowID: "wf", status: "blocked", revision: 3, runSessionID: "sess_1", steps: [] },
+      currentSteps: [],
       pendingPermissions: [],
       blockers: [{
         type: "human_input",
@@ -206,6 +221,100 @@ describe("Flowgraph trusted execution context", () => {
     const observation = await instance.inspect({ jobID: "job_1", runID: "run_1", workspaceDirectory: worktree })
     expect(observation.state).toBe("awaiting_approval")
     expect(observation.gate?.artifact).toMatchObject({ type: "content", content, contentHash: stableHash(content, 64) })
+  })
+
+  it("maps Flowgraph review gate identity and blocks a missing content artifact", async () => {
+    const fake = client()
+    fake.getRun = async () => ({
+      run: { runID: "run_1", workflowID: "wf", status: "blocked", revision: 4, runSessionID: "sess_1", steps: [] },
+      currentSteps: [],
+      pendingPermissions: [],
+      blockers: [{
+        type: "human_input",
+        message: "Review the plan",
+        nodeID: "plan-review",
+        outcomes: ["approved", "changes_requested"],
+        review: { gateID: "fg_exact_gate", type: "content", content: "Plan summary" },
+      }],
+    })
+    const instance = await executor({ client: fake })
+    await instance.validate({ name: "wf", canonicalDirectory: canonical })
+    const observation = await instance.inspect({ jobID: "job_1", runID: "run_1", workspaceDirectory: worktree })
+    expect(observation.state).toBe("awaiting_approval")
+    expect(observation.gate).toMatchObject({
+      providerGateID: "fg_exact_gate",
+      reviewType: "content",
+      artifact: { type: "content", content: "Plan summary" },
+    })
+
+    fake.getRun = async () => ({
+      run: { runID: "run_1", workflowID: "wf", status: "blocked", revision: 5, runSessionID: "sess_1", steps: [] },
+      currentSteps: [],
+      pendingPermissions: [],
+      blockers: [{
+        type: "human_input",
+        message: "Review has no predecessor summary",
+        nodeID: "plan-review",
+        outcomes: ["approved"],
+        review: { gateID: "fg_missing_artifact", type: "content" },
+      }],
+    })
+    const missing = await instance.inspect({ jobID: "job_1", runID: "run_1", workspaceDirectory: worktree })
+    expect(missing.state).toBe("awaiting_approval")
+    expect(missing.gate).toMatchObject({ providerGateID: "fg_missing_artifact", reviewType: "content" })
+    expect(missing.gate?.artifact).toBeUndefined()
+  })
+
+  it("forwards the provider gate ID and holds terminal runs with unconfirmed cleanup", async () => {
+    const fake = client()
+    const instance = await executor({ client: fake })
+    await instance.validate({ name: "wf", canonicalDirectory: canonical })
+    await instance.respond({
+      jobID: "job_1",
+      task,
+      runID: "run_1",
+      workspaceDirectory: worktree,
+      gate: { providerRevision: 7, providerGateID: "fg_gate_7", nodeID: "approve", outcomes: ["approved"] },
+      decision: { kind: "approved", feedback: "" },
+      requestID: "decision_1",
+      attempt: 1,
+    })
+    expect(fake.responses).toEqual([expect.objectContaining({ gateID: "fg_gate_7", expectedRevision: 7 })])
+
+    fake.getRun = async () => ({
+      run: {
+        runID: "run_1", workflowID: "wf", status: "cancelled", revision: 8,
+        runSessionID: "sess_1", steps: [], cancel: { nativeStopConfirmed: false },
+      },
+      currentSteps: [{ stepID: "active", sessionID: "sess_1", nodeID: "build", status: "ambiguous" }],
+      pendingPermissions: [],
+    })
+    const inspection = await instance.inspect({ jobID: "job_1", runID: "run_1", workspaceDirectory: worktree })
+    expect(inspection.state).toBe("blocked")
+    expect(inspection.error?.code).toBe("run_cleanup_unconfirmed")
+
+    const cancellation = await instance.cancel({ jobID: "job_1", runID: "run_1", workspaceDirectory: worktree })
+    expect(cancellation.confirmed).toBe(false)
+  })
+
+  it("requires provider quiescence before exposing a human gate", async () => {
+    const fake = client()
+    fake.getRun = async () => ({
+      run: { runID: "run_1", workflowID: "wf", status: "blocked", revision: 3, runSessionID: "sess_1", steps: [] },
+      currentSteps: [{ stepID: "active", sessionID: "sess_1", nodeID: "parallel-agent" }],
+      pendingPermissions: [],
+      blockers: [{
+        type: "human_input",
+        message: "Review",
+        nodeID: "review",
+        review: { gateID: "fg_gate", type: "commit" },
+      }],
+    })
+    const instance = await executor({ client: fake })
+    await instance.validate({ name: "wf", canonicalDirectory: canonical })
+    const observation = await instance.inspect({ jobID: "job_1", runID: "run_1", workspaceDirectory: worktree })
+    expect(observation.state).toBe("blocked")
+    expect(observation.gate).toBeUndefined()
   })
 
   it("blocks inspection when the trusted context changes mid-run", async () => {

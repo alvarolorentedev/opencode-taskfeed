@@ -34,7 +34,7 @@ interface GhPullRequest {
   readonly state?: string
   readonly merged_at?: string | null
   readonly draft?: boolean
-  readonly head?: { readonly sha?: string }
+  readonly head?: { readonly sha?: string; readonly ref?: string }
 }
 
 interface GhComment {
@@ -413,12 +413,13 @@ export class GitHubSource implements WorkSource {
     }
     try {
       const detail = await this.client.api<GhPullRequest>(`${repositoryPath(repository)}/pulls/${pullRequestNumber}`)
-      if (typeof detail.head?.sha !== "string" || !detail.head.sha) return undefined
+      if (typeof detail.head?.sha !== "string" || !detail.head.sha || typeof detail.head.ref !== "string") return undefined
       return {
         number: detail.number,
         url: detail.html_url,
         state: detail.merged_at ? "merged" : detail.state === "closed" ? "closed" : "open",
         headSHA: detail.head.sha,
+        headRef: detail.head.ref,
         draft: detail.draft === true,
       }
     } catch (error) {

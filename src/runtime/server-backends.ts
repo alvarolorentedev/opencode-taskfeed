@@ -98,6 +98,7 @@ export class ServerBackendsProvider implements BackendsProvider {
         // Only the canonical checkout may publish executable policy. A worktree
         // snapshot is compared, never adopted as the trusted source.
         if (
+          config.execution.type === "agent" &&
           snapshot.agentDefinitions &&
           path.resolve(directory) === path.resolve(this.options.canonicalDirectory)
         ) {

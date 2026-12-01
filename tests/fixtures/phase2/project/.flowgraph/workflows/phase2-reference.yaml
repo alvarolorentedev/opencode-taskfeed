@@ -1,0 +1,23 @@
+version: 1
+name: phase2-reference
+entry: plan
+limits:
+  max_steps: 24
+  timeout_seconds: 3600
+nodes:
+  plan: { agent: fixture-planner, next: plan_review }
+  plan_review:
+    human: true
+    label: Review the proposed plan
+    review: content
+    routes: { approved: implement, changes_requested: plan }
+  implement: { agent: fixture-builder, next: technical_review }
+  technical_review:
+    agent: fixture-reviewer
+    routes: { approved: publish, changes_requested: implement }
+  publish: { agent: fixture-publisher, next: implementation_review }
+  implementation_review:
+    human: true
+    label: Review the draft PR
+    review: commit
+    routes: { approved: complete, changes_requested: implement }

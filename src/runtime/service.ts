@@ -1,4 +1,5 @@
 import { realpath } from "node:fs/promises"
+import path from "node:path"
 import type { MaintenanceReport, ResetReport, TaskfeedOperation, TaskfeedSnapshot } from "../core/types.js"
 import type { Logger } from "../util/logger.js"
 import type { OpenCodePluginContext } from "../executors/native/bridge.js"
@@ -13,6 +14,7 @@ import { PLUGIN_NAME, PLUGIN_VERSION } from "../version.js"
 import { FlowgraphRpc } from "../executors/flowgraph/rpc.js"
 import { FlowgraphWorker } from "../executors/flowgraph/worker.js"
 import { applyTrustedAgents, trustedAgentsKey, type AgentEditorLike } from "../executors/native/trust.js"
+import { isTerminal } from "../core/state.js"
 
 export async function isCanonicalDirectory(directory: string, canonicalDirectory: string): Promise<boolean> {
   const [actual, canonical] = await Promise.all([realpath(directory), realpath(canonicalDirectory)])
@@ -106,7 +108,13 @@ export class TaskfeedService {
           logger: options.logger,
         })
     let disposeTrust: (() => Promise<void>) | undefined
-    if (!canLead) {
+    const nativeJobOwnsLocation = !canLead && (await store.list()).some((job) =>
+      job.execution.type === "agent" &&
+      !isTerminal(job.status) &&
+      job.workspace !== null &&
+      path.resolve(job.workspace.directory) === path.resolve(options.ctx.location.directory),
+    )
+    if (nativeJobOwnsLocation) {
       const definitions = await kv.get(trustedAgentsKey(projectKey)).catch(() => undefined)
       if (definitions !== null && typeof definitions === "object" && !Array.isArray(definitions)) {
         const registration = await options.ctx.agent.transform((editor) =>

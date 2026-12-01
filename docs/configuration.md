@@ -65,7 +65,7 @@ publication:
 | `workspace.isolation` | `worktree` | Only worktree isolation is supported. |
 | `workspace.base_branch` | repository default | Starting ref for the worktree. |
 | `limits.max_attempts` | `2` | Bounded attempts. |
-| `limits.max_feedback_iterations` | `3` | Bounded native/Flowgraph rework decisions. |
+| `limits.max_feedback_iterations` | `3` | Bounded native-agent rework decisions. Flowgraph applies limits from its configured workflow. |
 | `limits.execution_timeout_seconds` | `14400` | Cancels overrunning execution. |
 | `limits.retry_backoff_seconds` | `30` | Retry backoff. |
 | `approvals.authorized_users` | `[]` | Required for native approval; a GitHub account allowlist. |
@@ -151,4 +151,4 @@ OpenCode does not provide a native per-repository Taskfeed defaults mechanism. R
 
 Missing, non-regular or oversized files, symlinks, invalid YAML, unknown keys, invalid labels, unavailable agents/workflows, incomplete authorization and `draft_pull_request: false` are surfaced in the TUI and stop new work. They never cause a silent fallback.
 
-Flowgraph execution additionally requires the effective worktree agent/plugin context to match the canonical snapshot. Taskfeed pins canonical agent definitions in worktree locations and fails closed when the worker sees a mismatch. Existing installations that changed `draft_pull_request` to `false` must remove the key or set it to `true`.
+Flowgraph execution additionally requires the effective worktree agent/plugin context to match the canonical snapshot. Taskfeed compares that context but leaves agent resolution and execution to Flowgraph and OpenCode. The native-agent executor may apply the canonical agent transform in its own worktree. Existing installations that changed `draft_pull_request` to `false` must remove the key or set it to `true`.

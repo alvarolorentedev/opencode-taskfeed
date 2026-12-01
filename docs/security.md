@@ -13,9 +13,9 @@ Taskfeed treats the local developer environment, repository configuration, OpenC
 
 Configuration, agents and Flowgraph workflows are resolved from the canonical checkout. A worktree cannot silently alter scheduler permissions or trusted configuration for subsequent steps. Flowgraph workflow hashes at the worktree must match the canonical validated workflow.
 
-Before a worktree location is activated, Taskfeed hashes project-controlled executable policy (`opencode.json`, `opencode.jsonc` and `.opencode/**`) and compares it with the canonical checkout. Canonical agent definitions are pinned in the worktree through OpenCode's supported agent transform, including agents the worktree location did not discover, and effective agent/plugin snapshots are rechecked at execution boundaries. A changed definition, added agent/plugin, changed local plugin source or changed executable policy fails closed.
+Before a worktree location is activated, Taskfeed hashes project-controlled executable policy (`opencode.json`, `opencode.jsonc` and `.opencode/**`) and compares it with the canonical checkout. Effective agent and plugin snapshots are rechecked at execution boundaries. Only worktrees owned by persisted native-agent jobs receive canonical agent definitions through OpenCode's supported agent transform; workflow jobs leave agent resolution to Flowgraph and OpenCode. A changed definition, added agent/plugin, changed local plugin source or changed executable policy fails closed.
 
-This is not an OS sandbox. It prevents Taskfeed from admitting a worktree whose policy already differs and pins agents once the trusted location is active, but it cannot revoke plugin code loaded earlier in the process or enforce policy inside every Flowgraph node. Flowgraph's public API has no per-node policy admission hook; that remains an upstream requirement. See [Known limitations](#known-limitations).
+This is not an OS sandbox. It prevents Taskfeed from admitting a worktree whose policy already differs, but it cannot revoke plugin code loaded earlier in the process or enforce policy inside every Flowgraph node. Flowgraph's public API has no per-node policy admission hook; that remains an upstream requirement. See [Known limitations](#known-limitations).
 
 ## Authorization
 

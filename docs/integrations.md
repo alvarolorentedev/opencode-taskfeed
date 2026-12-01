@@ -42,7 +42,7 @@ Rate-limit/auth/network failures are logged, surfaced in the TUI and retried wit
 
 ### Linked pull requests
 
-Taskfeed reads issue timeline cross-references and resolves current PR head SHAs and draft state directly for approval. For Flowgraph it requires an existing remote draft PR with a matching head SHA; it does not create a second one.
+Taskfeed reads issue timeline cross-references and resolves current PR head SHAs and draft state directly for commit-based approval. Flowgraph `review: commit` gates require one linked remote draft PR on the assigned worktree branch with a matching head SHA; content-based gates use a verified GitHub comment and do not require a PR. Taskfeed does not create a second PR for a Flowgraph run.
 
 ## Native OpenCode agents
 
@@ -52,11 +52,11 @@ Session creation adds scoped deny rules for external directories and `.taskfeed/
 
 Completion uses native session outcome, pending permissions, idle-hook background work, and the worktree state. The agent must commit and leave the worktree clean. Taskfeed does not auto-commit.
 
-Request-changes decisions continue the same session and worktree, bounded by `max_feedback_iterations`.
+Native-agent request-changes decisions continue the same session and worktree, bounded by `max_feedback_iterations`. Flowgraph request-changes decisions are forwarded to the configured workflow; Flowgraph owns its routing, limits, and internal lifecycle.
 
 ## Flowgraph (experimental)
 
-Flowgraph execution is opt-in and experimental in the `0.1.0-alpha.6` release. The native workflow does not require it.
+Flowgraph execution is opt-in and experimental in the `0.1.0-alpha.6` release. Native-agent execution does not require Flowgraph.
 
 Taskfeed uses Flowgraph's public RPC:
 
@@ -65,7 +65,7 @@ Taskfeed uses Flowgraph's public RPC:
 - `startRun`, `getRun`, `getRunStep`
 - `respondRun`, `pauseRun`, `resumeRun`, `cancelRun`
 
-It does not read Flowgraph storage, inspect internal graph state or interpret routing.
+It does not read Flowgraph storage, inspect internal graph state or interpret routing. Taskfeed sends an objective, observes public run status and blockers, forwards a decision against the exact provider gate and revision, and cancels through Flowgraph's RPC. Workflow nodes, stages, agents, models, permissions, and routing remain user-owned.
 
 ### Worktree location
 
@@ -76,6 +76,8 @@ OpenCode server-plugin RPC is bound to the location where the plugin is loaded. 
 - every subsequent/parallel step session is at the worktree.
 
 Mismatch cancels the run and blocks the job. An unverifiable session blocks external review. This is fail-closed.
+
+Human nodes can opt into a public review artifact with `review: content` or `review: commit`. Content exposes the immediately preceding completed agent report summary; commit lets Taskfeed verify the linked draft PR for the assigned branch and current SHA. If Flowgraph has no content summary or reports active work alongside a gate, Taskfeed keeps the run blocked without publishing an approval command. Unannotated human nodes remain compatible; a linked verifiable draft PR can still support the existing legacy review path.
 
 The worktree must be able to load the Taskfeed and Flowgraph plugins. Use a global plugin install or commit the plugin `opencode.jsonc`/workflow files. Otherwise workflow execution fails clearly. Taskfeed does not install Flowgraph or fall back to the canonical checkout.
 

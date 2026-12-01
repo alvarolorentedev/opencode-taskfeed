@@ -2420,7 +2420,9 @@ export class TaskfeedEngine {
     const existing =
       job.gate?.kind === "workflow_human" &&
       job.gate.status === "open" &&
-      job.gate.nodeID === external.nodeID &&
+      (external.providerGateID !== undefined
+        ? job.gate.providerGateID === external.providerGateID
+        : job.gate.nodeID === external.nodeID) &&
       job.gate.artifact?.type === "content"
         ? job.gate
         : undefined
@@ -2428,18 +2430,23 @@ export class TaskfeedEngine {
     const contentChanged =
       existing?.artifact?.type === "content" &&
       (existing.artifact.content !== artifact.content || existing.artifact.contentHash !== contentHash)
-    const revisionChanged =
-      existing !== undefined && (existing.providerRevision !== external.providerRevision || contentChanged)
+    const revisionChanged = existing !== undefined && (
+      existing.providerRevision !== external.providerRevision ||
+      existing.providerGateID !== external.providerGateID ||
+      contentChanged
+    )
     const gate: Gate = existing && !contentChanged ? existing : {
       id: this.gateID(
         job,
         "workflow",
-        `${external.nodeID ?? "human"}:${external.providerRevision ?? "unknown"}:${contentHash}`,
+        `${external.providerGateID ?? external.nodeID ?? "human"}:${external.providerRevision ?? "unknown"}:${contentHash}`,
       ),
       kind: "workflow_human",
       createdAt: this.now(),
       revision: job.revision + 1,
       ...(external.providerRevision === undefined ? {} : { providerRevision: external.providerRevision }),
+      ...(external.providerGateID === undefined ? {} : { providerGateID: external.providerGateID }),
+      reviewType: "content",
       ...(external.nodeID === undefined ? {} : { nodeID: external.nodeID }),
       ...(external.outcomes === undefined ? {} : { outcomes: [...external.outcomes] }),
       artifact: {
@@ -2500,6 +2507,50 @@ export class TaskfeedEngine {
     backend: ReadyBackends,
   ): Promise<void> {
     if (!(await this.options.leader.isLeader())) return
+    if (external.reviewType === "content" && external.artifact?.type !== "content") {
+      const gate: Gate = {
+        id: this.gateID(
+          job,
+          "workflow",
+          `${external.providerGateID ?? external.nodeID ?? "human"}:${external.providerRevision ?? "unknown"}:missing-content`,
+        ),
+        kind: "workflow_human",
+        createdAt: this.now(),
+        revision: job.gate?.revision ?? job.revision + 1,
+        ...(external.providerRevision === undefined ? {} : { providerRevision: external.providerRevision }),
+        ...(external.providerGateID === undefined ? {} : { providerGateID: external.providerGateID }),
+        reviewType: "content",
+        ...(external.nodeID === undefined ? {} : { nodeID: external.nodeID }),
+        ...(external.outcomes === undefined ? {} : { outcomes: [...external.outcomes] }),
+        runID: job.executionRef?.runID,
+        summary: external.summary,
+        evidence: [...external.evidence],
+        status: "open",
+      }
+      if (!(await this.releaseCapacity(job))) {
+        await this.blockReleaseUnconfirmed(job, "Flowgraph content review gate has no reviewable artifact")
+        return
+      }
+      await this.options.store.mutate(job.jobID, (current) => {
+        const patch = {
+          capacity: null,
+          gate,
+          pendingDecision: null,
+          blocker: {
+            code: "review_content_missing",
+            message: "Flowgraph is waiting at a content review gate without a reviewable artifact",
+            at: this.now(),
+            action: "Configure the workflow to produce a review summary before this gate.",
+          },
+          lastError: "Flowgraph content review artifact is missing",
+        }
+        if (current.status === "blocked") return { ...current, ...patch, updatedAt: this.now() }
+        return transition(current, "blocked", "Flowgraph content review artifact is missing", this.now(), patch)
+      })
+      const blocked = await this.options.store.get(job.jobID)
+      if (blocked) await this.syncLabels(blocked, backend)
+      return
+    }
     if (external.artifact?.type === "content") {
       await this.handleContentGate(job, external, backend)
       return
@@ -2570,20 +2621,24 @@ export class TaskfeedEngine {
       })
       return
     }
-    if (!state.exists || !headSHA || !state.clean || !pull || !pull.headSHA) {
+    if (!state.exists || !headSHA || !state.clean || !pull || !pull.headSHA || pull.headRef !== job.workspace.branch) {
       const code = !state.exists || !headSHA
         ? "workspace_missing"
         : !state.clean
           ? "dirty_worktree"
           : !pull
             ? "remote_artifact_missing"
-            : "remote_sha_missing"
+            : pull.headRef !== job.workspace.branch
+              ? "remote_branch_mismatch"
+              : "remote_sha_missing"
       const gate: Gate = {
-        id: this.gateID(job, "workflow", `${external.nodeID ?? "human"}:${external.providerRevision ?? "unknown"}`),
+        id: this.gateID(job, "workflow", `${external.providerGateID ?? external.nodeID ?? "human"}:${external.providerRevision ?? "unknown"}`),
         kind: "workflow_human",
         createdAt: this.now(),
         revision: job.gate?.revision ?? job.revision + 1,
         ...(external.providerRevision === undefined ? {} : { providerRevision: external.providerRevision }),
+        ...(external.providerGateID === undefined ? {} : { providerGateID: external.providerGateID }),
+        ...(external.reviewType === undefined ? {} : { reviewType: external.reviewType }),
         ...(external.nodeID === undefined ? {} : { nodeID: external.nodeID }),
         ...(external.outcomes === undefined ? {} : { outcomes: [...external.outcomes] }),
         ...(headSHA === undefined ? {} : { commitSHA: headSHA }),
@@ -2607,10 +2662,13 @@ export class TaskfeedEngine {
           },
           blocker: {
             code,
-            message:
-              "Flowgraph is waiting for a decision, but no linked GitHub pull request with a verifiable commit is available",
+            message: code === "remote_branch_mismatch"
+              ? "Linked GitHub pull request is not for the assigned Taskfeed worktree branch"
+              : "Flowgraph is waiting for a decision, but no linked GitHub pull request with a verifiable commit is available",
             at: this.now(),
-            action: "Publish the workflow branch/PR using the workflow's own publication step, then refresh.",
+            action: code === "remote_branch_mismatch"
+              ? "Update the workflow publication to use the assigned worktree branch, then refresh."
+              : "Publish the workflow branch/PR using the workflow's own publication step, then refresh.",
           },
           lastError: "Local-only Flowgraph gate; external review is blocked",
         }
@@ -2643,17 +2701,29 @@ export class TaskfeedEngine {
     const existing =
       job.gate?.kind === "workflow_human" &&
       job.gate.status === "open" &&
-      job.gate.nodeID === external.nodeID
+      (external.providerGateID !== undefined
+        ? job.gate.providerGateID === external.providerGateID
+        : job.gate.nodeID === external.nodeID)
         ? job.gate
         : undefined
     const revisionChanged =
-      existing !== undefined && existing.providerRevision !== external.providerRevision
-    const gate: Gate = existing ?? {
-      id: this.gateID(job, "workflow", `${external.nodeID ?? "human"}:${external.providerRevision ?? "unknown"}`),
+      existing !== undefined && (
+        existing.providerRevision !== external.providerRevision ||
+        existing.providerGateID !== external.providerGateID ||
+        existing.commitSHA !== headSHA ||
+        existing.remoteHeadSHA !== pull.headSHA ||
+        existing.artifact?.type !== "commit" ||
+        existing.artifact.headSHA !== pull.headSHA ||
+        existing.artifact.headRef !== pull.headRef
+      )
+    const gate: Gate = existing && !revisionChanged ? existing : {
+      id: this.gateID(job, "workflow", `${external.providerGateID ?? external.nodeID ?? "human"}:${external.providerRevision ?? "unknown"}:${pull.headSHA}`),
       kind: "workflow_human",
       createdAt: this.now(),
       revision: job.revision + 1,
       ...(external.providerRevision === undefined ? {} : { providerRevision: external.providerRevision }),
+      ...(external.providerGateID === undefined ? {} : { providerGateID: external.providerGateID }),
+      ...(external.reviewType === undefined ? {} : { reviewType: external.reviewType }),
       ...(external.nodeID === undefined ? {} : { nodeID: external.nodeID }),
       ...(external.outcomes === undefined ? {} : { outcomes: [...external.outcomes] }),
       commitSHA: headSHA,
@@ -2666,6 +2736,7 @@ export class TaskfeedEngine {
         pullRequestNumber: pull.number,
         url: pull.url,
         headSHA: pull.headSHA,
+        headRef: pull.headRef,
         executionID: job.executionRef?.runID,
       },
       runID: job.executionRef?.runID,
@@ -2681,9 +2752,19 @@ export class TaskfeedEngine {
       const nextGate: Gate = {
         ...gate,
         ...(revisionChanged ? { revision: current.revision + 1, providerRevision: external.providerRevision } : {}),
+        commitSHA: headSHA,
         pullRequestURL: pull.url,
         pullRequestNumber: pull.number,
         remoteHeadSHA: pull.headSHA,
+        artifact: {
+          type: "commit",
+          repository: job.task.repository,
+          pullRequestNumber: pull.number,
+          url: pull.url,
+          headSHA: pull.headSHA!,
+          headRef: pull.headRef,
+          executionID: job.executionRef?.runID,
+        },
         summary: external.summary,
         evidence: [...external.evidence],
       }
@@ -2727,17 +2808,22 @@ export class TaskfeedEngine {
   }
 
   private async recheckWorkflowArtifact(job: Job, backend: ReadyBackends): Promise<void> {
-    const gate = job.gate
-    if (!gate) return
-    const external: ExternalGate = {
-      kind: "workflow_human",
-      ...(gate.providerRevision === undefined ? {} : { providerRevision: gate.providerRevision }),
-      ...(gate.nodeID === undefined ? {} : { nodeID: gate.nodeID }),
-      ...(gate.outcomes === undefined ? {} : { outcomes: gate.outcomes }),
-      summary: gate.summary ?? "Flowgraph is waiting for an external decision.",
-      evidence: gate.evidence ?? [],
+    if (!job.gate || !job.executionRef?.runID || !job.workspace) return
+    const observation = await this.executorFor(backend, job).inspect({
+      jobID: job.jobID,
+      runID: job.executionRef.runID,
+      workspaceDirectory: job.workspace.directory,
+    })
+    if (observation.state !== "awaiting_approval" && job.gate.status === "open") {
+      await this.options.store.mutate(job.jobID, (current) => ({
+        ...current,
+        gate: current.gate ? { ...current.gate, status: "stale" } : null,
+        pendingDecision: null,
+        updatedAt: this.now(),
+      }))
+      job = (await this.options.store.get(job.jobID)) ?? job
     }
-    await this.handleFlowgraphGate(job, external, backend)
+    await this.handleObservation(job, observation, backend)
   }
 
   private gateForNative(
@@ -2772,6 +2858,7 @@ export class TaskfeedEngine {
               pullRequestNumber: input.pullRequestNumber,
               url: input.pullRequestURL,
               headSHA: input.remoteHeadSHA,
+              ...(job.workspace?.branch === undefined ? {} : { headRef: job.workspace.branch }),
               executionID: job.executionRef?.sessionID,
             },
           }),
@@ -2923,6 +3010,7 @@ export class TaskfeedEngine {
           ...(artifact.kind === "content" ? { currentContentHash: artifact.contentHash } : {}),
         })
         if (
+          job.execution.type === "agent" &&
           validated.decision.kind !== "approved" &&
           job.feedbackIterations >= backend.config.config.limits.max_feedback_iterations
         ) {

@@ -69,6 +69,7 @@ export const CommitReviewArtifactSchema = z.object({
   pullRequestNumber: z.number().int().positive(),
   url: z.string().url(),
   headSHA: z.string(),
+  headRef: z.string().optional(),
   executionID: z.string().optional(),
 })
 export type CommitReviewArtifact = z.infer<typeof CommitReviewArtifactSchema>
@@ -85,6 +86,8 @@ export const GateSchema = z.object({
   createdAt: z.number().int().nonnegative(),
   revision: z.number().int().nonnegative(),
   providerRevision: z.number().int().nonnegative().optional(),
+  providerGateID: z.string().min(1).max(64).optional(),
+  reviewType: z.enum(["content", "commit"]).optional(),
   nodeID: z.string().optional(),
   outcomes: z.array(z.string()).optional(),
   commitSHA: z.string().optional(),
@@ -442,11 +445,13 @@ export interface LinkedPullRequest {
   readonly url: string
   readonly state: "open" | "closed" | "merged"
   readonly headSHA?: string
+  readonly headRef?: string
   readonly draft?: boolean
 }
 
 export interface PullRequestInfo extends LinkedPullRequest {
   readonly headSHA: string
+  readonly headRef?: string
   readonly draft: boolean
 }
 
@@ -494,6 +499,8 @@ export interface ExternalGate {
   readonly kind: "native_review" | "workflow_human"
   readonly artifact?: ReviewArtifact
   readonly providerRevision?: number
+  readonly providerGateID?: string
+  readonly reviewType?: "content" | "commit"
   readonly nodeID?: string
   readonly outcomes?: readonly string[]
   readonly commitSHA?: string

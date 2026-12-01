@@ -5,4 +5,7 @@ coverage/
 .taskfeed/state/
 .taskfeed/locks/
 .opencode
+!/tests/fixtures/phase2/project/.opencode/
+!/tests/fixtures/phase2/project/.opencode/agents/
+!/tests/fixtures/phase2/project/.opencode/agents/*.md
 .DS_Store

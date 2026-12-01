@@ -15,6 +15,7 @@ export function reviewedCommitMatches(
   return (
     artifact.pull.state === "open" &&
     artifact.pull.draft === true &&
+    (gate.artifact?.type !== "commit" || gate.artifact.headRef === undefined || artifact.pull.headRef === gate.artifact.headRef) &&
     artifact.pull.headSHA === gate.remoteHeadSHA &&
     artifact.localHeadSHA === gate.commitSHA &&
     gate.commitSHA === gate.remoteHeadSHA
@@ -46,5 +47,8 @@ export async function currentArtifact(job: Job, gate: Gate, backend: ReadyBacken
   }
   const pull = await backend.source.getPullRequest(job.task.repository, gate.pullRequestNumber)
   if (!pull) throw new DecisionError("artifact_changed", "The reviewed GitHub pull request no longer exists.")
+  if (!job.workspace || pull.headRef !== job.workspace.branch) {
+    throw new DecisionError("artifact_changed", "The reviewed GitHub pull request no longer matches the assigned worktree branch.")
+  }
   return { kind: "commit", localHeadSHA: local.headSHA, pull }
 }

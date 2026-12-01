@@ -9,6 +9,7 @@ import { spawn, type ChildProcess } from "node:child_process"
 import { afterAll, describe, expect, it } from "vitest"
 import { OpenCode } from "@opencode/client"
 import { TaskfeedRpc } from "../../src/rpc.js"
+import { FlowgraphRpc } from "../../src/executors/flowgraph/rpc.js"
 
 const exec = promisify(execFile)
 const enabled = process.env.RUN_REAL_OPENCODE === "1"
@@ -122,8 +123,7 @@ if ep.startswith("repos/owner/repo/issues?"):
 m = re.match(r"repos/owner/repo/issues/(\\d+)/timeline", ep)
 if m:
     events = [{"event":"labeled","actor":{"login":"alice"},"label":{"name":"agent-ready"},"created_at":now}]
-    if not os.path.exists(os.path.join(root, "no-link")):
-        events.append({"event":"cross-referenced","source":{"issue":{"number":9,"html_url":"https://github.com/owner/repo/pull/9","state":"open","pull_request":{}}}})
+    events.append({"event":"cross-referenced","source":{"issue":{"number":9,"html_url":"https://github.com/owner/repo/pull/9","state":"open","pull_request":{}}}})
     out(events)
 if ep.startswith("repos/owner/repo/pulls/9"):
     store = os.path.join(root, "pulls.json")
@@ -147,6 +147,11 @@ if ep.startswith("repos/owner/repo/pulls"):
     out(pulls)
 if ep.startswith("repos/owner/repo/issues/comments/"):
     cid = ep.rsplit("/", 1)[-1]
+    comments_store = os.path.join(root, "comments.json")
+    published = json.load(open(comments_store)) if os.path.exists(comments_store) else []
+    for comment in published:
+        if str(comment["id"]) == cid:
+            out(comment)
     stored = os.path.join(root, "approval.json")
     if os.path.exists(stored):
         comment = json.load(open(stored))
@@ -156,12 +161,26 @@ if ep.startswith("repos/owner/repo/issues/comments/"):
 m = re.match(r"repos/owner/repo/issues/(\\d+)/comments", ep)
 if m:
     number = int(m.group(1))
+    comments_store = os.path.join(root, "comments.json")
+    published = json.load(open(comments_store)) if os.path.exists(comments_store) else []
     if method == "POST":
-        body = sys.stdin.read()
+        body = json.loads(sys.stdin.read() or "{}").get("body", "")
+        counter = os.path.join(root, "next-comment-id")
+        comment_id = int(open(counter).read()) if os.path.exists(counter) else 500+number
+        open(counter, "w").write(str(comment_id + 1))
+        comment = {"id":comment_id,"user":{"login":"taskfeed"},"body":body,"created_at":now,"updated_at":now,"html_url":"https://github.com/owner/repo/issues/%d#issuecomment-%d" % (number, comment_id)}
+        published = [item for item in published if item["id"] != comment["id"]] + [comment]
+        json.dump(published, open(comments_store, "w"))
         open(os.path.join(root, "last-comment"), "w").write(body)
-        out({"id":500+number,"html_url":"https://github.com/owner/repo/issues/%d#issuecomment-%d" % (number, 500+number)})
-    if method == "PATCH": out({"id":500+number})
-    comments = []
+        out({"id":comment["id"],"html_url":comment["html_url"]})
+    if method == "PATCH":
+        body = json.loads(sys.stdin.read() or "{}").get("body", "")
+        comment_id = int(ep.rsplit("/", 1)[-1])
+        for comment in published:
+            if comment["id"] == comment_id: comment["body"] = body; comment["updated_at"] = now
+        json.dump(published, open(comments_store, "w"))
+        out({"id":comment_id})
+    comments = list(published)
     approval = os.path.join(root, "approval.txt")
     stored = os.path.join(root, "approval.json")
     if os.path.exists(approval):
@@ -171,6 +190,7 @@ if m:
             comment = {"id":600+number,"user":{"login":"alice"},"body":open(approval).read(),"created_at":now,"updated_at":now}
             json.dump(comment, open(stored, "w"))
         comments.append(comment)
+    comments.extend(item for item in ([json.load(open(stored))] if os.path.exists(stored) else []) if item["id"] not in [comment["id"] for comment in comments])
     out(comments)
 m = re.match(r"repos/owner/repo/issues/(\\d+)(?:\\?.*)?$", ep)
 if m:
@@ -243,8 +263,9 @@ async function startServer(input: {
     child,
     output: () => output,
     async rpc(id, method, body = {}, location) {
-      if (id !== "taskfeed") throw new Error("only Taskfeed RPC is used by this harness")
-      const client = OpenCode.make({ baseUrl: base, headers }).rpc(TaskfeedRpc) as any
+      const contract = id === "taskfeed" ? TaskfeedRpc : id === "flowgraph" ? FlowgraphRpc : undefined
+      if (!contract) throw new Error(`unsupported test RPC: ${id}`)
+      const client = OpenCode.make({ baseUrl: base, headers }).rpc(contract) as any
       try {
         return await client[method](body, location ? { location: { directory: location } } : undefined)
       } catch (error) {
@@ -494,7 +515,7 @@ async function makeRepo(input: {
   execution: "agent" | "workflow"
   publication: boolean
   workflow?: boolean
-  workflowKind?: "plan" | "implementation"
+  workflowKind?: "plan" | "implementation" | "inventory"
   modelBaseUrl?: string
   agentName?: string
   customAgent?: boolean
@@ -517,7 +538,12 @@ async function makeRepo(input: {
   await git(project, "config", "user.name", "Test")
   await git(project, "config", "user.email", "test@example.invalid")
   await writeFile(path.join(project, "README.md"), "fixture\n")
-  if (input.workflow) {
+  if (input.workflow && input.workflowKind === "inventory") {
+    const fixtures = path.join(taskfeedPlugin, "tests", "fixtures", "phase2", "project")
+    await mkdir(path.join(project, ".opencode", "agents"), { recursive: true })
+    await cp(path.join(fixtures, ".flowgraph", "workflows", "inventory.yaml"), path.join(project, ".flowgraph", "workflows", "inventory.yaml"))
+    await cp(path.join(fixtures, ".opencode", "agents", "inventory-scout.md"), path.join(project, ".opencode", "agents", "inventory-scout.md"))
+  } else if (input.workflow) {
     await writeFile(
       path.join(project, ".flowgraph", "workflows", "taskfeed-plan.yaml"),
       `version: 1
@@ -533,6 +559,7 @@ nodes:
   plan_review:
     human: true
     label: Review the technical plan
+    review: content
     routes:
       approved: implement
       changes_requested: plan
@@ -582,7 +609,9 @@ execution:
       ? (input.agentName ?? "build")
       : input.workflowKind === "plan"
         ? "taskfeed-plan"
-        : "taskfeed-implementation"
+        : input.workflowKind === "inventory"
+          ? "inventory"
+          : "taskfeed-implementation"
   }
 scheduler:
   enabled: true
@@ -1114,12 +1143,11 @@ describe.skipIf(!enabled)("real OpenCode runtime", () => {
     }
   }, 60_000)
 
-  it("executes a real Flowgraph planning agent and fails closed at the missing content-artifact contract", async () => {
+  it("exposes a real Flowgraph plan summary as a GitHub content-review artifact", async () => {
     const modelPort = await freePort()
     const modelServer = mockModelServer()
     const model = await modelServer.start(modelPort)
     const repo = await makeRepo({ execution: "workflow", publication: false, workflow: true, workflowKind: "plan", modelBaseUrl: model.url })
-    await writeFile(path.join(repo.fake.fakeRoot, "no-link"), "")
     const server = await startServer({
       root: repo.root,
       project: repo.project,
@@ -1130,20 +1158,71 @@ describe.skipIf(!enabled)("real OpenCode runtime", () => {
     try {
       await new Promise((resolve) => setTimeout(resolve, 8_000))
       await server.session(repo.project)
-      const blocked = await waitFor(async () => {
+      const waiting = await waitFor(async () => {
         const snapshot = await server.rpc("taskfeed", "getSnapshot", {}, repo.project)
         const job = snapshot.jobs[0]
-        return job?.status === "blocked" && job.blocker?.code === "remote_artifact_missing" ? { snapshot, job } : undefined
-      }, 90_000, "Flowgraph plan review blocker")
-      expect(blocked.job.gate?.kind).toBe("workflow_human")
-      expect(blocked.job.gate?.pullRequestURL).toBeUndefined()
-      const session = await fetch(`${server.base}/api/session/${blocked.job.sessionID}`, {
+        return job?.status === "awaiting_approval" && job.gate?.artifact?.type === "content" ? { snapshot, job } : undefined
+      }, 90_000, "Flowgraph plan content review gate")
+      expect(waiting.job.gate?.kind).toBe("workflow_human")
+      expect(waiting.job.gate?.pullRequestURL).toBeUndefined()
+      expect(waiting.job.gate?.reviewType).toBe("content")
+      expect(waiting.job.gate?.artifact).toMatchObject({ type: "content", commentID: 501 })
+      const comments = JSON.parse(await readFile(path.join(repo.fake.fakeRoot, "comments.json"), "utf8")) as Array<{ id: number; body: string }>
+      expect(comments.find((comment) => comment.id === waiting.job.gate?.artifact?.commentID)?.body).toContain("Mock workflow node completed")
+      const session = await fetch(`${server.base}/api/session/${waiting.job.sessionID}`, {
         headers: { authorization: `Basic ${Buffer.from(`opencode:${server.password}`).toString("base64")}` },
       }).then((response) => response.json() as Promise<any>)
       expect(session.data.metadata?.plugin).toBe("flowgraph")
       const worktree = session.data.location.directory as string
       expect(worktree).not.toBe(repo.project)
       expect(await readFile(path.join(worktree, "taskfeed-result.txt"), "utf8")).toContain("created by mock agent")
+      expect(model.commands().length).toBeGreaterThan(0)
+    } finally {
+      await server.close()
+      await modelServer.close()
+    }
+  }, 180_000)
+
+  it("runs a user-defined Flowgraph inventory workflow and primary agent without Taskfeed changes", async () => {
+    const modelPort = await freePort()
+    const modelServer = mockModelServer()
+    const model = await modelServer.start(modelPort)
+    const repo = await makeRepo({
+      execution: "workflow",
+      publication: false,
+      workflow: true,
+      workflowKind: "inventory",
+      modelBaseUrl: model.url,
+      agentName: "inventory-scout",
+    })
+    const server = await startServer({
+      root: repo.root,
+      project: repo.project,
+      xdg: repo.xdg,
+      fakeRoot: repo.fake.fakeRoot,
+      port: await freePort(),
+    })
+    try {
+      await new Promise((resolve) => setTimeout(resolve, 8_000))
+      await server.session(repo.project)
+      const completed = await waitFor(async () => {
+        const snapshot = await server.rpc("taskfeed", "getSnapshot", {}, repo.project)
+        const job = snapshot.jobs[0]
+        return job?.status === "completed" ? job : undefined
+      }, 90_000, "user-defined inventory workflow completion")
+      expect(completed.execution).toMatchObject({ type: "workflow", name: "inventory" })
+      const session = await fetch(`${server.base}/api/session/${completed.sessionID}`, {
+        headers: { authorization: `Basic ${Buffer.from(`opencode:${server.password}`).toString("base64")}` },
+      }).then((response) => response.json() as Promise<any>)
+      const worktree = session.data.location.directory as string
+      const detail = await server.rpc("flowgraph", "getRun", { runID: completed.runID }, worktree)
+      expect(detail.run.workflowID).toBe("inventory")
+      const step = await server.rpc("flowgraph", "getRunStep", {
+        runID: completed.runID,
+        stepID: detail.run.steps[0].stepID,
+      }, worktree)
+      expect(step.agentID).toBe("inventory-scout")
+      expect(worktree).not.toBe(repo.project)
       expect(model.commands().length).toBeGreaterThan(0)
     } finally {
       await server.close()

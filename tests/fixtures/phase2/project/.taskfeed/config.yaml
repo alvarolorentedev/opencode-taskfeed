@@ -1,0 +1,20 @@
+version: 1
+source:
+  type: github
+  repository: owner/disposable-repo
+  labels: [agent-ready]
+execution:
+  type: workflow
+  name: phase2-reference
+scheduler:
+  enabled: true
+  poll_interval_seconds: 5
+  concurrency: 1
+workspace:
+  isolation: worktree
+  base_branch: main
+approvals:
+  enqueue_users: [fixture-enqueuer]
+  authorized_users: [fixture-reviewer-login]
+publication:
+  enabled: false

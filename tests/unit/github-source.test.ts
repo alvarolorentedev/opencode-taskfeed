@@ -93,7 +93,7 @@ class FixtureRunner implements CommandRunner {
         html_url: "https://github.com/owner/repo/pull/9",
         state: "open",
         draft: true,
-        head: { sha: "abc123" },
+        head: { sha: "abc123", ref: "taskfeed/issue-1-abcdef12" },
       })
     }
     if (args.includes("POST") || args.includes("PATCH")) {
@@ -127,6 +127,7 @@ describe("GitHub source", () => {
     expect(issue.linkedPullRequests[0]?.number).toBe(9)
     const links = await source.listLinkedPullRequests("owner/repo", 1)
     expect(links[0]?.headSHA).toBe("abc123")
+    expect(links[0]?.headRef).toBe("taskfeed/issue-1-abcdef12")
     expect((await source.getPullRequest("owner/repo", 9))?.draft).toBe(true)
     const published = await source.upsertComment({
       repository: "owner/repo",

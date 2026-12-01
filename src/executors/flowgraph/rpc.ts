@@ -47,6 +47,11 @@ const Blocker = z
     nodeID: z.string().optional(),
     outcomes: z.array(z.string()).optional(),
     artifact: ReviewArtifactSchema.optional(),
+    review: z.object({
+      gateID: z.string().min(1).max(64),
+      type: z.enum(["content", "commit"]),
+      content: z.string().optional(),
+    }).strict().optional(),
   })
   .passthrough()
 
@@ -116,6 +121,7 @@ export const FlowgraphRpc = Rpc.define({
     },
     respondRun: {
       input: Control.extend({
+        gateID: z.string().min(1).max(64).optional(),
         nodeID: z.string().optional(),
         outcome: z.string(),
         summary: z.string().optional(),
