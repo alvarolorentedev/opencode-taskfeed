@@ -352,6 +352,30 @@ async function setup(input: {
 }
 
 describe("scheduler and approval flows", () => {
+  it("does not discover or dispatch queued work after automation is disabled", async () => {
+    const base = await setup({ execution: "agent", capacityLimit: 1 })
+    const blocker = await base.capacity.acquire({ projectKey: "other-project", jobID: "other-job" })
+    expect(blocker).toBeDefined()
+
+    await base.engine.tick()
+    expect(base.source.listReadyCalls).toBe(1)
+    expect(base.executor.starts).toBe(0)
+    expect((await base.engine.snapshot()).jobs[0]?.status).toBe("queued")
+
+    await base.engine.setEnabled(false)
+    await base.capacity.release({
+      projectKey: "other-project",
+      jobID: "other-job",
+      token: blocker!.token,
+      generation: blocker!.generation,
+    })
+    await base.engine.tick()
+
+    expect(base.source.listReadyCalls).toBe(1)
+    expect(base.executor.starts).toBe(0)
+    expect((await base.engine.snapshot()).jobs[0]?.status).toBe("queued")
+  })
+
   it("retains GitHub poll failures and retries with bounded backoff", async () => {
     let now = 100_000
     const source = new FakeSource(issue())

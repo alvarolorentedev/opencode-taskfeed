@@ -15,6 +15,8 @@ import { FlowgraphRpc } from "../executors/flowgraph/rpc.js"
 import { FlowgraphWorker } from "../executors/flowgraph/worker.js"
 import { applyTrustedAgents, trustedAgentsKey, type AgentEditorLike } from "../executors/native/trust.js"
 import { isTerminal } from "../core/state.js"
+import { ProjectCatalog } from "./project-catalog.js"
+import type { ProjectRef, ProjectInspection } from "../project-contract.js"
 
 export async function isCanonicalDirectory(directory: string, canonicalDirectory: string): Promise<boolean> {
   const [actual, canonical] = await Promise.all([realpath(directory), realpath(canonicalDirectory)])
@@ -32,9 +34,14 @@ export class TaskfeedService {
   readonly bridge: OpenCodeNativeBridge
   private readonly lease: FileLease
   private readonly store: ProjectStore
+  private readonly catalog: ProjectCatalog
   private readonly logger: Logger
   private readonly onChange?: (snapshot: TaskfeedSnapshot) => void | Promise<void>
   private timer?: ReturnType<typeof setInterval>
+  private initialTimer?: ReturnType<typeof setTimeout>
+  private tickPromise?: Promise<void>
+  private stopPromise?: Promise<void>
+  private started = false
   private lastHeartbeat = 0
   private lastAttempt = 0
   private lastSnapshot = ""
@@ -62,6 +69,11 @@ export class TaskfeedService {
       kv,
       projectKey,
       lock,
+    })
+    const catalog = new ProjectCatalog({
+      listWorktrees: (input) => options.ctx.worktree.list(input),
+      kv,
+      runner,
     })
     const rawLimit = options.ctx.options.globalConcurrency
     const limit =
@@ -130,6 +142,7 @@ export class TaskfeedService {
       bridge,
       lease,
       store,
+      catalog,
       logger: options.logger,
       canLead,
       ...(worker === undefined ? {} : { worker }),
@@ -143,6 +156,7 @@ export class TaskfeedService {
     bridge: OpenCodeNativeBridge
     lease: FileLease
     store: ProjectStore
+    catalog: ProjectCatalog
     logger: Logger
     canLead: boolean
     worker?: FlowgraphWorker
@@ -153,6 +167,7 @@ export class TaskfeedService {
     this.bridge = input.bridge
     this.lease = input.lease
     this.store = input.store
+    this.catalog = input.catalog
     this.logger = input.logger
     this.canLead = input.canLead
     this.worker = input.worker
@@ -161,6 +176,9 @@ export class TaskfeedService {
   }
 
   async start(): Promise<void> {
+    if (this.closed) throw new Error("Taskfeed service is stopped")
+    if (this.started) return
+    this.started = true
     if (!this.canLead) {
       await this.worker?.start()
       this.logger.info("Taskfeed loaded as a worktree observer; scheduler ownership remains in the canonical checkout")
@@ -169,7 +187,10 @@ export class TaskfeedService {
     await this.attemptLeadership()
     // Keep the first scheduling pass off the plugin setup path so location
     // activation and RPC registration are never blocked by GitHub work.
-    setTimeout(() => void this.tick(), 2_000)
+    this.initialTimer = setTimeout(() => {
+      this.initialTimer = undefined
+      void this.tick()
+    }, 2_000)
     this.timer = setInterval(() => void this.tick(), 1_000)
     this.timer.unref?.()
     this.logger.info("Taskfeed scheduler started", {
@@ -180,18 +201,29 @@ export class TaskfeedService {
   }
 
   async stop(): Promise<void> {
+    if (this.stopPromise) return await this.stopPromise
     this.closed = true
+    if (this.initialTimer) clearTimeout(this.initialTimer)
+    this.initialTimer = undefined
     if (this.timer) clearInterval(this.timer)
     this.timer = undefined
-    await this.worker?.stop()
-    await this.disposeTrust?.()
-    const generation = this.lease.token
-    await this.lease.release()
-    if (generation) await this.store.clearSchedulerGeneration(generation).catch(() => undefined)
+    this.stopPromise = (async () => {
+      await this.tickPromise?.catch(() => undefined)
+      await this.worker?.stop()
+      await this.disposeTrust?.()
+      const generation = this.lease.token
+      await this.lease.release()
+      if (generation) await this.store.clearSchedulerGeneration(generation).catch(() => undefined)
+    })()
+    await this.stopPromise
   }
 
   async snapshot(): Promise<TaskfeedSnapshot> {
     return await this.engine.snapshot()
+  }
+
+  async inspectProject(project: ProjectRef): Promise<ProjectInspection> {
+    return await this.catalog.inspect(project)
   }
 
   async setEnabled(enabled: boolean): Promise<TaskfeedSnapshot> {
@@ -300,6 +332,15 @@ export class TaskfeedService {
   }
 
   private async tick(): Promise<void> {
+    if (this.closed || !this.canLead) return
+    if (this.tickPromise) return await this.tickPromise
+    this.tickPromise = this.performTick().finally(() => {
+      this.tickPromise = undefined
+    })
+    return await this.tickPromise
+  }
+
+  private async performTick(): Promise<void> {
     if (this.closed || !this.canLead) return
     const now = Date.now()
     if (!(await this.lease.isLeader())) {

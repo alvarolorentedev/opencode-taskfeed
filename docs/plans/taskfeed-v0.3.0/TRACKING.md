@@ -5,7 +5,7 @@ Record exact commands/results and distinguish unit, mocked integration, real Ope
 ## Phase 1 — lifecycle and activation
 - Status: complete
 - Changes: Added strict project/ref contracts and canonical project inspection RPC. Added canonical Git/worktree validation, explicit override and recoverable-state eligibility, a non-enumerable path continuity pin, bounded client catalog/activation with reconnect coalescing and request timeouts, TUI startup activation, symlink-safe .taskfeed config loading, disable/tick serialization, and idempotent scheduler shutdown.
-- Validation: bunx vitest run tests/unit/project-catalog.test.ts tests/unit/activation.test.ts tests/unit/project-store.test.ts tests/unit/config.test.ts tests/integration/engine.test.ts — 5 files, 74 tests passed. bun run test:unit — 16 files, 100 tests passed. bun run typecheck — passed.
+- Validation: bunx vitest run tests/unit/project-catalog.test.ts tests/unit/activation.test.ts tests/unit/project-store.test.ts tests/unit/config.test.ts tests/integration/engine.test.ts — 5 files, 74 tests passed. bun run test:unit — 16 files, 100 tests passed. Final bun run check — passed, 20 files passed and 2 skipped; 175 passed and 10 skipped.
 - Deviations: Added the hashed-ID identity pin because current projectKeyFor hashes both native ID and canonical path, making an old path undiscoverable after a move. It is not enumerable and never stores project membership or automation state.
 - Remaining work: Phases 2–5. Full real OpenCode two-project activation remains pending phase 5.
 

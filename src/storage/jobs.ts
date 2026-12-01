@@ -139,6 +139,23 @@ export class ProjectStore {
     return jobs.sort((a, b) => a.createdAt - b.createdAt || a.taskKey.localeCompare(b.taskKey))
   }
 
+  /** Existing execution state that needs a location loaded for reconciliation. */
+  async hasRecoverableState(): Promise<boolean> {
+    const jobs = await this.list()
+    if (
+      jobs.some(
+        (job) =>
+          job.capacity !== null ||
+          job.executionRef !== null ||
+          job.pendingDecision !== null ||
+          ["starting", "running", "paused", "awaiting_approval"].includes(job.status),
+      )
+    ) {
+      return true
+    }
+    return (await this.controls()).some((control) => control.status === "pending")
+  }
+
   async findByTaskKey(taskKey: string): Promise<Job | undefined> {
     const value = await this.kv.get(this.indexKey(taskKey))
     if (typeof value !== "string") return undefined

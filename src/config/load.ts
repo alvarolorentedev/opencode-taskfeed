@@ -48,6 +48,33 @@ export async function loadConfig(input: {
   canonicalDirectory: string
   runner: CommandRunner
 }): Promise<ConfigState> {
+  const directory = path.join(input.canonicalDirectory, ".taskfeed")
+  let directoryInfo
+  try {
+    directoryInfo = await lstat(directory)
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+      return {
+        status: "missing",
+        path: path.join(directory, "config.yaml"),
+        canonicalDirectory: input.canonicalDirectory,
+      }
+    }
+    return {
+      status: "invalid",
+      path: path.join(directory, "config.yaml"),
+      canonicalDirectory: input.canonicalDirectory,
+      error: "cannot inspect configuration directory: " + (error instanceof Error ? error.message : String(error)),
+    }
+  }
+  if (directoryInfo.isSymbolicLink() || !directoryInfo.isDirectory()) {
+    return {
+      status: "invalid",
+      path: path.join(directory, "config.yaml"),
+      canonicalDirectory: input.canonicalDirectory,
+      error: ".taskfeed must be a regular directory, not a symlink",
+    }
+  }
   const file = path.join(input.canonicalDirectory, CONFIG_RELATIVE_PATH)
   let info
   try {

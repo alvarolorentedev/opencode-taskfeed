@@ -344,8 +344,10 @@ export class TaskfeedEngine {
 
   async setEnabled(enabled: boolean): Promise<void> {
     this.assertSchedulerOwner("change automation")
-    await this.options.store.updateSettings((settings) => ({ ...settings, enabledOverride: enabled }), "tui")
-    this.nextPollAt = 0
+    await this.exclusive(async () => {
+      await this.options.store.updateSettings((settings) => ({ ...settings, enabledOverride: enabled }), "tui")
+      this.nextPollAt = 0
+    })
   }
 
   async setPaused(paused: boolean): Promise<void> {

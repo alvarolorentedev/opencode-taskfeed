@@ -12,6 +12,7 @@ import type {
   TaskfeedSnapshot,
 } from "./core/types.js"
 import { PLUGIN_VERSION } from "./version.js"
+import { TaskfeedActivationController } from "./client/activation.js"
 
 const PAGE = TUI_COMMAND
 type TaskfeedClient = RpcClient<TaskfeedRpcDefinition>
@@ -557,6 +558,25 @@ export default Plugin.define({
   setup(context) {
     const location = () => context.location ?? context.data.location.default()
     const rpc = () => context.client.rpc(TaskfeedRpc)
+    const activation = new TaskfeedActivationController({
+      client: () => context.client,
+      currentDirectory: () => location().directory,
+      onResult: (rows) => {
+        const failures = rows.filter((row) => row.inspection?.shouldActivate && !row.active).length
+        if (failures > 0) {
+          context.ui.toast.show({
+            message: "Taskfeed could not confirm activation for " + failures + " project(s). Open /taskfeed dashboard to inspect them.",
+            variant: "warning",
+          })
+        }
+      },
+      onError: () => {
+        context.ui.toast.show({
+          message: "Taskfeed could not read the OpenCode project registry. Reconnect or open /taskfeed dashboard to retry.",
+          variant: "warning",
+        })
+      },
+    })
     const toast = (message: string, variant: "info" | "success" | "warning" | "error" = "info") =>
       context.ui.toast.show({ message, variant })
 
@@ -566,6 +586,8 @@ export default Plugin.define({
       name: PAGE,
       render: () => <TaskfeedPage />,
     })
+    void activation.restore()
+    const unsubscribeConnected = context.data.on("server.connected", () => void activation.restore())
     context.keymap.layer(() => ({
       mode: "global",
       priority: 10,
@@ -583,6 +605,8 @@ export default Plugin.define({
       bindings: ["taskfeed.open"],
     }))
     return () => {
+      unsubscribeConnected()
+      activation.dispose()
       unregister()
     }
   },

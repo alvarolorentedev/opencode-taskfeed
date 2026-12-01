@@ -5,6 +5,16 @@ import { MemoryKV } from "../helpers/memory.js"
 import type { FileMutex } from "../../src/storage/locks.js"
 
 describe("ProjectStore", () => {
+  it("finds execution state that needs restart reconciliation without treating queued work as active", async () => {
+    const kv = new MemoryKV()
+    const store = new ProjectStore({ kv, projectKey: "project-recovery" })
+    expect(await store.hasRecoverableState()).toBe(false)
+    await store.enqueueControl({ id: "pending", action: "dispatch", jobID: "job", at: 1, requestedBy: "test" })
+    expect(await store.hasRecoverableState()).toBe(true)
+    await store.removeControl("pending")
+    expect(await store.hasRecoverableState()).toBe(false)
+  })
+
   it("scans project keys across storage pages", async () => {
     const kv = new MemoryKV()
     const store = new ProjectStore({ kv, projectKey: "project-pages" })

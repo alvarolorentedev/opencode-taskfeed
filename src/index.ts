@@ -42,6 +42,7 @@ export default Plugin.define({
     const current = service
 
     const rpcRegistration = await ctx.rpc.register(TaskfeedRpc, {
+      inspectProject: async (input) => await current.inspectProject(input),
       getSnapshot: async () => await current.snapshot(),
       setAutomation: async (input) => await current.setEnabled(input.enabled),
       setPaused: async (input) => await current.setPaused(input.paused),

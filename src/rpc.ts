@@ -6,6 +6,10 @@ import {
   TaskfeedOperationSchema,
   TaskfeedSnapshotSchema,
 } from "./core/types.js"
+import {
+  ProjectInspectionSchema,
+  ProjectRefSchema,
+} from "./project-contract.js"
 
 const Empty = z.object({}).strict()
 
@@ -19,6 +23,11 @@ const DeclaredError = z
 export const TaskfeedRpc = Rpc.define({
   id: "taskfeed",
   methods: {
+    inspectProject: {
+      input: ProjectRefSchema,
+      output: ProjectInspectionSchema,
+      errors: { unavailable: DeclaredError },
+    },
     getSnapshot: {
       input: Empty,
       output: TaskfeedSnapshotSchema,
