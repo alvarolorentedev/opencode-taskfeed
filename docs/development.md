@@ -50,7 +50,7 @@ bun run test:integration
 
 bun run test:real:native     # real OpenCode, mock provider, native workflow only
 bun run test:real:flowgraph  # experimental Flowgraph coverage
-bun run test:real            # both real OpenCode suites
+RUN_REAL_OPENCODE=1 bun run test:real  # both real OpenCode suites
 bun run test:real:github     # opt-in disposable GitHub repository suite
 ```
 
@@ -87,8 +87,9 @@ This suite is opt-in, requires a disposable repository allowlist, and must never
 target a production repository. It is not run by CI or by the release workflow.
 
 ```sh
+RUN_REAL_GITHUB=1 \
+TASKFEED_TEST_REPOSITORY=owner/disposable-repo \
 TASKFEED_GITHUB_ALLOWLIST=owner/disposable-repo \
-REAL_GITHUB_REPOSITORY=owner/disposable-repo \
 bun run test:real:github
 ```
 

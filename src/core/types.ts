@@ -167,6 +167,24 @@ export const CapacityRefSchema = z.object({
 })
 export type CapacityRef = z.infer<typeof CapacityRefSchema>
 
+/**
+ * Durable cancellation lifecycle. `requested` means Taskfeed asked the provider
+ * to stop; `confirmed` means the provider proved inactivity; `unverified` means
+ * repeated attempts did not prove it. A new attempt resets the record.
+ */
+export const CancellationSchema = z.object({
+  kind: z.enum(["timeout", "developer"]),
+  attempt: z.number().int().nonnegative(),
+  state: z.enum(["requested", "confirmed", "unverified"]),
+  requestedAt: z.number().int().nonnegative(),
+  lastAttemptAt: z.number().int().nonnegative(),
+  cancelAttempts: z.number().int().nonnegative().default(0),
+  sessionID: z.string().optional(),
+  runID: z.string().optional(),
+  message: z.string().optional(),
+})
+export type Cancellation = z.infer<typeof CancellationSchema>
+
 export const BlockerSchema = z.object({
   code: z.string().min(1),
   message: z.string().min(1),
@@ -216,6 +234,7 @@ export const JobSchema = z.object({
   pendingDecision: PendingDecisionSchema.nullable(),
   publication: PublicationSchema.nullable(),
   capacity: CapacityRefSchema.nullable(),
+  cancellation: CancellationSchema.nullable().default(null),
   blocker: BlockerSchema.nullable(),
   labels: z.object({
     ready: z.array(z.string()),
@@ -240,6 +259,9 @@ export const SettingsSchema = z.object({
 })
 export type Settings = z.infer<typeof SettingsSchema>
 
+export const ControlOutcomeSchema = z.enum(["pending", "succeeded", "refused", "failed"])
+export type ControlOutcome = z.infer<typeof ControlOutcomeSchema>
+
 export const ControlRequestSchema = z.object({
   id: z.string().min(1),
   action: z.enum([
@@ -256,8 +278,23 @@ export const ControlRequestSchema = z.object({
   authorizeExtraAttempt: z.boolean().optional(),
   at: z.number().int().nonnegative(),
   requestedBy: z.string(),
+  status: ControlOutcomeSchema.default("pending"),
+  message: z.string().optional(),
+  updatedAt: z.number().int().nonnegative().optional(),
 })
 export type ControlRequest = z.infer<typeof ControlRequestSchema>
+/** Requests may be queued without an explicit status; it defaults to pending. */
+export type ControlRequestInput = z.input<typeof ControlRequestSchema>
+
+export const ControlViewSchema = z.object({
+  id: z.string(),
+  action: z.string(),
+  jobID: z.string().nullable(),
+  status: ControlOutcomeSchema,
+  message: z.string().nullable(),
+  at: z.number().int().nonnegative(),
+})
+export type ControlView = z.infer<typeof ControlViewSchema>
 
 export const JobRemovalSchema = z.object({
   version: z.literal(1),
@@ -291,6 +328,8 @@ export const JobViewSchema = z.object({
   gate: GateSchema.nullable(),
   pendingDecision: PendingDecisionSchema.nullable(),
   blocker: BlockerSchema.nullable(),
+  cancellation: CancellationSchema.nullable(),
+  queueReason: z.string().nullable(),
   labels: z.array(z.string()),
   createdAt: z.number().int().nonnegative(),
   updatedAt: z.number().int().nonnegative(),
@@ -351,11 +390,13 @@ export const SchedulerViewSchema = z.object({
   enabled: z.boolean(),
   paused: z.boolean(),
   leader: z.boolean(),
+  ready: z.boolean(),
   concurrency: z.number().int().positive(),
   running: z.number().int().nonnegative(),
   globalUsed: z.number().int().nonnegative(),
   globalLimit: z.number().int().positive(),
   globalAmbiguous: z.number().int().nonnegative(),
+  capacityAvailable: z.boolean(),
   pollIntervalSeconds: z.number().int().positive(),
   lastPollAt: z.number().int().nonnegative().nullable(),
   lastError: z.string().nullable(),
@@ -374,9 +415,18 @@ export const TaskfeedSnapshotSchema = z.object({
   }),
   scheduler: SchedulerViewSchema,
   jobs: z.array(JobViewSchema),
+  controls: z.array(ControlViewSchema),
   warnings: z.array(z.string()),
 })
 export type TaskfeedSnapshot = z.infer<typeof TaskfeedSnapshotSchema>
+
+export const TaskfeedOperationSchema = z.object({
+  outcome: ControlOutcomeSchema,
+  message: z.string().nullable(),
+  controlID: z.string().nullable(),
+  snapshot: TaskfeedSnapshotSchema,
+})
+export type TaskfeedOperation = z.infer<typeof TaskfeedOperationSchema>
 
 export interface IssueComment {
   readonly id: number

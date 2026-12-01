@@ -50,6 +50,37 @@ publication:
   branch_prefix: taskfeed/
 ```
 
+## Configuration reference
+
+| Key | Default | Notes |
+|---|---|---|
+| `source.repository` | `auto` | `auto` requires one GitHub remote; otherwise use `owner/repo`. |
+| `source.labels` | `[agent-ready]` | Trigger labels. |
+| `source.status_labels` | documented labels | Taskfeed-owned status labels. |
+| `execution.type` | required | `agent` or `workflow`. No fallback. |
+| `execution.name` | required | Existing native agent or Flowgraph workflow ID. |
+| `scheduler.enabled` | `false` | Durable TUI override can change at runtime. |
+| `scheduler.poll_interval_seconds` | `60` | Minimum 5. |
+| `scheduler.concurrency` | `1` | Project cap; global cap also applies. |
+| `workspace.isolation` | `worktree` | Only worktree isolation is supported. |
+| `workspace.base_branch` | repository default | Starting ref for the worktree. |
+| `limits.max_attempts` | `2` | Bounded attempts. |
+| `limits.max_feedback_iterations` | `3` | Bounded native/Flowgraph rework decisions. |
+| `limits.execution_timeout_seconds` | `14400` | Cancels overrunning execution. |
+| `limits.retry_backoff_seconds` | `30` | Retry backoff. |
+| `approvals.authorized_users` | `[]` | Required for native approval; a GitHub account allowlist. |
+| `approvals.enqueue_users` | authorized users | Who may apply the ready label. |
+| `publication.enabled` | `false` | Explicit opt-in for push/draft PR. |
+| `publication.remote` | `origin` | Git remote. |
+| `publication.base_branch` | repository default | PR base. |
+| `publication.draft_pull_request` | `true` | Must be `true`; draft enforcement cannot be disabled. |
+| `publication.branch_prefix` | `taskfeed/` | Taskfeed-owned branches only. |
+| `publication.protected_paths` | safe defaults | Nested secret/credential paths block publication when changed. |
+| `publication.generated_artifacts` | safe defaults | Generated paths that block publication. |
+| `publication.max_file_bytes` | `1048576` | Per-file publication size limit. |
+
+Unknown keys and unsupported modes are rejected. Configuration is read only from the canonical checkout; edits made by an agent inside a worktree cannot change scheduler permissions or trusted configuration.
+
 ## Repository resolution
 
 `repository: auto` looks at Git remotes, preferring `origin`. One unique GitHub remote is required. Multiple/ambiguous remotes are an error; set `repository: owner/repo` explicitly. Credentials embedded in remotes are discarded.

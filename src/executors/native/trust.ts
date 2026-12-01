@@ -2,6 +2,26 @@ import { lstat, readdir, readFile } from "node:fs/promises"
 import path from "node:path"
 import { stableHash } from "../../util/ids.js"
 
+export interface TrustedContextSnapshot {
+  readonly agents: Readonly<Record<string, string>>
+  readonly plugins: Readonly<Record<string, string>>
+  readonly configHash: string
+  readonly agentDefinitions?: Readonly<Record<string, unknown>>
+}
+
+export interface TrustedContextProvider {
+  snapshot(directory: string): Promise<TrustedContextSnapshot>
+  configSnapshot(directory: string): Promise<string>
+}
+
+export function changedKeys(
+  expected: Readonly<Record<string, string>>,
+  actual: Readonly<Record<string, string>>,
+): string[] {
+  const keys = new Set([...Object.keys(expected), ...Object.keys(actual)])
+  return [...keys].filter((key) => expected[key] !== actual[key])
+}
+
 export function trustedAgentsKey(projectKey: string): string {
   return `${projectKey}/trusted-agents`
 }

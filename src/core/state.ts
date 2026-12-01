@@ -158,7 +158,7 @@ export function labelPlan(input: {
   return { add, remove: [...remove].filter((label) => !add.includes(label)) }
 }
 
-export function toJobView(job: Job): JobView {
+export function toJobView(job: Job, queueReason: string | null = null): JobView {
   return {
     jobID: job.jobID,
     task: job.task,
@@ -179,6 +179,8 @@ export function toJobView(job: Job): JobView {
     gate: job.gate,
     pendingDecision: job.pendingDecision,
     blocker: job.blocker,
+    cancellation: job.cancellation,
+    queueReason,
     labels: [job.task.repository, ...job.labels.applied],
     createdAt: job.createdAt,
     updatedAt: job.updatedAt,

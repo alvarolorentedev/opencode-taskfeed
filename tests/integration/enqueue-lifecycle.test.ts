@@ -10,11 +10,12 @@ import type { ExecutionObservation, Workspace as WorkspaceInfo } from "../../src
 import { TaskfeedEngine } from "../../src/runtime/engine.js"
 import type { BackendsProvider, ReadyBackends } from "../../src/runtime/backends.js"
 import { CapacityManager } from "../../src/storage/capacity.js"
-import { MemoryKV, ProjectStore } from "../../src/storage/jobs.js"
+import { ProjectStore } from "../../src/storage/jobs.js"
+import { MemoryKV } from "../helpers/memory.js"
 import { FileMutex } from "../../src/storage/locks.js"
 import { GitHubSource } from "../../src/sources/github/source.js"
 import { GitHubClient } from "../../src/sources/github/client.js"
-import { MemoryLogger } from "../../src/util/logger.js"
+import { MemoryLogger } from "../helpers/memory.js"
 import { StatefulGitHub } from "../helpers/stateful-github.js"
 
 const dirs: string[] = []

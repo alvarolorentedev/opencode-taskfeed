@@ -11,7 +11,7 @@ import { OpenCodeNativeBridge } from "../../src/executors/native/bridge.js"
 import { NativeExecutor } from "../../src/executors/native/executor.js"
 import { PreAdmissionError } from "../../src/core/ports.js"
 import type { IssueTask, Workspace } from "../../src/core/types.js"
-import { MemoryLogger } from "../../src/util/logger.js"
+import { MemoryLogger } from "../helpers/memory.js"
 
 const task: IssueTask = {
   repository: "owner/repo",

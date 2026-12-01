@@ -11,10 +11,10 @@ import type {
 } from "../../core/types.js"
 import type { Logger } from "../../util/logger.js"
 import { stableHash } from "../../util/ids.js"
-import type { TrustedContextSnapshot } from "../native/bridge.js"
+import { changedKeys, type TrustedContextProvider, type TrustedContextSnapshot } from "../native/trust.js"
 import type { FlowgraphRpcDefinition, FlowgraphRun, FlowgraphStep } from "./rpc.js"
 
-type FlowgraphClient = RpcClient<FlowgraphRpcDefinition>
+export type FlowgraphClient = RpcClient<FlowgraphRpcDefinition>
 
 export class FlowgraphUnavailableError extends Error {
   constructor(message: string) {
@@ -30,11 +30,6 @@ export class FlowgraphIsolationError extends Error {
   }
 }
 
-export interface TrustedContextProvider {
-  snapshot(directory: string): Promise<TrustedContextSnapshot>
-  configSnapshot(directory: string): Promise<string>
-}
-
 export interface FlowgraphExecutorOptions {
   readonly client: FlowgraphClient
   readonly sessions: Pick<NativeBridge, "getSession" | "ensureLocation">
@@ -45,14 +40,6 @@ export interface FlowgraphExecutorOptions {
 
 function callOptions(directory: string) {
   return { location: { directory } }
-}
-
-function changedKeys(
-  expected: Readonly<Record<string, string>>,
-  actual: Readonly<Record<string, string>>,
-): string[] {
-  const keys = new Set([...Object.keys(expected), ...Object.keys(actual)])
-  return [...keys].filter((key) => expected[key] !== actual[key]).sort()
 }
 
 function errorText(error: unknown): string {
@@ -514,7 +501,7 @@ export class FlowgraphExecutor implements Executor {
       throw new FlowgraphIsolationError("Taskfeed has no canonical trusted agent/plugin snapshot")
     }
     const current = await this.captureTrusted(directory, waitMs)
-    const agentDiff = changedKeys(this.trusted.agents, current.agents)
+    const agentDiff = changedKeys(this.trusted.agents, current.agents).sort()
     if (agentDiff.length > 0) {
       throw new FlowgraphIsolationError(
         `Agent definitions at the worktree location do not match the canonical trusted definitions (${agentDiff.slice(0, 10).join(", ")})`,
@@ -525,7 +512,7 @@ export class FlowgraphExecutor implements Executor {
         "Worktree executable policy no longer matches the canonical trusted configuration",
       )
     }
-    const pluginDiff = changedKeys(this.trusted.plugins, current.plugins)
+    const pluginDiff = changedKeys(this.trusted.plugins, current.plugins).sort()
     if (pluginDiff.length > 0) {
       throw new FlowgraphIsolationError(
         `Plugin configuration at the worktree location does not match the canonical trusted configuration (${pluginDiff.slice(0, 10).join(", ")})`,

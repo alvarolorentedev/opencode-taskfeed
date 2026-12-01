@@ -1,5 +1,5 @@
-import path from "node:path"
-import type { MaintenanceReport, ResetReport, TaskfeedSnapshot } from "../core/types.js"
+import { realpath } from "node:fs/promises"
+import type { MaintenanceReport, ResetReport, TaskfeedOperation, TaskfeedSnapshot } from "../core/types.js"
 import type { Logger } from "../util/logger.js"
 import type { OpenCodePluginContext } from "../executors/native/bridge.js"
 import { OpenCodeNativeBridge } from "../executors/native/bridge.js"
@@ -13,6 +13,11 @@ import { PLUGIN_NAME, PLUGIN_VERSION } from "../version.js"
 import { FlowgraphRpc } from "../executors/flowgraph/rpc.js"
 import { FlowgraphWorker } from "../executors/flowgraph/worker.js"
 import { applyTrustedAgents, trustedAgentsKey, type AgentEditorLike } from "../executors/native/trust.js"
+
+export async function isCanonicalDirectory(directory: string, canonicalDirectory: string): Promise<boolean> {
+  const [actual, canonical] = await Promise.all([realpath(directory), realpath(canonicalDirectory)])
+  return actual === canonical
+}
 
 export interface TaskfeedServiceOptions {
   readonly ctx: OpenCodePluginContext
@@ -77,7 +82,7 @@ export class TaskfeedService {
       kv,
       schedulerGeneration: () => lease.token,
     })
-    const canLead = path.resolve(options.ctx.location.directory) === path.resolve(canonical)
+    const canLead = await isCanonicalDirectory(options.ctx.location.directory, canonical)
     const engine = new TaskfeedEngine({
       projectID,
       canonicalDirectory: canonical,
@@ -212,11 +217,19 @@ export class TaskfeedService {
       | "resume_workflow"
     jobID: string
     authorizeExtraAttempt?: boolean
-  }): Promise<TaskfeedSnapshot> {
+  }): Promise<TaskfeedOperation> {
     this.requireCanLead(`request ${input.action}`)
-    await this.engine.requestControl({ ...input, requestedBy: "tui" })
+    const request = await this.engine.requestControl({ ...input, requestedBy: "tui" })
     await this.tick()
-    return await this.engine.snapshot()
+    // The scheduler is the only writer of the outcome; a still-pending request
+    // means it has not been executed yet, which is reported as such.
+    const { outcome, message } = await this.engine.controlOutcome(request.id)
+    return {
+      outcome,
+      message,
+      controlID: request.id,
+      snapshot: await this.engine.snapshot(),
+    }
   }
 
   async deleteJob(jobID: string, authorizeAmbiguous = false): Promise<TaskfeedSnapshot> {

@@ -34,19 +34,3 @@ export class ConsoleLogger implements Logger {
     this.write("error", message, fields)
   }
 }
-
-export class MemoryLogger implements Logger {
-  readonly entries: Array<{ level: LogLevel; message: string; fields?: Record<string, unknown> }> = []
-  debug(message: string, fields?: Record<string, unknown>): void {
-    this.entries.push({ level: "debug", message, fields })
-  }
-  info(message: string, fields?: Record<string, unknown>): void {
-    this.entries.push({ level: "info", message, fields })
-  }
-  warn(message: string, fields?: Record<string, unknown>): void {
-    this.entries.push({ level: "warn", message, fields })
-  }
-  error(message: string, fields?: Record<string, unknown>): void {
-    this.entries.push({ level: "error", message, fields })
-  }
-}

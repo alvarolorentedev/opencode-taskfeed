@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest"
 import { FlowgraphExecutor } from "../../src/executors/flowgraph/executor.js"
 import type { TrustedContextSnapshot } from "../../src/executors/native/bridge.js"
 import type { IssueTask, Workspace } from "../../src/core/types.js"
-import { MemoryLogger } from "../../src/util/logger.js"
+import { MemoryLogger } from "../helpers/memory.js"
 import { stableHash } from "../../src/util/ids.js"
 
 const canonical = "/tmp/canonical"

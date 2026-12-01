@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest"
 import type { CommandOptions, CommandResult, CommandRunner } from "../../src/util/process.js"
 import { GitHubClient } from "../../src/sources/github/client.js"
 import { GitHubSource } from "../../src/sources/github/source.js"
-import { MemoryLogger } from "../../src/util/logger.js"
+import { MemoryLogger } from "../helpers/memory.js"
 
 function result(command: string, args: readonly string[], stdout: unknown, exitCode = 0): CommandResult {
   return {

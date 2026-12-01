@@ -30,9 +30,10 @@ import { createJob } from "../../src/core/state.js"
 import { TaskfeedEngine } from "../../src/runtime/engine.js"
 import type { BackendsProvider, ReadyBackends } from "../../src/runtime/backends.js"
 import { CapacityManager } from "../../src/storage/capacity.js"
-import { MemoryKV, ProjectStore } from "../../src/storage/jobs.js"
+import { ProjectStore } from "../../src/storage/jobs.js"
+import { MemoryKV } from "../helpers/memory.js"
 import { FileMutex } from "../../src/storage/locks.js"
-import { MemoryLogger } from "../../src/util/logger.js"
+import { MemoryLogger } from "../helpers/memory.js"
 import { stableHash } from "../../src/util/ids.js"
 
 const decisionTime = new Date(Date.now() + 5_000).toISOString()
@@ -255,12 +256,12 @@ function issue(): IssueTask {
   }
 }
 
-function loaded(execution: "agent" | "workflow", publication: boolean, schedulerEnabled = true): LoadedConfig {
+function loaded(execution: "agent" | "workflow", publication: boolean, schedulerEnabled = true, concurrency = 1): LoadedConfig {
   const config = TaskfeedConfigSchema.parse({
     version: 1,
     source: { type: "github", repository: "owner/repo", labels: ["agent-ready"] },
     execution: { type: execution, name: execution === "agent" ? "build" : "development" },
-    scheduler: { enabled: schedulerEnabled, poll_interval_seconds: 5, concurrency: 1 },
+    scheduler: { enabled: schedulerEnabled, poll_interval_seconds: 5, concurrency },
     workspace: { isolation: "worktree" },
     limits: { max_attempts: 2, max_feedback_iterations: 2, execution_timeout_seconds: 3600, retry_backoff_seconds: 1 },
     approvals: { authorized_users: ["alice"], enqueue_users: ["alice"] },
@@ -281,6 +282,7 @@ async function setup(input: {
   execution: "agent" | "workflow"
   publication?: boolean
   schedulerEnabled?: boolean
+  concurrency?: number
   source?: FakeSource
   executor?: FakeExecutor
   store?: ProjectStore
@@ -296,7 +298,7 @@ async function setup(input: {
   const executor = input.executor ?? new FakeExecutor(input.execution)
   const workspace = input.workspace ?? new FakeWorkspace()
   const publisher = input.publisher ?? new FakePublisher(input.publication ?? true)
-  const config = loaded(input.execution, input.publication ?? true, input.schedulerEnabled ?? true)
+  const config = loaded(input.execution, input.publication ?? true, input.schedulerEnabled ?? true, input.concurrency ?? 1)
   const backend: ReadyBackends = {
     config,
     source,
@@ -1012,6 +1014,199 @@ describe("scheduler and approval flows", () => {
     expect(executor.cancels).toBe(1)
     expect((await engine.snapshot()).jobs[0]?.status).toBe("cancelled")
     expect((await capacity.snapshot()).used).toBe(0)
+  })
+
+  it("inspects a timed-out execution before cancelling and reconciles its real outcome", async () => {
+    const { engine, executor, store, capacity } = await setup({ execution: "agent" })
+    await engine.tick()
+    const job = (await store.list())[0]!
+    await store.mutate(job.jobID, (current) => ({ ...current, startedAt: Date.now() - 7_200_000 }))
+    executor.state = { state: "completed", sessionID: executor.sessionID, summary: "finished late", evidence: [] }
+    await engine.tick()
+    expect(executor.cancels).toBe(0)
+    const after = (await store.list())[0]!
+    expect(after.status).toBe("awaiting_approval")
+    expect(after.cancellation).toBeNull()
+    expect((await capacity.snapshot()).used).toBe(0)
+  })
+
+  it("issues one durable timeout cancellation and keeps reconciling until it lands", async () => {
+    const { engine, executor, store, capacity } = await setup({ execution: "agent" })
+    await engine.tick()
+    const job = (await store.list())[0]!
+    await store.mutate(job.jobID, (current) => ({ ...current, startedAt: Date.now() - 7_200_000 }))
+    executor.cancelConfirmed = false
+    await engine.tick()
+    expect(executor.cancels).toBe(1)
+    const blocked = (await store.list())[0]!
+    expect(blocked.status).toBe("blocked")
+    expect(blocked.cancellation?.state).toBe("requested")
+    expect(blocked.cancellation?.attempt).toBe(blocked.attempts)
+    expect(blocked.capacity?.state).toBe("ambiguous")
+    await engine.tick()
+    await engine.tick()
+    // No duplicate cancellation request while the provider reconciliation window is open.
+    expect(executor.cancels).toBe(1)
+    executor.state = { state: "cancelled", sessionID: executor.sessionID }
+    await engine.tick()
+    const reconciled = (await store.list())[0]!
+    expect(reconciled.status).toBe("cancelled")
+    expect((await capacity.snapshot()).used).toBe(0)
+  })
+
+  it("blocks on a deleted native session after timeout and allows orphan recovery and retry", async () => {
+    const { engine, executor, store, capacity } = await setup({ execution: "agent" })
+    await engine.tick()
+    const job = (await store.list())[0]!
+    await store.mutate(job.jobID, (current) => ({ ...current, startedAt: Date.now() - 7_200_000 }))
+    executor.inspect = async () => ({
+      state: "blocked",
+      sessionID: "sess_deleted",
+      error: { code: "session_missing", message: "Native session no longer exists" },
+    })
+    await engine.tick()
+    const blocked = (await store.list())[0]!
+    expect(blocked.status).toBe("blocked")
+    expect(blocked.blocker?.code).toBe("timeout_session_missing")
+    expect(blocked.capacity).not.toBeNull()
+    await engine.recoverOrphan(blocked.jobID)
+    const recovered = (await store.list())[0]!
+    expect(recovered.status).toBe("failed")
+    expect(recovered.capacity).toBeNull()
+    expect(recovered.cancellation).toBeNull()
+    expect((await capacity.snapshot()).used).toBe(0)
+    await engine.retry(recovered.jobID)
+    await engine.tick()
+    expect((await store.list())[0]?.status).toBe("running")
+  })
+
+  it("never treats an unavailable capacity snapshot as proof that capacity was released", async () => {
+    const root = path.join(await temp(), "capacity")
+    const inner = new CapacityManager(1, root)
+    const broken: CapacityPort = {
+      acquire: (input) => inner.acquire(input),
+      heartbeat: (slot) => inner.heartbeat(slot),
+      markAmbiguous: (slot) => inner.markAmbiguous(slot),
+      release: async () => {
+        throw new Error("capacity storage unavailable")
+      },
+      snapshot: async () => {
+        throw new Error("capacity storage unavailable")
+      },
+    }
+    const { engine, executor, store } = await setup({ execution: "agent", capacity: broken })
+    await engine.tick()
+    const job = (await store.list())[0]!
+    expect(job.capacity).not.toBeNull()
+    executor.state = { state: "completed", sessionID: executor.sessionID, summary: "done", evidence: [] }
+    await engine.tick()
+    const blocked = (await store.list())[0]!
+    expect(blocked.status).toBe("blocked")
+    expect(blocked.blocker?.code).toBe("capacity_release_unconfirmed")
+    expect(blocked.capacity?.token).toBe(job.capacity?.token)
+    // The real slot still exists; nothing was silently freed.
+    expect((await inner.snapshot()).used).toBe(1)
+  })
+
+  it("finishes an interrupted deletion before reconciling or dispatching the retained job", async () => {
+    const { engine, executor, store, capacity } = await setup({ execution: "agent" })
+    await engine.tick()
+    const job = (await store.list())[0]!
+    expect(executor.starts).toBe(1)
+    // Simulate a crash after the tombstone was written but before the record was removed.
+    await store.markRemoved({
+      version: 1,
+      jobID: job.jobID,
+      taskKey: job.taskKey,
+      repository: job.task.repository,
+      issueNumber: job.task.issueNumber,
+      labels: [],
+      reason: "interrupted deletion",
+      removedAt: Date.now(),
+    })
+    await store.mutate(job.jobID, (current) => ({
+      ...current,
+      status: "failed",
+      executionRef: null,
+      blocker: null,
+    }))
+    await engine.tick()
+    expect(await store.list()).toHaveLength(0)
+    expect(await store.findByTaskKey(job.taskKey)).toBeUndefined()
+    expect((await capacity.snapshot()).used).toBe(0)
+    expect(executor.starts).toBe(1)
+    // The tombstone prevents the still-ready issue from being recreated.
+    await engine.refresh()
+    await engine.tick()
+    expect(await store.list()).toHaveLength(0)
+  })
+
+  it("isolates a failing job so another job still reconciles", async () => {
+    const source = new FakeSource(issue())
+    source.issues.push({
+      ...issue(),
+      number: 13,
+      title: "Second job",
+      url: "https://github.com/owner/repo/issues/13",
+    })
+    const { engine, executor, store } = await setup({
+      execution: "agent",
+      publication: false,
+      source,
+      capacityLimit: 2,
+      concurrency: 2,
+    })
+    await engine.tick()
+    const jobs = await store.list()
+    expect(jobs).toHaveLength(2)
+    const [first, second] = jobs
+    const mutate = store.mutate.bind(store)
+    store.mutate = async (jobID, mutation) => {
+      if (jobID === first!.jobID) throw new Error("unexpected state write failure")
+      return await mutate(jobID, mutation)
+    }
+    executor.state = { state: "completed", sessionID: executor.sessionID, summary: "done", evidence: [] }
+    try {
+      await engine.tick()
+    } finally {
+      store.mutate = mutate
+    }
+    const after = await store.list()
+    const untouched = after.find((item) => item.jobID === first!.jobID)!
+    const reconciled = after.find((item) => item.jobID === second!.jobID)!
+    expect(reconciled.status).toBe("blocked")
+    expect(untouched.status).toBe("running")
+    expect((await engine.snapshot()).warnings.some((warning) => warning.includes("reconciliation failed"))).toBe(true)
+  })
+
+  it("explains why a queued job is waiting and which job holds capacity", async () => {
+    const source = new FakeSource(issue())
+    source.issues.push({
+      ...issue(),
+      number: 14,
+      title: "Waiting job",
+      url: "https://github.com/owner/repo/issues/14",
+    })
+    const { engine } = await setup({ execution: "agent", source })
+    await engine.tick()
+    const jobs = (await engine.snapshot()).jobs
+    const waiting = jobs.find((job) => job.task.issueNumber === 14)!
+    expect(waiting.status).toBe("queued")
+    expect(waiting.queueReason).toBe("Waiting for capacity held by running issue #12")
+  })
+
+  it("persists refused and succeeded outcomes for control requests", async () => {
+    const { engine, store } = await setup({ execution: "agent" })
+    await engine.tick()
+    const job = (await store.list())[0]!
+    const refused = await engine.requestControl({ action: "recover", jobID: job.jobID, requestedBy: "tui" })
+    await engine.tick()
+    const refusedOutcome = await engine.controlOutcome(refused.id)
+    expect(refusedOutcome.outcome).toBe("refused")
+    expect(refusedOutcome.message).toMatch(/cannot be recovered/u)
+    const retried = await engine.requestControl({ action: "cancel", jobID: job.jobID, requestedBy: "tui" })
+    await engine.tick()
+    expect((await engine.controlOutcome(retried.id)).outcome).toBe("succeeded")
   })
 
   it("retains capacity for lost native prompt and Flowgraph start responses", async () => {

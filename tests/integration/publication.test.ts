@@ -6,7 +6,7 @@ import { promisify } from "node:util"
 import { afterEach, describe, expect, it } from "vitest"
 import { GitHubPublisher } from "../../src/workspaces/publication.js"
 import { NodeCommandRunner, type CommandRunner } from "../../src/util/process.js"
-import { MemoryLogger } from "../../src/util/logger.js"
+import { MemoryLogger } from "../helpers/memory.js"
 import type { GitHubClient } from "../../src/sources/github/client.js"
 import type { Workspace } from "../../src/core/types.js"
 

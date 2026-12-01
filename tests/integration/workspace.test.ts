@@ -6,7 +6,7 @@ import { promisify } from "node:util"
 import { afterEach, describe, expect, it } from "vitest"
 import { NativeWorkspaceProvider, type NativeWorktreeApi } from "../../src/workspaces/native.js"
 import { NodeCommandRunner } from "../../src/util/process.js"
-import { MemoryLogger } from "../../src/util/logger.js"
+import { MemoryLogger } from "../helpers/memory.js"
 
 const exec = promisify(execFile)
 const dirs: string[] = []

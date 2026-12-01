@@ -1,6 +1,11 @@
 import { Rpc } from "@opencode/plugin/rpc"
 import { z } from "zod"
-import { MaintenanceReportSchema, ResetReportSchema, TaskfeedSnapshotSchema } from "./core/types.js"
+import {
+  MaintenanceReportSchema,
+  ResetReportSchema,
+  TaskfeedOperationSchema,
+  TaskfeedSnapshotSchema,
+} from "./core/types.js"
 
 const Empty = z.object({}).strict()
 
@@ -36,29 +41,29 @@ export const TaskfeedRpc = Rpc.define({
     },
     dispatch: {
       input: z.object({ jobID: z.string().min(1) }).strict(),
-      output: TaskfeedSnapshotSchema,
+      output: TaskfeedOperationSchema,
       errors: { not_found: DeclaredError, unavailable: DeclaredError },
     },
     cancel: {
       input: z.object({ jobID: z.string().min(1) }).strict(),
-      output: TaskfeedSnapshotSchema,
+      output: TaskfeedOperationSchema,
       errors: { not_found: DeclaredError, unavailable: DeclaredError },
     },
     retry: {
       input: z
         .object({ jobID: z.string().min(1), authorizeExtraAttempt: z.boolean().optional() })
         .strict(),
-      output: TaskfeedSnapshotSchema,
+      output: TaskfeedOperationSchema,
       errors: { not_found: DeclaredError, unavailable: DeclaredError },
     },
     recover: {
       input: z.object({ jobID: z.string().min(1) }).strict(),
-      output: TaskfeedSnapshotSchema,
+      output: TaskfeedOperationSchema,
       errors: { not_found: DeclaredError, unavailable: DeclaredError },
     },
     recoverOrphan: {
       input: z.object({ jobID: z.string().min(1) }).strict(),
-      output: TaskfeedSnapshotSchema,
+      output: TaskfeedOperationSchema,
       errors: { not_found: DeclaredError, unavailable: DeclaredError },
     },
     deleteJob: {
@@ -94,17 +99,17 @@ export const TaskfeedRpc = Rpc.define({
     },
     cleanupWorkspace: {
       input: z.object({ jobID: z.string().min(1) }).strict(),
-      output: TaskfeedSnapshotSchema,
+      output: TaskfeedOperationSchema,
       errors: { not_found: DeclaredError, unavailable: DeclaredError },
     },
     pauseWorkflow: {
       input: z.object({ jobID: z.string().min(1) }).strict(),
-      output: TaskfeedSnapshotSchema,
+      output: TaskfeedOperationSchema,
       errors: { not_found: DeclaredError, unavailable: DeclaredError },
     },
     resumeWorkflow: {
       input: z.object({ jobID: z.string().min(1) }).strict(),
-      output: TaskfeedSnapshotSchema,
+      output: TaskfeedOperationSchema,
       errors: { not_found: DeclaredError, unavailable: DeclaredError },
     },
   },

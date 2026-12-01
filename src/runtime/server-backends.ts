@@ -5,11 +5,10 @@ import type { Logger } from "../util/logger.js"
 import type { CommandRunner } from "../util/process.js"
 import type { OpenCodePluginContext, NativeBridge } from "../executors/native/bridge.js"
 import { NativeExecutor } from "../executors/native/executor.js"
-import { LazyFlowgraphExecutor } from "../executors/flowgraph/lazy.js"
+import { FlowgraphExecutor, type FlowgraphClient } from "../executors/flowgraph/executor.js"
 import { trustedAgentsKey } from "../executors/native/trust.js"
 import { WorkerFlowgraphClient } from "../executors/flowgraph/worker.js"
 import { FlowgraphRpc } from "../executors/flowgraph/rpc.js"
-import type { FlowgraphClient } from "../executors/flowgraph/client.js"
 import type { KVPort } from "../storage/jobs.js"
 import { GitHubClient } from "../sources/github/client.js"
 import { GitHubSource } from "../sources/github/source.js"
@@ -29,8 +28,7 @@ export interface ServerBackendsOptions {
 }
 
 export class ServerBackendsProvider implements BackendsProvider {
-  private cachedHash: string | undefined
-  private cached?: { state: ConfigState; backends?: ReadyBackends }
+  private cached?: { hash: string; backends: ReadyBackends }
 
   constructor(private readonly options: ServerBackendsOptions) {}
 
@@ -40,20 +38,17 @@ export class ServerBackendsProvider implements BackendsProvider {
       runner: this.options.runner,
     })
     if (state.status !== "valid") {
-      this.cachedHash = undefined
       this.cached = undefined
       return { kind: "unavailable", configState: state }
     }
-    if (this.cachedHash === state.contentHash && this.cached?.backends) {
+    if (this.cached?.hash === state.contentHash) {
       return { kind: "ready", configState: state, backends: this.cached.backends }
     }
     try {
       const backends = await this.build(state)
-      this.cachedHash = state.contentHash
-      this.cached = { state, backends }
+      this.cached = { hash: state.contentHash, backends }
       return { kind: "ready", configState: state, backends }
     } catch (error) {
-      this.cachedHash = undefined
       this.cached = undefined
       return {
         kind: "unavailable",
@@ -123,12 +118,12 @@ export class ServerBackendsProvider implements BackendsProvider {
     }) as unknown as FlowgraphClient
     const executors = {
       agent: new NativeExecutor(this.options.bridge, this.options.logger, trust),
-      workflow: new LazyFlowgraphExecutor(
-        async () => workerFlowgraph,
-        this.options.bridge,
+      workflow: new FlowgraphExecutor({
+        client: workerFlowgraph,
+        sessions: this.options.bridge,
         trust,
-        this.options.logger,
-      ),
+        logger: this.options.logger,
+      }),
     } as const
     return {
       config: state,

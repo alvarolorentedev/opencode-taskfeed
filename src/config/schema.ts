@@ -210,6 +210,4 @@ export const TaskfeedConfigSchema = z
   })
 
 export type TaskfeedConfig = z.infer<typeof TaskfeedConfigSchema>
-export type StatusLabels = z.infer<typeof StatusLabelsSchema>
-export type ApprovalProviderConfig = TaskfeedConfig["approvals"]
 export type PublicationConfig = TaskfeedConfig["publication"]

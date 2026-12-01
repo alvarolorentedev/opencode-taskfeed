@@ -1,0 +1,135 @@
+#!/usr/bin/env python3
+"""Drive the real OpenCode TUI in a pty and record the rendered transcript.
+
+Used by the interactive Taskfeed regression test. It only sends keystrokes and
+records what the terminal actually renders; it never calls Taskfeed RPC.
+"""
+import argparse
+import fcntl
+import os
+import pty
+import re
+import select
+import struct
+import subprocess
+import termios
+import time
+
+parser = argparse.ArgumentParser()
+parser.add_argument("--root", required=True)
+parser.add_argument("--project", required=True)
+parser.add_argument("--out", required=True)
+parser.add_argument("--mode", choices=["escape", "delete"], required=True)
+parser.add_argument("--binary", required=True)
+args = parser.parse_args()
+
+root = args.root
+env = {
+    **os.environ,
+    "TERM": "xterm-256color",
+    "NODE_ENV": "production",
+    "XDG_CONFIG_HOME": os.path.join(root, "xdg", "config"),
+    "XDG_DATA_HOME": os.path.join(root, "xdg", "data"),
+    "XDG_STATE_HOME": os.path.join(root, "xdg", "state"),
+    "XDG_CACHE_HOME": os.path.join(root, "xdg", "cache"),
+    "XDG_RUNTIME_DIR": os.path.join(root, "runtime"),
+    "COLUMNS": "160",
+    "LINES": "50",
+    "PATH": os.path.join(root, "bin") + ":" + os.environ.get("PATH", ""),
+    "FAKE_GH_ROOT": os.path.join(root, "fake"),
+    "FAKE_PROJECT": args.project,
+    "MOCK_API_KEY": "test",
+}
+for key in ("VITEST", "VITE_", "NODE_OPTIONS"):
+    for name in list(env):
+        if name.startswith(key):
+            env.pop(name, None)
+
+master, slave = pty.openpty()
+fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 50, 160, 0, 0))
+child = subprocess.Popen(
+    [args.binary, "--standalone"],
+    cwd=args.project,
+    env=env,
+    stdin=slave,
+    stdout=slave,
+    stderr=slave,
+    preexec_fn=os.setsid,
+)
+os.close(slave)
+buffer = b""
+
+
+def pump(seconds):
+    global buffer
+    end = time.time() + seconds
+    while time.time() < end:
+        ready, _, _ = select.select([master], [], [], 0.2)
+        if ready:
+            try:
+                chunk = os.read(master, 65536)
+            except OSError:
+                return False
+            if not chunk:
+                return False
+            buffer += chunk
+        if child.poll() is not None:
+            return False
+    return True
+
+
+def send(data):
+    os.write(master, data)
+
+
+def rendered():
+    text = re.sub(rb"\x1b\][^\x07]*\x07", b"", buffer)
+    text = re.sub(rb"\x1b\[[0-9;?]*[A-Za-z]", b"", text)
+    return text.decode("utf-8", "replace")
+
+
+def wait_for(needle, seconds):
+    end = time.time() + seconds
+    while time.time() < end:
+        pump(0.4)
+        if needle in rendered():
+            return True
+    return False
+
+
+try:
+    if not wait_for("Ask anything", 40):
+        raise SystemExit("TUI prompt did not render")
+    send(b"/taskfeed x\r")
+    if not wait_for("TASKFEED", 20):
+        send(b"\r")
+        if not wait_for("TASKFEED", 30):
+            raise SystemExit("Taskfeed page did not open")
+    # Wait for the page's first snapshot so the job list is rendered.
+    wait_for("#1", 30)
+    time.sleep(1.0)
+    if args.mode == "escape":
+        send(b"z")
+        wait_for("Delete Taskfeed job", 20)
+        time.sleep(1.0)
+        send(b"\x1b")
+        time.sleep(2.0)
+    else:
+        send(b"z")
+        if not wait_for("Delete Taskfeed job", 20):
+            raise SystemExit("delete confirmation dialog did not open")
+        time.sleep(0.8)
+        send(b"\r")
+        if not wait_for("Administrative override", 20):
+            raise SystemExit("administrative override dialog did not open")
+        time.sleep(0.8)
+        send(b"\r")
+        wait_for("Delete #1", 30)
+        time.sleep(2.0)
+finally:
+    with open(args.out, "w", encoding="utf-8") as handle:
+        handle.write(rendered())
+    try:
+        child.kill()
+    except Exception:
+        pass

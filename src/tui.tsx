@@ -3,8 +3,14 @@ import { createMemo, createSignal, onCleanup, onMount, Show } from "solid-js"
 import { Plugin, usePlugin } from "@opencode/plugin/tui"
 import type { RpcClient } from "@opencode/client/promise"
 import { TaskfeedRpc, type TaskfeedRpcDefinition } from "./rpc.js"
+import { createTaskfeedCommandHandler } from "./tui/commands.js"
 import { TUI_COMMAND } from "./commands.js"
-import type { JobView, MaintenanceFinding, ResetReport, TaskfeedSnapshot } from "./core/types.js"
+import type {
+  ControlOutcome,
+  JobView,
+  TaskfeedOperation,
+  TaskfeedSnapshot,
+} from "./core/types.js"
 import { PLUGIN_VERSION } from "./version.js"
 
 const PAGE = TUI_COMMAND
@@ -58,32 +64,16 @@ function jobRemovalDetails(job: JobView): string {
   ].join("\n")
 }
 
-function resetPreview(report: ResetReport): string {
-  const lines = [
-    `Project: ${report.projectKey}`,
-    `Automation: ${report.automationEnabled ? "ENABLED (must be disabled)" : "disabled"}`,
-    `Jobs: ${report.jobs.length}`,
-    ...report.jobs.slice(0, 12).map(
-      (job) =>
-        `- ${job.jobID} · #${job.issueNumber} · ${job.status} · session/run ${job.sessionID ?? "none"} · worktree ${job.workspaceDirectory ?? "none"}`,
-    ),
-    ...(report.jobs.length > 12 ? [`- … ${report.jobs.length - 12} more jobs`] : []),
-    `Issue indexes: ${report.indexes.length}`,
-    `Pending controls: ${report.controls.length}`,
-    `Removal tombstones: ${report.tombstones.length}`,
-    `Runtime settings override: ${report.settings ? "yes" : "no"}`,
-    `Capacity reservations: ${report.capacity.length}`,
-    ...report.capacity.slice(0, 12).map((slot) => `- ${slot.jobID} · ${slot.state} · generation ${slot.generation}`),
-    ...(report.capacity.length > 12 ? [`- … ${report.capacity.length - 12} more reservations`] : []),
-  ]
-  if (report.blocked.length > 0) lines.push("", "Blocked:", ...report.blocked.map((reason) => `- ${reason}`))
-  if (report.warnings.length > 0) lines.push("", "Warnings:", ...report.warnings.map((warning) => `- ${warning}`))
-  return lines.join("\n")
+interface OperationState {
+  readonly label: string
+  readonly outcome: ControlOutcome
+  readonly message: string | null
 }
 
-function maintenanceLine(finding: MaintenanceFinding): string {
-  const suffix = finding.active ? " · ACTIVE" : finding.requiresOverride ? " · override required" : ""
-  return `${finding.title}${suffix}\n${finding.detail}`
+function outcomeColor(theme: ReturnType<typeof usePlugin>["theme"], outcome: ControlOutcome) {
+  if (outcome === "succeeded") return theme.text.feedback.success.base
+  if (outcome === "pending") return theme.text.feedback.warning.base
+  return theme.text.feedback.error.base
 }
 
 function TaskfeedPage() {
@@ -94,23 +84,31 @@ function TaskfeedPage() {
   const [selectedID, setSelectedID] = createSignal<string | undefined>(undefined)
   const [error, setError] = createSignal<string | undefined>(undefined)
   const [loading, setLoading] = createSignal(true)
+  const [busy, setBusy] = createSignal(false)
+  const [modal, setModal] = createSignal(false)
+  const [operation, setOperation] = createSignal<OperationState | undefined>(undefined)
   let unsubscribe: (() => void) | undefined
   let timer: ReturnType<typeof setInterval> | undefined
 
   const jobs = createMemo(() => snapshot()?.jobs ?? [])
+  const applySnapshot = (next: TaskfeedSnapshot) => {
+    setSnapshot(next)
+    setError(undefined)
+    if (!next.jobs.some((job) => job.jobID === selectedID())) setSelectedID(next.jobs[0]?.jobID)
+  }
   const selected = createMemo(() => {
     const current = selectedID()
     return jobs().find((job) => job.jobID === current) ?? jobs()[0]
   })
+  const onPage = () => {
+    const route = context.ui.router.current()
+    return route.type === "plugin" && route.name === PAGE
+  }
 
   const reload = async () => {
     try {
       const next = await rpc().getSnapshot({}, { location: { directory: location().directory } })
-      setSnapshot(next)
-      setError(undefined)
-      if (!next.jobs.some((job) => job.jobID === selectedID())) {
-        setSelectedID(next.jobs[0]?.jobID)
-      }
+      applySnapshot(next)
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : String(cause))
     } finally {
@@ -121,20 +119,40 @@ function TaskfeedPage() {
   const toast = (message: string, variant: "info" | "success" | "warning" | "error" = "info") =>
     context.ui.toast.show({ message, variant })
 
+  /** Runs one operation at a time and keeps its persisted outcome on screen. */
   const action = async (
     label: string,
-    fn: () => Promise<TaskfeedSnapshot>,
+    fn: () => Promise<TaskfeedSnapshot | TaskfeedOperation>,
     confirm?: { title: string; message: string },
   ) => {
+    if (busy()) return
+    setBusy(true)
+    if (confirm) setModal(true)
     try {
-      if (confirm && !(await context.ui.dialog.confirm({ ...confirm, label: { confirm: label, cancel: "Cancel" } }))) {
-        return
+      if (confirm) {
+        const confirmed = await context.ui.dialog.confirm({ ...confirm, label: { confirm: label, cancel: "Cancel" } })
+        if (!confirmed) {
+          setOperation(undefined)
+          return
+        }
       }
-      const next = await fn()
-      setSnapshot(next)
-      toast(label)
+      const result = await fn()
+      const next = "snapshot" in result ? result.snapshot : result
+      const outcome: ControlOutcome = "outcome" in result ? result.outcome : "succeeded"
+      const message = "message" in result ? result.message : null
+      applySnapshot(next)
+      setOperation({ label, outcome, message })
+      if (outcome === "succeeded") toast(label, "success")
+      else toast(`${label}: ${outcome}${message ? ` — ${message}` : ""}`, outcome === "pending" ? "warning" : "error")
+      await reload()
     } catch (cause) {
-      toast(cause instanceof Error ? cause.message : String(cause), "error")
+      const message = cause instanceof Error ? cause.message : String(cause)
+      setOperation({ label, outcome: "failed", message })
+      toast(message, "error")
+      await reload()
+    } finally {
+      setModal(false)
+      setBusy(false)
     }
   }
 
@@ -228,15 +246,21 @@ function TaskfeedPage() {
 
   const deleteJob = () => {
     const job = selected()
-    if (!job) return
+    if (!job || busy()) return
+    const label = `Delete #${job.task.issueNumber}`
     void (async () => {
+      setBusy(true)
+      setModal(true)
       try {
         const confirmed = await context.ui.dialog.confirm({
           title: "Delete Taskfeed job",
           message: `${jobRemovalDetails(job)}\n\nThe job record, issue index, pending decisions and controls, review gate and Taskfeed-owned status labels are removed. Git branches, commits, worktrees, pull requests and native OpenCode sessions are preserved.`,
           label: { confirm: "Delete job", cancel: "Cancel" },
         })
-        if (!confirmed) return
+        if (!confirmed) {
+          setOperation(undefined)
+          return
+        }
         const ambiguous = job.status === "blocked" || job.capacity !== null
         if (ambiguous) {
           const override = await context.ui.dialog.confirm({
@@ -244,34 +268,52 @@ function TaskfeedPage() {
             message: `Execution inactivity for #${job.task.issueNumber} is ambiguous. Taskfeed will first check the exact job and attempt for a discoverable active execution and will refuse if one may still be running. If it proceeds, you accept responsibility for any execution it cannot discover.`,
             label: { confirm: "Accept override", cancel: "Cancel" },
           })
-          if (!override) return
+          if (!override) {
+            setOperation(undefined)
+            return
+          }
         }
         const next = await rpc().deleteJob(
           { jobID: job.jobID, ...(ambiguous ? { authorizeAmbiguous: true } : {}) },
           { location: { directory: location().directory } },
         )
-        setSnapshot(next)
+        applySnapshot(next)
+        setOperation({ label, outcome: "succeeded", message: `Job ${job.jobID} removed; its capacity reservation was released.` })
         toast("Taskfeed job deleted", "success")
+        await reload()
       } catch (cause) {
-        toast(cause instanceof Error ? cause.message : String(cause), "error")
+        const message = cause instanceof Error ? cause.message : String(cause)
+        setOperation({ label, outcome: "failed", message })
+        toast(message, "error")
+        await reload()
+      } finally {
+        setModal(false)
+        setBusy(false)
       }
     })()
   }
 
   const enqueue = () => {
+    if (busy()) return
     void (async () => {
-      const value = await context.ui.dialog.prompt({
-        title: "Explicitly re-enqueue a ready GitHub issue",
-        description: "The issue must still carry an authorized ready label. This clears any removal tombstone for the issue.",
-        placeholder: "Issue number",
-      })
+      setModal(true)
+      let value: string | undefined
+      try {
+        value = await context.ui.dialog.prompt({
+          title: "Explicitly re-enqueue a ready GitHub issue",
+          description: "The issue must still carry an authorized ready label. This clears any removal tombstone for the issue.",
+          placeholder: "Issue number",
+        })
+      } finally {
+        setModal(false)
+      }
       if (!value) return
       const issueNumber = Number(value.trim())
       if (!Number.isSafeInteger(issueNumber) || issueNumber <= 0) {
-        toast("Enter a positive GitHub issue number", "warning")
+        setOperation({ label: "Re-enqueue issue", outcome: "refused", message: "Enter a positive GitHub issue number" })
         return
       }
-      await action("Issue re-enqueued", () =>
+      await action(`Re-enqueue #${issueNumber}`, () =>
         rpc().reEnqueue({ issueNumber }, { location: { directory: location().directory } }),
       )
     })()
@@ -307,20 +349,29 @@ function TaskfeedPage() {
   const openSession = () => {
     const job = selected()
     if (!job?.sessionID) {
-      toast("No native session is associated with this job", "warning")
+      setOperation({ label: "Open native session", outcome: "refused", message: "No native session is associated with this job" })
       return
     }
-    if (context.ui.tabs.enabled()) context.ui.tabs.focus(job.sessionID)
-    context.ui.router.navigate({ type: "session", sessionID: job.sessionID })
+    try {
+      if (context.ui.tabs.enabled()) context.ui.tabs.focus(job.sessionID)
+      context.ui.router.navigate({ type: "session", sessionID: job.sessionID })
+    } catch (cause) {
+      const message = cause instanceof Error ? cause.message : String(cause)
+      setOperation({ label: "Open native session", outcome: "failed", message })
+      toast(message, "error")
+    }
   }
 
   context.keymap.layer(() => ({
     mode: "global",
+    // Taskfeed shortcuts only apply on its own page, and never while a dialog
+    // or a pending operation owns the keyboard.
+    enabled: () => onPage() && !modal() && !busy(),
     priority: 20,
     commands: [
       { id: "taskfeed.select.next", title: "Next Taskfeed job", bind: "down", run: () => choose(1) },
       { id: "taskfeed.select.previous", title: "Previous Taskfeed job", bind: "up", run: () => choose(-1) },
-      { id: "taskfeed.open", title: "Open Taskfeed session", bind: "return", run: openSession },
+      { id: "taskfeed.open", title: "Open Taskfeed session", bind: "s", run: openSession },
       { id: "taskfeed.automation", title: "Toggle Taskfeed automation", bind: "a", run: toggleAutomation },
       { id: "taskfeed.pause", title: "Pause Taskfeed scheduling", bind: "p", run: togglePaused },
       { id: "taskfeed.dispatch", title: "Dispatch Taskfeed job", bind: "d", run: dispatch },
@@ -367,13 +418,18 @@ function TaskfeedPage() {
             </text>
             <text fg={context.theme.text.muted}>
               Automation: {state().scheduler.enabled ? "Enabled" : "Disabled"} · Scheduler:{" "}
-              {state().scheduler.leader ? "Owner" : "Standby"}
+              {state().scheduler.leader ? "Owner" : "Standby"} · {state().scheduler.ready ? "Ready" : "Preparing"}
               {state().scheduler.paused ? " · Paused" : ""}
             </text>
             <text fg={context.theme.text.muted}>
-              Capacity: project {state().scheduler.running}/{state().scheduler.concurrency} · global{" "}
-              {state().scheduler.globalUsed}/{state().scheduler.globalLimit}
-              {state().scheduler.globalAmbiguous > 0 ? ` · ambiguous ${state().scheduler.globalAmbiguous}` : ""}
+              Capacity: project {state().scheduler.running}/{state().scheduler.concurrency} ·{" "}
+              {state().scheduler.capacityAvailable
+                ? `global ${state().scheduler.globalUsed}/${state().scheduler.globalLimit}${
+                    state().scheduler.globalAmbiguous > 0
+                      ? ` · retained ${state().scheduler.globalAmbiguous}`
+                      : ""
+                  }`
+                : "global state unavailable"}
             </text>
             <text fg={context.theme.text.muted}>
               Execution: {state().config.execution ? `${state().config.execution?.type} ${state().config.execution?.name}` : "not configured"} ·
@@ -387,6 +443,14 @@ function TaskfeedPage() {
             </Show>
             <Show when={error()}>
               <text fg={context.theme.text.feedback.error.base}>{error()}</text>
+            </Show>
+            <Show when={operation()}>
+              {(item) => (
+                <text fg={outcomeColor(context.theme, item().outcome)}>
+                  {item().label}: {item().outcome}
+                  {item().message ? ` — ${item().message}` : ""}
+                </text>
+              )}
             </Show>
             <text> </text>
             <Show
@@ -412,6 +476,7 @@ function TaskfeedPage() {
                         <text fg={active ? context.theme.text.feedback.success.base : stateColor(context.theme, item)}>
                           {active ? "›" : " "} #{item.task.issueNumber} {shortObjective(item.task.title)} · {item.status}
                           {item.execution.type === "workflow" ? ` · ${item.execution.name}` : ""}
+                          {item.queueReason ? ` · ${item.queueReason}` : ""}
                           {item.pendingDecision ? " · decision waiting for capacity" : ""}
                         </text>
                       )
@@ -453,6 +518,17 @@ function TaskfeedPage() {
                       <text fg={context.theme.text.faint}>{item().blocker?.action}</text>
                     </Show>
                   </Show>
+                  <Show when={item().cancellation}>
+                    {(cancellation) => (
+                      <text fg={context.theme.text.feedback.warning.base}>
+                        Cancellation: {cancellation().state} (attempt {cancellation().attempt}, {cancellation().cancelAttempts}{" "}
+                        request{cancellation().cancelAttempts === 1 ? "" : "s"})
+                      </text>
+                    )}
+                  </Show>
+                  <Show when={item().queueReason}>
+                    <text fg={context.theme.text.feedback.warning.base}>{item().queueReason}</text>
+                  </Show>
                   <Show when={gateCommand(item())}>
                     <text fg={context.theme.text.feedback.info.base}>{gateCommand(item())}</text>
                   </Show>
@@ -464,8 +540,11 @@ function TaskfeedPage() {
             </Show>
             <text> </text>
             <text fg={context.theme.text.faint}>
-              up/down select · enter open session · a automation · p scheduler pause · r refresh · d dispatch · x cancel · t retry · g recover · o orphan recover · z delete · e enqueue · c cleanup · w workflow pause/resume
+              up/down select · s open session · a automation · p scheduler pause · r refresh · d dispatch · x cancel · t retry · g recover · o orphan recover · z delete · e enqueue · c cleanup · w workflow pause/resume
             </text>
+            <Show when={busy()}>
+              <text fg={context.theme.text.feedback.info.base}>Operation in progress…</text>
+            </Show>
           </box>
         )}
       </Show>
@@ -481,134 +560,7 @@ export default Plugin.define({
     const toast = (message: string, variant: "info" | "success" | "warning" | "error" = "info") =>
       context.ui.toast.show({ message, variant })
 
-    const runCommand = async (input?: string) => {
-      const raw = input?.trim() ?? ""
-      const command = raw.toLowerCase()
-      try {
-        if (command === "on" || command === "off") {
-          await rpc().setAutomation({ enabled: command === "on" }, { location: { directory: location().directory } })
-          toast(`Taskfeed automation ${command === "on" ? "enabled" : "disabled"}`, "success")
-          return
-        }
-        if (command === "pause" || command === "resume") {
-          await rpc().setPaused({ paused: command === "pause" }, { location: { directory: location().directory } })
-          toast(`Taskfeed scheduling ${command === "pause" ? "paused" : "resumed"}`, "success")
-          return
-        }
-        if (command === "refresh") {
-          await rpc().refresh({}, { location: { directory: location().directory } })
-          toast("Taskfeed refresh requested", "success")
-          return
-        }
-        if (command === "maintenance") {
-          const report = await rpc().maintenance({}, { location: { directory: location().directory } })
-          if (report.findings.length === 0) {
-            await context.ui.dialog.alert({
-              title: "Taskfeed maintenance",
-              message: "No inconsistent Taskfeed state was found for this project.",
-            })
-            return
-          }
-          const finding = await context.ui.dialog.select<MaintenanceFinding>({
-            title: "Taskfeed maintenance",
-            placeholder: "Select a finding to remove",
-            options: report.findings.map((item) => ({
-              title: item.title,
-              value: item,
-              description: maintenanceLine(item),
-              footer: item.kind,
-            })),
-          })
-          if (!finding) return
-          if (finding.kind === "job") {
-            if (finding.active) {
-              await context.ui.dialog.alert({
-                title: "Taskfeed maintenance",
-                message: `${finding.title} may still be executing. Resolve or cancel it before deleting the job record.`,
-              })
-              return
-            }
-            const confirmed = await context.ui.dialog.confirm({
-              title: "Delete inconsistent Taskfeed job",
-              message: `${finding.title}\n${finding.detail}\n\nThis removes the job record and its Taskfeed state. Git branches, commits, worktrees, pull requests and native OpenCode sessions are preserved.`,
-              label: { confirm: "Delete job", cancel: "Cancel" },
-            })
-            if (!confirmed) return
-            if (finding.requiresOverride) {
-              const override = await context.ui.dialog.confirm({
-                title: "Administrative override",
-                message: "Execution inactivity is ambiguous. Taskfeed will check the exact job and attempt for a discoverable active execution and will refuse if one may still be running. If it proceeds, you accept responsibility for any execution it cannot discover.",
-                label: { confirm: "Accept override", cancel: "Cancel" },
-              })
-              if (!override) return
-            }
-            await rpc().deleteJob(
-              { jobID: finding.id, ...(finding.requiresOverride ? { authorizeAmbiguous: true } : {}) },
-              { location: { directory: location().directory } },
-            )
-            toast("Taskfeed job deleted", "success")
-            return
-          }
-          const confirmed = await context.ui.dialog.confirm({
-            title: finding.kind === "capacity" ? "Remove orphaned capacity reservation" : "Remove inconsistent Taskfeed record",
-            message: `${finding.title}\n${finding.detail}\n\nOnly this project's Taskfeed record is removed. No Git or OpenCode data is changed.`,
-            label: { confirm: "Remove", cancel: "Cancel" },
-          })
-          if (!confirmed) return
-          await rpc().maintenanceAction(
-            {
-              kind: finding.kind,
-              id: finding.id,
-              ...(finding.kind === "capacity" ? { authorizeAmbiguous: true } : {}),
-            },
-            { location: { directory: location().directory } },
-          )
-          toast("Taskfeed maintenance record removed", "success")
-          return
-        }
-        if (command === "reset" || command === "reset --dry-run" || command === "reset preview") {
-          const preview = await rpc().reset({ dryRun: true }, { location: { directory: location().directory } })
-          if (command !== "reset") {
-            await context.ui.dialog.alert({ title: "Taskfeed reset preview", message: resetPreview(preview) })
-            return
-          }
-          if (preview.blocked.length > 0) {
-            await context.ui.dialog.alert({
-              title: "Taskfeed reset is blocked",
-              message: resetPreview(preview),
-            })
-            return
-          }
-          const confirmed = await context.ui.dialog.confirm({
-            title: "Reset Taskfeed project state",
-            message: `${resetPreview(preview)}\n\nThis removes only this project's Taskfeed job records, indexes, controls, removal tombstones and runtime settings, and releases only verified inactive capacity reservations. Git branches, commits, worktrees, configuration, pull requests, native OpenCode sessions and other Taskfeed projects are preserved.`,
-            label: { confirm: "Reset Taskfeed", cancel: "Cancel" },
-          })
-          if (!confirmed) return
-          const result = await rpc().reset({ dryRun: false }, { location: { directory: location().directory } })
-          await context.ui.dialog.alert({
-            title: result.executed ? "Taskfeed reset complete" : "Taskfeed reset blocked",
-            message: resetPreview(result),
-          })
-          toast(result.executed ? "Taskfeed project state reset" : "Taskfeed reset was blocked", result.executed ? "success" : "warning")
-          return
-        }
-        if (command.startsWith("enqueue ")) {
-          const issueNumber = Number(raw.slice("enqueue ".length).trim())
-          if (!Number.isSafeInteger(issueNumber) || issueNumber <= 0) {
-            toast("Enter a positive GitHub issue number", "warning")
-            return
-          }
-          await rpc().reEnqueue({ issueNumber }, { location: { directory: location().directory } })
-          toast(`Issue #${issueNumber} explicitly re-enqueued`, "success")
-          return
-        }
-      } catch (cause) {
-        toast(cause instanceof Error ? cause.message : String(cause), "error")
-        return
-      }
-      context.ui.router.navigate({ type: "plugin", name: PAGE })
-    }
+    const runCommand = createTaskfeedCommandHandler(context, rpc, location, toast)
 
     const unregister = context.ui.router.register({
       name: PAGE,

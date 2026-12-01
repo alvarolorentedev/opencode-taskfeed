@@ -1,0 +1,69 @@
+import type { ControlRequest } from "../core/types.js"
+import type { ProjectStore } from "../storage/jobs.js"
+import { errorMessage } from "./provider-utils.js"
+
+/** A control request Taskfeed declined by policy rather than a provider failure. */
+export class Refusal extends Error {
+  constructor(message: string) {
+    super(message)
+    this.name = "Refusal"
+  }
+}
+
+export interface ControlActions {
+  dispatch(jobID: string): Promise<void>
+  cancel(jobID: string): Promise<void>
+  retry(jobID: string, authorizeExtraAttempt: boolean): Promise<void>
+  recover(jobID: string): Promise<void>
+  recoverOrphan(jobID: string): Promise<void>
+  cleanupWorkspace(jobID: string): Promise<void>
+  pauseWorkflow(jobID: string): Promise<void>
+  resumeWorkflow(jobID: string): Promise<void>
+}
+
+function executeControl(control: ControlRequest, actions: ControlActions): Promise<void> {
+  const requireJobID = (action: string): string => {
+    if (!control.jobID) throw new Refusal(`${action} request is missing a job ID`)
+    return control.jobID
+  }
+  switch (control.action) {
+    case "dispatch":
+      return actions.dispatch(requireJobID("dispatch"))
+    case "cancel":
+      return actions.cancel(requireJobID("cancel"))
+    case "retry":
+      return actions.retry(requireJobID("retry"), control.authorizeExtraAttempt === true)
+    case "recover":
+      return actions.recover(requireJobID("recover"))
+    case "recover_orphan":
+      return actions.recoverOrphan(requireJobID("orphan recovery"))
+    case "cleanup_workspace":
+      return actions.cleanupWorkspace(requireJobID("cleanup"))
+    case "pause_workflow":
+      return actions.pauseWorkflow(requireJobID("pause"))
+    case "resume_workflow":
+      return actions.resumeWorkflow(requireJobID("resume"))
+  }
+}
+
+export async function processJobControls(input: {
+  store: Pick<ProjectStore, "controls" | "completeControl">
+  isLeader: () => Promise<boolean>
+  actions: ControlActions
+  onFailure: (control: ControlRequest, outcome: "failed" | "refused", message: string) => void
+}): Promise<void> {
+  const controls = await input.store.controls()
+  for (const control of controls) {
+    if (control.status !== "pending") continue
+    if (!(await input.isLeader())) return
+    try {
+      await executeControl(control, input.actions)
+      await input.store.completeControl(control.id, "succeeded", `${control.action} completed`)
+    } catch (error) {
+      const message = errorMessage(error)
+      const outcome = error instanceof Refusal ? "refused" : "failed"
+      await input.store.completeControl(control.id, outcome, message).catch(() => undefined)
+      input.onFailure(control, outcome, message)
+    }
+  }
+}

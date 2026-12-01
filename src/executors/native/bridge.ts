@@ -3,10 +3,10 @@ import path from "node:path"
 import { isAgentNotFoundError, isSessionNotFoundError } from "@opencode/client/promise"
 import type { Plugin as PluginType } from "@opencode/plugin"
 import type { Agent } from "@opencode/schema/agent"
-import type { Session } from "@opencode/schema/session"
 import type { Logger } from "../../util/logger.js"
 import { stableHash } from "../../util/ids.js"
-import { hashExecutionConfig } from "./trust.js"
+import { hashExecutionConfig, type TrustedContextSnapshot } from "./trust.js"
+export type { TrustedContextSnapshot } from "./trust.js"
 
 function errorText(error: unknown): string {
   if (error instanceof Error) return error.message
@@ -161,13 +161,6 @@ export interface NativeAgentInfo {
   readonly name: string
   readonly mode: string
   readonly hidden: boolean
-}
-
-export interface TrustedContextSnapshot {
-  readonly agents: Readonly<Record<string, string>>
-  readonly plugins: Readonly<Record<string, string>>
-  readonly configHash: string
-  readonly agentDefinitions?: Readonly<Record<string, unknown>>
 }
 
 export interface NativeBridge {
@@ -434,11 +427,4 @@ export class OpenCodeNativeBridge implements NativeBridge {
   idleBackground(sessionID: string): readonly string[] | undefined {
     return this.idle.get(sessionID)
   }
-}
-
-export function taskfeedMetadata(session: Session.Info): Record<string, unknown> | undefined {
-  const metadata = session.metadata
-  if (!metadata || typeof metadata !== "object") return undefined
-  const taskfeed = (metadata as Record<string, unknown>).taskfeed
-  return taskfeed && typeof taskfeed === "object" ? (taskfeed as Record<string, unknown>) : undefined
 }

@@ -6,6 +6,7 @@ import {
   JobSchema,
   SettingsSchema,
   type ControlRequest,
+  type ControlRequestInput,
   type Job,
   type JobRemoval,
   type Settings,
@@ -40,6 +41,10 @@ export function projectKeyFor(projectID: string, canonicalDirectory: string): st
   return stableHash(`${projectID}\0${canonicalDirectory}`, 40)
 }
 
+export function schedulerGenerationKey(projectKey: string): string {
+  return `${projectKey}/scheduler-generation`
+}
+
 export class ProjectStore {
   readonly projectKey: string
   private readonly kv: KVPort
@@ -51,6 +56,27 @@ export class ProjectStore {
     this.kv = options.kv
     this.mutex = options.lock ?? new FileMutex(`/tmp/opencode-taskfeed-${process.pid}-${options.projectKey}.lock`)
     this.now = options.now ?? Date.now
+  }
+
+  private async withLock<T>(work: () => Promise<T>): Promise<T> {
+    const lock = await this.mutex.acquire()
+    if (!lock) throw new Error("Taskfeed state lock is unavailable")
+    try {
+      return await work()
+    } finally {
+      await lock.release()
+    }
+  }
+
+  private async scanPages(prefix: string): Promise<Array<{ key: string; value: Schema.Json }>> {
+    const entries: Array<{ key: string; value: Schema.Json }> = []
+    let after: string | undefined
+    for (;;) {
+      const page = await this.kv.scan({ prefix, ...(after === undefined ? {} : { after }), limit: 100 })
+      entries.push(...page.entries)
+      if (page.next === undefined) return entries
+      after = page.next
+    }
   }
 
   private prefix(name: string): string {
@@ -74,7 +100,7 @@ export class ProjectStore {
   }
 
   private schedulerGenerationKey(): string {
-    return `${this.projectKey}/scheduler-generation`
+    return schedulerGenerationKey(this.projectKey)
   }
 
   private removalKey(taskKey: string): string {
@@ -105,16 +131,10 @@ export class ProjectStore {
 
   async list(): Promise<Job[]> {
     const jobs: Job[] = []
-    let after: string | undefined
-    for (;;) {
-      const page = await this.kv.scan({ prefix: this.prefix("jobs"), ...(after === undefined ? {} : { after }), limit: 100 })
-      for (const entry of page.entries) {
-        const parsed = JobSchema.safeParse(entry.value)
-        if (!parsed.success) throw new StateCorruptionError(entry.key, "Stored Taskfeed job is invalid")
-        jobs.push(parsed.data)
-      }
-      if (page.next === undefined) break
-      after = page.next
+    for (const entry of await this.scanPages(this.prefix("jobs"))) {
+      const parsed = JobSchema.safeParse(entry.value)
+      if (!parsed.success) throw new StateCorruptionError(entry.key, "Stored Taskfeed job is invalid")
+      jobs.push(parsed.data)
     }
     return jobs.sort((a, b) => a.createdAt - b.createdAt || a.taskKey.localeCompare(b.taskKey))
   }
@@ -127,16 +147,10 @@ export class ProjectStore {
 
   async removals(): Promise<JobRemoval[]> {
     const values: JobRemoval[] = []
-    let after: string | undefined
-    for (;;) {
-      const page = await this.kv.scan({ prefix: this.prefix("removed"), ...(after === undefined ? {} : { after }), limit: 100 })
-      for (const entry of page.entries) {
-        const parsed = JobRemovalSchema.safeParse(entry.value)
-        if (!parsed.success) throw new StateCorruptionError(entry.key, "Stored Taskfeed removal record is invalid")
-        values.push(parsed.data)
-      }
-      if (page.next === undefined) break
-      after = page.next
+    for (const entry of await this.scanPages(this.prefix("removed"))) {
+      const parsed = JobRemovalSchema.safeParse(entry.value)
+      if (!parsed.success) throw new StateCorruptionError(entry.key, "Stored Taskfeed removal record is invalid")
+      values.push(parsed.data)
     }
     return values.sort((a, b) => a.removedAt - b.removedAt || a.taskKey.localeCompare(b.taskKey))
   }
@@ -146,88 +160,58 @@ export class ProjectStore {
   }
 
   async markRemoved(removal: JobRemoval): Promise<JobRemoval> {
-    const lock = await this.mutex.acquire()
-    if (!lock) throw new Error("Taskfeed state lock is unavailable")
-    try {
+    return await this.withLock(async () => {
       const parsed = JobRemovalSchema.parse(removal)
       await this.kv.set(this.removalKey(parsed.taskKey), parsed as never)
       return parsed
-    } finally {
-      await lock.release()
-    }
+    })
   }
 
   async clearRemoved(taskKey: string): Promise<void> {
-    const lock = await this.mutex.acquire()
-    if (!lock) throw new Error("Taskfeed state lock is unavailable")
-    try {
+    return await this.withLock(async () => {
       await this.kv.remove(this.removalKey(taskKey))
-    } finally {
-      await lock.release()
-    }
+    })
   }
 
   async remove(jobID: string): Promise<Job | undefined> {
-    const lock = await this.mutex.acquire()
-    if (!lock) throw new Error("Taskfeed state lock is unavailable")
-    try {
+    return await this.withLock(async () => {
       const job = await this.get(jobID)
       if (!job) return undefined
       await this.kv.remove(this.jobKey(jobID))
       const indexed = await this.findByTaskKey(job.taskKey)
       if (indexed?.jobID === job.jobID) await this.kv.remove(this.indexKey(job.taskKey))
       return job
-    } finally {
-      await lock.release()
-    }
+    })
   }
 
   async removeIndex(taskKey: string): Promise<void> {
-    const lock = await this.mutex.acquire()
-    if (!lock) throw new Error("Taskfeed state lock is unavailable")
-    try {
+    return await this.withLock(async () => {
       await this.kv.remove(this.indexKey(taskKey))
-    } finally {
-      await lock.release()
-    }
+    })
   }
 
   async removeIndexKey(key: string): Promise<boolean> {
     if (!key.startsWith(this.prefix("index"))) return false
-    const lock = await this.mutex.acquire()
-    if (!lock) throw new Error("Taskfeed state lock is unavailable")
-    try {
+    return await this.withLock(async () => {
       await this.kv.remove(key)
       return true
-    } finally {
-      await lock.release()
-    }
+    })
   }
 
   async indexEntries(): Promise<Array<{ key: string; jobID: string }>> {
     const entries: Array<{ key: string; jobID: string }> = []
-    let after: string | undefined
-    for (;;) {
-      const page = await this.kv.scan({ prefix: this.prefix("index"), ...(after === undefined ? {} : { after }), limit: 100 })
-      for (const entry of page.entries) {
-        if (typeof entry.value === "string") entries.push({ key: entry.key, jobID: entry.value })
-      }
-      if (page.next === undefined) break
-      after = page.next
+    for (const entry of await this.scanPages(this.prefix("index"))) {
+      if (typeof entry.value === "string") entries.push({ key: entry.key, jobID: entry.value })
     }
     return entries
   }
 
   async removeControlsForJob(jobID: string): Promise<void> {
-    const lock = await this.mutex.acquire()
-    if (!lock) throw new Error("Taskfeed state lock is unavailable")
-    try {
+    return await this.withLock(async () => {
       for (const control of await this.controls()) {
         if (control.jobID === jobID) await this.kv.remove(this.controlKey(control.id))
       }
-    } finally {
-      await lock.release()
-    }
+    })
   }
 
   async hasSettings(): Promise<boolean> {
@@ -235,42 +219,30 @@ export class ProjectStore {
   }
 
   async create(job: Job): Promise<Job> {
-    const lock = await this.mutex.acquire()
-    if (!lock) throw new Error("Taskfeed state lock is unavailable")
-    try {
+    return await this.withLock(async () => {
       const existing = await this.findByTaskKey(job.taskKey)
       if (existing) return existing
       await this.saveUnlocked(job)
       return job
-    } finally {
-      await lock.release()
-    }
+    })
   }
 
   async mutate(jobID: string, mutation: (job: Job) => Job): Promise<Job> {
-    const lock = await this.mutex.acquire()
-    if (!lock) throw new Error("Taskfeed state lock is unavailable")
-    try {
+    return await this.withLock(async () => {
       const current = await this.get(jobID)
       if (!current) throw new Error(`Taskfeed job ${jobID} not found`)
       const next = JobSchema.parse(mutation(current))
       await this.saveUnlocked(next)
       return next
-    } finally {
-      await lock.release()
-    }
+    })
   }
 
   async replace(job: Job): Promise<Job> {
-    const lock = await this.mutex.acquire()
-    if (!lock) throw new Error("Taskfeed state lock is unavailable")
-    try {
+    return await this.withLock(async () => {
       const parsed = JobSchema.parse(job)
       await this.saveUnlocked(parsed)
       return parsed
-    } finally {
-      await lock.release()
-    }
+    })
   }
 
   private async saveUnlocked(job: Job): Promise<void> {
@@ -286,46 +258,61 @@ export class ProjectStore {
     return parsed.data
   }
 
-  async enqueueControl(request: ControlRequest): Promise<ControlRequest> {
-    const lock = await this.mutex.acquire()
-    if (!lock) throw new Error("Taskfeed state lock is unavailable")
-    try {
+  async enqueueControl(request: ControlRequestInput): Promise<ControlRequest> {
+    return await this.withLock(async () => {
       const parsed = ControlRequestSchema.parse(request)
       await this.kv.set(this.controlKey(parsed.id), parsed as never)
       return parsed
-    } finally {
-      await lock.release()
-    }
+    })
   }
 
   async controls(): Promise<ControlRequest[]> {
     const values: ControlRequest[] = []
-    let after: string | undefined
-    for (;;) {
-      const page = await this.kv.scan({
-        prefix: `${this.projectKey}/control/`,
-        ...(after === undefined ? {} : { after }),
-        limit: 100,
-      })
-      for (const entry of page.entries) {
-        const parsed = ControlRequestSchema.safeParse(entry.value)
-        if (!parsed.success) throw new StateCorruptionError(entry.key, "Stored Taskfeed control request is invalid")
-        values.push(parsed.data)
-      }
-      if (page.next === undefined) break
-      after = page.next
+    for (const entry of await this.scanPages(`${this.projectKey}/control/`)) {
+      const parsed = ControlRequestSchema.safeParse(entry.value)
+      if (!parsed.success) throw new StateCorruptionError(entry.key, "Stored Taskfeed control request is invalid")
+      values.push(parsed.data)
     }
     return values.sort((a, b) => a.at - b.at || a.id.localeCompare(b.id))
+  }
+
+  async control(id: string): Promise<ControlRequest | undefined> {
+    return (await this.controls()).find((control) => control.id === id)
+  }
+
+  /** Records the terminal outcome of a control request without deleting it. */
+  async completeControl(id: string, status: ControlRequest["status"], message?: string): Promise<ControlRequest | undefined> {
+    return await this.withLock(async () => {
+      const current = await this.control(id)
+      if (!current) return undefined
+      const next = ControlRequestSchema.parse({
+        ...current,
+        status,
+        ...(message === undefined ? {} : { message: message.slice(0, 1_000) }),
+        updatedAt: this.now(),
+      })
+      await this.kv.set(this.controlKey(next.id), next as never)
+      return next
+    })
   }
 
   async removeControl(id: string): Promise<void> {
     await this.kv.remove(this.controlKey(id))
   }
 
+  /** Drops finished control outcomes older than `before`; pending work is always kept. */
+  async pruneControls(before: number): Promise<void> {
+    return await this.withLock(async () => {
+      for (const control of await this.controls()) {
+        if (control.status === "pending") continue
+        if ((control.updatedAt ?? control.at) >= before) continue
+        await this.kv.remove(this.controlKey(control.id))
+      }
+    })
+  }
+
   async updateSettings(mutation: (settings: Settings) => Settings, updatedBy: string): Promise<Settings> {
-    const lock = await this.mutex.acquire()
-    if (!lock) throw new Error("Taskfeed state lock is unavailable")
-    try {
+    return await this.withLock(async () => {
       const current = await this.settings()
       const next = SettingsSchema.parse({
         ...mutation(current),
@@ -334,21 +321,11 @@ export class ProjectStore {
       })
       await this.kv.set(this.settingsKey(), next as never)
       return next
-    } finally {
-      await lock.release()
-    }
+    })
   }
 
   async projectKeys(): Promise<string[]> {
-    const keys: string[] = []
-    let after: string | undefined
-    for (;;) {
-      const page = await this.kv.scan({ prefix: `${this.projectKey}/`, ...(after === undefined ? {} : { after }), limit: 100 })
-      keys.push(...page.entries.map((entry) => entry.key))
-      if (page.next === undefined) break
-      after = page.next
-    }
-    return keys
+    return (await this.scanPages(`${this.projectKey}/`)).map((entry) => entry.key)
   }
 
   /**
@@ -357,46 +334,12 @@ export class ProjectStore {
    * this prefix and are released separately through fencing.
    */
   async resetProjectState(): Promise<void> {
-    const lock = await this.mutex.acquire()
-    if (!lock) throw new Error("Taskfeed state lock is unavailable")
-    try {
+    return await this.withLock(async () => {
       const generation = this.schedulerGenerationKey()
       for (const key of await this.projectKeys()) {
         if (key === generation) continue
         await this.kv.remove(key)
       }
-    } finally {
-      await lock.release()
-    }
-  }
-}
-
-export class MemoryKV implements KVPort {
-  private readonly values = new Map<string, Schema.Json>()
-
-  async get(key: string): Promise<Schema.Json | undefined> {
-    const value = this.values.get(key)
-    return value === undefined ? undefined : structuredClone(value)
-  }
-
-  async set(key: string, value: Schema.Json): Promise<void> {
-    this.values.set(key, structuredClone(value))
-  }
-
-  async remove(key: string): Promise<void> {
-    this.values.delete(key)
-  }
-
-  async scan(options: { prefix: string; after?: string; limit?: number }): Promise<{
-    entries: readonly { key: string; value: Schema.Json }[]
-    next?: string
-  }> {
-    const entries = [...this.values.entries()]
-      .filter(([key]) => key.startsWith(options.prefix) && (options.after === undefined || key > options.after))
-      .sort(([left], [right]) => left.localeCompare(right))
-      .slice(0, options.limit ?? 100)
-      .map(([key, value]) => ({ key, value: structuredClone(value) }))
-    const last = entries.at(-1)?.key
-    return { entries, ...(entries.length === (options.limit ?? 100) && last !== undefined ? { next: last } : {}) }
+    })
   }
 }

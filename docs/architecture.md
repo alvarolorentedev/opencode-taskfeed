@@ -24,13 +24,13 @@ Taskfeed and Flowgraph are sibling OpenCode plugins. Neither requires the other.
 ```text
 src/
   core/              portable contracts, state machine, approval parser, comments
-  configuration/     strict YAML schema, repository discovery
+  config/            strict YAML schema, repository discovery
   storage/           native KV job store, leases, global capacity
   sources/github/    gh CLI adapter
   executors/native/  existing OpenCode agent execution
   executors/flowgraph/ Flowgraph RPC adapter + worktree location worker
   workspaces/        OpenCode worktrees, Git branches, publication
-  runtime/           plugin wiring, scheduler engine, RPC actions, recovery
+  runtime/           plugin lifecycle, scheduler, job reconciliation, RPC actions
   tui.tsx            native OpenCode TUI page
   rpc.ts             shared typed RPC contract
   index.ts           server plugin entry

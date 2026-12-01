@@ -14,12 +14,7 @@ import type {
 import type { Logger } from "../../util/logger.js"
 import type { NativeBridge, NativeMessage, NativeSession } from "./bridge.js"
 import { buildNativePrompt } from "./prompt.js"
-import type { TrustedContextSnapshot } from "./bridge.js"
-
-export interface NativeTrustProvider {
-  snapshot(directory: string): Promise<TrustedContextSnapshot>
-  configSnapshot(directory: string): Promise<string>
-}
+import { changedKeys, type TrustedContextProvider, type TrustedContextSnapshot } from "./trust.js"
 
 const AGENT_READY_TIMEOUT_MS = 10_000
 
@@ -30,13 +25,8 @@ function errorText(error: unknown): string {
 function snapshotDifference(active: TrustedContextSnapshot, trusted: TrustedContextSnapshot): string[] {
   const differences: string[] = []
   if (active.configHash !== trusted.configHash) differences.push("executable policy")
-  const keys = (left: Readonly<Record<string, string>>, right: Readonly<Record<string, string>>, label: string) => {
-    for (const key of new Set([...Object.keys(left), ...Object.keys(right)])) {
-      if (left[key] !== right[key]) differences.push(`${label}:${key}`)
-    }
-  }
-  keys(active.agents, trusted.agents, "agent")
-  keys(active.plugins, trusted.plugins, "plugin")
+  differences.push(...changedKeys(active.agents, trusted.agents).map((key) => `agent:${key}`))
+  differences.push(...changedKeys(active.plugins, trusted.plugins).map((key) => `plugin:${key}`))
   return differences
 }
 
@@ -47,7 +37,7 @@ export class NativeExecutor implements Executor {
   constructor(
     private readonly bridge: NativeBridge,
     private readonly logger: Logger,
-    private readonly trust?: NativeTrustProvider,
+    private readonly trust?: TrustedContextProvider,
   ) {}
 
   async validate(input: { name: string; canonicalDirectory: string }): Promise<void> {

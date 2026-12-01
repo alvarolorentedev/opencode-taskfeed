@@ -1,7 +1,7 @@
 import path from "node:path"
 import { z } from "zod"
 import type { Logger } from "../../util/logger.js"
-import type { KVPort } from "../../storage/jobs.js"
+import { schedulerGenerationKey, type KVPort } from "../../storage/jobs.js"
 import { FileMutex, isLockOwnerCurrent, projectLockPath, taskfeedRoot } from "../../storage/locks.js"
 import { stableHash, uuid } from "../../util/ids.js"
 import type { TrustedContextSnapshot } from "../native/bridge.js"
@@ -91,10 +91,6 @@ export function workerResponseKey(projectKey: string, directory: string, id: str
 
 export function workerCancelKey(projectKey: string, directory: string, id: string): string {
   return `flowgraph-worker/${projectKey}/cancelled/${workerKey(projectKey, directory)}/${id}`
-}
-
-export function workerSchedulerGenerationKey(projectKey: string): string {
-  return `${projectKey}/scheduler-generation`
 }
 
 export function workerAdmissionKey(projectKey: string, directory: string, id: string): string {
@@ -287,7 +283,7 @@ export class FlowgraphWorker {
       }
     }
     if (!(await claim?.isHeld())) return this.failure(request, "claim_lost", "Flowgraph worker claim was lost before admission")
-    const generation = await this.options.kv.get(workerSchedulerGenerationKey(this.options.projectKey))
+    const generation = await this.options.kv.get(schedulerGenerationKey(this.options.projectKey))
     if (generation !== request.generation) {
       return this.failure(request, "obsolete_generation", "Flowgraph request belongs to an obsolete scheduler generation")
     }

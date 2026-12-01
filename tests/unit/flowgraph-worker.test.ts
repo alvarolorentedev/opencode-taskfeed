@@ -9,12 +9,12 @@ import {
   workerReadyKey,
   workerRequestPrefix,
   workerResponseKey,
-  workerSchedulerGenerationKey,
   type WorkerRequest,
 } from "../../src/executors/flowgraph/worker.js"
-import { MemoryKV } from "../../src/storage/jobs.js"
+import { MemoryKV } from "../helpers/memory.js"
+import { schedulerGenerationKey } from "../../src/storage/jobs.js"
 import { CapacityManager } from "../../src/storage/capacity.js"
-import { MemoryLogger } from "../../src/util/logger.js"
+import { MemoryLogger } from "../helpers/memory.js"
 import { createJob } from "../../src/core/state.js"
 import { JobSchema } from "../../src/core/types.js"
 import { stableHash } from "../../src/util/ids.js"
@@ -132,7 +132,7 @@ describe("Flowgraph worker lifecycle", () => {
     const calls: string[] = []
     const root = await temp()
     const capacity = await setup(kv, root)
-    await kv.set(workerSchedulerGenerationKey(projectKey), "gen1" as never)
+    await kv.set(schedulerGenerationKey(projectKey), "gen1" as never)
     const expired = await request(kv, { id: "expired", expiresAt: Date.now() - 1 })
     const cancelled = await request(kv, { id: "cancelled" })
     await kv.set(workerCancelKey(projectKey, directory, cancelled.id), { at: Date.now() } as never)
@@ -152,7 +152,7 @@ describe("Flowgraph worker lifecycle", () => {
     const calls: string[] = []
     const root = await temp()
     const capacity = await setup(kv, root)
-    await kv.set(workerSchedulerGenerationKey(projectKey), "gen1" as never)
+    await kv.set(schedulerGenerationKey(projectKey), "gen1" as never)
     await kv.set(workerReadyKey(projectKey, directory), { at: Date.now() } as never)
     const client = new WorkerFlowgraphClient({
       kv,
@@ -177,7 +177,7 @@ describe("Flowgraph worker lifecycle", () => {
     const calls: string[] = []
     const root = await temp()
     const capacity = await setup(kv, root)
-    await kv.set(workerSchedulerGenerationKey(projectKey), "gen2" as never)
+    await kv.set(schedulerGenerationKey(projectKey), "gen2" as never)
     const obsolete = await request(kv, { id: "obsolete", generation: "gen1" })
     const untrusted = await request(kv, {
       id: "untrusted",
@@ -200,7 +200,7 @@ describe("Flowgraph worker lifecycle", () => {
     const calls: string[] = []
     const root = await temp()
     const capacity = await setup(kv, root)
-    await kv.set(workerSchedulerGenerationKey(projectKey), "gen1" as never)
+    await kv.set(schedulerGenerationKey(projectKey), "gen1" as never)
     await request(kv, { id: "queued-while-down" })
     const first = await worker({ kv, calls, claimRoot: root, capacity })
     await first.stop()
@@ -217,7 +217,7 @@ describe("Flowgraph worker lifecycle", () => {
       const calls: string[] = []
       const root = await temp()
       const capacity = await setup(kv, root)
-      await kv.set(workerSchedulerGenerationKey(projectKey), "gen1" as never)
+      await kv.set(schedulerGenerationKey(projectKey), "gen1" as never)
       const queued = await request(kv, { id: scenario })
       let release!: () => void
       let entered!: () => void
@@ -247,7 +247,7 @@ describe("Flowgraph worker lifecycle", () => {
       await ready
       if (scenario === "expired") await kv.set(`${workerRequestPrefix(projectKey, directory)}${queued.id}`, { ...queued, expiresAt: Date.now() - 1 } as never)
       if (scenario === "cancelled") await kv.set(workerCancelKey(projectKey, directory, queued.id), { at: Date.now() } as never)
-      if (scenario === "generation") await kv.set(workerSchedulerGenerationKey(projectKey), "gen2" as never)
+      if (scenario === "generation") await kv.set(schedulerGenerationKey(projectKey), "gen2" as never)
       if (scenario === "claim") {
         const key = stableHash(`${projectKey}\0${directory}`, 40)
         await rm(path.join(root, "flowgraph-worker", key, `${stableHash(queued.id, 40)}.lock`), { recursive: true, force: true })
@@ -275,7 +275,7 @@ describe("Flowgraph worker lifecycle", () => {
       const calls: string[] = []
       const root = await temp()
       const capacity = await setup(kv, root)
-      await kv.set(workerSchedulerGenerationKey(projectKey), "gen1" as never)
+      await kv.set(schedulerGenerationKey(projectKey), "gen1" as never)
       const queued = await request(kv, {
         id: scenario,
         ...(scenario === "attempt" ? { input: { workflowID: "wf", objective: "x", requestID: "tf:job_1:2" } } : {}),
@@ -299,7 +299,7 @@ describe("Flowgraph worker lifecycle", () => {
     const calls: string[] = []
     const root = await temp()
     const capacity = await setup(kv, root)
-    await kv.set(workerSchedulerGenerationKey(projectKey), "gen1" as never)
+    await kv.set(schedulerGenerationKey(projectKey), "gen1" as never)
     const stored = (await kv.get(`${projectKey}/jobs/${jobID}`)) as Record<string, unknown>
     await kv.set(`${projectKey}/jobs/${jobID}`, { ...stored, status: "awaiting_approval", capacity: null } as never)
     await request(kv, {
@@ -319,7 +319,7 @@ describe("Flowgraph worker lifecycle", () => {
     const calls: string[] = []
     const root = await temp()
     const capacity = await setup(kv, root)
-    await kv.set(workerSchedulerGenerationKey(projectKey), "gen1" as never)
+    await kv.set(schedulerGenerationKey(projectKey), "gen1" as never)
     await request(kv, { id: "contended" })
     const first = new FlowgraphWorker({
       kv,
@@ -354,7 +354,7 @@ describe("Flowgraph worker lifecycle", () => {
     const calls: string[] = []
     const root = await temp()
     const capacity = await setup(kv, root)
-    await kv.set(workerSchedulerGenerationKey(projectKey), "gen1" as never)
+    await kv.set(schedulerGenerationKey(projectKey), "gen1" as never)
     const first = await request(kv, { id: "same" })
     await kv.set(`${workerRequestPrefix(projectKey, directory)}same-copy`, first as never)
     const one = await worker({ kv, calls, claimRoot: root, capacity })
