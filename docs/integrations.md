@@ -56,7 +56,7 @@ Native-agent request-changes decisions continue the same session and worktree, b
 
 ## Flowgraph (experimental)
 
-Flowgraph execution is opt-in and experimental in the `0.1.0-alpha.6` release. Native-agent execution does not require Flowgraph.
+Flowgraph execution is opt-in and experimental. The stable native-agent execution does not require Flowgraph.
 
 Taskfeed uses Flowgraph's public RPC:
 

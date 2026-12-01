@@ -17,7 +17,7 @@ Taskfeed
               existing SDLC, agents and routing
 ```
 
-Taskfeed and Flowgraph are sibling OpenCode plugins. Neither requires the other. Native agent execution is always available and is the supported alpha workflow. Workflow execution is experimental, opt-in, and uses Flowgraph's public location-scoped RPC.
+Taskfeed and Flowgraph are sibling OpenCode plugins. Neither requires the other. Native agent execution is always available and is the supported stable workflow. Workflow execution is experimental, opt-in, and uses Flowgraph's public location-scoped RPC.
 
 ## Module layout
 
