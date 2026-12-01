@@ -179,7 +179,7 @@ try {
   } else {
     run(bun, ["pm", "pack", "--destination", packDir, "--ignore-scripts", "--quiet"], root)
   }
-  const tarballs = readdirSync(packDir).filter((name) => name.endsWith(".tgz"))
+  const tarballs = readdirSync(packDir).filter((name) => name.endsWith(".tgz") && !name.startsWith("._"))
   assert.equal(tarballs.length, 1, "expected exactly one packed tarball")
   const tarball = path.join(packDir, tarballs[0]!)
 

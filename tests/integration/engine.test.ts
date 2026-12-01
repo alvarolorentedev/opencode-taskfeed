@@ -55,6 +55,8 @@ class FakeSource implements WorkSource {
   comments: Array<{ marker: string; body: string; id: number }> = []
   labels: Array<{ add: string[]; remove: string[] }> = []
   loadContextError?: Error
+  listReadyError?: Error
+  listReadyCalls = 0
   private nextComment = 100
   constructor(issue: IssueTask) {
     this.issues = [issue]
@@ -64,6 +66,8 @@ class FakeSource implements WorkSource {
   }
   async ensureLabels() {}
   async listReady(input: { triggerLabels: readonly string[]; enqueueUsers: readonly string[] }) {
+    this.listReadyCalls++
+    if (this.listReadyError) throw this.listReadyError
     return {
       issues: this.issues
         .filter((issue) => input.triggerLabels.every((label) => issue.labels.includes(label)))
@@ -289,6 +293,7 @@ async function setup(input: {
   kv?: MemoryKV
   capacity?: CapacityPort
   capacityLimit?: number
+  now?: () => number
   workspace?: FakeWorkspace
   publisher?: FakePublisher
   leader?: { value: boolean }
@@ -337,13 +342,42 @@ async function setup(input: {
     provider: backends,
     logger: new MemoryLogger(),
     canLead: input.canLead ?? true,
-    now: () => Date.now(),
+    now: input.now ?? (() => Date.now()),
     decisionPollMs: 0,
   })
   return { engine, source, executor, workspace, publisher, store, kv, capacity, leaderState, config }
 }
 
 describe("scheduler and approval flows", () => {
+  it("retains GitHub poll failures and retries with bounded backoff", async () => {
+    let now = 100_000
+    const source = new FakeSource(issue())
+    source.listReadyError = new Error("GitHub unavailable")
+    const { engine } = await setup({ execution: "agent", source, now: () => now })
+
+    await engine.tick()
+    let scheduler = (await engine.snapshot()).scheduler
+    expect(scheduler.lastPollAt).toBe(now)
+    expect(scheduler.lastSuccessfulPollAt).toBeNull()
+    expect(scheduler.lastError).toContain("GitHub poll failed: GitHub unavailable")
+
+    source.listReadyError = undefined
+    now += 5_000
+    await engine.tick()
+    scheduler = (await engine.snapshot()).scheduler
+    expect(source.listReadyCalls).toBe(1)
+    expect(scheduler.lastError).toContain("GitHub poll failed")
+    expect(scheduler.lastSuccessfulPollAt).toBeNull()
+
+    now += 5_000
+    await engine.tick()
+    scheduler = (await engine.snapshot()).scheduler
+    expect(source.listReadyCalls).toBe(2)
+    expect(scheduler.lastPollAt).toBe(now)
+    expect(scheduler.lastSuccessfulPollAt).toBe(now)
+    expect(scheduler.lastError).toBeNull()
+  })
+
   it("Scenario A/C: native execution publishes a remote artifact, waits for approval, and reworks the same session", async () => {
     const { engine, source, executor, publisher } = await setup({ execution: "agent" })
     await engine.tick()

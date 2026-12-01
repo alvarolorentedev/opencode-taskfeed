@@ -56,7 +56,7 @@ Request-changes decisions continue the same session and worktree, bounded by `ma
 
 ## Flowgraph (experimental)
 
-Flowgraph execution is opt-in and experimental in the `0.1.0-alpha.5` release. The native workflow does not require it.
+Flowgraph execution is opt-in and experimental in the `0.1.0-alpha.6` release. The native workflow does not require it.
 
 Taskfeed uses Flowgraph's public RPC:
 

@@ -1,5 +1,5 @@
 import path from "node:path"
-import { lstat } from "node:fs/promises"
+import { lstat, realpath } from "node:fs/promises"
 import type { CommandRunner } from "../util/process.js"
 import { CommandFailure } from "../util/process.js"
 import type { Logger } from "../util/logger.js"
@@ -53,9 +53,12 @@ export class NativeWorkspaceProvider implements WorkspaceProvider {
       throw new Error(`Could not create isolated worktree: ${error instanceof Error ? error.message : String(error)}`)
     }
     const directory = path.resolve(created.directory)
-    if (directory === path.resolve(this.options.canonicalDirectory)) {
-      await this.removeOwned(directory, true).catch(() => undefined)
+    if (await sameDirectory(directory, this.options.canonicalDirectory)) {
       throw new Error("OpenCode returned the canonical checkout instead of a worktree")
+    }
+    const directoryInfo = await lstat(directory)
+    if (!directoryInfo.isDirectory() || directoryInfo.isSymbolicLink()) {
+      throw new Error("OpenCode returned a worktree path that is not a real directory")
     }
     try {
       const exists = await this.branchExists(branch)
@@ -122,14 +125,14 @@ export class NativeWorkspaceProvider implements WorkspaceProvider {
       throw new Error("Refusing to remove a worktree whose branch is not Taskfeed-owned")
     }
     const inventory = await this.options.worktree.list({ projectID: this.options.projectID })
-    const entry = inventory.find((item) => path.resolve(item.directory) === path.resolve(workspace.directory))
+    const entry = await findSameDirectory(inventory, workspace.directory)
     if (!entry) throw new Error("Refusing to remove a directory absent from worktree inventory")
-    if (path.resolve(workspace.directory) === path.resolve(this.options.canonicalDirectory)) {
+    if (await sameDirectory(workspace.directory, this.options.canonicalDirectory)) {
       throw new Error("Refusing to remove the canonical checkout")
     }
     await this.options.worktree.remove({
       projectID: this.options.projectID,
-      directory: workspace.directory,
+      directory: entry.directory,
       force: false,
     })
   }
@@ -155,8 +158,26 @@ export class NativeWorkspaceProvider implements WorkspaceProvider {
   }
 
   private async removeOwned(directory: string, force: boolean): Promise<void> {
+    if (await sameDirectory(directory, this.options.canonicalDirectory)) {
+      throw new Error("Refusing to remove the canonical checkout")
+    }
     const inventory = await this.options.worktree.list({ projectID: this.options.projectID })
-    if (!inventory.some((item) => path.resolve(item.directory) === path.resolve(directory))) return
-    await this.options.worktree.remove({ projectID: this.options.projectID, directory, force })
+    const entry = await findSameDirectory(inventory, directory)
+    if (!entry) return
+    await this.options.worktree.remove({ projectID: this.options.projectID, directory: entry.directory, force })
   }
+}
+
+async function sameDirectory(first: string, second: string): Promise<boolean> {
+  return (await realpath(first)) === (await realpath(second))
+}
+
+async function findSameDirectory(
+  inventory: readonly { directory: string }[],
+  directory: string,
+): Promise<{ directory: string } | undefined> {
+  for (const entry of inventory) {
+    if (await sameDirectory(entry.directory, directory)) return entry
+  }
+  return undefined
 }

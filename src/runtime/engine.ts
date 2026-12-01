@@ -108,6 +108,9 @@ export class TaskfeedEngine {
   private backend?: ReadyBackends
   private nextPollAt = 0
   private lastPollAt: number | null = null
+  private lastSuccessfulPollAt: number | null = null
+  private pollFailures = 0
+  private pollError: string | null = null
   private lastError: string | null = null
   private leaderActive = false
   private warnings: string[] = []
@@ -330,7 +333,8 @@ export class TaskfeedEngine {
         capacityAvailable,
         pollIntervalSeconds: config?.scheduler.poll_interval_seconds ?? 60,
         lastPollAt: this.lastPollAt,
-        lastError: this.lastError,
+        lastSuccessfulPollAt: this.lastSuccessfulPollAt,
+        lastError: this.pollError ?? this.lastError,
       },
       jobs: jobs.map((job) => toJobView(job, queueReasonsByJob.get(job.jobID) ?? null)),
       controls,
@@ -934,6 +938,9 @@ export class TaskfeedEngine {
     this.warnings = []
     this.lastError = null
     this.lastPollAt = null
+    this.lastSuccessfulPollAt = null
+    this.pollFailures = 0
+    this.pollError = null
     this.nextPollAt = 0
     this.prepared = false
     this.preparedHash = undefined
@@ -1870,7 +1877,6 @@ export class TaskfeedEngine {
         triggerLabels: backend.config.config.source.labels,
         enqueueUsers: backend.config.enqueueUsers,
       })
-      this.nextPollAt = now + backend.config.config.scheduler.poll_interval_seconds * 1_000
       for (const skipped of listing.skipped) this.addWarning(`Skipped #${skipped.number}: ${skipped.reason}`)
       for (const issue of listing.issues) {
         const taskKey = taskKeyFor(issue.repository, issue.number)
@@ -1914,11 +1920,20 @@ export class TaskfeedEngine {
       }
       // Admission evidence is durable. Consuming the trigger label at dispatch
       // does not withdraw an already admitted queued or retried job.
+      this.lastSuccessfulPollAt = now
+      this.pollFailures = 0
+      this.pollError = null
+      this.nextPollAt = now + backend.config.config.scheduler.poll_interval_seconds * 1_000
     } catch (error) {
-      this.nextPollAt = now + Math.min(900, backend.config.config.scheduler.poll_interval_seconds * 1_000 * 2)
-      this.lastError = `GitHub poll failed: ${errorMessage(error)}`
-      this.addWarning(this.lastError)
-      this.options.logger.warn("GitHub poll failed", { error: this.lastError })
+      this.pollFailures = Math.min(this.pollFailures + 1, 4)
+      const delaySeconds = Math.min(
+        3_600,
+        backend.config.config.scheduler.poll_interval_seconds * 2 ** this.pollFailures,
+      )
+      this.nextPollAt = now + delaySeconds * 1_000
+      this.pollError = `GitHub poll failed: ${errorMessage(error)}`
+      this.addWarning(this.pollError)
+      this.options.logger.warn("GitHub poll failed", { error: errorMessage(error) })
     }
   }
 

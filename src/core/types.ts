@@ -399,6 +399,7 @@ export const SchedulerViewSchema = z.object({
   capacityAvailable: z.boolean(),
   pollIntervalSeconds: z.number().int().positive(),
   lastPollAt: z.number().int().nonnegative().nullable(),
+  lastSuccessfulPollAt: z.number().int().nonnegative().nullable(),
   lastError: z.string().nullable(),
 })
 export type SchedulerView = z.infer<typeof SchedulerViewSchema>
