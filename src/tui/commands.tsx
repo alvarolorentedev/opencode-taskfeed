@@ -1,7 +1,7 @@
 import type { RpcClient } from "@opencode/client/promise"
 import { usePlugin } from "@opencode/plugin/tui"
 import { TaskfeedRpc, type TaskfeedRpcDefinition } from "../rpc.js"
-import { TUI_COMMAND } from "../commands.js"
+import { TUI_COMMAND, TUI_DASHBOARD_PAGE } from "../commands.js"
 import type { MaintenanceFinding, ResetReport } from "../core/types.js"
 
 const PAGE = TUI_COMMAND
@@ -46,6 +46,10 @@ export function createTaskfeedCommandHandler(
       const raw = input?.trim() ?? ""
       const command = raw.toLowerCase()
       try {
+        if (command === "dashboard") {
+          context.ui.router.navigate({ type: "plugin", name: TUI_DASHBOARD_PAGE })
+          return
+        }
         if (command === "on" || command === "off") {
           await rpc().setAutomation({ enabled: command === "on" }, { location: { directory: location().directory } })
           toast(`Taskfeed automation ${command === "on" ? "enabled" : "disabled"}`, "success")

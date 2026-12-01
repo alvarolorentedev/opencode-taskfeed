@@ -60,9 +60,11 @@ Acceptance: exact schemas and location routing; legacy snapshot/control behavior
 
 ## Phase 3 — native TUI dashboard
 
-Files: add src/tui/dashboard.tsx and src/client/session-target.ts; modify src/tui.tsx, src/tui/commands.tsx, src/commands.ts, tests/real/tui-driver.py and targeted tests.
+Files: add src/tui/dashboard.tsx, src/client/dashboard.ts, src/client/session-target.ts and src/ui/links.ts; modify src/tui.tsx, src/tui/commands.tsx, src/commands.ts, src/client/activation.ts, tests/real/tui-driver.py, tests/real/opencode.test.ts and targeted tests.
 
-Steps: preserve /taskfeed page; exact normalized argument dashboard selects taskfeed-dashboard route, other command values remain unchanged; dashboard loads registry/overviews/capacity and shows availability, automation, counts, attention and actionable project/job details; project selection drills into existing page with registry-validated ref; session resolver fetches session.get, checks projectID and directory against workspaceDirectory ?? canonical, and only then navigates with router.navigate({type:\"session\",sessionID}); preserve operation confirmations; replace 3-second page polling with changed/server.connected events, 250ms dirty batching, generation cancellation and explicit refresh.
+Steps: preserve /taskfeed page; exact normalized argument dashboard selects taskfeed-dashboard route, other command values remain unchanged; dashboard loads registry/overviews/capacity and shows availability, automation, counts, attention and actionable project/job details; project selection drills into existing page with registry-validated ref; session resolver verifies workspaceDirectory ?? canonical through location.get, fetches session.get by ID, checks the returned projectID and exact session location directory, then navigates with router.navigate({type:\"session\",sessionID}); preserve operation confirmations; replace 3-second page polling with changed/server.connected events, 250ms dirty batching, generation cancellation and explicit refresh.
+
+Use OpenTUI's native `a` element only for validated HTTPS github.com issue and pull request URLs. The installed TUI context has no host `openExternal` API.
 
 Tests: slash routing regression for existing commands; project route validation; unavailable row retained; correct worktree session opens; mismatched/missing session does not navigate; refresh coalescing/disposal; existing delete/escape behavior. Extend real TUI driver only after unit tests.
 

@@ -4,7 +4,7 @@ import { Plugin, usePlugin } from "@opencode/plugin/tui"
 import type { RpcClient } from "@opencode/client/promise"
 import { TaskfeedRpc, type TaskfeedRpcDefinition } from "./rpc.js"
 import { createTaskfeedCommandHandler } from "./tui/commands.js"
-import { TUI_COMMAND } from "./commands.js"
+import { TUI_COMMAND, TUI_DASHBOARD_PAGE } from "./commands.js"
 import type {
   ControlOutcome,
   JobView,
@@ -13,6 +13,11 @@ import type {
 } from "./core/types.js"
 import { PLUGIN_VERSION } from "./version.js"
 import { TaskfeedActivationController } from "./client/activation.js"
+import { resolveSessionTarget } from "./client/session-target.js"
+import { withRequestTimeout } from "./client/request.js"
+import { ProjectRefSchema, type ProjectRef } from "./project-contract.js"
+import { TaskfeedDashboardPage } from "./tui/dashboard.js"
+import { safeGitHubUrl } from "./ui/links.js"
 
 const PAGE = TUI_COMMAND
 type TaskfeedClient = RpcClient<TaskfeedRpcDefinition>
@@ -77,11 +82,12 @@ function outcomeColor(theme: ReturnType<typeof usePlugin>["theme"], outcome: Con
   return theme.text.feedback.error.base
 }
 
-function TaskfeedPage() {
+function TaskfeedPage(props: { data?: Record<string, unknown> }) {
   const context = usePlugin()
-  const location = () => context.location ?? context.data.location.default()
+  const currentLocation = () => context.location ?? context.data.location.default()
   const rpc = (): TaskfeedClient => context.client.rpc(TaskfeedRpc)
   const [snapshot, setSnapshot] = createSignal<TaskfeedSnapshot | undefined>(undefined)
+  const [scopeDirectory, setScopeDirectory] = createSignal(currentLocation().directory)
   const [selectedID, setSelectedID] = createSignal<string | undefined>(undefined)
   const [error, setError] = createSignal<string | undefined>(undefined)
   const [loading, setLoading] = createSignal(true)
@@ -89,7 +95,11 @@ function TaskfeedPage() {
   const [modal, setModal] = createSignal(false)
   const [operation, setOperation] = createSignal<OperationState | undefined>(undefined)
   let unsubscribe: (() => void) | undefined
-  let timer: ReturnType<typeof setInterval> | undefined
+  let unsubscribeConnected: (() => void) | undefined
+  let timer: ReturnType<typeof setTimeout> | undefined
+  let requestController: AbortController | undefined
+  let navigationController: AbortController | undefined
+  let requestGeneration = 0
 
   const jobs = createMemo(() => snapshot()?.jobs ?? [])
   const applySnapshot = (next: TaskfeedSnapshot) => {
@@ -106,14 +116,51 @@ function TaskfeedPage() {
     return route.type === "plugin" && route.name === PAGE
   }
 
+  const requestedProject = (): ProjectRef | undefined => {
+    const value = props.data?.project
+    if (value === undefined) return undefined
+    const parsed = ProjectRefSchema.safeParse(value)
+    return parsed.success ? parsed.data : undefined
+  }
+
   const reload = async () => {
+    const generation = ++requestGeneration
+    requestController?.abort()
+    const controller = new AbortController()
+    requestController = controller
+    setLoading(true)
     try {
-      const next = await rpc().getSnapshot({}, { location: { directory: location().directory } })
+      const requestedValue = props.data?.project
+      const requested = requestedProject()
+      if (requestedValue !== undefined && !requested) throw new Error("Selected project reference is invalid")
+      let directory = currentLocation().directory
+      if (requested) {
+        const nativeLocation = await withRequestTimeout(controller.signal, 12_000, (signal) =>
+          context.client.location.get({ location: { directory: requested.canonical } }, { signal }),
+        )
+        if (
+          nativeLocation.directory !== requested.canonical ||
+          nativeLocation.project.id !== requested.id ||
+          nativeLocation.project.canonical !== requested.canonical
+        ) {
+          throw new Error("OpenCode project identity changed; refusing to open this Taskfeed project")
+        }
+        directory = nativeLocation.directory
+      }
+      const next = await withRequestTimeout(controller.signal, 12_000, (signal) =>
+        rpc().getSnapshot({}, { location: { directory }, signal }),
+      )
+      if (requested && (next.project.id !== requested.id || next.project.canonical !== requested.canonical)) {
+        throw new Error("Taskfeed returned a different project than the selected registry entry")
+      }
+      if (generation !== requestGeneration || controller.signal.aborted) return
+      setScopeDirectory(directory)
       applySnapshot(next)
     } catch (cause) {
+      if (generation !== requestGeneration || controller.signal.aborted) return
       setError(cause instanceof Error ? cause.message : String(cause))
     } finally {
-      setLoading(false)
+      if (generation === requestGeneration) setLoading(false)
     }
   }
 
@@ -168,7 +215,7 @@ function TaskfeedPage() {
     const current = snapshot()
     if (!current) return
     void action(current.scheduler.enabled ? "Disable automation" : "Enable automation", () =>
-      rpc().setAutomation({ enabled: !current.scheduler.enabled }, { location: { directory: location().directory } }),
+      rpc().setAutomation({ enabled: !current.scheduler.enabled }, { location: { directory: scopeDirectory() } }),
     )
   }
 
@@ -176,7 +223,7 @@ function TaskfeedPage() {
     const current = snapshot()
     if (!current) return
     void action(current.scheduler.paused ? "Resume scheduling" : "Pause scheduling", () =>
-      rpc().setPaused({ paused: !current.scheduler.paused }, { location: { directory: location().directory } }),
+      rpc().setPaused({ paused: !current.scheduler.paused }, { location: { directory: scopeDirectory() } }),
     )
   }
 
@@ -184,7 +231,7 @@ function TaskfeedPage() {
     const job = selected()
     if (!job) return
     void action("Dispatch job", () =>
-      rpc().dispatch({ jobID: job.jobID }, { location: { directory: location().directory } }),
+      rpc().dispatch({ jobID: job.jobID }, { location: { directory: scopeDirectory() } }),
     )
   }
 
@@ -193,7 +240,7 @@ function TaskfeedPage() {
     if (!job) return
     void action(
       "Cancel job",
-      () => rpc().cancel({ jobID: job.jobID }, { location: { directory: location().directory } }),
+      () => rpc().cancel({ jobID: job.jobID }, { location: { directory: scopeDirectory() } }),
       { title: "Cancel execution", message: `Cancel #${job.task.issueNumber}? The workspace is retained.` },
     )
   }
@@ -206,7 +253,7 @@ function TaskfeedPage() {
       () =>
         rpc().retry(
           { jobID: job.jobID, authorizeExtraAttempt: true },
-          { location: { directory: location().directory } },
+          { location: { directory: scopeDirectory() } },
         ),
       {
         title: "Retry job",
@@ -220,7 +267,7 @@ function TaskfeedPage() {
     if (!job) return
     void action(
       "Recover job",
-      () => rpc().recover({ jobID: job.jobID }, { location: { directory: location().directory } }),
+      () => rpc().recover({ jobID: job.jobID }, { location: { directory: scopeDirectory() } }),
       {
         title: "Recover blocked job",
         message: `Verify that Taskfeed #${job.task.issueNumber} has no active prompt, background work or permission, then release its retained capacity? The worktree is kept.`,
@@ -237,7 +284,7 @@ function TaskfeedPage() {
     }
     void action(
       "Accept orphan recovery",
-      () => rpc().recoverOrphan({ jobID: job.jobID }, { location: { directory: location().directory } }),
+      () => rpc().recoverOrphan({ jobID: job.jobID }, { location: { directory: scopeDirectory() } }),
       {
         title: "Accept orphan recovery",
         message: `Taskfeed must confirm that the native session for #${job.task.issueNumber} no longer exists and that no other execution for this job and attempt is discoverable and active. Taskfeed cannot prove that nothing else is running. Continuing means you accept responsibility for that remaining uncertainty. Only this job's capacity reservation is released; the worktree, branch, commits, admission evidence and attempt history are kept, and the job is marked failed so the normal retry action can start the same issue again.`,
@@ -276,7 +323,7 @@ function TaskfeedPage() {
         }
         const next = await rpc().deleteJob(
           { jobID: job.jobID, ...(ambiguous ? { authorizeAmbiguous: true } : {}) },
-          { location: { directory: location().directory } },
+          { location: { directory: scopeDirectory() } },
         )
         applySnapshot(next)
         setOperation({ label, outcome: "succeeded", message: `Job ${job.jobID} removed; its capacity reservation was released.` })
@@ -315,7 +362,7 @@ function TaskfeedPage() {
         return
       }
       await action(`Re-enqueue #${issueNumber}`, () =>
-        rpc().reEnqueue({ issueNumber }, { location: { directory: location().directory } }),
+        rpc().reEnqueue({ issueNumber }, { location: { directory: scopeDirectory() } }),
       )
     })()
   }
@@ -325,7 +372,7 @@ function TaskfeedPage() {
     if (!job) return
     void action(
       "Clean up workspace",
-      () => rpc().cleanupWorkspace({ jobID: job.jobID }, { location: { directory: location().directory } }),
+      () => rpc().cleanupWorkspace({ jobID: job.jobID }, { location: { directory: scopeDirectory() } }),
       {
         title: "Remove worktree",
         message: `Remove the clean worktree for #${job.task.issueNumber}? The branch and commits are kept.`,
@@ -338,11 +385,11 @@ function TaskfeedPage() {
     if (!job) return
     if (job.status === "paused") {
       void action("Resume workflow", () =>
-        rpc().resumeWorkflow({ jobID: job.jobID }, { location: { directory: location().directory } }),
+        rpc().resumeWorkflow({ jobID: job.jobID }, { location: { directory: scopeDirectory() } }),
       )
     } else {
       void action("Pause workflow", () =>
-        rpc().pauseWorkflow({ jobID: job.jobID }, { location: { directory: location().directory } }),
+        rpc().pauseWorkflow({ jobID: job.jobID }, { location: { directory: scopeDirectory() } }),
       )
     }
   }
@@ -353,14 +400,39 @@ function TaskfeedPage() {
       setOperation({ label: "Open native session", outcome: "refused", message: "No native session is associated with this job" })
       return
     }
-    try {
-      if (context.ui.tabs.enabled()) context.ui.tabs.focus(job.sessionID)
-      context.ui.router.navigate({ type: "session", sessionID: job.sessionID })
-    } catch (cause) {
+    const state = snapshot()
+    if (!state || busy()) return
+    setBusy(true)
+    navigationController?.abort()
+    const navigation = new AbortController()
+    navigationController = navigation
+    void resolveSessionTarget({
+      client: context.client,
+      project: { id: state.project.id, canonical: state.project.canonical },
+      sessionID: job.sessionID,
+      workspaceDirectory: job.workspaceDirectory,
+      signal: navigation.signal,
+    }).then((target) => {
+      if (navigation.signal.aborted) return
+      if (!target.ok) {
+        const message = `Session navigation refused: ${target.reason}`
+        setOperation({ label: "Open native session", outcome: "refused", message })
+        toast(message, "warning")
+        return
+      }
+      if (context.ui.tabs.enabled()) context.ui.tabs.focus(target.sessionID)
+      context.ui.router.navigate({ type: "session", sessionID: target.sessionID })
+    }).catch((cause) => {
+      if (navigation.signal.aborted) return
       const message = cause instanceof Error ? cause.message : String(cause)
       setOperation({ label: "Open native session", outcome: "failed", message })
       toast(message, "error")
-    }
+    }).finally(() => {
+      if (navigationController === navigation) {
+        navigationController = undefined
+        setBusy(false)
+      }
+    })
   }
 
   context.keymap.layer(() => ({
@@ -391,14 +463,21 @@ function TaskfeedPage() {
   onMount(() => {
     void reload()
     unsubscribe = rpc().events.on("changed", (event) => {
-      if (event.location.directory !== location().directory) return
-      void reload()
+      if (event.location.directory !== scopeDirectory()) return
+      if (timer) clearTimeout(timer)
+      timer = setTimeout(() => void reload(), 250)
     })
-    timer = setInterval(() => void reload(), 3_000)
+    unsubscribeConnected = context.data.on("server.connected", () => void reload())
   })
   onCleanup(() => {
     unsubscribe?.()
-    if (timer) clearInterval(timer)
+    unsubscribeConnected?.()
+    requestController?.abort()
+    const pendingNavigation = navigationController
+    navigationController = undefined
+    pendingNavigation?.abort()
+    requestGeneration++
+    if (timer) clearTimeout(timer)
   })
 
   const current = () => snapshot()
@@ -407,7 +486,7 @@ function TaskfeedPage() {
   return (
     <box flexDirection="column" padding={1}>
       <text fg={context.theme.text.base}>
-        TASKFEED — Current project
+        TASKFEED — {requestedProject() ? snapshot()?.project.canonical ?? "Selected project" : "Current project"}
         <span style={{ fg: context.theme.text.faint }}> · {PLUGIN_VERSION}</span>
       </text>
       <Show when={current()} fallback={<text fg={context.theme.text.muted}>{loading() ? "Loading Taskfeed…" : error()}</text>}>
@@ -504,8 +583,16 @@ function TaskfeedPage() {
                     <text fg={context.theme.text.muted}>Commit: {item().commitSHA}</text>
                   </Show>
                   <Show when={item().pullRequestURL}>
-                    <text fg={context.theme.text.muted}>Draft PR: {item().pullRequestURL}</text>
+                    {(url) => {
+                      const href = safeGitHubUrl(url())
+                      return <text fg={context.theme.text.muted}>Draft PR: {href ? <a href={href}>{url()}</a> : url()}</text>
+                    }}
                   </Show>
+                  <text fg={context.theme.text.muted}>
+                    GitHub issue: {safeGitHubUrl(item().task.issueURL)
+                      ? <a href={safeGitHubUrl(item().task.issueURL)!}>#{item().task.issueNumber}</a>
+                      : item().task.issueURL}
+                  </text>
                   <Show when={item().publication?.status === "local_only" || item().publication?.status === "disabled"}>
                     <text fg={context.theme.text.feedback.warning.base}>
                       Local-only: external review artifact unavailable
@@ -556,7 +643,14 @@ function TaskfeedPage() {
 export default Plugin.define({
   id: "taskfeed.tui",
   setup(context) {
-    const location = () => context.location ?? context.data.location.default()
+    const location = () => {
+      const route = context.ui.router.current()
+      if (route.type === "plugin" && route.name === PAGE && route.data?.project !== undefined) {
+        const project = ProjectRefSchema.safeParse(route.data.project)
+        if (project.success) return { directory: project.data.canonical }
+      }
+      return context.location ?? context.data.location.default()
+    }
     const rpc = () => context.client.rpc(TaskfeedRpc)
     const activation = new TaskfeedActivationController({
       client: () => context.client,
@@ -584,7 +678,11 @@ export default Plugin.define({
 
     const unregister = context.ui.router.register({
       name: PAGE,
-      render: () => <TaskfeedPage />,
+      render: (props) => <TaskfeedPage data={props.data} />,
+    })
+    const unregisterDashboard = context.ui.router.register({
+      name: TUI_DASHBOARD_PAGE,
+      render: () => <TaskfeedDashboardPage />,
     })
     void activation.restore()
     const unsubscribeConnected = context.data.on("server.connected", () => void activation.restore())
@@ -608,6 +706,7 @@ export default Plugin.define({
       unsubscribeConnected()
       activation.dispose()
       unregister()
+      unregisterDashboard()
     }
   },
 })

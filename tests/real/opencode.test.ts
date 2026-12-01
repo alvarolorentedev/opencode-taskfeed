@@ -748,6 +748,31 @@ describe.skipIf(!enabled)("real OpenCode runtime", () => {
     }
   }, 180_000)
 
+  it("opens the centralized Taskfeed dashboard and drills into a registered project in the real TUI", async () => {
+    const repo = await makeRepo({ execution: "agent", publication: false })
+    const configPath = path.join(repo.project, ".taskfeed", "config.yaml")
+    const config = await readFile(configPath, "utf8")
+    await writeFile(configPath, config.replace("  enabled: true\n", "  enabled: false\n"))
+    const out = path.join(repo.root, "tui-dashboard.txt")
+    try {
+      await exec("python3", [
+        path.resolve(import.meta.dirname, "tui-driver.py"),
+        "--root", repo.root,
+        "--project", repo.project,
+        "--out", out,
+        "--mode", "dashboard",
+        "--binary", opencodeBin(),
+      ], { timeout: 120_000 })
+    } catch (error) {
+      const transcript = await readFile(out, "utf8").catch(() => "<no TUI transcript>")
+      throw new Error(`${error instanceof Error ? error.message : String(error)}\n\n${transcript.slice(-12_000)}`)
+    }
+    const rendered = await readFile(out, "utf8")
+    expect(rendered).toContain("Allprojects")
+    expect(rendered).toContain("owner/repo")
+    expect(rendered).toContain("Automation:")
+  }, 150_000)
+
   it("runs a project-defined native agent in a real worktree", async () => {
     const modelPort = await freePort()
     const modelServer = mockModelServer()

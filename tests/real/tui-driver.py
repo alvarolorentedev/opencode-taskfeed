@@ -19,7 +19,7 @@ parser = argparse.ArgumentParser()
 parser.add_argument("--root", required=True)
 parser.add_argument("--project", required=True)
 parser.add_argument("--out", required=True)
-parser.add_argument("--mode", choices=["escape", "delete"], required=True)
+parser.add_argument("--mode", choices=["escape", "delete", "dashboard"], required=True)
 parser.add_argument("--binary", required=True)
 args = parser.parse_args()
 
@@ -100,6 +100,22 @@ def wait_for(needle, seconds):
 try:
     if not wait_for("Ask anything", 40):
         raise SystemExit("TUI prompt did not render")
+    if args.mode == "dashboard":
+        send(b"/taskfeed dashboard\r")
+        # ANSI cursor positioning means the captured plain transcript can
+        # concatenate adjacent words, so assert stable text fragments.
+        if not wait_for("Allprojects", 30):
+            send(b"\r")
+            if not wait_for("Allprojects", 30):
+                raise SystemExit("Taskfeed dashboard did not open")
+        if not wait_for("owner/repo", 30):
+            raise SystemExit("registered project did not appear in Taskfeed dashboard")
+        time.sleep(0.5)
+        send(b"\r")
+        if not wait_for("Automation:", 30):
+            raise SystemExit("dashboard project did not open its Taskfeed page")
+        time.sleep(1.0)
+        raise SystemExit(0)
     send(b"/taskfeed x\r")
     if not wait_for("TASKFEED", 20):
         send(b"\r")

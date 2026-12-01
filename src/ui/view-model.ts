@@ -90,6 +90,7 @@ export function dashboardModel(input: {
         if (
           project.entry.availability === "unavailable" ||
           project.entry.inspection?.config === "valid" ||
+          project.entry.inspection?.config === "invalid" ||
           project.entry.inspection?.shouldActivate === true
         ) {
           unknown = true
@@ -115,7 +116,9 @@ export function dashboardModel(input: {
     configuredProjects: projects.filter(
       (project) => project.entry.inspection?.config === "valid" || project.entry.inspection?.config === "invalid",
     ).length,
-    availableProjects: projects.filter((project) => project.entry.availability === "available").length,
+    availableProjects: projects.filter(
+      (project) => !project.entry.archived && project.entry.availability === "available",
+    ).length,
     queued: sum((project) => project.counts.queued),
     running: sum((project) => project.counts.running),
     reviews: sum((project) => project.counts.review),

@@ -13,7 +13,7 @@ function abortError(): Error {
   return new DOMException("Taskfeed activation was cancelled", "AbortError")
 }
 
-async function waitForTaskfeed(
+export async function waitForTaskfeed(
   client: OpenCodeClient,
   directory: string,
   signal: AbortSignal,

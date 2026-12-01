@@ -10,6 +10,21 @@ describe("command names", () => {
 })
 
 describe("Taskfeed slash commands", () => {
+  it("routes only the dashboard argument to the all-project page", async () => {
+    const destinations: unknown[] = []
+    const context = {
+      ui: {
+        dialog: {},
+        router: { navigate: (destination: unknown) => destinations.push(destination) },
+      },
+    } as unknown as TaskfeedTuiContext
+    const rpc = {} as TaskfeedRpcClient
+    const run = createTaskfeedCommandHandler(context, () => rpc, () => ({ directory: "/project" }), () => undefined)
+
+    await run("  DASHBOARD  ")
+    expect(destinations).toEqual([{ type: "plugin", name: "taskfeed-dashboard" }])
+  })
+
   it("keeps reset in preview when the dry run reports a blocker", async () => {
     const resetCalls: boolean[] = []
     const alerts: string[] = []
