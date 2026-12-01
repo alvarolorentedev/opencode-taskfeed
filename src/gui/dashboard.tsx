@@ -1,0 +1,408 @@
+import { Show, createEffect, createMemo, createSignal, onCleanup } from "solid-js"
+import { usePlugin, type DialogHandle, type ServerRef } from "@opencode/plugin/gui"
+import type { JobView, TaskfeedSnapshot } from "../core/types.js"
+import { TaskfeedDashboardController, type DashboardState } from "../client/dashboard.js"
+import { resolveSessionTarget } from "../client/session-target.js"
+import { waitForTaskfeed } from "../client/activation.js"
+import { withRequestTimeout } from "../client/request.js"
+import type { ProjectCatalogEntry, ProjectRef } from "../project-contract.js"
+import { ProjectRefSchema } from "../project-contract.js"
+import { TaskfeedRpc } from "../rpc.js"
+import { safeGitHubUrl } from "../ui/links.js"
+import { TaskfeedDesktopActions } from "./actions.js"
+
+export const GUI_CSS = `
+.tf-dashboard { display:flex; flex-direction:column; gap:12px; min-height:0; max-height:72vh; overflow:auto; }
+.tf-summary { display:flex; flex-wrap:wrap; gap:6px 16px; opacity:.78; }
+.tf-section { display:flex; flex-direction:column; gap:8px; }
+.tf-heading { font-weight:600; }
+.tf-project, .tf-job { display:flex; align-items:center; justify-content:space-between; gap:12px; border:1px solid var(--border-weak-base); border-radius:8px; padding:10px; }
+.tf-main { min-width:0; display:flex; flex-direction:column; gap:3px; }
+.tf-title { font-weight:600; overflow-wrap:anywhere; }
+.tf-muted { opacity:.68; overflow-wrap:anywhere; }
+.tf-actions { display:flex; flex-wrap:wrap; align-items:center; gap:6px; }
+.tf-list { display:flex; flex-direction:column; gap:6px; }
+.tf-error { color:var(--text-critical-base); overflow-wrap:anywhere; }
+.tf-warning { color:var(--text-warning-base); overflow-wrap:anywhere; }
+.tf-detail { border-top:1px solid var(--border-weak-base); padding-top:10px; display:flex; flex-direction:column; gap:7px; }
+`
+
+const emptyState = (): DashboardState => ({
+  model: {
+    projects: [], capacity: null, capacityError: null, capacityInconsistent: false,
+    configuredProjects: 0, availableProjects: 0, queued: 0, running: 0, reviews: 0,
+    interventions: 0, attention: [],
+  },
+  loading: true,
+  error: null,
+})
+
+function projectLabel(entry: ProjectCatalogEntry): string {
+  if (entry.archived) return "Archived"
+  if (entry.availability === "unavailable") return `Unavailable · ${entry.issue ?? "location"}`
+  if (entry.inspection?.config === "invalid") return "Invalid config"
+  if (!entry.inspection || (entry.inspection.config === "missing" && !entry.inspection.automation)) return "Not configured"
+  if (!entry.inspection.automation) return "Automation unavailable"
+  return `${entry.inspection.automation.enabled ? "Enabled" : "Disabled"}${entry.inspection.automation.paused ? " · paused" : ""}`
+}
+
+function errorText(error: unknown): string {
+  return error instanceof Error ? error.message : String(error)
+}
+
+export function TaskfeedDashboardDialog(props: {
+  serverID: string
+  anchorDirectory: string
+  initialProject?: ProjectRef
+  dialog: DialogHandle
+}) {
+  const ctx = usePlugin()
+  const [dashboard, setDashboard] = createSignal<DashboardState>(emptyState())
+  const [project, setProject] = createSignal<ProjectRef | undefined>(props.initialProject)
+  const [snapshot, setSnapshot] = createSignal<TaskfeedSnapshot>()
+  const [selectedJobID, setSelectedJobID] = createSignal<string>()
+  const [loadingProject, setLoadingProject] = createSignal(false)
+  const [projectError, setProjectError] = createSignal<string>()
+  const [working, setWorking] = createSignal(false)
+  const [navError, setNavError] = createSignal<string>()
+  const [refreshVersion, setRefreshVersion] = createSignal(0)
+  const [dashboardRefresh, setDashboardRefresh] = createSignal(0)
+  const selectedJob = createMemo(() => {
+    const jobs = snapshot()?.jobs ?? []
+    return jobs.find((job) => job.jobID === selectedJobID()) ?? jobs[0]
+  })
+  const currentServer = (): ServerRef | undefined => ctx.servers.get(props.serverID)
+
+  const toast = (title: string, description?: string, variant: "default" | "success" | "error" = "default") =>
+    ctx.toast.show({ title, description, variant })
+
+  const rpc = () => currentServer()?.client.rpc(TaskfeedRpc)
+
+  const loadSnapshot = async (target: ProjectRef, signal: AbortSignal): Promise<void> => {
+    const server = currentServer()
+    if (!server?.connected) throw new Error("OpenCode server is disconnected")
+    const location = await withRequestTimeout(signal, 12_000, (requestSignal) =>
+      server.client.location.get({ location: { directory: target.canonical } }, { signal: requestSignal }),
+    )
+    if (
+      location.directory !== target.canonical ||
+      location.project.id !== target.id ||
+      location.project.canonical !== target.canonical
+    ) throw new Error("OpenCode project identity changed; refusing to open this Taskfeed project")
+    const active = await waitForTaskfeed(server.client, target.canonical, signal)
+    if (!active) throw new Error("Taskfeed did not become active in this project")
+    const next = await withRequestTimeout(signal, 12_000, (requestSignal) =>
+      server.client.rpc(TaskfeedRpc).getSnapshot({}, { location: { directory: target.canonical }, signal: requestSignal }),
+    )
+    if (next.project.id !== target.id || next.project.canonical !== target.canonical) {
+      throw new Error("Taskfeed returned a different project than the selected registry entry")
+    }
+    setSnapshot(next)
+    if (!next.jobs.some((job) => job.jobID === selectedJobID())) setSelectedJobID(next.jobs[0]?.jobID)
+    setProjectError(undefined)
+  }
+
+  createEffect(() => {
+    dashboardRefresh()
+    const server = currentServer()
+    if (!server?.connected) return
+    const client = server.client
+    const controller = new TaskfeedDashboardController({
+      client,
+      anchorDirectory: () => props.anchorDirectory,
+      onState: setDashboard,
+    })
+    controller.start()
+    onCleanup(() => controller.dispose())
+  })
+
+  createEffect(() => {
+    const target = project()
+    const version = refreshVersion()
+    const server = currentServer()
+    if (!target || !server?.connected) {
+      setSnapshot(undefined)
+      setLoadingProject(false)
+      return
+    }
+    const controller = new AbortController()
+    let changeTimer: ReturnType<typeof setTimeout> | undefined
+    setLoadingProject(true)
+    setProjectError(undefined)
+    const unsubscribe = server.client.rpc(TaskfeedRpc).events.on("changed", (event) => {
+      if (event.location.directory !== target.canonical) return
+      if (changeTimer) clearTimeout(changeTimer)
+      changeTimer = setTimeout(() => setRefreshVersion((value) => value + 1), 250)
+    })
+    const unsubscribeConnected = server.data.on("server.connected", () => setRefreshVersion((value) => value + 1))
+    void loadSnapshot(target, controller.signal).catch((error) => {
+      if (!controller.signal.aborted) setProjectError(errorText(error))
+    }).finally(() => {
+      if (!controller.signal.aborted) setLoadingProject(false)
+    })
+    onCleanup(() => {
+      controller.abort()
+      unsubscribe()
+      unsubscribeConnected()
+      if (changeTimer) clearTimeout(changeTimer)
+    })
+  })
+
+  const actions = (): TaskfeedDesktopActions | undefined => {
+    const target = project()
+    if (!target) return undefined
+    const taskfeedRPC = rpc()
+    if (!taskfeedRPC) return undefined
+    return new TaskfeedDesktopActions({
+      rpc: () => rpc() ?? taskfeedRPC,
+      directory: target.canonical,
+      ui: {
+        confirm: (options) => ctx.dialogs.confirm(options),
+        alert: (options) => ctx.dialogs.alert(options),
+        prompt: (options) => ctx.dialogs.prompt(options),
+        select: (options) => ctx.dialogs.select(options),
+        toast: (options) => ctx.toast.show(options),
+      },
+      onSnapshot: setSnapshot,
+    })
+  }
+
+  const chooseProject = (entry: ProjectCatalogEntry) => {
+    const parsed = ProjectRefSchema.safeParse(entry.project)
+    if (!parsed.success || entry.archived || entry.availability !== "available") return
+    setNavError(undefined)
+    setSnapshot(undefined)
+    setProject(parsed.data)
+  }
+
+  const openSession = async (job: {
+    project: ProjectRef
+    sessionID: string | null
+    workspaceDirectory: string | null
+    task: { issueNumber: number }
+  }) => {
+    setNavError(undefined)
+    const server = currentServer()
+    if (!server?.connected) {
+      setNavError("OpenCode server is disconnected")
+      return
+    }
+    if (!job.sessionID) {
+      setNavError(`No native session is associated with #${job.task.issueNumber}`)
+      return
+    }
+    setWorking(true)
+    navigationController?.abort()
+    const controller = new AbortController()
+    navigationController = controller
+    try {
+      const result = await resolveSessionTarget({
+        client: server.client,
+        project: job.project,
+        sessionID: job.sessionID,
+        workspaceDirectory: job.workspaceDirectory,
+        signal: controller.signal,
+      })
+      if (!result.ok) {
+        setNavError(`Session navigation refused: ${result.reason}`)
+        return
+      }
+      ctx.tabs.open({ server: server.id, id: result.sessionID }, { focus: true })
+      props.dialog.close()
+    } finally {
+      if (navigationController === controller) {
+        navigationController = undefined
+        setWorking(false)
+      }
+    }
+  }
+
+  const openGitHub = (value: string | null | undefined) => {
+    const url = safeGitHubUrl(value)
+    if (!url) {
+      toast("GitHub link unavailable", "Only validated HTTPS issue and pull request URLs are opened.", "error")
+      return
+    }
+    ctx.system.openExternal(url)
+  }
+
+  const openAttentionProject = (entry: ProjectCatalogEntry) => chooseProject(entry)
+  const summary = () => dashboard().model
+  const currentSnapshot = () => snapshot()
+  const job = () => selectedJob()
+  const projectSummary = () => summary().projects.find((item) => item.entry.project.id === project()?.id && item.entry.project.canonical === project()?.canonical)
+  let navigationController: AbortController | undefined
+  onCleanup(() => navigationController?.abort())
+
+  return (
+    <ctx.ui.Dialog
+      title={project() ? `Taskfeed · ${snapshot()?.config.repository ?? projectSummary()?.entry.name ?? "Project"}` : "Taskfeed Dashboard"}
+      description={project()?.canonical}
+      size="x-large"
+      closable
+      footer={(
+        <div class="tf-actions">
+          <Show when={project()}>
+            <ctx.ui.Button variant="ghost" onClick={() => { setProject(undefined); setSnapshot(undefined); setNavError(undefined) }}>All projects</ctx.ui.Button>
+          </Show>
+          <ctx.ui.Button variant="neutral" onClick={() => props.dialog.close()}>Close</ctx.ui.Button>
+        </div>
+      )}
+    >
+      <div class="tf-dashboard">
+        <Show when={!project()} fallback={(
+          <Show when={currentSnapshot()} fallback={<div class="tf-muted">{loadingProject() ? "Loading project Taskfeed…" : projectError() ?? "No Taskfeed project state is available."}</div>}>
+            {(state) => (
+              <>
+                <div class="tf-summary">
+                  <span>{state().config.repository ?? "Repository not configured"}</span>
+                  <span>Automation {state().scheduler.enabled ? "enabled" : "disabled"}{state().scheduler.paused ? " · paused" : ""}</span>
+                  <span>Scheduler {state().scheduler.leader ? "owner" : "standby"} · {state().scheduler.ready ? "ready" : "preparing"}</span>
+                  <span>Project capacity {state().scheduler.running}/{state().scheduler.concurrency}</span>
+                  <span>Global {state().scheduler.capacityAvailable ? `${state().scheduler.globalUsed}/${state().scheduler.globalLimit}` : "unavailable"}</span>
+                  <span>Config {state().config.status}</span>
+                </div>
+                <Show when={state().config.error}><div class="tf-error">{state().config.error}</div></Show>
+                <Show when={state().scheduler.lastError}><div class="tf-warning">{state().scheduler.lastError}</div></Show>
+                <div class="tf-actions">
+                  <ctx.ui.Button onClick={() => void actions()?.automation(state())}>{state().scheduler.enabled ? "Disable automation" : "Enable automation"}</ctx.ui.Button>
+                  <ctx.ui.Button onClick={() => void actions()?.pause(state())}>{state().scheduler.paused ? "Resume scheduling" : "Pause scheduling"}</ctx.ui.Button>
+                  <ctx.ui.Button onClick={() => void actions()?.refresh()}>Refresh</ctx.ui.Button>
+                  <ctx.ui.Button onClick={() => void actions()?.enqueue()}>Re-enqueue issue</ctx.ui.Button>
+                  <ctx.ui.Button onClick={() => void actions()?.maintenance()}>Maintenance</ctx.ui.Button>
+                  <ctx.ui.Button variant="danger" onClick={() => void actions()?.reset()}>Reset project</ctx.ui.Button>
+                </div>
+                <div class="tf-section">
+                  <div class="tf-heading">Jobs</div>
+                  <div class="tf-list">
+                    <Show when={state().jobs.length > 0} fallback={<div class="tf-muted">No Taskfeed jobs yet.</div>}>
+                      {state().jobs.map((item) => (
+                        <div class="tf-job">
+                          <div class="tf-main">
+                            <span class="tf-title">#{item.task.issueNumber} {item.task.title}</span>
+                            <span class="tf-muted">{item.status} · attempt {item.attempts} · {item.task.repository}</span>
+                          </div>
+                          <div class="tf-actions">
+                            <ctx.ui.Button size="small" variant="ghost" onClick={() => setSelectedJobID(item.jobID)}>Details</ctx.ui.Button>
+                            <ctx.ui.Button size="small" variant="ghost" onClick={() => openGitHub(item.task.issueURL)}>Issue</ctx.ui.Button>
+                            <Show when={item.pullRequestURL}><ctx.ui.Button size="small" variant="ghost" onClick={() => openGitHub(item.pullRequestURL)}>Pull request</ctx.ui.Button></Show>
+                          </div>
+                        </div>
+                      ))}
+                    </Show>
+                  </div>
+                </div>
+                <Show when={job()}>
+                  {(item) => <JobDetails
+                    job={item()}
+                    working={working()}
+                    onOpenSession={() => void openSession({
+                      project: { id: state().project.id, canonical: state().project.canonical },
+                      sessionID: item().sessionID,
+                      workspaceDirectory: item().workspaceDirectory,
+                      task: { issueNumber: item().task.issueNumber },
+                    })}
+                    actions={actions()}
+                    onGitHub={openGitHub}
+                  />}
+                </Show>
+                <Show when={projectError()}><div class="tf-error">{projectError()}</div></Show>
+                <Show when={navError()}><div class="tf-warning">{navError()}</div></Show>
+              </>
+            )}
+          </Show>
+        )}>
+          <div class="tf-summary">
+            <span>{summary().configuredProjects} configured · {summary().availableProjects} available</span>
+            <span>Running {summary().running ?? "?"}/{summary().capacity?.limit ?? "?"} global</span>
+            <span>Queued {summary().queued ?? "?"}</span>
+            <span>Awaiting review {summary().reviews ?? "?"}</span>
+            <span>Intervention {summary().interventions ?? "?"}</span>
+            <Show when={summary().capacity?.ambiguous}><span>Retained capacity {summary().capacity?.ambiguous}</span></Show>
+          </div>
+          <Show when={dashboard().error}><div class="tf-error">Project registry unavailable: {dashboard().error}</div></Show>
+          <Show when={summary().capacityError}><div class="tf-warning">Global capacity unavailable: {summary().capacityError}</div></Show>
+          <Show when={summary().capacityInconsistent}><div class="tf-error">Project scheduler limits disagree with shared server capacity.</div></Show>
+          <Show when={dashboard().loading}><div class="tf-muted">Refreshing registered projects…</div></Show>
+          <div class="tf-section">
+            <div class="tf-heading">Projects</div>
+            <div class="tf-list">
+              <Show when={summary().projects.length > 0} fallback={<div class="tf-muted">No registered OpenCode projects found.</div>}>
+                {summary().projects.map((item) => (
+                  <div class="tf-project">
+                    <div class="tf-main">
+                      <span class="tf-title">{item.entry.name} · {item.overview?.config.repository ?? item.entry.inspection?.repository ?? item.entry.project.canonical}</span>
+                      <span class="tf-muted">{projectLabel(item.entry)} · {item.overview ? `scheduler ${item.overview.scheduler.leader ? "owner" : "standby"} · Q ${item.counts.queued ?? 0} · R ${item.counts.running ?? 0} · Review ${item.counts.review ?? 0} · Blocked ${item.counts.intervention ?? 0}` : item.error ?? "No Taskfeed configuration"}</span>
+                    </div>
+                    <ctx.ui.Button size="small" disabled={item.entry.archived || item.entry.availability !== "available"} onClick={() => chooseProject(item.entry)}>Open project</ctx.ui.Button>
+                  </div>
+                ))}
+              </Show>
+            </div>
+          </div>
+          <div class="tf-section">
+            <div class="tf-heading">Attention</div>
+            <div class="tf-list">
+              <Show when={summary().attention.length > 0} fallback={<div class="tf-muted">No running, review, paused or blocked jobs need attention.</div>}>
+                {summary().attention.map((item) => {
+                  const entry = summary().projects.find((row) => row.entry.project.id === item.project.id && row.entry.project.canonical === item.project.canonical)?.entry
+                  return (
+                    <div class="tf-job">
+                      <div class="tf-main">
+                        <span class="tf-title">{item.status.toUpperCase()} · {item.task.repository}#{item.task.issueNumber} · {item.task.title}</span>
+                        <span class="tf-muted">{entry?.name ?? item.project.id} · {item.workspaceDirectory ?? item.project.canonical}{item.blocker ? ` · ${item.blocker}` : ""}</span>
+                      </div>
+                      <div class="tf-actions">
+                        <ctx.ui.Button size="small" variant="ghost" onClick={() => entry && openAttentionProject(entry)}>Project</ctx.ui.Button>
+                        <Show when={item.sessionID}><ctx.ui.Button size="small" variant="ghost" onClick={() => void openSession(item)}>Session</ctx.ui.Button></Show>
+                        <ctx.ui.Button size="small" variant="ghost" onClick={() => openGitHub(item.task.issueURL)}>Issue</ctx.ui.Button>
+                        <Show when={item.pullRequestURL}><ctx.ui.Button size="small" variant="ghost" onClick={() => openGitHub(item.pullRequestURL)}>PR</ctx.ui.Button></Show>
+                      </div>
+                    </div>
+                  )
+                })}
+              </Show>
+            </div>
+          </div>
+          <ctx.ui.Button variant="ghost" onClick={() => setDashboardRefresh((value) => value + 1)}>Refresh dashboard</ctx.ui.Button>
+        </Show>
+      </div>
+    </ctx.ui.Dialog>
+  )
+}
+
+function JobDetails(props: {
+  job: JobView
+  working: boolean
+  onOpenSession: () => void
+  actions?: TaskfeedDesktopActions
+  onGitHub: (url: string | null | undefined) => void
+}) {
+  const ctx = usePlugin()
+  const job = () => props.job
+  return (
+    <div class="tf-detail">
+      <div class="tf-title">#{job().task.issueNumber} {job().task.title}</div>
+      <div class="tf-muted">{job().status} · revision {job().revision} · attempt {job().attempts} · feedback {job().feedbackIterations}</div>
+      <Show when={job().branch}><div class="tf-muted">Branch: {job().branch}</div></Show>
+      <Show when={job().commitSHA}><div class="tf-muted">Commit: {job().commitSHA}</div></Show>
+      <Show when={job().workspaceDirectory}><div class="tf-muted">Worktree: {job().workspaceDirectory}</div></Show>
+      <Show when={job().blocker}><div class="tf-warning">Blocker {job().blocker?.code}: {job().blocker?.message}</div></Show>
+      <Show when={job().lastError}><div class="tf-error">{job().lastError}</div></Show>
+      <div class="tf-actions">
+        <ctx.ui.Button size="small" onClick={props.onOpenSession} busy={props.working}>Open native session</ctx.ui.Button>
+        <ctx.ui.Button size="small" variant="ghost" onClick={() => props.onGitHub(job().task.issueURL)}>GitHub issue</ctx.ui.Button>
+        <Show when={job().pullRequestURL}><ctx.ui.Button size="small" variant="ghost" onClick={() => props.onGitHub(job().pullRequestURL)}>Pull request</ctx.ui.Button></Show>
+        <Show when={job().status === "queued"}><ctx.ui.Button size="small" onClick={() => void props.actions?.dispatch(job())}>Dispatch</ctx.ui.Button></Show>
+        <Show when={!(["completed", "failed", "cancelled"] as const).includes(job().status as "completed" | "failed" | "cancelled")}>
+          <ctx.ui.Button size="small" onClick={() => void props.actions?.cancel(job())}>Cancel</ctx.ui.Button>
+        </Show>
+        <ctx.ui.Button size="small" onClick={() => void props.actions?.retry(job())}>Retry</ctx.ui.Button>
+        <Show when={job().status === "blocked"}><ctx.ui.Button size="small" onClick={() => void props.actions?.recover(job())}>Recover</ctx.ui.Button><ctx.ui.Button size="small" onClick={() => void props.actions?.recoverOrphan(job())}>Accept orphan recovery</ctx.ui.Button></Show>
+        <Show when={job().workspaceDirectory}><ctx.ui.Button size="small" onClick={() => void props.actions?.cleanupWorkspace(job())}>Clean worktree</ctx.ui.Button></Show>
+        <Show when={job().execution.type === "workflow"}><ctx.ui.Button size="small" onClick={() => void props.actions?.workflow(job())}>{job().status === "paused" ? "Resume workflow" : "Pause workflow"}</ctx.ui.Button></Show>
+        <ctx.ui.Button size="small" variant="danger" onClick={() => void props.actions?.deleteJob(job())}>Delete job</ctx.ui.Button>
+      </div>
+    </div>
+  )
+}

@@ -1,6 +1,6 @@
 {
   "name": "@alvarolorentedev/opencode-taskfeed",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Turn your backlog into agent work. Native GitHub automation for OpenCode.",
   "type": "module",
   "license": "Apache-2.0",
@@ -9,10 +9,12 @@
     "./tui": "./src/tui.tsx",
     "./rpc": "./src/rpc.ts",
     "./server": "./src/index.ts",
-    "./core": "./src/core/index.ts"
+    "./core": "./src/core/index.ts",
+    "./gui-experimental": "./dist/gui-experimental.cjs"
   },
   "files": [
     "src",
+    "dist",
     "docs",
     "examples",
     "README.md",
@@ -21,7 +23,8 @@
   ],
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "build": "bun run check:version && bun run typecheck",
+    "build:gui": "vite build --config vite.gui.config.ts",
+    "build": "bun run check:version && bun run typecheck && bun run build:gui",
     "test": "vitest run",
     "test:watch": "vitest",
     "test:unit": "vitest run tests/unit",
@@ -66,6 +69,8 @@
     "@types/proper-lockfile": "^4.1.4",
     "solid-js": "1.9.17",
     "typescript": "^5.7.2",
+    "vite": "^7.0.0",
+    "vite-plugin-solid": "^2.11.0",
     "vitest": "^4.1.12"
   },
   "keywords": [

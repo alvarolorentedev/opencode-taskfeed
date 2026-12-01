@@ -164,7 +164,18 @@ publication:
     assert.equal(value.plugin?.version, pkg.version, "runtime reports a different version than the package")
     assert.equal(value.config?.status, "valid", "packed plugin did not load a valid configuration")
     assert.equal(value.scheduler?.enabled, false, "automation must remain disabled by default")
+    const guiResponse = await fetch(`${base}/api/plugin/gui?id=taskfeed&location%5Bdirectory%5D=${location}`, {
+      headers: { authorization },
+    })
+    if (!guiResponse.ok) {
+      throw new Error(`OpenCode GUI bundle endpoint failed: ${guiResponse.status} ${await guiResponse.text()}`)
+    }
+    const guiResult = await guiResponse.json() as { output?: { data?: { code?: string } }; data?: { code?: string } }
+    const guiCode = guiResult.output?.data?.code ?? guiResult.data?.code
+    assert.equal(typeof guiCode, "string", "OpenCode did not return the packed Taskfeed GUI bundle")
+    assert.match(guiCode!, /Taskfeed Dashboard/u, "OpenCode returned a different or incomplete GUI bundle")
     console.log(`verify-pack: OpenCode loaded ${pkg.name}@${pkg.version} with automation disabled and no Flowgraph`)
+    console.log("verify-pack: OpenCode returned the packed Taskfeed Desktop GUI bundle")
   } finally {
     await close()
   }
@@ -223,10 +234,10 @@ try {
   }
   assert.equal(installedPackage.name, pkg.name)
   assert.equal(installedPackage.version, pkg.version)
-  for (const file of ["src/index.ts", "src/tui.tsx", "src/rpc.ts", "src/core/index.ts", "LICENSE", "README.md"]) {
+  for (const file of ["src/index.ts", "src/tui.tsx", "src/rpc.ts", "src/core/index.ts", "dist/gui-experimental.cjs", "LICENSE", "README.md"]) {
     assert.ok(existsSync(path.join(installed, file)), `${file} missing from the packed package`)
   }
-  for (const key of [".", "./tui", "./rpc", "./server", "./core"]) {
+  for (const key of [".", "./tui", "./rpc", "./server", "./core", "./gui-experimental"]) {
     assert.ok(key in installedPackage.exports, `export ${key} missing from the packed package`)
   }
   for (const dependency of Object.keys(installedPackage.dependencies)) {
