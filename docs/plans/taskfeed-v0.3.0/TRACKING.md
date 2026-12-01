@@ -7,35 +7,35 @@ Record exact commands/results and distinguish unit, mocked integration, real Ope
 - Changes: Added strict project/ref contracts and canonical project inspection RPC. Added canonical Git/worktree validation, explicit override and recoverable-state eligibility, a non-enumerable path continuity pin, bounded client catalog/activation with reconnect coalescing and request timeouts, TUI startup activation, symlink-safe .taskfeed config loading, disable/tick serialization, and idempotent scheduler shutdown.
 - Validation: bunx vitest run tests/unit/project-catalog.test.ts tests/unit/activation.test.ts tests/unit/project-store.test.ts tests/unit/config.test.ts tests/integration/engine.test.ts — 5 files, 74 tests passed. bun run test:unit — 16 files, 100 tests passed. Final bun run check — passed, 20 files passed and 2 skipped; 175 passed and 10 skipped.
 - Deviations: Added the hashed-ID identity pin because current projectKeyFor hashes both native ID and canonical path, making an old path undiscoverable after a move. It is not enumerable and never stores project membership or automation state.
-- Remaining work: Phases 2–5. Full real OpenCode two-project activation remains pending phase 5.
+- Remaining work: None for phase 1; full two-project runtime validation is recorded in phase 5.
 
 ## Phase 2 — shared multi-project RPC
 - Status: complete
 - Changes: Added strict project overview and shared global capacity RPCs, server projections using the existing project snapshot and CapacityManager, validated location-scoped client readers, and a shared dashboard aggregation/attention model. Kept legacy snapshot fallback behavior while strict overview reads fail closed on unavailable state. Added a ten-status zero-initialized counter map, actionable attention rows, unknown counts for unavailable projects, and capacity consistency detection.
 - Validation: `bun run typecheck` — passed. `bunx vitest run tests/unit/project-overview.test.ts tests/unit/view-model.test.ts tests/integration/engine.test.ts` — 3 files, 63 tests passed. `bun run test:unit` — 18 files, 106 tests passed. `bun run build` — passed (version check and TypeScript build gate; package bundling is added in phase 4).
 - Deviations: None.
-- Remaining work: Phases 3–5. Multi-project aggregation against a running OpenCode server remains pending phase 5.
+- Remaining work: None for phase 2; runtime aggregation is exercised by the phase 5 multi-project scenario.
 
 ## Phase 3 — centralized TUI
 - Status: complete
 - Changes: Added `/taskfeed dashboard` routing and a native all-project dashboard, a shared non-polling dashboard controller with per-project refresh isolation and 250 ms change batching, registry-validated project drill-in, native session identity verification, and HTTPS github.com issue/PR links. Preserved the current `/taskfeed` controls and replaced its three-second timer with RPC change and `server.connected` refreshes. Added a real OpenCode TUI driver mode for dashboard rendering and project drill-in.
 - Validation: `bun run typecheck` — passed. `bunx vitest run tests/unit/commands.test.ts tests/unit/session-target.test.ts tests/unit/dashboard-controller.test.ts tests/unit/view-model.test.ts tests/unit/links.test.ts` — 5 files, 16 tests passed. `bun run test:unit` — 21 files, 116 tests passed. `bun run build` — passed at v0.2.0. `OPENCODE_BIN="$(command -v opencode)" bun run test:real:native` — 3 real OpenCode tests passed and 6 skipped; mock provider and disposable fixtures, no paid quota. `OPENCODE_BIN="$(command -v opencode)" RUN_REAL_OPENCODE=1 bunx vitest run tests/real/opencode.test.ts -t 'centralized Taskfeed dashboard'` — 1 real standalone TUI dashboard and project-drill-in test passed.
 - Deviations: The pinned `session.get` interface has no location request option. The resolver first verifies the expected canonical/worktree through `location.get`, then checks the session response's exact `projectID` and `location.directory`; it refuses navigation on either mismatch. The TUI transcript driver matches stable text fragments because stripping ANSI cursor movement can collapse adjacent words.
-- Remaining work: Phases 4–5. Desktop UI, two-project restart validation and release readiness remain pending.
+- Remaining work: None for phase 3. Desktop integration and restart validation are recorded in phases 4–5.
 
 ## Phase 4 — native Desktop
-- Status: not started
-- Changes:
-- Validation:
-- Manual Desktop smoke:
-- Deviations:
-- Remaining work:
+- Status: complete; manual window smoke pending
+- Changes: Added native experimental `./gui-experimental` CommonJS bundle and package export using OpenCode's `gui()` Vite plugin. Added native Taskfeed and Taskfeed Dashboard commands, location restoration on initial server connection/reconnect, no-session default-location anchoring, project/global dashboard and drill-in, existing management RPC actions with native confirmations, safe GitHub links, and exact session identity verification before `ctx.tabs.open`. The same dashboard controller and view model feed TUI and Desktop. `verify:pack` now checks both the bundle export and OpenCode's GUI plugin endpoint.
+- Validation: Final `bun run check` passed at v0.3.0: 26 test files passed, 2 skipped; 196 tests passed, 12 skipped. `bun run build` passed and emitted `dist/gui-experimental.cjs` (150.37 kB). `OPENCODE_BIN="$(command -v opencode)" bun run verify:pack` loaded the packed v0.3.0 package in a temporary real OpenCode server with automation disabled and returned the Taskfeed Desktop GUI bundle.
+- Manual Desktop smoke: Not run. OpenCode Desktop was already open on a user session; its window/project was left untouched. The server GUI endpoint verifies plugin loading and bundle delivery only; it does not prove Desktop window rendering. The exact smoke remains: open dashboard against two disposable registered repositories, drill into project B and its worktree session, perform reversible pause/resume, close the view, and confirm automation remains enabled.
+- Deviations: The Desktop plugin has no open session at startup in some windows. It uses supported `location.get({})` to resolve OpenCode's native default location, then re-resolves and validates its canonical project before restoring projects or opening the dashboard. No session is created.
+- Remaining work: Run the manual Desktop window smoke in a disposable Desktop profile before publishing. The Phase 4 implementation is committed as `0a4ad2c`.
 
 ## Phase 5 — end-to-end and release readiness
-- Status: not started
-- Changes:
-- Validation:
-- Real OpenCode multi-project result:
-- Compatibility results:
-- Deviations:
-- Remaining work:
+- Status: complete
+- Changes: Added a real OpenCode restart fixture with two disposable independent Git repositories on one server, mock provider and fake GitHub CLI. Updated README, operations/configuration docs, release notes and version to 0.3.0.
+- Validation: `bun install --frozen-lockfile` — passed; no dependency changes. `bun run check` — passed (26 files passed, 2 skipped; 196 passed, 12 skipped). `bun run build` — passed. `OPENCODE_BIN="$(command -v opencode)" bun run verify:pack` — passed from the packed v0.3.0 tarball and real OpenCode plugin endpoint. `OPENCODE_BIN="$(command -v opencode)" bun run test:real:native` — 3 real OpenCode tests passed, 8 skipped by filter. `OPENCODE_BIN="$(command -v opencode)" bun run test:real:flowgraph` — 3 real OpenCode tests passed, 8 skipped by filter. `RUN_REAL_OPENCODE=1 OPENCODE_BIN="$(command -v opencode)" bunx vitest run tests/real/opencode.test.ts -t 'multi-project startup'` — 1 passed, 10 skipped by filter. No real GitHub test ran.
+- Real OpenCode multi-project result: Passed against one isolated OpenCode server and two temporary independent Git repositories. The test restarted the server, attached a native TUI without `/taskfeed` or opening the second project's session, observed both enabled locations restored, verified one global slot was used at a time, proved disabling A did not prevent B from running, verified a linked worktree remained a non-owner, and restarted after admission without a duplicate provider execution. Model provider and GitHub CLI were deterministic mocks; no paid quota or external repository was used.
+- Compatibility results: Existing native execution and experimental Flowgraph real-runtime suites both passed unchanged. Existing real TUI dashboard/project drill-in passed earlier in phase 3. Shared controller/RPC feed TUI and Desktop; Desktop UI renderer has only the package/server endpoint check, not a window smoke.
+- Deviations: The Desktop window smoke is deferred because the available Desktop window was already attached to a user session and could not be isolated without changing that user's application state. No interaction was performed with it.
+- Remaining work: Before publishing, run the manual Desktop smoke in a disposable Desktop profile and test repositories. Publishing, tagging and pushing are outside this task. The integration/release-readiness changes are committed as the following Phase 5 commit.

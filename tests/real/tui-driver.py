@@ -19,8 +19,10 @@ parser = argparse.ArgumentParser()
 parser.add_argument("--root", required=True)
 parser.add_argument("--project", required=True)
 parser.add_argument("--out", required=True)
-parser.add_argument("--mode", choices=["escape", "delete", "dashboard"], required=True)
+parser.add_argument("--mode", choices=["escape", "delete", "dashboard", "activate"], required=True)
 parser.add_argument("--binary", required=True)
+parser.add_argument("--server")
+parser.add_argument("--password")
 args = parser.parse_args()
 
 root = args.root
@@ -40,6 +42,9 @@ env = {
     "FAKE_PROJECT": args.project,
     "MOCK_API_KEY": "test",
 }
+if args.password:
+    env["OPENCODE_SERVER_PASSWORD"] = args.password
+    env["OPENCODE_SERVER_USERNAME"] = "opencode"
 for key in ("VITEST", "VITE_", "NODE_OPTIONS"):
     for name in list(env):
         if name.startswith(key):
@@ -47,8 +52,14 @@ for key in ("VITEST", "VITE_", "NODE_OPTIONS"):
 
 master, slave = pty.openpty()
 fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 50, 160, 0, 0))
+command = [args.binary]
+if args.server:
+    command.extend(["--server", args.server, args.project])
+else:
+    command.append("--standalone")
+
 child = subprocess.Popen(
-    [args.binary, "--standalone"],
+    command,
     cwd=args.project,
     env=env,
     stdin=slave,
@@ -115,6 +126,12 @@ try:
         if not wait_for("Automation:", 30):
             raise SystemExit("dashboard project did not open its Taskfeed page")
         time.sleep(1.0)
+        raise SystemExit(0)
+    if args.mode == "activate":
+        # Connecting the native TUI installs the registered server.connected
+        # listener. Keep it open for the startup restoration work; no slash
+        # command or session prompt is sent.
+        time.sleep(20)
         raise SystemExit(0)
     send(b"/taskfeed x\r")
     if not wait_for("TASKFEED", 20):

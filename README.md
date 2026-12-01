@@ -11,7 +11,7 @@ Taskfeed is an OpenCode V2 plugin. It discovers GitHub issues that an authorized
 Taskfeed is not another coding harness, agent platform, model provider, SDLC engine, or dashboard. It brings your existing agents, models, permissions and workflows to work that already exists in GitHub.
 
 - npm package: `@alvarolorentedev/opencode-taskfeed`
-- Current release: `0.2.0` (stable native workflow)
+- Current release: `0.3.0` (stable native workflow and multi-project management)
 - License: Apache 2.0
 - OpenCode V2 plugin APIs are the integration boundary
 
@@ -59,7 +59,7 @@ Install the stable version through OpenCode's plugin configuration. A published 
 ```jsonc title="~/.config/opencode/opencode.jsonc"
 {
   "plugins": [
-    "@alvarolorentedev/opencode-taskfeed@0.2.0"
+    "@alvarolorentedev/opencode-taskfeed@0.3.0"
   ]
 }
 ```
@@ -68,11 +68,11 @@ Or project-local:
 
 ```jsonc title="opencode.jsonc"
 {
-  "plugins": ["@alvarolorentedev/opencode-taskfeed@0.2.0"]
+  "plugins": ["@alvarolorentedev/opencode-taskfeed@0.3.0"]
 }
 ```
 
-The stable `latest` channel is available; pin `@0.2.0` as above or omit the version suffix to follow it. A complete first-run example is in [`examples/playground`](examples/playground).
+The stable `latest` channel is available; pin `@0.3.0` as above or omit the version suffix to follow it. A complete first-run example is in [`examples/playground`](examples/playground).
 
 For a local checkout:
 
@@ -260,7 +260,9 @@ If the Flowgraph plugin or worktree workflow files are not visible from the work
 
 ## TUI
 
-Run `/taskfeed` from OpenCode. The page shows repository, configuration, scheduler ownership, project/global concurrency, warnings, and jobs grouped by state.
+Run `/taskfeed` from OpenCode for the current project or `/taskfeed dashboard` for all registered projects on the connected server. The project page shows repository, configuration, scheduler ownership, project/global concurrency, warnings, and jobs. The dashboard shows availability and automation state, actionable job counts, global capacity, and running/review/blocked work. Select a project to open its Taskfeed page.
+
+OpenCode Desktop exposes the same views through the `Taskfeed` and `Taskfeed Dashboard` commands. Opening or closing either visualization does not enable or disable automation. When a native TUI or Desktop client connects, Taskfeed restores explicitly enabled and recoverable registered canonical projects without a slash command, session creation, or model call. Existing execution state is reconciled using its persisted session and attempt identity.
 
 Keys:
 
@@ -283,7 +285,7 @@ Keys:
 
 `/taskfeed on`, `/taskfeed off`, `/taskfeed pause`, `/taskfeed resume` and `/taskfeed refresh` are also available. Administrative commands are `/taskfeed maintenance`, `/taskfeed enqueue <issue-number>`, `/taskfeed reset preview` and `/taskfeed reset`. In headless mode, `/taskfeed-status` prints the current status without shadowing the interactive command.
 
-The TUI controls through the typed Taskfeed RPC. A worktree TUI queues control requests through shared storage; the canonical scheduler owner executes them. No separate daemon or web dashboard is created.
+Both native interfaces control Taskfeed through the typed RPC. A worktree interface queues control requests through shared storage; the canonical scheduler owner executes them. No separate daemon or web dashboard is created.
 
 ## Headless operation
 
@@ -307,7 +309,7 @@ opencode api POST /api/session \
 
 If the project location is evicted, its plugins and scheduler unload. Taskfeed cannot retain an OpenCode location by itself. Keep the location loaded (`location_idle_timeout: false`) for persistent headless operation.
 
-Taskfeed does not claim to monitor repositories that OpenCode has never activated.
+In headless operation there is no native client to restore registered projects. Activate each location through the API and keep it loaded with `location_idle_timeout: false`; Taskfeed cannot add a server-global startup hook or prevent OpenCode from evicting an idle location.
 
 ## Concurrency and ownership
 

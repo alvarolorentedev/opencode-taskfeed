@@ -7,10 +7,12 @@
 - Multiple sessions, clients or worktrees therefore converge on one owner.
 - Worktree locations run an observer and, when Flowgraph is present, a location RPC worker.
 - Nothing runs when automation is disabled, but durable job state remains.
+- When the native TUI or Desktop client connects or reconnects, it enumerates OpenCode's registered projects and activates each configured, explicitly enabled canonical checkout. Disabled projects activate only when durable executions or controls need reconciliation. Location failures are isolated so one missing or inaccessible checkout does not stop other projects.
+- This restore uses `location.get`; it does not create sessions, invoke a model or require `/taskfeed`. Closing the visualization does not stop the scheduler. OpenCode idle eviction still unloads a location; unattended headless use must set `experimental.location_idle_timeout: false`.
 
 ## Headless operation
 
-OpenCode unloads idle locations by default. A plugin cannot retain a location by itself. For persistent headless operation:
+OpenCode unloads idle locations by default. A plugin cannot retain a location by itself, and a headless server has no native client to enumerate the project registry at startup. For persistent headless operation:
 
 ```jsonc
 {
@@ -26,7 +28,7 @@ opencode api POST /api/session \
   --data '{"location":{"directory":"/absolute/path/to/repo"}}'
 ```
 
-A session is only used to activate the location; it does not need a prompt or a model call. If the location is evicted, the scheduler stops. Taskfeed does not claim to monitor unactivated repositories.
+A session is only used to activate the location; it does not need a prompt or a model call. If the location is evicted, the scheduler stops. Native TUI and Desktop clients restore enabled projects when they connect; bare headless servers require explicit location activation.
 
 ## Scheduler ownership
 

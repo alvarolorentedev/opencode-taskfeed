@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process"
 import { createServer } from "node:http"
-import { chmod, cp, mkdtemp, mkdir, readFile, rm, symlink, writeFile } from "node:fs/promises"
+import { chmod, cp, mkdtemp, mkdir, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises"
 import net from "node:net"
 import os from "node:os"
 import path from "node:path"
@@ -10,6 +10,7 @@ import { afterAll, describe, expect, it } from "vitest"
 import { OpenCode } from "@opencode/client"
 import { TaskfeedRpc } from "../../src/rpc.js"
 import { FlowgraphRpc } from "../../src/executors/flowgraph/rpc.js"
+import { resolveSessionTarget } from "../../src/client/session-target.js"
 
 const exec = promisify(execFile)
 const enabled = process.env.RUN_REAL_OPENCODE === "1"
@@ -206,6 +207,7 @@ interface ServerHandle {
   readonly password: string
   readonly child: ChildProcess
   output(): string
+  client(): ReturnType<typeof OpenCode.make>
   rpc(id: string, method: string, input?: unknown, location?: string): Promise<any>
   session(location: string): Promise<any>
   close(): Promise<void>
@@ -262,6 +264,7 @@ async function startServer(input: {
     password,
     child,
     output: () => output,
+    client: () => OpenCode.make({ baseUrl: base, headers }),
     async rpc(id, method, body = {}, location) {
       const contract = id === "taskfeed" ? TaskfeedRpc : id === "flowgraph" ? FlowgraphRpc : undefined
       if (!contract) throw new Error(`unsupported test RPC: ${id}`)
@@ -679,6 +682,14 @@ ${
   return { root, project, xdg, baseSHA, fake }
 }
 
+async function setSchedulerEnabled(project: string, enabled: boolean): Promise<void> {
+  const file = path.join(project, ".taskfeed", "config.yaml")
+  const config = await readFile(file, "utf8")
+  const next = config.replace(/^scheduler:\n  enabled: (?:true|false)$/mu, `scheduler:\n  enabled: ${enabled}`)
+  if (next === config) throw new Error(`could not find scheduler.enabled in ${file}`)
+  await writeFile(file, next)
+}
+
 describe.skipIf(!enabled)("real OpenCode runtime", () => {
   it("runs a native agent in a real worktree with a mock provider and recovers without duplicate execution", async () => {
     const modelPort = await freePort()
@@ -772,6 +783,168 @@ describe.skipIf(!enabled)("real OpenCode runtime", () => {
     expect(rendered).toContain("owner/repo")
     expect(rendered).toContain("Automation:")
   }, 150_000)
+
+  it("multi-project startup restores enabled repositories after restart without a Taskfeed command", async () => {
+    const modelPort = await freePort()
+    const modelServer = mockModelServer()
+    const model = await modelServer.start(modelPort)
+    model.slow(true)
+    const first = await makeRepo({ execution: "agent", publication: false, modelBaseUrl: model.url })
+    const second = await makeRepo({ execution: "agent", publication: false, modelBaseUrl: model.url })
+    expect(await git(first.project, "rev-parse", "--absolute-git-dir")).not.toBe(await git(second.project, "rev-parse", "--absolute-git-dir"))
+    await setSchedulerEnabled(first.project, false)
+    await setSchedulerEnabled(second.project, false)
+
+    const options = () => ({
+      root: first.root,
+      project: first.project,
+      xdg: first.xdg,
+      fakeRoot: first.fake.fakeRoot,
+    })
+    let server = await startServer({ ...options(), port: await freePort() })
+    try {
+      await readySnapshot(server, first.project, 60_000)
+      const client = server.client()
+      const canonicalFirst = await realpath(first.project)
+      const canonicalSecond = await realpath(second.project)
+      const defaultLocation = await client.location.get()
+      expect(defaultLocation.project.canonical).toBe(canonicalFirst)
+      const secondLocation = await client.location.get({ location: { directory: second.project } })
+      expect(secondLocation.project.canonical).toBe(canonicalSecond)
+      const inactive = await waitFor(async () => {
+        const snapshot = await server.rpc("taskfeed", "getSnapshot", {}, second.project).catch(() => undefined)
+        return snapshot?.plugin?.name === "taskfeed" ? snapshot : undefined
+      }, 60_000, "disabled second project registration")
+      expect(inactive.scheduler.enabled).toBe(false)
+      const projects = await client.project.list({ archived: true })
+      expect(projects.some((project) => project.canonical === canonicalFirst)).toBe(true)
+      expect(projects.some((project) => project.canonical === canonicalSecond)).toBe(true)
+    } finally {
+      await server.close()
+    }
+
+    // Both repositories are now configured and registered. The restarted
+    // server starts only in A; a real remote TUI connection runs the same
+    // server.connected restoration used by OpenCode clients and issues no
+    // /taskfeed command.
+    await setSchedulerEnabled(first.project, true)
+    await setSchedulerEnabled(second.project, true)
+    server = await startServer({ ...options(), port: await freePort() })
+    const driveActivation = async () => {
+      const out = path.join(first.root, "tui-activation.txt")
+      try {
+        await exec("python3", [
+          path.resolve(import.meta.dirname, "tui-driver.py"),
+          "--root", first.root,
+          "--project", first.project,
+          "--out", out,
+          "--mode", "activate",
+          "--binary", opencodeBin(),
+          "--server", server.base,
+          "--password", server.password,
+        ], { timeout: 90_000 })
+      } catch (error) {
+        const transcript = await readFile(out, "utf8").catch(() => "<no TUI transcript>")
+        throw new Error(`${error instanceof Error ? error.message : String(error)}\n\n${transcript.slice(-8_000)}`)
+      }
+    }
+    try {
+      await readySnapshot(server, first.project, 60_000)
+      const firstRunning = await waitFor(async () => {
+        const snapshot = await server.rpc("taskfeed", "getSnapshot", {}, first.project)
+        const job = snapshot.jobs.find((item: any) => item.task.issueNumber === 1)
+        return job && ["starting", "running"].includes(job.status) && job.sessionID ? { snapshot, job } : undefined
+      }, 90_000, "project A starting its first execution")
+      expect(model.calls()).toBe(1)
+      await driveActivation()
+      const snapshots = await waitFor(async () => {
+        const [a, b] = await Promise.all([
+          server.rpc("taskfeed", "getSnapshot", {}, first.project).catch(() => undefined),
+          server.rpc("taskfeed", "getSnapshot", {}, second.project).catch(() => undefined),
+        ])
+        return a?.jobs?.length && b?.jobs?.length ? { a, b } : undefined
+      }, 90_000, "both repositories discovering authorized tasks")
+      expect(snapshots.a.scheduler.enabled).toBe(true)
+      expect(snapshots.b.scheduler.enabled).toBe(true)
+      expect(snapshots.a.jobs.some((job: any) => job.task.issueNumber === 1)).toBe(true)
+      expect(snapshots.b.jobs.some((job: any) => job.task.issueNumber === 1)).toBe(true)
+      expect(await git(first.project, "rev-parse", "--absolute-git-dir")).not.toBe(await git(second.project, "rev-parse", "--absolute-git-dir"))
+
+      const running = [
+        ...snapshots.a.jobs.filter((job: any) => ["starting", "running"].includes(job.status)).map((job: any) => ({ project: first.project, snapshot: snapshots.a, job })),
+        ...snapshots.b.jobs.filter((job: any) => ["starting", "running"].includes(job.status)).map((job: any) => ({ project: second.project, snapshot: snapshots.b, job })),
+      ]
+      expect(running).toHaveLength(1)
+      expect(snapshots.a.scheduler.globalLimit).toBe(1)
+      expect(snapshots.a.scheduler.globalUsed).toBe(1)
+      expect(model.calls()).toBe(1)
+
+      const active = running[0]!
+      expect(active.project).toBe(first.project)
+      const observer = await server.rpc("taskfeed", "getSnapshot", {}, active.job.workspaceDirectory)
+      expect(observer.scheduler.leader).toBe(false)
+      expect(observer.scheduler.enabled).toBe(true)
+
+      // Disabling A is durable. B remains enabled and receives the shared
+      // execution slot after A's active run is explicitly cancelled.
+      const firstJob = snapshots.a.jobs.find((job: any) => job.task.issueNumber === 1)
+      expect(firstJob).toBeTruthy()
+      await server.rpc("taskfeed", "setAutomation", { enabled: false }, first.project)
+      model.slow(false)
+
+      await server.rpc("taskfeed", "cancel", { jobID: firstJob.jobID }, first.project)
+      const next = await waitFor(async () => {
+        const [a, b] = await Promise.all([
+          server.rpc("taskfeed", "getSnapshot", {}, first.project),
+          server.rpc("taskfeed", "getSnapshot", {}, second.project),
+        ])
+        const job = b.jobs.find((item: any) => item.task.issueNumber === 1)
+        return job?.status === "blocked" && job.sessionID && a.jobs.find((item: any) => item.jobID === firstJob.jobID)?.status === "cancelled"
+          ? { a, b, job }
+          : undefined
+      }, 120_000, "project B completion after cancelling project A")
+      expect(next.a.scheduler.enabled).toBe(false)
+      expect(next.b.scheduler.enabled).toBe(true)
+      expect(next.b.scheduler.globalUsed).toBe(0)
+      expect(model.commands()).toHaveLength(2)
+
+      const bJob = next.job
+      const target = await server.client().location.get({ location: { directory: bJob.workspaceDirectory } })
+      const resolved = await resolveSessionTarget({
+        client: server.client(),
+        project: { id: target.project.id, canonical: target.project.canonical },
+        sessionID: bJob.sessionID,
+        workspaceDirectory: bJob.workspaceDirectory,
+        signal: new AbortController().signal,
+      })
+      expect(resolved).toMatchObject({ ok: true, directory: bJob.workspaceDirectory, sessionID: bJob.sessionID })
+
+      const callsBeforeRestart = model.calls()
+      const commandsBeforeRestart = model.commands()
+      await server.crash()
+      await server.close()
+      server = await startServer({ ...options(), port: await freePort() })
+      await driveActivation()
+      const recovered = await waitFor(async () => {
+        const [a, b] = await Promise.all([
+          server.rpc("taskfeed", "getSnapshot", {}, first.project).catch(() => undefined),
+          server.rpc("taskfeed", "getSnapshot", {}, second.project).catch(() => undefined),
+        ])
+        const job = b?.jobs?.find((item: any) => item.jobID === bJob.jobID)
+        return a && job?.status === "blocked" ? { a, b, job } : undefined
+      }, 90_000, "completed project job recovery after restart")
+      expect(recovered.a.scheduler.enabled).toBe(false)
+      expect(recovered.job.sessionID).toBe(bJob.sessionID)
+      expect(recovered.job.attempts).toBe(1)
+      expect(recovered.b.jobs.filter((item: any) => item.jobID === bJob.jobID)).toHaveLength(1)
+      expect(recovered.b.scheduler.globalUsed).toBe(0)
+      expect(model.calls()).toBe(callsBeforeRestart)
+      expect(model.commands()).toEqual(commandsBeforeRestart)
+    } finally {
+      await server.close()
+      await modelServer.close()
+    }
+  }, 480_000)
 
   it("runs a project-defined native agent in a real worktree", async () => {
     const modelPort = await freePort()
