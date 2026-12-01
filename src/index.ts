@@ -43,6 +43,20 @@ export default Plugin.define({
 
     const rpcRegistration = await ctx.rpc.register(TaskfeedRpc, {
       inspectProject: async (input) => await current.inspectProject(input),
+      getProjectOverview: async (_input, call) => {
+        try {
+          return await current.projectOverview()
+        } catch {
+          return call.error("unavailable", "Taskfeed project state is unavailable", {})
+        }
+      },
+      getGlobalCapacity: async (_input, call) => {
+        try {
+          return await current.globalCapacity()
+        } catch {
+          return call.error("unavailable", "Taskfeed global capacity is unavailable", {})
+        }
+      },
       getSnapshot: async () => await current.snapshot(),
       setAutomation: async (input) => await current.setEnabled(input.enabled),
       setPaused: async (input) => await current.setPaused(input.paused),

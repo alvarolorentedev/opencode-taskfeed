@@ -27,12 +27,15 @@ import type {
   MaintenanceReport,
   PublicationResult,
   ResetReport,
+  Settings,
   Workspace,
 } from "../core/types.js"
+import { JobStatusSchema } from "../core/types.js"
 import type { TaskfeedSnapshot } from "../core/types.js"
 import type { ConfigState } from "../config/load.js"
 import type { LoadedConfig } from "../config/load.js"
 import type { ProjectStore } from "../storage/jobs.js"
+import type { CapacitySnapshot } from "../storage/capacity.js"
 import type { Logger } from "../util/logger.js"
 import type { ReadyBackends, BackendsProvider } from "./backends.js"
 import { errorMessage, PROVIDER_TIMEOUT_MS, withTimeout } from "./provider-utils.js"
@@ -252,23 +255,37 @@ export class TaskfeedEngine {
   }
 
   async snapshot(): Promise<TaskfeedSnapshot> {
+    return await this.buildSnapshot(false)
+  }
+
+  async snapshotStrict(): Promise<TaskfeedSnapshot> {
+    return await this.buildSnapshot(true)
+  }
+
+  private async buildSnapshot(strict: boolean): Promise<TaskfeedSnapshot> {
     if (!this.configState) {
-      const loaded = await this.options.provider.get().catch(() => undefined)
+      const loaded = strict ? await this.options.provider.get() : await this.options.provider.get().catch(() => undefined)
       if (loaded) {
         this.configState = loaded.configState
         if (loaded.kind === "ready") this.backend = loaded.backends
       }
     }
-    const settings = await this.options.store.settings().catch(() => ({
-      enabledOverride: undefined,
-      paused: false,
-      updatedAt: 0,
-      updatedBy: "unavailable",
-    }))
-    const jobs = await this.options.store.list().catch(() => [])
+    const settings = strict
+      ? await this.options.store.settings()
+      : await this.options.store.settings().catch(() => ({
+          enabledOverride: undefined,
+          paused: false,
+          updatedAt: 0,
+          updatedBy: "unavailable",
+        }))
+    const jobs = strict ? await this.options.store.list() : await this.options.store.list().catch(() => [])
+    const controls = strict ? await this.options.store.controls() : await this.options.store.controls().catch(() => [])
+    const capacity = await this.options.capacity.snapshot().catch((error) => {
+      if (strict) throw error
+      return undefined
+    })
     const config = this.backend?.config.config
     const configState = this.configState
-    const capacity = await this.options.capacity.snapshot().catch(() => undefined)
     const capacityAvailable = capacity !== undefined
     const capacityView = capacity ?? { limit: this.backend?.config.config.scheduler.concurrency ?? 1, used: 0, ambiguous: 0, slots: [] }
     const running = jobs.filter((job) => job.capacity !== null && !isTerminal(job.status)).length
@@ -291,7 +308,7 @@ export class TaskfeedEngine {
             : this.lastError,
       maxAttempts: config?.limits.max_attempts ?? 1,
     })
-    const controls = (await this.options.store.controls().catch(() => []))
+    const controlViews = controls
       .slice(-20)
       .map((control) => ({
         id: control.id,
@@ -337,7 +354,7 @@ export class TaskfeedEngine {
         lastError: this.pollError ?? this.lastError,
       },
       jobs: jobs.map((job) => toJobView(job, queueReasonsByJob.get(job.jobID) ?? null)),
-      controls,
+      controls: controlViews,
       warnings: [...this.warnings].slice(-20),
     }
   }

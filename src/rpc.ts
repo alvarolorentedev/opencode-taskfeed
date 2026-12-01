@@ -8,7 +8,9 @@ import {
 } from "./core/types.js"
 import {
   ProjectInspectionSchema,
+  ProjectOverviewSchema,
   ProjectRefSchema,
+  GlobalCapacitySchema,
 } from "./project-contract.js"
 
 const Empty = z.object({}).strict()
@@ -26,6 +28,16 @@ export const TaskfeedRpc = Rpc.define({
     inspectProject: {
       input: ProjectRefSchema,
       output: ProjectInspectionSchema,
+      errors: { unavailable: DeclaredError },
+    },
+    getProjectOverview: {
+      input: Empty,
+      output: ProjectOverviewSchema,
+      errors: { unavailable: DeclaredError },
+    },
+    getGlobalCapacity: {
+      input: Empty,
+      output: GlobalCapacitySchema,
       errors: { unavailable: DeclaredError },
     },
     getSnapshot: {

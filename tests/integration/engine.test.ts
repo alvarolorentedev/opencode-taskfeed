@@ -352,6 +352,18 @@ async function setup(input: {
 }
 
 describe("scheduler and approval flows", () => {
+  it("keeps the legacy snapshot fallback while strict overview reads fail closed", async () => {
+    class JobReadFailure extends MemoryKV {
+      override async scan(options: Parameters<MemoryKV["scan"]>[0]): Promise<Awaited<ReturnType<MemoryKV["scan"]>>> {
+        if (options.prefix.endsWith("/jobs/")) throw new Error("job store unavailable")
+        return await super.scan(options)
+      }
+    }
+    const base = await setup({ execution: "agent", kv: new JobReadFailure() })
+    await expect(base.engine.snapshotStrict()).rejects.toThrow("job store unavailable")
+    await expect(base.engine.snapshot()).resolves.toMatchObject({ jobs: [] })
+  })
+
   it("does not discover or dispatch queued work after automation is disabled", async () => {
     const base = await setup({ execution: "agent", capacityLimit: 1 })
     const blocker = await base.capacity.acquire({ projectKey: "other-project", jobID: "other-job" })

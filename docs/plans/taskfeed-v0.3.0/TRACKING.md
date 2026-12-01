@@ -10,11 +10,11 @@ Record exact commands/results and distinguish unit, mocked integration, real Ope
 - Remaining work: Phases 2–5. Full real OpenCode two-project activation remains pending phase 5.
 
 ## Phase 2 — shared multi-project RPC
-- Status: not started
-- Changes:
-- Validation:
-- Deviations:
-- Remaining work:
+- Status: complete
+- Changes: Added strict project overview and shared global capacity RPCs, server projections using the existing project snapshot and CapacityManager, validated location-scoped client readers, and a shared dashboard aggregation/attention model. Kept legacy snapshot fallback behavior while strict overview reads fail closed on unavailable state. Added a ten-status zero-initialized counter map, actionable attention rows, unknown counts for unavailable projects, and capacity consistency detection.
+- Validation: `bun run typecheck` — passed. `bunx vitest run tests/unit/project-overview.test.ts tests/unit/view-model.test.ts tests/integration/engine.test.ts` — 3 files, 63 tests passed. `bun run test:unit` — 18 files, 106 tests passed. `bun run build` — passed (version check and TypeScript build gate; package bundling is added in phase 4).
+- Deviations: None.
+- Remaining work: Phases 3–5. Multi-project aggregation against a running OpenCode server remains pending phase 5.
 
 ## Phase 3 — centralized TUI
 - Status: not started

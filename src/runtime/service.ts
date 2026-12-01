@@ -17,6 +17,8 @@ import { applyTrustedAgents, trustedAgentsKey, type AgentEditorLike } from "../e
 import { isTerminal } from "../core/state.js"
 import { ProjectCatalog } from "./project-catalog.js"
 import type { ProjectRef, ProjectInspection } from "../project-contract.js"
+import type { GlobalCapacity, ProjectOverview } from "../project-contract.js"
+import { projectOverview, globalCapacity as toGlobalCapacity } from "./overview.js"
 
 export async function isCanonicalDirectory(directory: string, canonicalDirectory: string): Promise<boolean> {
   const [actual, canonical] = await Promise.all([realpath(directory), realpath(canonicalDirectory)])
@@ -35,6 +37,7 @@ export class TaskfeedService {
   private readonly lease: FileLease
   private readonly store: ProjectStore
   private readonly catalog: ProjectCatalog
+  private readonly capacity: CapacityManager
   private readonly logger: Logger
   private readonly onChange?: (snapshot: TaskfeedSnapshot) => void | Promise<void>
   private timer?: ReturnType<typeof setInterval>
@@ -143,6 +146,7 @@ export class TaskfeedService {
       lease,
       store,
       catalog,
+      capacity,
       logger: options.logger,
       canLead,
       ...(worker === undefined ? {} : { worker }),
@@ -157,6 +161,7 @@ export class TaskfeedService {
     lease: FileLease
     store: ProjectStore
     catalog: ProjectCatalog
+    capacity: CapacityManager
     logger: Logger
     canLead: boolean
     worker?: FlowgraphWorker
@@ -168,6 +173,7 @@ export class TaskfeedService {
     this.lease = input.lease
     this.store = input.store
     this.catalog = input.catalog
+    this.capacity = input.capacity
     this.logger = input.logger
     this.canLead = input.canLead
     this.worker = input.worker
@@ -222,8 +228,20 @@ export class TaskfeedService {
     return await this.engine.snapshot()
   }
 
+  async snapshotStrict(): Promise<TaskfeedSnapshot> {
+    return await this.engine.snapshotStrict()
+  }
+
   async inspectProject(project: ProjectRef): Promise<ProjectInspection> {
     return await this.catalog.inspect(project)
+  }
+
+  async projectOverview(): Promise<ProjectOverview> {
+    return projectOverview(await this.engine.snapshotStrict())
+  }
+
+  async globalCapacity(): Promise<GlobalCapacity> {
+    return toGlobalCapacity(await this.capacity.snapshot())
   }
 
   async setEnabled(enabled: boolean): Promise<TaskfeedSnapshot> {
