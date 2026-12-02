@@ -231,6 +231,7 @@ The tag must match both versions exactly:
 | `0.2.0` | `latest` | Stable |
 | `0.3.0` | `latest` | Stable |
 | `0.4.0` | `latest` | Stable |
+| `0.4.1` | `latest` | Stable |
 
 A prerelease never moves the `latest` dist-tag. The release workflow reads
 `docs/releases/<tag>.md` and falls back to generated notes. It creates the

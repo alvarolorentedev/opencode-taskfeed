@@ -11,7 +11,7 @@ Taskfeed is an OpenCode V2 plugin. It discovers GitHub issues that an authorized
 Taskfeed is not another coding harness, agent platform, model provider, SDLC engine, or dashboard. It brings your existing agents, models, permissions and workflows to work that already exists in GitHub.
 
 - npm package: `@alvarolorentedev/opencode-taskfeed`
-- Current release: `0.4.0` (Kanban boards for the TUI and Desktop)
+- Current release: `0.4.1` (TUI Kanban cards render in available board space)
 - License: Apache 2.0
 - OpenCode V2 plugin APIs are the integration boundary
 
@@ -59,7 +59,7 @@ Install the stable version through OpenCode's plugin configuration. A published 
 ```jsonc title="~/.config/opencode/opencode.jsonc"
 {
   "plugins": [
-    "@alvarolorentedev/opencode-taskfeed@0.4.0"
+    "@alvarolorentedev/opencode-taskfeed@0.4.1"
   ]
 }
 ```
@@ -68,11 +68,11 @@ Or project-local:
 
 ```jsonc title="opencode.jsonc"
 {
-  "plugins": ["@alvarolorentedev/opencode-taskfeed@0.4.0"]
+  "plugins": ["@alvarolorentedev/opencode-taskfeed@0.4.1"]
 }
 ```
 
-The stable `latest` channel is available; pin `@0.4.0` as above or omit the version suffix to follow it. A complete first-run example is in [`examples/playground`](examples/playground).
+The stable `latest` channel is available; pin `@0.4.1` as above or omit the version suffix to follow it. A complete first-run example is in [`examples/playground`](examples/playground).
 
 For a local checkout:
 

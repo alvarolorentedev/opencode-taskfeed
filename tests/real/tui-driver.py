@@ -21,6 +21,7 @@ parser.add_argument("--project", required=True)
 parser.add_argument("--out", required=True)
 parser.add_argument("--mode", choices=["escape", "delete", "dashboard", "kanban", "activate"], required=True)
 parser.add_argument("--columns", type=int, default=160)
+parser.add_argument("--lines", type=int, default=50)
 parser.add_argument("--binary", required=True)
 parser.add_argument("--server")
 parser.add_argument("--password")
@@ -37,7 +38,7 @@ env = {
     "XDG_CACHE_HOME": os.path.join(root, "xdg", "cache"),
     "XDG_RUNTIME_DIR": os.path.join(root, "runtime"),
     "COLUMNS": str(args.columns),
-    "LINES": "50",
+    "LINES": str(args.lines),
     "PATH": os.path.join(root, "bin") + ":" + os.environ.get("PATH", ""),
     "FAKE_GH_ROOT": os.path.join(root, "fake"),
     "FAKE_PROJECT": args.project,
@@ -52,7 +53,7 @@ for key in ("VITEST", "VITE_", "NODE_OPTIONS"):
             env.pop(name, None)
 
 master, slave = pty.openpty()
-fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 50, args.columns, 0, 0))
+fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", args.lines, args.columns, 0, 0))
 command = [args.binary]
 if args.server:
     command.extend(["--server", args.server, args.project])
@@ -70,6 +71,7 @@ child = subprocess.Popen(
 )
 os.close(slave)
 buffer = b""
+initial_board = ""
 
 
 def pump(seconds):
@@ -142,6 +144,9 @@ try:
         for lane in ("Queued", "Running", "Review", "Needs attention", "Done"):
             if not wait_for(lane, 10):
                 raise SystemExit(f"Taskfeed board did not render the {lane} lane")
+        if not wait_for("#1 Taskfeed fixture", 10):
+            raise SystemExit("Taskfeed board did not render the queued card")
+        initial_board = rendered()
         buffer = b""
         send(b"\x1b[C")
         if not pump(0.5):
@@ -187,6 +192,7 @@ try:
         time.sleep(2.0)
 finally:
     with open(args.out, "w", encoding="utf-8") as handle:
+        handle.write(initial_board)
         handle.write(rendered())
     try:
         child.kill()

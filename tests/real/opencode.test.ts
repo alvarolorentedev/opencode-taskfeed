@@ -786,12 +786,22 @@ describe.skipIf(!enabled)("real OpenCode runtime", () => {
 
   it("renders and navigates the five-lane Taskfeed board in wide and compact real TUI layouts", async () => {
     const repo = await makeRepo({ execution: "agent", publication: false })
-    const configPath = path.join(repo.project, ".taskfeed", "config.yaml")
-    const config = await readFile(configPath, "utf8")
-    await writeFile(configPath, config.replace("  enabled: true\n", "  enabled: false\n"))
+    await setSchedulerEnabled(repo.project, false)
+    const server = await startServer({
+      root: repo.root,
+      project: repo.project,
+      xdg: repo.xdg,
+      fakeRoot: repo.fake.fakeRoot,
+      port: await freePort(),
+    })
     try {
-      for (const columns of [160, 96]) {
-        const out = path.join(repo.root, `tui-kanban-${columns}.txt`)
+      await readySnapshot(server, repo.project, 60_000)
+      const seeded = await server.rpc("taskfeed", "reEnqueue", { issueNumber: 1 }, repo.project)
+      expect(seeded.jobs).toHaveLength(1)
+      expect(seeded.jobs[0]?.status).toBe("queued")
+
+      for (const { columns, lines } of [{ columns: 160, lines: 50 }, { columns: 96, lines: 50 }, { columns: 160, lines: 20 }]) {
+        const out = path.join(repo.root, `tui-kanban-${columns}x${lines}.txt`)
         try {
           await exec("python3", [
             path.resolve(import.meta.dirname, "tui-driver.py"),
@@ -800,7 +810,10 @@ describe.skipIf(!enabled)("real OpenCode runtime", () => {
             "--out", out,
             "--mode", "kanban",
             "--columns", String(columns),
+            "--lines", String(lines),
             "--binary", opencodeBin(),
+            "--server", server.base,
+            "--password", server.password,
           ], { timeout: 120_000 })
         } catch (error) {
           const transcript = await readFile(out, "utf8").catch(() => "<no TUI transcript>")
@@ -810,8 +823,10 @@ describe.skipIf(!enabled)("real OpenCode runtime", () => {
         for (const lane of ["Queued", "Running", "Review", "Needs attention", "Done"]) {
           expect(rendered).toContain(lane)
         }
+        expect(rendered).toContain("#1 Taskfeed fixture")
       }
     } finally {
+      await server.close()
       await rm(repo.root, { recursive: true, force: true })
     }
   }, 300_000)

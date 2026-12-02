@@ -506,14 +506,14 @@ function TaskfeedPage(props: { data?: Record<string, unknown> }) {
   const job = () => selected()
 
   return (
-    <box flexDirection="column" padding={1}>
+    <box flexDirection="column" flexGrow={1} flexBasis={0} minHeight={0} padding={1}>
       <text fg={context.theme.text.base}>
         TASKFEED — {requestedProject() ? snapshot()?.project.canonical ?? "Selected project" : "Current project"}
         <span style={{ fg: context.theme.text.faint }}> · {PLUGIN_VERSION}</span>
       </text>
       <Show when={current()} fallback={<text fg={context.theme.text.muted}>{loading() ? "Loading Taskfeed…" : error()}</text>}>
         {(state) => (
-          <box flexDirection="column">
+          <box flexDirection="column" flexGrow={1} flexBasis={0} minHeight={0}>
             <text fg={context.theme.text.muted}>
               Watching: GitHub
               {state().config.repository ? ` · ${state().config.repository}` : " · not configured"}
@@ -562,10 +562,10 @@ function TaskfeedPage(props: { data?: Record<string, unknown> }) {
               </text>
             </Show>
             <Show when={compactBoard()} fallback={(
-                <box flexDirection="row" gap={1}>
+                <box flexDirection="row" flexGrow={1} flexBasis={0} minHeight={0} gap={1}>
                   {TASKFEED_LANES.map((lane) => (
-                    <box flexDirection="column" flexGrow={1} flexBasis={0} minWidth={18} border borderColor={activeLane() === lane.id ? context.theme.text.feedback.info.base : context.theme.border.base} title={`${activeLane() === lane.id ? "› " : ""}${lane.label} · ${lanes()[lane.id].length}`}>
-                      <scrollbox flexGrow={1} flexBasis={0} scrollY>
+                    <box flexDirection="column" flexGrow={1} flexBasis={0} minWidth={18} minHeight={0} border borderColor={activeLane() === lane.id ? context.theme.text.feedback.info.base : context.theme.border.base} title={`${activeLane() === lane.id ? "› " : ""}${lane.label} · ${lanes()[lane.id].length}`}>
+                      <scrollbox flexGrow={1} flexBasis={0} minHeight={0} scrollY>
                         {lanes()[lane.id].map((item) => {
                           const focused = item.jobID === job()?.jobID
                           const title = terminalText(item.task.title)
@@ -582,7 +582,7 @@ function TaskfeedPage(props: { data?: Record<string, unknown> }) {
                   ))}
                 </box>
               )}>
-                <box flexDirection="column" gap={1}>
+                <box flexDirection="column" flexGrow={1} flexBasis={0} minHeight={0} gap={1}>
                   <box flexDirection="row" flexWrap="wrap" gap={1}>
                     {TASKFEED_LANES.map((lane) => (
                       <text fg={activeLane() === lane.id ? context.theme.text.feedback.info.base : context.theme.text.muted}>
@@ -590,8 +590,8 @@ function TaskfeedPage(props: { data?: Record<string, unknown> }) {
                       </text>
                     ))}
                   </box>
-                  <box flexDirection="column" border borderColor={context.theme.text.feedback.info.base} title={`${TASKFEED_LANES.find((lane) => lane.id === activeLane())?.label} · ${laneJobs().length}`}>
-                    <scrollbox flexGrow={1} flexBasis={0} scrollY>
+                  <box flexDirection="column" flexGrow={1} flexBasis={0} minHeight={0} border borderColor={context.theme.text.feedback.info.base} title={`${TASKFEED_LANES.find((lane) => lane.id === activeLane())?.label} · ${laneJobs().length}`}>
+                    <scrollbox flexGrow={1} flexBasis={0} minHeight={0} scrollY>
                       <Show when={laneJobs().length > 0} fallback={<text fg={context.theme.text.muted}>No cards in this lane.</text>}>
                         {laneJobs().map((item) => {
                           const focused = item.jobID === job()?.jobID
