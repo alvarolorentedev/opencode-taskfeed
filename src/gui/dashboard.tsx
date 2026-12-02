@@ -1,5 +1,5 @@
 import { Show, createEffect, createMemo, createSignal, onCleanup } from "solid-js"
-import { usePlugin, type DialogHandle, type ServerRef } from "@opencode/plugin/gui"
+import { usePlugin, type ServerRef } from "@opencode/plugin/gui"
 import type { JobView, TaskfeedSnapshot } from "../core/types.js"
 import { TaskfeedDashboardController, type DashboardState } from "../client/dashboard.js"
 import { resolveSessionTarget } from "../client/session-target.js"
@@ -10,9 +10,13 @@ import { ProjectRefSchema } from "../project-contract.js"
 import { TaskfeedRpc } from "../rpc.js"
 import { safeGitHubUrl } from "../ui/links.js"
 import { TaskfeedDesktopActions } from "./actions.js"
+import { TASKFEED_LANES, groupJobsByLane, jobCardSummary, laneForJob, resolveKanbanSelection, type TaskfeedLaneID } from "../ui/kanban.js"
 
 export const GUI_CSS = `
-.tf-dashboard { display:flex; flex-direction:column; gap:12px; min-height:0; max-height:72vh; overflow:auto; }
+.tf-surface { display:flex; flex-direction:column; height:100%; min-height:0; container-type:inline-size; overflow:hidden; }
+.tf-surface.tf-docked { height:min(45vh, 480px); min-height:220px; border-top:1px solid var(--border-weak-base); background:var(--background-base); }
+.tf-surface-header { display:flex; align-items:center; justify-content:space-between; gap:12px; padding:8px 12px; border-bottom:1px solid var(--border-weak-base); }
+.tf-dashboard { display:flex; flex:1; flex-direction:column; gap:12px; min-height:0; overflow:auto; padding:12px; }
 .tf-summary { display:flex; flex-wrap:wrap; gap:6px 16px; opacity:.78; }
 .tf-section { display:flex; flex-direction:column; gap:8px; }
 .tf-heading { font-weight:600; }
@@ -22,9 +26,37 @@ export const GUI_CSS = `
 .tf-muted { opacity:.68; overflow-wrap:anywhere; }
 .tf-actions { display:flex; flex-wrap:wrap; align-items:center; gap:6px; }
 .tf-list { display:flex; flex-direction:column; gap:6px; }
+.tf-board { display:grid; grid-template-columns:repeat(5,minmax(0,1fr)); gap:8px; flex:1; min-height:180px; }
+.tf-lane { display:flex; min-width:0; flex-direction:column; gap:8px; overflow:auto; border:1px solid var(--border-weak-base); border-radius:6px; padding:8px; }
+.tf-lane[data-active="true"] { border-color:currentColor; }
+.tf-lane-heading { display:flex; align-items:center; justify-content:space-between; gap:4px; font-weight:600; }
+.tf-lane-nav { display:none; }
+.tf-lane-card { display:flex; width:100%; flex-direction:column; gap:4px; align-items:flex-start; text-align:left; color:inherit; background:transparent; border:1px solid var(--border-weak-base); border-radius:6px; padding:8px; cursor:pointer; }
+.tf-lane-card:hover { border-color:currentColor; }
+.tf-lane-card:focus-visible { outline:2px solid currentColor; outline-offset:2px; }
+.tf-lane-card[data-selected="true"] { border-color:currentColor; }
+.tf-lane-card-title { font-weight:600; overflow-wrap:anywhere; }
+.tf-lane-card-summary { opacity:.68; overflow-wrap:anywhere; }
 .tf-error { color:var(--text-critical-base); overflow-wrap:anywhere; }
 .tf-warning { color:var(--text-warning-base); overflow-wrap:anywhere; }
 .tf-detail { border-top:1px solid var(--border-weak-base); padding-top:10px; display:flex; flex-direction:column; gap:7px; }
+@container (max-width: 899px) {
+  .tf-board { display:block; min-height:180px; }
+  .tf-lane { display:none; height:100%; }
+  .tf-lane[data-active="true"] { display:flex; }
+  .tf-lane-nav { display:grid; grid-template-columns:repeat(5,minmax(0,1fr)); gap:4px; }
+  .tf-lane-nav button { min-width:0; padding:6px 3px; border:1px solid var(--border-weak-base); border-radius:5px; background:transparent; color:inherit; overflow-wrap:anywhere; }
+  .tf-lane-nav button[data-active="true"] { border-color:currentColor; font-weight:600; }
+}
+@container (max-width: 520px) {
+  .tf-lane-nav { grid-template-columns:repeat(3,minmax(0,1fr)); }
+  .tf-lane-nav button:nth-child(4) { grid-column:span 2; }
+  .tf-board { min-height:140px; }
+  .tf-surface-header { padding:6px 8px; }
+  .tf-dashboard { padding:8px; }
+}
+.tf-home-dock { display:flex; height:min(45vh, 480px); min-height:220px; flex-direction:column; overflow:hidden; border-top:1px solid var(--border-weak-base); }
+.tf-home-dock .tf-dashboard { max-height:calc(min(45vh, 480px) - 48px); }
 `
 
 const emptyState = (): DashboardState => ({
@@ -50,17 +82,20 @@ function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
 }
 
-export function TaskfeedDashboardDialog(props: {
+export function TaskfeedDashboardSurface(props: {
   serverID: string
   anchorDirectory: string
   initialProject?: ProjectRef
-  dialog: DialogHandle
+  docked?: boolean
+  onClose?: () => void
 }) {
   const ctx = usePlugin()
   const [dashboard, setDashboard] = createSignal<DashboardState>(emptyState())
   const [project, setProject] = createSignal<ProjectRef | undefined>(props.initialProject)
   const [snapshot, setSnapshot] = createSignal<TaskfeedSnapshot>()
   const [selectedJobID, setSelectedJobID] = createSignal<string>()
+  const [selectedLane, setSelectedLane] = createSignal<TaskfeedLaneID>("queued")
+  const [laneChosen, setLaneChosen] = createSignal(false)
   const [loadingProject, setLoadingProject] = createSignal(false)
   const [projectError, setProjectError] = createSignal<string>()
   const [working, setWorking] = createSignal(false)
@@ -69,7 +104,12 @@ export function TaskfeedDashboardDialog(props: {
   const [dashboardRefresh, setDashboardRefresh] = createSignal(0)
   const selectedJob = createMemo(() => {
     const jobs = snapshot()?.jobs ?? []
-    return jobs.find((job) => job.jobID === selectedJobID()) ?? jobs[0]
+    return selectedJobID() ? jobs.find((job) => job.jobID === selectedJobID()) : undefined
+  })
+  const board = createMemo(() => groupJobsByLane(snapshot()?.jobs ?? []))
+  const activeLane = createMemo(() => {
+    const selected = selectedJob()
+    return selected ? laneForJob(board(), selected.jobID) ?? selectedLane() : selectedLane()
   })
   const currentServer = (): ServerRef | undefined => ctx.servers.get(props.serverID)
 
@@ -77,6 +117,13 @@ export function TaskfeedDashboardDialog(props: {
     ctx.toast.show({ title, description, variant })
 
   const rpc = () => currentServer()?.client.rpc(TaskfeedRpc)
+
+  const applySnapshot = (next: TaskfeedSnapshot) => {
+    setSnapshot(next)
+    const selection = resolveKanbanSelection(next.jobs, selectedJobID(), selectedLane(), laneChosen())
+    setSelectedLane(selection.lane)
+    setSelectedJobID(selection.jobID)
+  }
 
   const loadSnapshot = async (target: ProjectRef, signal: AbortSignal): Promise<void> => {
     const server = currentServer()
@@ -97,15 +144,26 @@ export function TaskfeedDashboardDialog(props: {
     if (next.project.id !== target.id || next.project.canonical !== target.canonical) {
       throw new Error("Taskfeed returned a different project than the selected registry entry")
     }
-    setSnapshot(next)
-    if (!next.jobs.some((job) => job.jobID === selectedJobID())) setSelectedJobID(next.jobs[0]?.jobID)
+    const activeServer = currentServer()
+    const activeProject = project()
+    if (
+      signal.aborted ||
+      activeProject?.id !== target.id ||
+      activeProject.canonical !== target.canonical ||
+      !activeServer?.connected ||
+      activeServer.client !== server.client
+    ) return
+    applySnapshot(next)
     setProjectError(undefined)
   }
 
   createEffect(() => {
     dashboardRefresh()
     const server = currentServer()
-    if (!server?.connected) return
+    if (!server?.connected) {
+      setDashboard((current) => ({ ...current, loading: false, error: "OpenCode server is disconnected" }))
+      return
+    }
     const client = server.client
     const controller = new TaskfeedDashboardController({
       client,
@@ -120,8 +178,13 @@ export function TaskfeedDashboardDialog(props: {
     const target = project()
     const version = refreshVersion()
     const server = currentServer()
-    if (!target || !server?.connected) {
+    if (!target) {
       setSnapshot(undefined)
+      setLoadingProject(false)
+      return
+    }
+    if (!server?.connected) {
+      setProjectError("OpenCode server is disconnected")
       setLoadingProject(false)
       return
     }
@@ -150,12 +213,19 @@ export function TaskfeedDashboardDialog(props: {
 
   const actions = (): TaskfeedDesktopActions | undefined => {
     const target = project()
-    if (!target) return undefined
+    const targetServer = currentServer()
+    if (!target || !targetServer?.connected) return undefined
     const taskfeedRPC = rpc()
     if (!taskfeedRPC) return undefined
     return new TaskfeedDesktopActions({
       rpc: () => rpc() ?? taskfeedRPC,
       directory: target.canonical,
+      scopeCurrent: () => {
+        const currentProject = project()
+        const server = currentServer()
+        return currentProject?.id === target.id && currentProject.canonical === target.canonical &&
+          server?.connected === true && server.client === targetServer.client
+      },
       ui: {
         confirm: (options) => ctx.dialogs.confirm(options),
         alert: (options) => ctx.dialogs.alert(options),
@@ -163,7 +233,7 @@ export function TaskfeedDashboardDialog(props: {
         select: (options) => ctx.dialogs.select(options),
         toast: (options) => ctx.toast.show(options),
       },
-      onSnapshot: setSnapshot,
+      onSnapshot: applySnapshot,
     })
   }
 
@@ -172,7 +242,22 @@ export function TaskfeedDashboardDialog(props: {
     if (!parsed.success || entry.archived || entry.availability !== "available") return
     setNavError(undefined)
     setSnapshot(undefined)
+    setSelectedJobID(undefined)
+    setSelectedLane("queued")
+    setLaneChosen(false)
     setProject(parsed.data)
+  }
+
+  const selectLane = (lane: TaskfeedLaneID) => {
+    setLaneChosen(true)
+    setSelectedLane(lane)
+    setSelectedJobID(board()[lane][0]?.jobID)
+  }
+
+  const selectJob = (job: JobView) => {
+    setLaneChosen(true)
+    setSelectedJobID(job.jobID)
+    setSelectedLane(laneForJob(board(), job.jobID) ?? selectedLane())
   }
 
   const openSession = async (job: {
@@ -207,8 +292,18 @@ export function TaskfeedDashboardDialog(props: {
         setNavError(`Session navigation refused: ${result.reason}`)
         return
       }
+      const currentProject = project()
+      if (
+        currentProject?.id !== job.project.id ||
+        currentProject.canonical !== job.project.canonical ||
+        !server.connected ||
+        server.client !== currentServer()?.client
+      ) {
+        setNavError("Project or server changed; select the job again before opening its session")
+        return
+      }
       ctx.tabs.open({ server: server.id, id: result.sessionID }, { focus: true })
-      props.dialog.close()
+      props.onClose?.()
     } finally {
       if (navigationController === controller) {
         navigationController = undefined
@@ -230,25 +325,27 @@ export function TaskfeedDashboardDialog(props: {
   const summary = () => dashboard().model
   const currentSnapshot = () => snapshot()
   const job = () => selectedJob()
+  const canControl = () => Boolean(project() && snapshot() && currentServer()?.connected && !loadingProject())
   const projectSummary = () => summary().projects.find((item) => item.entry.project.id === project()?.id && item.entry.project.canonical === project()?.canonical)
   let navigationController: AbortController | undefined
   onCleanup(() => navigationController?.abort())
 
   return (
-    <ctx.ui.Dialog
-      title={project() ? `Taskfeed · ${snapshot()?.config.repository ?? projectSummary()?.entry.name ?? "Project"}` : "Taskfeed Dashboard"}
-      description={project()?.canonical}
-      size="x-large"
-      closable
-      footer={(
+    <div class={`tf-surface${props.docked ? " tf-docked" : ""}`}>
+      <header class="tf-surface-header">
+        <div class="tf-main">
+          <strong>{project() ? `Taskfeed · ${snapshot()?.config.repository ?? projectSummary()?.entry.name ?? "Project"}` : "Taskfeed · All projects"}</strong>
+          <Show when={project()?.canonical}><span class="tf-muted">{project()?.canonical}</span></Show>
+        </div>
         <div class="tf-actions">
           <Show when={project()}>
-            <ctx.ui.Button variant="ghost" onClick={() => { setProject(undefined); setSnapshot(undefined); setNavError(undefined) }}>All projects</ctx.ui.Button>
+            <ctx.ui.Button size="small" variant="ghost" onClick={() => { setProject(undefined); setSnapshot(undefined); setSelectedJobID(undefined); setSelectedLane("queued"); setNavError(undefined) }}>All projects</ctx.ui.Button>
           </Show>
-          <ctx.ui.Button variant="neutral" onClick={() => props.dialog.close()}>Close</ctx.ui.Button>
+          <Show when={props.onClose}>
+            <ctx.ui.Button size="small" variant="ghost" onClick={props.onClose}>Close</ctx.ui.Button>
+          </Show>
         </div>
-      )}
-    >
+      </header>
       <div class="tf-dashboard">
         <Show when={!project()} fallback={(
           <Show when={currentSnapshot()} fallback={<div class="tf-muted">{loadingProject() ? "Loading project Taskfeed…" : projectError() ?? "No Taskfeed project state is available."}</div>}>
@@ -265,37 +362,46 @@ export function TaskfeedDashboardDialog(props: {
                 <Show when={state().config.error}><div class="tf-error">{state().config.error}</div></Show>
                 <Show when={state().scheduler.lastError}><div class="tf-warning">{state().scheduler.lastError}</div></Show>
                 <div class="tf-actions">
-                  <ctx.ui.Button onClick={() => void actions()?.automation(state())}>{state().scheduler.enabled ? "Disable automation" : "Enable automation"}</ctx.ui.Button>
-                  <ctx.ui.Button onClick={() => void actions()?.pause(state())}>{state().scheduler.paused ? "Resume scheduling" : "Pause scheduling"}</ctx.ui.Button>
-                  <ctx.ui.Button onClick={() => void actions()?.refresh()}>Refresh</ctx.ui.Button>
-                  <ctx.ui.Button onClick={() => void actions()?.enqueue()}>Re-enqueue issue</ctx.ui.Button>
-                  <ctx.ui.Button onClick={() => void actions()?.maintenance()}>Maintenance</ctx.ui.Button>
-                  <ctx.ui.Button variant="danger" onClick={() => void actions()?.reset()}>Reset project</ctx.ui.Button>
+                  <ctx.ui.Button disabled={!canControl()} onClick={() => void actions()?.automation(state())}>{state().scheduler.enabled ? "Disable automation" : "Enable automation"}</ctx.ui.Button>
+                  <ctx.ui.Button disabled={!canControl()} onClick={() => void actions()?.refresh()}>Refresh</ctx.ui.Button>
                 </div>
                 <div class="tf-section">
-                  <div class="tf-heading">Jobs</div>
-                  <div class="tf-list">
-                    <Show when={state().jobs.length > 0} fallback={<div class="tf-muted">No Taskfeed jobs yet.</div>}>
-                      {state().jobs.map((item) => (
-                        <div class="tf-job">
-                          <div class="tf-main">
-                            <span class="tf-title">#{item.task.issueNumber} {item.task.title}</span>
-                            <span class="tf-muted">{item.status} · attempt {item.attempts} · {item.task.repository}</span>
-                          </div>
-                          <div class="tf-actions">
-                            <ctx.ui.Button size="small" variant="ghost" onClick={() => setSelectedJobID(item.jobID)}>Details</ctx.ui.Button>
-                            <ctx.ui.Button size="small" variant="ghost" onClick={() => openGitHub(item.task.issueURL)}>Issue</ctx.ui.Button>
-                            <Show when={item.pullRequestURL}><ctx.ui.Button size="small" variant="ghost" onClick={() => openGitHub(item.pullRequestURL)}>Pull request</ctx.ui.Button></Show>
-                          </div>
-                        </div>
-                      ))}
-                    </Show>
+                  <div class="tf-heading">Project controls</div>
+                  <div class="tf-actions">
+                    <ctx.ui.Button size="small" disabled={!canControl()} onClick={() => void actions()?.pause(state())}>{state().scheduler.paused ? "Resume scheduling" : "Pause scheduling"}</ctx.ui.Button>
+                    <ctx.ui.Button size="small" disabled={!canControl()} onClick={() => void actions()?.enqueue()}>Re-enqueue issue</ctx.ui.Button>
+                    <ctx.ui.Button size="small" disabled={!canControl()} onClick={() => void actions()?.maintenance()}>Maintenance</ctx.ui.Button>
+                    <ctx.ui.Button size="small" disabled={!canControl()} variant="danger" onClick={() => void actions()?.reset()}>Reset project</ctx.ui.Button>
                   </div>
                 </div>
+                <Show when={state().jobs.length === 0}><div class="tf-muted">No Taskfeed jobs yet. Label an issue ready from an authorized account.</div></Show>
+                <div class="tf-lane-nav" role="tablist" aria-label="Taskfeed lanes">
+                    {TASKFEED_LANES.map((lane) => (
+                      <button type="button" role="tab" aria-selected={activeLane() === lane.id} data-active={activeLane() === lane.id} onClick={() => selectLane(lane.id)}>
+                        {lane.label} {board()[lane.id].length}
+                      </button>
+                    ))}
+                  </div>
+                  <div class="tf-board" aria-label="Taskfeed Kanban board">
+                    {TASKFEED_LANES.map((lane) => (
+                      <section class="tf-lane" data-active={activeLane() === lane.id} aria-label={`${lane.label}, ${board()[lane.id].length} jobs`}>
+                        <div class="tf-lane-heading"><span>{lane.label}</span><span>{board()[lane.id].length}</span></div>
+                        <Show when={board()[lane.id].length > 0} fallback={<div class="tf-muted">No jobs</div>}>
+                          {board()[lane.id].map((item) => (
+                            <button type="button" class="tf-lane-card" data-selected={item.jobID === selectedJob()?.jobID} aria-pressed={item.jobID === selectedJob()?.jobID} onClick={() => selectJob(item)}>
+                              <span class="tf-lane-card-title">#{item.task.issueNumber} {item.task.title}</span>
+                              <span class="tf-lane-card-summary">{jobCardSummary(item)}</span>
+                            </button>
+                          ))}
+                        </Show>
+                      </section>
+                    ))}
+                  </div>
                 <Show when={job()}>
                   {(item) => <JobDetails
                     job={item()}
                     working={working()}
+                    disabled={!canControl()}
                     onOpenSession={() => void openSession({
                       project: { id: state().project.id, canonical: state().project.canonical },
                       sessionID: item().sessionID,
@@ -367,13 +473,14 @@ export function TaskfeedDashboardDialog(props: {
           <ctx.ui.Button variant="ghost" onClick={() => setDashboardRefresh((value) => value + 1)}>Refresh dashboard</ctx.ui.Button>
         </Show>
       </div>
-    </ctx.ui.Dialog>
+    </div>
   )
 }
 
 function JobDetails(props: {
   job: JobView
   working: boolean
+  disabled: boolean
   onOpenSession: () => void
   actions?: TaskfeedDesktopActions
   onGitHub: (url: string | null | undefined) => void
@@ -389,19 +496,20 @@ function JobDetails(props: {
       <Show when={job().workspaceDirectory}><div class="tf-muted">Worktree: {job().workspaceDirectory}</div></Show>
       <Show when={job().blocker}><div class="tf-warning">Blocker {job().blocker?.code}: {job().blocker?.message}</div></Show>
       <Show when={job().lastError}><div class="tf-error">{job().lastError}</div></Show>
+      <div class="tf-heading">Actions</div>
       <div class="tf-actions">
-        <ctx.ui.Button size="small" onClick={props.onOpenSession} busy={props.working}>Open native session</ctx.ui.Button>
+        <ctx.ui.Button size="small" disabled={props.disabled} onClick={props.onOpenSession} busy={props.working}>Open native session</ctx.ui.Button>
         <ctx.ui.Button size="small" variant="ghost" onClick={() => props.onGitHub(job().task.issueURL)}>GitHub issue</ctx.ui.Button>
         <Show when={job().pullRequestURL}><ctx.ui.Button size="small" variant="ghost" onClick={() => props.onGitHub(job().pullRequestURL)}>Pull request</ctx.ui.Button></Show>
-        <Show when={job().status === "queued"}><ctx.ui.Button size="small" onClick={() => void props.actions?.dispatch(job())}>Dispatch</ctx.ui.Button></Show>
+        <Show when={job().status === "queued"}><ctx.ui.Button size="small" disabled={props.disabled} onClick={() => void props.actions?.dispatch(job())}>Dispatch</ctx.ui.Button></Show>
         <Show when={!(["completed", "failed", "cancelled"] as const).includes(job().status as "completed" | "failed" | "cancelled")}>
-          <ctx.ui.Button size="small" onClick={() => void props.actions?.cancel(job())}>Cancel</ctx.ui.Button>
+          <ctx.ui.Button size="small" disabled={props.disabled} onClick={() => void props.actions?.cancel(job())}>Cancel</ctx.ui.Button>
         </Show>
-        <ctx.ui.Button size="small" onClick={() => void props.actions?.retry(job())}>Retry</ctx.ui.Button>
-        <Show when={job().status === "blocked"}><ctx.ui.Button size="small" onClick={() => void props.actions?.recover(job())}>Recover</ctx.ui.Button><ctx.ui.Button size="small" onClick={() => void props.actions?.recoverOrphan(job())}>Accept orphan recovery</ctx.ui.Button></Show>
-        <Show when={job().workspaceDirectory}><ctx.ui.Button size="small" onClick={() => void props.actions?.cleanupWorkspace(job())}>Clean worktree</ctx.ui.Button></Show>
-        <Show when={job().execution.type === "workflow"}><ctx.ui.Button size="small" onClick={() => void props.actions?.workflow(job())}>{job().status === "paused" ? "Resume workflow" : "Pause workflow"}</ctx.ui.Button></Show>
-        <ctx.ui.Button size="small" variant="danger" onClick={() => void props.actions?.deleteJob(job())}>Delete job</ctx.ui.Button>
+        <ctx.ui.Button size="small" disabled={props.disabled} onClick={() => void props.actions?.retry(job())}>Retry</ctx.ui.Button>
+        <Show when={job().status === "blocked"}><ctx.ui.Button size="small" disabled={props.disabled} onClick={() => void props.actions?.recover(job())}>Recover</ctx.ui.Button><ctx.ui.Button size="small" disabled={props.disabled} onClick={() => void props.actions?.recoverOrphan(job())}>Accept orphan recovery</ctx.ui.Button></Show>
+        <Show when={job().workspaceDirectory}><ctx.ui.Button size="small" disabled={props.disabled} onClick={() => void props.actions?.cleanupWorkspace(job())}>Clean worktree</ctx.ui.Button></Show>
+        <Show when={job().execution.type === "workflow"}><ctx.ui.Button size="small" disabled={props.disabled} onClick={() => void props.actions?.workflow(job())}>{job().status === "paused" ? "Resume workflow" : "Pause workflow"}</ctx.ui.Button></Show>
+        <ctx.ui.Button size="small" disabled={props.disabled} variant="danger" onClick={() => void props.actions?.deleteJob(job())}>Delete job</ctx.ui.Button>
       </div>
     </div>
   )

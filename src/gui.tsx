@@ -1,13 +1,26 @@
-import { Command, Plugin, Style } from "@opencode/plugin/gui"
+import { Command, MenuItem, Panel, Plugin, Slot, Style } from "@opencode/plugin/gui"
+import type { MenuItem as MenuItemDefinition } from "@opencode/plugin/gui"
 import type { OpenCodeClient } from "@opencode/client/promise"
-import { createEffect, onCleanup } from "solid-js"
+import { Show, createEffect, createSignal, onCleanup } from "solid-js"
 import { TaskfeedActivationController } from "./client/activation.js"
 import { withRequestTimeout } from "./client/request.js"
 import { ProjectRefSchema, type ProjectRef } from "./project-contract.js"
-import { TaskfeedDashboardDialog, GUI_CSS } from "./gui/dashboard.js"
+import { TaskfeedDashboardSurface, GUI_CSS } from "./gui/dashboard.js"
+
+const PANEL_ID = "taskfeed"
+
+type PanelTarget = { readonly kind: "dashboard" } | { readonly kind: "project"; readonly project: ProjectRef }
 
 export default Plugin.define({
   setup(ctx) {
+    const [dock, setDock] = createSignal<{
+      serverID: string
+      anchorDirectory?: string
+      error?: string
+    }>()
+    const panelTargets = new Map<string, PanelTarget>()
+    const [panelTargetsVersion, setPanelTargetsVersion] = createSignal(0)
+    let dockGeneration = 0
     const activations = new Map<string, {
       client: OpenCodeClient
       directory: string
@@ -74,6 +87,13 @@ export default Plugin.define({
     }
 
     createEffect(() => {
+      if (ctx.sessions.current()) {
+        dockGeneration++
+        setDock(undefined)
+      }
+    })
+
+    createEffect(() => {
       const ids = ctx.servers.list()
       const present = new Set(ids)
       for (const id of ids) {
@@ -132,41 +152,59 @@ export default Plugin.define({
       for (const id of [...pendingAnchors.keys()]) cancelAnchor(id)
     })
 
+    const openHomeDashboard = async (serverID?: string) => {
+      const generation = ++dockGeneration
+      const server = serverID
+        ? ctx.servers.get(serverID)
+        : ctx.servers.list().map((id) => ctx.servers.get(id))
+            .find((candidate) => candidate?.connected && candidate.builtin) ??
+          ctx.servers.list().map((id) => ctx.servers.get(id)).find((candidate) => candidate?.connected)
+      if (!server?.connected) {
+        if (serverID) {
+          setDock({ serverID, error: "The selected OpenCode server is disconnected" })
+          return
+        }
+        ctx.toast.show({ title: "OpenCode server disconnected", variant: "error" })
+        return
+      }
+      setDock({ serverID: server.id })
+      try {
+        const location = await withRequestTimeout(ctx.signal, 12_000, (signal) => server.client.location.get({}, { signal }))
+        if (generation !== dockGeneration || ctx.sessions.current() || ctx.servers.get(server.id)?.client !== server.client) return
+        ProjectRefSchema.parse({ id: location.project.id, canonical: location.project.canonical })
+        setDock({ serverID: server.id, anchorDirectory: location.directory, error: undefined })
+      } catch (error) {
+        if (generation !== dockGeneration) return
+        setDock({ serverID: server.id, error: error instanceof Error ? error.message : String(error) })
+      }
+    }
+
     const open = async (target: "dashboard" | "project") => {
-      const session = ctx.sessions.current() ?? ctx.sessions.list()[0]
-      const server = session
-        ? ctx.servers.get(session.server.id)
-        : ctx.servers.list().map((id) => ctx.servers.get(id)).find((candidate) => candidate?.connected)
+      const session = ctx.sessions.current()
+      if (!session) {
+        await openHomeDashboard()
+        return
+      }
+      const server = ctx.servers.get(session.server.id)
       if (!server?.connected) {
         ctx.toast.show({ title: "OpenCode server disconnected", variant: "error" })
         return
       }
-      const directoryValue = session && ("directory" in session ? session.directory : session.location?.directory)
-      const directory = typeof directoryValue === "string" ? directoryValue : undefined
       try {
+        const directory = session.directory
         const location = await withRequestTimeout(ctx.signal, 12_000, (signal) =>
-          directory
-            ? server.client.location.get({ location: { directory } }, { signal })
-            : server.client.location.get({}, { signal }),
+          server.client.location.get({ location: { directory } }, { signal }),
         )
-        if (directory && location.directory !== directory) throw new Error("OpenCode returned a different project location")
-        const anchor = ProjectRefSchema.parse({ id: location.project.id, canonical: location.project.canonical })
-        let initialProject: ProjectRef | undefined
-        if (target === "project") initialProject = anchor
-        ctx.dialogs.open((dialog) => (
-          <TaskfeedDashboardDialog
-            serverID={server.id}
-            anchorDirectory={location.directory}
-            initialProject={initialProject}
-            dialog={dialog}
-          />
-        ))
+        if (location.directory !== directory || ctx.sessions.current()?.key !== session.key || ctx.servers.get(server.id)?.client !== server.client) {
+          throw new Error("OpenCode session or project changed while opening Taskfeed")
+        }
+        const project = ProjectRefSchema.parse({ id: location.project.id, canonical: location.project.canonical })
+        panelTargets.set(session.key, target === "project" ? { kind: "project", project } : { kind: "dashboard" })
+        setPanelTargetsVersion((value) => value + 1)
+        setDock(undefined)
+        ctx.layout.open(`${ctx.id}:${PANEL_ID}`, session)
       } catch (error) {
-        ctx.toast.show({
-          title: "Could not open Taskfeed",
-          description: error instanceof Error ? error.message : String(error),
-          variant: "error",
-        })
+        ctx.toast.show({ title: "Could not open Taskfeed", description: error instanceof Error ? error.message : String(error), variant: "error" })
       }
     }
 
@@ -174,7 +212,7 @@ export default Plugin.define({
     ctx.add(Command, () => ({
       id: "open",
       title: "Taskfeed",
-      description: "Open this project's Taskfeed view, or use /taskfeed dashboard for all projects",
+      description: "Open Taskfeed in the side panel, or show all projects with /taskfeed dashboard",
       group: "Taskfeed",
       slash: { name: "taskfeed", arguments: true as const },
       run: (input) => void open(input?.trim().toLowerCase() === "dashboard" ? "dashboard" : "project"),
@@ -187,5 +225,77 @@ export default Plugin.define({
       section: "navigation" as const,
       run: () => void open("dashboard"),
     }))
+
+    ctx.add(MenuItem, (): MenuItemDefinition => ({
+      menu: "session.panel",
+      id: "open-taskfeed",
+      title: "Taskfeed",
+      icon: "task",
+      opened: ctx.sessions.current()
+        ? ctx.layout.state(`${ctx.id}:${PANEL_ID}`, ctx.sessions.current()!) !== "closed"
+        : false,
+      run: () => void open("project"),
+    }))
+
+    ctx.add(Panel, {
+      id: PANEL_ID,
+      region: "side",
+      width: 560,
+      wide: true,
+      mobile: { title: "Taskfeed", order: 60, kind: "menu", icon: "task" },
+      list: (input) => (input.open.includes(PANEL_ID) ? [{ id: PANEL_ID, title: "Taskfeed" }] : []),
+      render: (props) => {
+        const session = () => props.session
+        const target = () => {
+          panelTargetsVersion()
+          return panelTargets.get(session().key) ?? { kind: "dashboard" as const }
+        }
+        const renderKey = () => {
+          const currentTarget = target()
+          return `${session().key}\u0000${session().directory}\u0000${currentTarget.kind}\u0000${currentTarget.kind === "project" ? currentTarget.project.canonical : ""}`
+        }
+        return (
+          <Show when={renderKey()} keyed>
+            {(_key) => {
+              const current = session()
+              const currentTarget = target()
+              return <TaskfeedDashboardSurface
+                serverID={current.server.id}
+                anchorDirectory={current.directory}
+                initialProject={currentTarget.kind === "project" ? currentTarget.project : undefined}
+              />
+            }}
+          </Show>
+        )
+      },
+      close: (props) => { panelTargets.delete(props.session.key); setPanelTargetsVersion((value) => value + 1) },
+    })
+
+    ctx.add(Slot, {
+      at: "window.bottom",
+      order: 20,
+      render: () => {
+        const active = dock()
+        if (!active) return null
+        if (active.anchorDirectory) {
+          return <TaskfeedDashboardSurface
+            serverID={active.serverID}
+            anchorDirectory={active.anchorDirectory}
+            docked
+            onClose={() => { dockGeneration++; setDock(undefined) }}
+          />
+        }
+        const server = ctx.servers.get(active.serverID)
+        return (
+          <div class="tf-home-dock">
+            <header class="tf-surface-header"><strong>Taskfeed · All projects</strong><div class="tf-actions">
+              <ctx.ui.Button size="small" variant="ghost" onClick={() => void openHomeDashboard(active.serverID)}>Retry</ctx.ui.Button>
+              <ctx.ui.Button size="small" variant="ghost" onClick={() => { dockGeneration++; setDock(undefined) }}>Close</ctx.ui.Button>
+            </div></header>
+            <div class="tf-dashboard"><div class="tf-error">{active.error ?? `Connecting to ${server?.name ?? "OpenCode"}…`}</div></div>
+          </div>
+        )
+      },
+    })
   },
 })

@@ -46,6 +46,10 @@ export function createTaskfeedCommandHandler(
       const raw = input?.trim() ?? ""
       const command = raw.toLowerCase()
       try {
+        if (command === "") {
+          context.ui.router.navigate({ type: "plugin", name: TUI_COMMAND })
+          return
+        }
         if (command === "dashboard") {
           context.ui.router.navigate({ type: "plugin", name: TUI_DASHBOARD_PAGE })
           return

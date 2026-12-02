@@ -22,17 +22,20 @@ export class TaskfeedDesktopActions {
   private readonly directory: string
   private readonly ui: TaskfeedActionUI
   private readonly onSnapshot: (snapshot: TaskfeedSnapshot) => void
+  private readonly scopeCurrent: () => boolean
 
   constructor(input: {
     rpc: () => TaskfeedRpcClient
     directory: string
     ui: TaskfeedActionUI
     onSnapshot: (snapshot: TaskfeedSnapshot) => void
+    scopeCurrent?: () => boolean
   }) {
     this.rpc = input.rpc
     this.directory = input.directory
     this.ui = input.ui
     this.onSnapshot = input.onSnapshot
+    this.scopeCurrent = input.scopeCurrent ?? (() => true)
   }
 
   private location = () => ({ location: { directory: this.directory } })
@@ -42,7 +45,9 @@ export class TaskfeedDesktopActions {
     operation: () => Promise<TaskfeedSnapshot | TaskfeedOperation>,
   ): Promise<void> {
     try {
+      if (!this.scopeCurrent()) return
       const result = await operation()
+      if (!this.scopeCurrent()) return
       const snapshot = "snapshot" in result ? result.snapshot : result
       this.onSnapshot(snapshot)
       const outcome = "outcome" in result ? result.outcome : "succeeded"
@@ -53,6 +58,7 @@ export class TaskfeedDesktopActions {
         variant: outcome === "succeeded" ? "success" : outcome === "pending" ? "default" : "error",
       })
     } catch (error) {
+      if (!this.scopeCurrent()) return
       this.ui.toast({
         title: label,
         description: error instanceof Error ? error.message : String(error),
@@ -190,6 +196,7 @@ export class TaskfeedDesktopActions {
   }
 
   async maintenance(): Promise<void> {
+    if (!this.scopeCurrent()) return
     const report = await this.rpc().maintenance({}, this.location()).catch((error) => {
       this.ui.toast({ title: "Taskfeed maintenance", description: error instanceof Error ? error.message : String(error), variant: "error" })
       return undefined
@@ -251,6 +258,7 @@ export class TaskfeedDesktopActions {
   }
 
   async reset(): Promise<void> {
+    if (!this.scopeCurrent()) return
     const preview = await this.rpc().reset({ dryRun: true }, this.location()).catch((error) => {
       this.ui.toast({ title: "Taskfeed reset", description: error instanceof Error ? error.message : String(error), variant: "error" })
       return undefined
@@ -267,6 +275,7 @@ export class TaskfeedDesktopActions {
       confirm: "Reset Taskfeed",
       danger: true,
     }))) return
+    if (!this.scopeCurrent()) return
     const result = await this.rpc().reset({ dryRun: false }, this.location()).catch((error) => {
       this.ui.toast({ title: "Taskfeed reset", description: error instanceof Error ? error.message : String(error), variant: "error" })
       return undefined
@@ -276,7 +285,7 @@ export class TaskfeedDesktopActions {
       title: result.executed ? "Taskfeed reset complete" : "Taskfeed reset blocked",
       description: resetPreview(result),
     })
-    if (result.executed) {
+    if (result.executed && this.scopeCurrent()) {
       try {
         this.onSnapshot(await this.rpc().getSnapshot({}, this.location()))
       } catch (error) {

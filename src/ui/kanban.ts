@@ -1,0 +1,86 @@
+import type { JobView, JobStatus } from "../core/types.js"
+
+export const TASKFEED_LANES = [
+  { id: "queued", label: "Queued", statuses: ["discovered", "queued"] },
+  { id: "running", label: "Running", statuses: ["starting", "running"] },
+  { id: "review", label: "Review", statuses: ["awaiting_approval"] },
+  { id: "attention", label: "Needs attention", statuses: ["paused", "blocked", "failed"] },
+  { id: "done", label: "Done", statuses: ["completed", "cancelled"] },
+] as const satisfies readonly {
+  id: string
+  label: string
+  statuses: readonly JobStatus[]
+}[]
+
+export type TaskfeedLaneID = (typeof TASKFEED_LANES)[number]["id"]
+export type TaskfeedKanban = Record<TaskfeedLaneID, JobView[]>
+export interface KanbanSelection {
+  readonly lane: TaskfeedLaneID
+  readonly jobID?: string
+}
+
+export function groupJobsByLane(jobs: readonly JobView[]): TaskfeedKanban {
+  const lanes: TaskfeedKanban = {
+    queued: [],
+    running: [],
+    review: [],
+    attention: [],
+    done: [],
+  }
+  for (const job of jobs) {
+    const lane = TASKFEED_LANES.find((item) => (item.statuses as readonly JobStatus[]).includes(job.status))
+    if (lane) lanes[lane.id].push(job)
+  }
+  return lanes
+}
+
+export function laneForStatus(status: JobStatus): TaskfeedLaneID {
+  return TASKFEED_LANES.find((item) => (item.statuses as readonly JobStatus[]).includes(status))!.id
+}
+
+export function laneForJob(lanes: TaskfeedKanban, jobID: string): TaskfeedLaneID | undefined {
+  return TASKFEED_LANES.find((lane) => lanes[lane.id].some((job) => job.jobID === jobID))?.id
+}
+
+export function resolveKanbanSelection(
+  jobs: readonly JobView[],
+  jobID: string | undefined,
+  lane: TaskfeedLaneID,
+  laneChosen: boolean,
+): KanbanSelection {
+  const grouped = groupJobsByLane(jobs)
+  if (jobID) {
+    const selected = jobs.find((job) => job.jobID === jobID)
+    if (selected) return { lane: laneForJob(grouped, selected.jobID) ?? lane, jobID: selected.jobID }
+    return { lane, jobID: grouped[lane][0]?.jobID }
+  }
+  if (laneChosen) return { lane }
+  const firstLane = TASKFEED_LANES.find((item) => grouped[item.id].length > 0)
+  return firstLane ? { lane: firstLane.id, jobID: grouped[firstLane.id][0]?.jobID } : { lane }
+}
+
+export function jobCardSummary(job: JobView): string {
+  if (job.status === "cancelled") return "Cancelled"
+  if (job.status === "completed") return "Completed"
+  if (job.status === "awaiting_approval") {
+    return job.pullRequestNumber ? `Draft PR #${job.pullRequestNumber}` : "Awaiting approval"
+  }
+  if (job.blocker) return job.blocker.message
+  if (job.status === "failed") return job.lastError ?? "Failed"
+  if (job.pendingDecision) return "Decision waiting for capacity"
+  if (job.queueReason) return job.queueReason
+  if (job.status === "starting" || job.status === "running") {
+    return `Attempt ${job.attempts}`
+  }
+  return job.status === "paused" ? "Paused" : job.status
+}
+
+/** GitHub issue text is untrusted and must not inject terminal controls. */
+export function terminalText(value: string): string {
+  return value
+    .replace(/\u001b\[[0-?]*[ -/]*[@-~]/gu, " ")
+    .replace(/\u001b\][^\u0007]*(?:\u0007|\u001b\\)/gu, " ")
+    .replace(/[\u0000-\u001f\u007f-\u009f]/gu, " ")
+    .replace(/\s+/gu, " ")
+    .trim()
+}

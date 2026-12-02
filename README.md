@@ -11,7 +11,7 @@ Taskfeed is an OpenCode V2 plugin. It discovers GitHub issues that an authorized
 Taskfeed is not another coding harness, agent platform, model provider, SDLC engine, or dashboard. It brings your existing agents, models, permissions and workflows to work that already exists in GitHub.
 
 - npm package: `@alvarolorentedev/opencode-taskfeed`
-- Current release: `0.3.0` (stable native workflow and multi-project management)
+- Current release: `0.4.0` (Kanban boards for the TUI and Desktop)
 - License: Apache 2.0
 - OpenCode V2 plugin APIs are the integration boundary
 
@@ -59,7 +59,7 @@ Install the stable version through OpenCode's plugin configuration. A published 
 ```jsonc title="~/.config/opencode/opencode.jsonc"
 {
   "plugins": [
-    "@alvarolorentedev/opencode-taskfeed@0.3.0"
+    "@alvarolorentedev/opencode-taskfeed@0.4.0"
   ]
 }
 ```
@@ -68,11 +68,11 @@ Or project-local:
 
 ```jsonc title="opencode.jsonc"
 {
-  "plugins": ["@alvarolorentedev/opencode-taskfeed@0.3.0"]
+  "plugins": ["@alvarolorentedev/opencode-taskfeed@0.4.0"]
 }
 ```
 
-The stable `latest` channel is available; pin `@0.3.0` as above or omit the version suffix to follow it. A complete first-run example is in [`examples/playground`](examples/playground).
+The stable `latest` channel is available; pin `@0.4.0` as above or omit the version suffix to follow it. A complete first-run example is in [`examples/playground`](examples/playground).
 
 For a local checkout:
 
@@ -260,16 +260,19 @@ If the Flowgraph plugin or worktree workflow files are not visible from the work
 
 ## TUI
 
-Run `/taskfeed` from OpenCode for the current project or `/taskfeed dashboard` for all registered projects on the connected server. The project page shows repository, configuration, scheduler ownership, project/global concurrency, warnings, and jobs. The dashboard shows availability and automation state, actionable job counts, global capacity, and running/review/blocked work. Select a project to open its Taskfeed page.
+Run `/taskfeed` from OpenCode for the current project or `/taskfeed dashboard` for all registered projects on the connected server. The project view groups jobs into Queued, Running, Review, Needs attention and Done lanes. At narrow terminal widths, the TUI shows one lane at a time with all lane counts visible. The all-projects dashboard shows availability and automation state, actionable job counts, global capacity and jobs needing attention. Select a project to open its Kanban board.
 
-OpenCode Desktop exposes the same views through the `Taskfeed` and `Taskfeed Dashboard` commands. Opening or closing either visualization does not enable or disable automation. When a native TUI or Desktop client connects, Taskfeed restores explicitly enabled and recoverable registered canonical projects without a slash command, session creation, or model call. Existing execution state is reconciled using its persisted session and attempt identity.
+OpenCode Desktop shows the current project board in a native `Taskfeed` side-panel tab beside Files and Review. `Taskfeed Dashboard` opens the all-projects view in that panel. When either command is run from Home or a draft, the all-projects dashboard opens in a dismissible dock below the current view. Opening or closing a Taskfeed view does not enable or disable automation. When a native TUI or Desktop client connects, Taskfeed restores explicitly enabled and recoverable registered canonical projects without a slash command, session creation, or model call. Existing execution state is reconciled using its persisted session and attempt identity.
 
 Keys:
 
 | Key | Action |
 |---|---|
-| `up` / `down` | Select a job |
-| `enter` | Open the associated native session |
+| `left` / `right` | Move between Kanban lanes |
+| `up` / `down` | Select a card within the current lane |
+| `enter` | Show or hide details for the selected card |
+| `escape` | Close card details or return from a project board to its dashboard |
+| `s` | Open the selected job's verified native session |
 | `a` | Enable/disable automation (durable runtime override) |
 | `p` | Pause/resume new scheduling; active jobs continue |
 | `d` | Manually dispatch an eligible job |

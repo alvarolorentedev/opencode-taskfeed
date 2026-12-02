@@ -19,7 +19,8 @@ parser = argparse.ArgumentParser()
 parser.add_argument("--root", required=True)
 parser.add_argument("--project", required=True)
 parser.add_argument("--out", required=True)
-parser.add_argument("--mode", choices=["escape", "delete", "dashboard", "activate"], required=True)
+parser.add_argument("--mode", choices=["escape", "delete", "dashboard", "kanban", "activate"], required=True)
+parser.add_argument("--columns", type=int, default=160)
 parser.add_argument("--binary", required=True)
 parser.add_argument("--server")
 parser.add_argument("--password")
@@ -35,7 +36,7 @@ env = {
     "XDG_STATE_HOME": os.path.join(root, "xdg", "state"),
     "XDG_CACHE_HOME": os.path.join(root, "xdg", "cache"),
     "XDG_RUNTIME_DIR": os.path.join(root, "runtime"),
-    "COLUMNS": "160",
+    "COLUMNS": str(args.columns),
     "LINES": "50",
     "PATH": os.path.join(root, "bin") + ":" + os.environ.get("PATH", ""),
     "FAKE_GH_ROOT": os.path.join(root, "fake"),
@@ -51,7 +52,7 @@ for key in ("VITEST", "VITE_", "NODE_OPTIONS"):
             env.pop(name, None)
 
 master, slave = pty.openpty()
-fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 50, 160, 0, 0))
+fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 50, args.columns, 0, 0))
 command = [args.binary]
 if args.server:
     command.extend(["--server", args.server, args.project])
@@ -126,6 +127,31 @@ try:
         if not wait_for("Automation:", 30):
             raise SystemExit("dashboard project did not open its Taskfeed page")
         time.sleep(1.0)
+        raise SystemExit(0)
+    if args.mode == "kanban":
+        send(b"/taskfeed dashboard\r")
+        if not wait_for("Allprojects", 30):
+            send(b"\r")
+            if not wait_for("Allprojects", 30):
+                raise SystemExit("Taskfeed dashboard did not open")
+        if not wait_for("owner/repo", 30):
+            raise SystemExit("registered project did not appear in the Taskfeed dashboard")
+        send(b"\r")
+        if not wait_for("Automation:", 30):
+            raise SystemExit("Taskfeed project board did not open")
+        for lane in ("Queued", "Running", "Review", "Needs attention", "Done"):
+            if not wait_for(lane, 10):
+                raise SystemExit(f"Taskfeed board did not render the {lane} lane")
+        buffer = b""
+        send(b"\x1b[C")
+        if not pump(0.5):
+            raise SystemExit("Taskfeed board exited after lane navigation")
+        if "Running" not in rendered():
+            raise SystemExit("Taskfeed lane navigation did not render the next lane")
+        send(b"\r")
+        send(b"\x1b")
+        if not pump(0.5):
+            raise SystemExit("Taskfeed board exited after navigation keys")
         raise SystemExit(0)
     if args.mode == "activate":
         # Connecting the native TUI installs the registered server.connected

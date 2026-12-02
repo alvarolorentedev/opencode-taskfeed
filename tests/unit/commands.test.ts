@@ -10,6 +10,21 @@ describe("command names", () => {
 })
 
 describe("Taskfeed slash commands", () => {
+  it("opens the current project board with the bare command", async () => {
+    const destinations: unknown[] = []
+    const context = {
+      ui: {
+        dialog: {},
+        router: { navigate: (destination: unknown) => destinations.push(destination) },
+      },
+    } as unknown as TaskfeedTuiContext
+    const run = createTaskfeedCommandHandler(context, () => ({} as TaskfeedRpcClient), () => ({ directory: "/project" }), () => undefined)
+
+    await run()
+
+    expect(destinations).toEqual([{ type: "plugin", name: "taskfeed" }])
+  })
+
   it("routes only the dashboard argument to the all-project page", async () => {
     const destinations: unknown[] = []
     const context = {

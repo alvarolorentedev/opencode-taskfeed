@@ -20,7 +20,7 @@ const issue = (number: number): IssueTask => ({
 
 const emptySnapshot = (): TaskfeedSnapshot =>
   TaskfeedSnapshotSchema.parse({
-    plugin: { name: "taskfeed", version: "0.3.0" },
+    plugin: { name: "taskfeed", version: "0.4.0" },
     project: { id: "project-id", canonical: "/tmp/project", directory: "/tmp/project" },
     config: {
       status: "valid",

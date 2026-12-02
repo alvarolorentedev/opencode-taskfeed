@@ -784,6 +784,38 @@ describe.skipIf(!enabled)("real OpenCode runtime", () => {
     expect(rendered).toContain("Automation:")
   }, 150_000)
 
+  it("renders and navigates the five-lane Taskfeed board in wide and compact real TUI layouts", async () => {
+    const repo = await makeRepo({ execution: "agent", publication: false })
+    const configPath = path.join(repo.project, ".taskfeed", "config.yaml")
+    const config = await readFile(configPath, "utf8")
+    await writeFile(configPath, config.replace("  enabled: true\n", "  enabled: false\n"))
+    try {
+      for (const columns of [160, 96]) {
+        const out = path.join(repo.root, `tui-kanban-${columns}.txt`)
+        try {
+          await exec("python3", [
+            path.resolve(import.meta.dirname, "tui-driver.py"),
+            "--root", repo.root,
+            "--project", repo.project,
+            "--out", out,
+            "--mode", "kanban",
+            "--columns", String(columns),
+            "--binary", opencodeBin(),
+          ], { timeout: 120_000 })
+        } catch (error) {
+          const transcript = await readFile(out, "utf8").catch(() => "<no TUI transcript>")
+          throw new Error(`${error instanceof Error ? error.message : String(error)}\n\n${transcript.slice(-12_000)}`)
+        }
+        const rendered = await readFile(out, "utf8")
+        for (const lane of ["Queued", "Running", "Review", "Needs attention", "Done"]) {
+          expect(rendered).toContain(lane)
+        }
+      }
+    } finally {
+      await rm(repo.root, { recursive: true, force: true })
+    }
+  }, 300_000)
+
   it("multi-project startup restores enabled repositories after restart without a Taskfeed command", async () => {
     const modelPort = await freePort()
     const modelServer = mockModelServer()

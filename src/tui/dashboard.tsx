@@ -7,6 +7,7 @@ import { TUI_DASHBOARD_PAGE, TUI_COMMAND } from "../commands.js"
 import type { AttentionJob, ProjectCatalogEntry } from "../project-contract.js"
 import { ProjectRefSchema } from "../project-contract.js"
 import { safeGitHubUrl } from "../ui/links.js"
+import { terminalText } from "../ui/kanban.js"
 
 type DashboardItem =
   | { readonly kind: "project"; readonly key: string; readonly entry: ProjectCatalogEntry }
@@ -172,7 +173,7 @@ export function TaskfeedDashboardPage() {
         <text fg={context.theme.text.feedback.error.base}>Project scheduler limits disagree with the shared server capacity.</text>
       </Show>
       <Show when={state().error}>
-        <text fg={context.theme.text.feedback.error.base}>Project registry unavailable: {state().error}</text>
+        <text fg={context.theme.text.feedback.error.base}>Project registry unavailable: {terminalText(state().error ?? "")}</text>
       </Show>
       <Show when={model().capacityError}>
         <text fg={context.theme.text.feedback.warning.base}>Global capacity unavailable: {model().capacityError}</text>
@@ -189,10 +190,10 @@ export function TaskfeedDashboardPage() {
           const active = selected()?.key === key
           return (
             <text fg={active ? context.theme.text.feedback.success.base : context.theme.text.base}>
-              {active ? "›" : " "} {entry.name} · {summary.overview?.config.repository ?? entry.inspection?.repository ?? entry.project.canonical} · {projectState(entry)}
+              {active ? "›" : " "} {terminalText(entry.name)} · {terminalText(summary.overview?.config.repository ?? entry.inspection?.repository ?? entry.project.canonical)} · {projectState(entry)}
               {summary.overview ? ` · Q ${summary.counts.queued ?? 0} · R ${summary.counts.running ?? 0} · Review ${summary.counts.review ?? 0} · Blocked ${summary.counts.intervention ?? 0}` : ""}
               {summary.overview ? ` · Scheduler ${summary.overview.scheduler.leader ? "owner" : "standby"}` : ""}
-              {summary.error ? ` · ${summary.error}` : ""}
+              {summary.error ? ` · ${terminalText(summary.error)}` : ""}
             </text>
           )
         })}
@@ -208,17 +209,17 @@ export function TaskfeedDashboardPage() {
           return (
             <box flexDirection="column">
               <text fg={active ? context.theme.text.feedback.success.base : context.theme.text.base}>
-                {active ? "›" : " "} {job.status.toUpperCase()} · {job.task.repository}#{job.task.issueNumber} · {job.task.title}
+                {active ? "›" : " "} {terminalText(job.status.toUpperCase())} · {terminalText(job.task.repository)}#{job.task.issueNumber} · {terminalText(job.task.title)}
               </text>
               <text fg={context.theme.text.muted}>
-                {attentionProjectName(job)} · session {job.sessionID ?? "none"} · {job.workspaceDirectory ?? job.project.canonical}
+                {terminalText(attentionProjectName(job))} · session {terminalText(job.sessionID ?? "none")} · {terminalText(job.workspaceDirectory ?? job.project.canonical)}
               </text>
               <text fg={context.theme.text.faint}>
-                Issue {issueHref ? <a href={issueHref}>#{job.task.issueNumber}</a> : job.task.issueURL}
+                Issue {issueHref ? <a href={issueHref}>#{job.task.issueNumber}</a> : terminalText(job.task.issueURL)}
                 {job.pullRequestURL ? <> · PR {pullRequestHref
                   ? <a href={pullRequestHref}>{job.pullRequestURL}</a>
                   : job.pullRequestURL}</> : ""}
-                {job.blocker ? ` · ${job.blocker}` : ""}
+                {job.blocker ? ` · ${terminalText(job.blocker)}` : ""}
               </text>
             </box>
           )

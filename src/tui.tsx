@@ -1,5 +1,6 @@
 /** @jsxImportSource @opentui/solid */
 import { createMemo, createSignal, onCleanup, onMount, Show } from "solid-js"
+import { useTerminalDimensions } from "@opentui/solid"
 import { Plugin, usePlugin } from "@opencode/plugin/tui"
 import type { RpcClient } from "@opencode/client/promise"
 import { TaskfeedRpc, type TaskfeedRpcDefinition } from "./rpc.js"
@@ -18,30 +19,10 @@ import { withRequestTimeout } from "./client/request.js"
 import { ProjectRefSchema, type ProjectRef } from "./project-contract.js"
 import { TaskfeedDashboardPage } from "./tui/dashboard.js"
 import { safeGitHubUrl } from "./ui/links.js"
+import { TASKFEED_LANES, groupJobsByLane, jobCardSummary, laneForJob, resolveKanbanSelection, terminalText, type TaskfeedLaneID } from "./ui/kanban.js"
 
 const PAGE = TUI_COMMAND
 type TaskfeedClient = RpcClient<TaskfeedRpcDefinition>
-
-const SECTIONS: Array<{ key: JobView["status"]; label: string }> = [
-  { key: "queued", label: "QUEUED" },
-  { key: "running", label: "RUNNING" },
-  { key: "awaiting_approval", label: "AWAITING REVIEW" },
-  { key: "blocked", label: "BLOCKED" },
-  { key: "completed", label: "COMPLETED" },
-  { key: "failed", label: "FAILED" },
-  { key: "cancelled", label: "CANCELLED" },
-]
-
-function sectionFor(status: JobView["status"]): string {
-  if (status === "starting" || status === "paused") return "RUNNING"
-  if (status === "discovered") return "QUEUED"
-  return SECTIONS.find((item) => item.key === status)?.label ?? String(status).toUpperCase()
-}
-
-function shortObjective(title: string): string {
-  const value = title.replace(/\s+/gu, " ").trim()
-  return value.length > 64 ? `${value.slice(0, 61)}…` : value
-}
 
 function stateColor(theme: ReturnType<typeof usePlugin>["theme"], job: JobView) {
   if (job.status === "completed") return theme.text.feedback.success.base
@@ -89,6 +70,8 @@ function TaskfeedPage(props: { data?: Record<string, unknown> }) {
   const [snapshot, setSnapshot] = createSignal<TaskfeedSnapshot | undefined>(undefined)
   const [scopeDirectory, setScopeDirectory] = createSignal(currentLocation().directory)
   const [selectedID, setSelectedID] = createSignal<string | undefined>(undefined)
+  const [selectedLane, setSelectedLane] = createSignal<TaskfeedLaneID>("queued")
+  const [detailsOpen, setDetailsOpen] = createSignal(false)
   const [error, setError] = createSignal<string | undefined>(undefined)
   const [loading, setLoading] = createSignal(true)
   const [busy, setBusy] = createSignal(false)
@@ -100,17 +83,29 @@ function TaskfeedPage(props: { data?: Record<string, unknown> }) {
   let requestController: AbortController | undefined
   let navigationController: AbortController | undefined
   let requestGeneration = 0
+  let laneChosen = false
 
   const jobs = createMemo(() => snapshot()?.jobs ?? [])
+  const lanes = createMemo(() => groupJobsByLane(jobs()))
+  const selected = createMemo(() => {
+    const current = selectedID()
+    return current ? jobs().find((job) => job.jobID === current) : undefined
+  })
+  const dimensions = useTerminalDimensions()
+  const compactBoard = createMemo(() => dimensions().width < 128)
+  const activeLane = createMemo(() => {
+    const current = selected()
+    return current ? laneForJob(lanes(), current.jobID) ?? selectedLane() : selectedLane()
+  })
+  const laneJobs = createMemo(() => lanes()[activeLane()])
   const applySnapshot = (next: TaskfeedSnapshot) => {
     setSnapshot(next)
     setError(undefined)
-    if (!next.jobs.some((job) => job.jobID === selectedID())) setSelectedID(next.jobs[0]?.jobID)
+    const selection = resolveKanbanSelection(next.jobs, selectedID(), selectedLane(), laneChosen)
+    setSelectedLane(selection.lane)
+    if (selection.jobID !== selectedID()) setDetailsOpen(false)
+    setSelectedID(selection.jobID)
   }
-  const selected = createMemo(() => {
-    const current = selectedID()
-    return jobs().find((job) => job.jobID === current) ?? jobs()[0]
-  })
   const onPage = () => {
     const route = context.ui.router.current()
     return route.type === "plugin" && route.name === PAGE
@@ -204,11 +199,34 @@ function TaskfeedPage(props: { data?: Record<string, unknown> }) {
     }
   }
 
-  const choose = (delta: number) => {
-    const list = jobs()
+  const chooseCard = (delta: number) => {
+    const list = laneJobs()
     if (list.length === 0) return
-    const index = Math.max(0, list.findIndex((job) => job.jobID === selected()?.jobID))
+    const index = Math.max(0, list.findIndex((job) => job.jobID === selectedID()))
     setSelectedID(list[(index + delta + list.length) % list.length]?.jobID)
+    laneChosen = true
+    setDetailsOpen(false)
+  }
+
+  const chooseLane = (delta: number) => {
+    const current = TASKFEED_LANES.findIndex((lane) => lane.id === activeLane())
+    const next = TASKFEED_LANES[(current + delta + TASKFEED_LANES.length) % TASKFEED_LANES.length]!
+    setSelectedLane(next.id)
+    setSelectedID(lanes()[next.id][0]?.jobID)
+    laneChosen = true
+    setDetailsOpen(false)
+  }
+
+  const toggleDetails = () => {
+    if (selected()) setDetailsOpen((value) => !value)
+  }
+
+  const back = () => {
+    if (detailsOpen()) {
+      setDetailsOpen(false)
+      return
+    }
+    if (requestedProject()) context.ui.router.navigate({ type: "plugin", name: TUI_DASHBOARD_PAGE })
   }
 
   const toggleAutomation = () => {
@@ -442,8 +460,12 @@ function TaskfeedPage(props: { data?: Record<string, unknown> }) {
     enabled: () => onPage() && !modal() && !busy(),
     priority: 20,
     commands: [
-      { id: "taskfeed.select.next", title: "Next Taskfeed job", bind: "down", run: () => choose(1) },
-      { id: "taskfeed.select.previous", title: "Previous Taskfeed job", bind: "up", run: () => choose(-1) },
+      { id: "taskfeed.select.next", title: "Next Taskfeed card", bind: "down", run: () => chooseCard(1) },
+      { id: "taskfeed.select.previous", title: "Previous Taskfeed card", bind: "up", run: () => chooseCard(-1) },
+      { id: "taskfeed.lane.next", title: "Next Taskfeed lane", bind: "right", run: () => chooseLane(1) },
+      { id: "taskfeed.lane.previous", title: "Previous Taskfeed lane", bind: "left", run: () => chooseLane(-1) },
+      { id: "taskfeed.details", title: "Toggle Taskfeed card details", bind: "enter", run: toggleDetails },
+      { id: "taskfeed.back", title: "Close details or return to Taskfeed dashboard", bind: "escape", run: back },
       { id: "taskfeed.open", title: "Open Taskfeed session", bind: "s", run: openSession },
       { id: "taskfeed.automation", title: "Toggle Taskfeed automation", bind: "a", run: toggleAutomation },
       { id: "taskfeed.pause", title: "Pause Taskfeed scheduling", bind: "p", run: togglePaused },
@@ -516,10 +538,10 @@ function TaskfeedPage(props: { data?: Record<string, unknown> }) {
               config {state().config.status}
             </text>
             <Show when={state().config.error}>
-              <text fg={context.theme.text.feedback.error.base}>{state().config.error}</text>
+              <text fg={context.theme.text.feedback.error.base}>{terminalText(state().config.error ?? "")}</text>
             </Show>
             <Show when={state().scheduler.lastError}>
-              <text fg={context.theme.text.feedback.warning.base}>{state().scheduler.lastError}</text>
+              <text fg={context.theme.text.feedback.warning.base}>{terminalText(state().scheduler.lastError ?? "")}</text>
             </Show>
             <Show when={error()}>
               <text fg={context.theme.text.feedback.error.base}>{error()}</text>
@@ -532,66 +554,88 @@ function TaskfeedPage(props: { data?: Record<string, unknown> }) {
                 </text>
               )}
             </Show>
-            <text> </text>
-            <Show
-              when={jobs().length > 0}
-              fallback={
-                <text fg={context.theme.text.muted}>
-                  {state().config.status === "missing"
-                    ? "Add .taskfeed/config.yaml to start watching GitHub."
-                    : "No Taskfeed jobs yet. Label an issue agent-ready from an authorized account."}
-                </text>
-              }
-            >
-              {SECTIONS.map((section) => {
-                const items = jobs().filter((item) => sectionFor(item.status) === section.label)
-                return (
-                  <Show when={items.length > 0}>
-                    <text fg={context.theme.text.faint}>
-                      {section.label} · {items.length}
-                    </text>
-                    {items.map((item) => {
-                      const active = item.jobID === job()?.jobID
-                      return (
-                        <text fg={active ? context.theme.text.feedback.success.base : stateColor(context.theme, item)}>
-                          {active ? "›" : " "} #{item.task.issueNumber} {shortObjective(item.task.title)} · {item.status}
-                          {item.execution.type === "workflow" ? ` · ${item.execution.name}` : ""}
-                          {item.queueReason ? ` · ${item.queueReason}` : ""}
-                          {item.pendingDecision ? " · decision waiting for capacity" : ""}
-                        </text>
-                      )
-                    })}
-                  </Show>
-                )
-              })}
+            <Show when={jobs().length === 0}>
+              <text fg={context.theme.text.muted}>
+                {state().config.status === "missing"
+                  ? "Add .taskfeed/config.yaml to start watching GitHub."
+                  : "No Taskfeed jobs yet. Label an issue agent-ready from an authorized account."}
+              </text>
             </Show>
-            <Show when={job()}>
+            <Show when={compactBoard()} fallback={(
+                <box flexDirection="row" gap={1}>
+                  {TASKFEED_LANES.map((lane) => (
+                    <box flexDirection="column" flexGrow={1} flexBasis={0} minWidth={18} border borderColor={activeLane() === lane.id ? context.theme.text.feedback.info.base : context.theme.border.base} title={`${activeLane() === lane.id ? "› " : ""}${lane.label} · ${lanes()[lane.id].length}`}>
+                      <scrollbox flexGrow={1} flexBasis={0} scrollY>
+                        {lanes()[lane.id].map((item) => {
+                          const focused = item.jobID === job()?.jobID
+                          const title = terminalText(item.task.title)
+                          const summary = terminalText(jobCardSummary(item))
+                          return (
+                            <box flexDirection="column" border borderColor={focused ? context.theme.text.feedback.info.base : context.theme.border.base}>
+                              <text fg={focused ? context.theme.text.feedback.info.base : stateColor(context.theme, item)}>{focused ? "› " : "  "}#{item.task.issueNumber} {title.length > 54 ? `${title.slice(0, 51)}…` : title}</text>
+                              <text fg={context.theme.text.muted}>  {summary.length > 54 ? `${summary.slice(0, 51)}…` : summary}</text>
+                            </box>
+                          )
+                        })}
+                      </scrollbox>
+                    </box>
+                  ))}
+                </box>
+              )}>
+                <box flexDirection="column" gap={1}>
+                  <box flexDirection="row" flexWrap="wrap" gap={1}>
+                    {TASKFEED_LANES.map((lane) => (
+                      <text fg={activeLane() === lane.id ? context.theme.text.feedback.info.base : context.theme.text.muted}>
+                        {activeLane() === lane.id ? "› " : "  "}{lane.label} · {lanes()[lane.id].length}
+                      </text>
+                    ))}
+                  </box>
+                  <box flexDirection="column" border borderColor={context.theme.text.feedback.info.base} title={`${TASKFEED_LANES.find((lane) => lane.id === activeLane())?.label} · ${laneJobs().length}`}>
+                    <scrollbox flexGrow={1} flexBasis={0} scrollY>
+                      <Show when={laneJobs().length > 0} fallback={<text fg={context.theme.text.muted}>No cards in this lane.</text>}>
+                        {laneJobs().map((item) => {
+                          const focused = item.jobID === job()?.jobID
+                          const title = terminalText(item.task.title)
+                          const summary = terminalText(jobCardSummary(item))
+                          return (
+                            <box flexDirection="column" border borderColor={focused ? context.theme.text.feedback.info.base : context.theme.border.base}>
+                              <text fg={focused ? context.theme.text.feedback.info.base : stateColor(context.theme, item)}>{focused ? "› " : "  "}#{item.task.issueNumber} {title.length > 72 ? `${title.slice(0, 69)}…` : title}</text>
+                              <text fg={context.theme.text.muted}>  {summary.length > 72 ? `${summary.slice(0, 69)}…` : summary}</text>
+                            </box>
+                          )
+                        })}
+                      </Show>
+                    </scrollbox>
+                  </box>
+                </box>
+            </Show>
+            <Show when={detailsOpen() ? job() : undefined}>
               {(item) => (
                 <box flexDirection="column">
                   <text> </text>
                   <text fg={context.theme.text.base}>
-                    #{item().task.issueNumber} {item().task.title}
+                    #{item().task.issueNumber} {terminalText(item().task.title)}
                   </text>
                   <text fg={context.theme.text.muted}>
                     {item().status} · revision {item().revision} · attempt {item().attempts} · feedback{" "}
                     {item().feedbackIterations}
                   </text>
                   <Show when={item().branch}>
-                    <text fg={context.theme.text.muted}>Branch: {item().branch}</text>
+                    <text fg={context.theme.text.muted}>Branch: {terminalText(item().branch ?? "")}</text>
                   </Show>
                   <Show when={item().commitSHA}>
-                    <text fg={context.theme.text.muted}>Commit: {item().commitSHA}</text>
+                    <text fg={context.theme.text.muted}>Commit: {terminalText(item().commitSHA ?? "")}</text>
                   </Show>
                   <Show when={item().pullRequestURL}>
                     {(url) => {
                       const href = safeGitHubUrl(url())
-                      return <text fg={context.theme.text.muted}>Draft PR: {href ? <a href={href}>{url()}</a> : url()}</text>
+                      return <text fg={context.theme.text.muted}>Draft PR: {href ? <a href={href}>{href}</a> : terminalText(url())}</text>
                     }}
                   </Show>
                   <text fg={context.theme.text.muted}>
                     GitHub issue: {safeGitHubUrl(item().task.issueURL)
                       ? <a href={safeGitHubUrl(item().task.issueURL)!}>#{item().task.issueNumber}</a>
-                      : item().task.issueURL}
+                      : terminalText(item().task.issueURL)}
                   </text>
                   <Show when={item().publication?.status === "local_only" || item().publication?.status === "disabled"}>
                     <text fg={context.theme.text.feedback.warning.base}>
@@ -600,10 +644,10 @@ function TaskfeedPage(props: { data?: Record<string, unknown> }) {
                   </Show>
                   <Show when={item().blocker}>
                     <text fg={context.theme.text.feedback.warning.base}>
-                      Blocker {item().blocker?.code}: {item().blocker?.message}
+                      Blocker {terminalText(item().blocker?.code ?? "")}: {terminalText(item().blocker?.message ?? "")}
                     </text>
                     <Show when={item().blocker?.action}>
-                      <text fg={context.theme.text.faint}>{item().blocker?.action}</text>
+                      <text fg={context.theme.text.faint}>{terminalText(item().blocker?.action ?? "")}</text>
                     </Show>
                   </Show>
                   <Show when={item().cancellation}>
@@ -615,21 +659,22 @@ function TaskfeedPage(props: { data?: Record<string, unknown> }) {
                     )}
                   </Show>
                   <Show when={item().queueReason}>
-                    <text fg={context.theme.text.feedback.warning.base}>{item().queueReason}</text>
+                    <text fg={context.theme.text.feedback.warning.base}>{terminalText(item().queueReason ?? "")}</text>
                   </Show>
                   <Show when={gateCommand(item())}>
-                    <text fg={context.theme.text.feedback.info.base}>{gateCommand(item())}</text>
+                    <text fg={context.theme.text.feedback.info.base}>{terminalText(gateCommand(item()) ?? "")}</text>
                   </Show>
                   <Show when={item().lastError}>
-                    <text fg={context.theme.text.feedback.error.base}>{item().lastError}</text>
+                    <text fg={context.theme.text.feedback.error.base}>{terminalText(item().lastError ?? "")}</text>
                   </Show>
                 </box>
               )}
             </Show>
             <text> </text>
             <text fg={context.theme.text.faint}>
-              up/down select · s open session · a automation · p scheduler pause · r refresh · d dispatch · x cancel · t retry · g recover · o orphan recover · z delete · e enqueue · c cleanup · w workflow pause/resume
+              ←/→ lane · ↑/↓ card · Enter details · Esc back · s session · a automation · p pause · r refresh · d dispatch · x cancel · t retry · g recover · o orphan · z delete · e enqueue · c cleanup · w workflow
             </text>
+            <Show when={job() && !detailsOpen()}><text fg={context.theme.text.faint}>Selected #{job()?.task.issueNumber}. Press Enter to show card details.</text></Show>
             <Show when={busy()}>
               <text fg={context.theme.text.feedback.info.base}>Operation in progress…</text>
             </Show>
