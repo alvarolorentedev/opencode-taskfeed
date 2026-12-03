@@ -92,7 +92,7 @@ Temporary provider, filesystem or GitHub failures are returned as warnings rathe
 
 `/taskfeed reset preview` lists the exact jobs, indexes, controls, removal tombstones, runtime settings and capacity reservations that would be removed. `/taskfeed reset` requires explicit confirmation and refuses unless automation is disabled, `scheduler.enabled` is `false` in configuration, and every retained execution is verified inactive. Jobs with unverified provider inspection, orphaned capacity or unreferenced capacity block the reset.
 
-Reset removes only the current project's Taskfeed keys and releases only that project's capacity slots using token+generation fencing. It preserves Git branches, commits, worktrees, `.taskfeed/config.yaml`, pull requests, native OpenCode sessions and other Taskfeed projects. The scheduler generation used by Flowgraph workers is retained. Reset does not rewrite GitHub labels or comments; use individual job deletion when Taskfeed status-label cleanup is required. After reset, a new ready label can create a fresh job.
+Reset removes only the current project's Taskfeed keys and releases only that project's capacity slots using token+generation fencing. It preserves Git branches, commits, worktrees, `.taskfeed.yaml`, legacy `.taskfeed/config.yaml`, pull requests, native OpenCode sessions and other Taskfeed projects. The scheduler generation used by Flowgraph workers is retained. Reset does not rewrite GitHub labels or comments; use individual job deletion when Taskfeed status-label cleanup is required. After reset, a new ready label can create a fresh job.
 
 ## Failure recovery actions
 

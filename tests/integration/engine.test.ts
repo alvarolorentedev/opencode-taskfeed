@@ -276,7 +276,7 @@ function loaded(execution: "agent" | "workflow", publication: boolean, scheduler
   })
   return {
     status: "valid",
-    path: "/tmp/.taskfeed/config.yaml",
+    path: "/tmp/.taskfeed.yaml",
     canonicalDirectory: "/tmp/taskfeed-canonical",
     contentHash: `hash-${execution}-${publication}`,
     repository: "owner/repo",

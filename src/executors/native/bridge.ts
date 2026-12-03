@@ -250,6 +250,7 @@ export class OpenCodeNativeBridge implements NativeBridge {
       },
       permissions: [
         { action: "external_directory", resource: "*", effect: "deny" },
+        { action: "edit", resource: ".taskfeed.yaml", effect: "deny" },
         { action: "edit", resource: ".taskfeed/**", effect: "deny" },
       ],
     })

@@ -24,7 +24,7 @@ const emptySnapshot = (): TaskfeedSnapshot =>
     project: { id: "project-id", canonical: "/tmp/project", directory: "/tmp/project" },
     config: {
       status: "valid",
-      path: "/tmp/project/.taskfeed/config.yaml",
+      path: "/tmp/project/.taskfeed.yaml",
       repository: "owner/repo",
       execution: { type: "agent", name: "build" },
       error: null,

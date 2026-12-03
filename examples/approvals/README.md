@@ -1,6 +1,6 @@
 # External review decisions
 
-Taskfeed posts a gate to the issue. Only users in `.taskfeed/config.yaml` `approvals.authorized_users` can decide.
+Taskfeed posts a gate to the issue. Only users in `.taskfeed.yaml` `approvals.authorized_users` can decide.
 
 Approve:
 

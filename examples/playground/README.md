@@ -2,7 +2,7 @@
 
 A complete native workflow example for a disposable GitHub repository.
 
-1. Copy `config.yaml` to `.taskfeed/config.yaml` in the disposable repository.
+1. Copy `.taskfeed.yaml` to the root of the disposable repository.
 2. Replace `your-github-login` with the GitHub account that will authorize and
    approve work.
 3. Copy `opencode.jsonc` to the repository root, or install the same package

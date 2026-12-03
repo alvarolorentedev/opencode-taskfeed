@@ -99,7 +99,7 @@ function loaded(): LoadedConfig {
   })
   return {
     status: "valid",
-    path: "/tmp/.taskfeed/config.yaml",
+    path: "/tmp/.taskfeed.yaml",
     canonicalDirectory: "/tmp/canonical",
     contentHash: "config",
     repository: "owner/repo",

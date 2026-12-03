@@ -48,7 +48,7 @@ Taskfeed reads issue timeline cross-references and resolves current PR head SHAs
 
 Taskfeed validates the configured agent, creates a native session at the worktree location, and prompts it with the issue context marked as untrusted. Existing agent/model/tool/permission definitions are authoritative.
 
-Session creation adds scoped deny rules for external directories and `.taskfeed/**`. These are additional restrictions, not a sandbox. Taskfeed never replies to a permission request. A pending permission is a blocker.
+Session creation adds scoped deny rules for external directories, `.taskfeed.yaml` and `.taskfeed/**`. These are additional restrictions, not a sandbox. Taskfeed never replies to a permission request. A pending permission is a blocker.
 
 Completion uses native session outcome, pending permissions, idle-hook background work, and the worktree state. The agent must commit and leave the worktree clean. Taskfeed does not auto-commit.
 

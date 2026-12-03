@@ -97,7 +97,7 @@ gh auth status
 
 2. Add Taskfeed configuration at the repository root:
 
-```yaml title=".taskfeed/config.yaml"
+```yaml title=".taskfeed.yaml"
 version: 1
 
 source:
@@ -193,7 +193,7 @@ GitHub comments are attributed to an account, not to a human or bot behind that 
 
 `execution.type: agent` uses an existing OpenCode agent by name. Taskfeed verifies the agent exists and is selectable, but never defines or modifies it. The agent's native model, tools and permission rules remain authoritative.
 
-Taskfeed creates a native session in the isolated worktree with session-scoped restrictions for external directories and `.taskfeed/**`. It never answers a permission request automatically. A pending native permission becomes a visible blocker and retains execution capacity; the developer must resolve it in OpenCode.
+Taskfeed creates a native session in the isolated worktree with session-scoped restrictions for external directories, `.taskfeed.yaml` and `.taskfeed/**`. It never answers a permission request automatically. A pending native permission becomes a visible blocker and retains execution capacity; the developer must resolve it in OpenCode.
 
 Completion criteria are explicit:
 
@@ -347,7 +347,7 @@ A durable removal tombstone prevents the scheduler from recreating a deleted job
 
 `/taskfeed maintenance` is read-only until a finding is selected. It reports missing native sessions, missing worktrees, unreferenced or orphaned capacity reservations, dangling issue indexes and controls, and jobs whose GitHub issue is closed or deleted. Temporary provider, filesystem or GitHub failures are warnings, not confirmed findings. Selecting a finding offers explicit removal, with a separate override for orphaned capacity.
 
-`/taskfeed reset preview` shows exactly which jobs, indexes, controls, tombstones, runtime settings and capacity reservations would be removed. `/taskfeed reset` requires confirmation and disabled automation, and refuses while an execution is active or inactivity is unverified. It removes only the current project's Taskfeed state and releases only that project's verified inactive capacity reservations. Git branches, commits, worktrees, `.taskfeed/config.yaml`, pull requests, native OpenCode sessions and other Taskfeed projects are untouched. Reset does not rewrite GitHub labels or comments; use job deletion for Taskfeed status-label cleanup. Because reset clears runtime settings, `scheduler.enabled` must already be `false` in configuration; a runtime-only disable is not enough.
+`/taskfeed reset preview` shows exactly which jobs, indexes, controls, tombstones, runtime settings and capacity reservations would be removed. `/taskfeed reset` requires confirmation and disabled automation, and refuses while an execution is active or inactivity is unverified. It removes only the current project's Taskfeed state and releases only that project's verified inactive capacity reservations. Git branches, commits, worktrees, `.taskfeed.yaml`, legacy `.taskfeed/config.yaml`, pull requests, native OpenCode sessions and other Taskfeed projects are untouched. Reset does not rewrite GitHub labels or comments; use job deletion for Taskfeed status-label cleanup. Because reset clears runtime settings, `scheduler.enabled` must already be `false` in configuration; a runtime-only disable is not enough.
 
 ## Configuration reference
 

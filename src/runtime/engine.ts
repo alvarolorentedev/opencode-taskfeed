@@ -304,7 +304,7 @@ export class TaskfeedEngine {
         configState?.status === "invalid"
           ? configState.error
           : configState?.status === "missing"
-            ? "No .taskfeed/config.yaml found"
+            ? "No .taskfeed.yaml found"
             : this.lastError,
       maxAttempts: config?.limits.max_attempts ?? 1,
     })
@@ -334,7 +334,7 @@ export class TaskfeedEngine {
           configState?.status === "invalid"
             ? configState.error
             : configState?.status === "missing"
-              ? "No .taskfeed/config.yaml found"
+              ? "No .taskfeed.yaml found"
               : this.lastError,
       },
       scheduler: {
@@ -2399,7 +2399,7 @@ export class TaskfeedEngine {
               : publication.error ?? "Taskfeed could not publish a remotely accessible review artifact",
           action:
             publication.status === "disabled"
-              ? "Enable publication in .taskfeed/config.yaml and retry the job."
+              ? "Enable publication in .taskfeed.yaml and retry the job."
               : "Resolve the publication failure; Taskfeed will not advertise local-only code as ready.",
         },
         publication,

@@ -6,7 +6,7 @@ Taskfeed treats the local developer environment, repository configuration, OpenC
 
 | Trusted | Untrusted |
 |---|---|
-| `.taskfeed/config.yaml` in the canonical checkout | Issue titles, bodies, comments, attachments |
+| `.taskfeed.yaml` in the canonical checkout | Issue titles, bodies, comments, attachments |
 | OpenCode agent definitions, models, permissions | PR descriptions and external review text |
 | The installed plugin and Flowgraph workflow source | Files created/changed by an automated agent |
 | Explicitly configured enqueue/approval GitHub accounts | A ready label by itself |
@@ -60,7 +60,7 @@ GitHub attributes comments to an account. If ChatGPT and the human share the sam
 
 ## Native permissions
 
-OpenCode's permission rules remain authoritative. Taskfeed adds session-scoped deny rules for external directories and `.taskfeed/**`, but never replies to a permission prompt. A pending permission is a blocker and retains capacity until the user decides it.
+OpenCode's permission rules remain authoritative. Taskfeed adds session-scoped deny rules for external directories, `.taskfeed.yaml` and `.taskfeed/**`, but never replies to a permission prompt. A pending permission is a blocker and retains capacity until the user decides it.
 
 **Worktrees are not a sandbox.** Shell tools have the host user's filesystem, process and network authority. Prompt instructions are not a security boundary. Prefer explicit OpenCode shell deny/ask policies for unattended execution.
 
@@ -85,7 +85,7 @@ Issue content is delimited and labeled untrusted, but prompt boundaries are not 
 
 ## Filesystem
 
-- Config must be a regular file under the canonical `.taskfeed` directory; symlinks are rejected.
+- Config must be a regular, non-symlink file in the canonical checkout. The legacy fallback also requires a regular `.taskfeed` directory and regular config file; symlinks are rejected.
 - Worktree paths are checked against OpenCode's worktree inventory.
 - Cleanup refuses the canonical checkout, dirty worktrees, and branches not owned by Taskfeed.
 - Publication validates the exact remote head SHA.

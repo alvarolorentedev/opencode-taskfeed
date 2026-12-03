@@ -5,7 +5,7 @@
 - OpenCode owns agents, sessions, permissions, models and tools.
 - Taskfeed owns GitHub discovery, authorization evidence, job state, worktree isolation, publication, approval validation and recovery.
 - GitHub is the source of truth for requirements and external decisions. Native Taskfeed storage owns execution ownership and recovery.
-- `.taskfeed/config.yaml` is read from the canonical checkout. A worktree cannot change trusted policy.
+- `.taskfeed.yaml` is read from the canonical checkout, with `.taskfeed/config.yaml` as a legacy fallback. A worktree cannot change trusted policy.
 - The canonical checkout owns the scheduler. Worktree locations are observers and optional Flowgraph RPC workers.
 - Flowgraph is optional and experimental. The native agent workflow must install and run without it.
 

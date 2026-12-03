@@ -50,8 +50,7 @@ describe("ProjectCatalog", () => {
     const directory = path.join(root, name)
     await mkdir(directory)
     await new NodeCommandRunner().run("git", ["init", "--quiet", directory])
-    await mkdir(path.join(directory, ".taskfeed"))
-    await writeFile(path.join(directory, ".taskfeed/config.yaml"), config)
+    await writeFile(path.join(directory, ".taskfeed.yaml"), config)
     return directory
   }
 

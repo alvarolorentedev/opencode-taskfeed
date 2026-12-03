@@ -27,6 +27,8 @@ const BranchPrefix = z
   .refine((value) => !value.startsWith("/") && !value.includes(".."), "invalid branch prefix")
 
 export const DEFAULT_PROTECTED_PATHS = [
+  ".taskfeed.yaml",
+  ".taskfeed/config.yaml",
   ".env",
   ".env.*",
   "**/.env",

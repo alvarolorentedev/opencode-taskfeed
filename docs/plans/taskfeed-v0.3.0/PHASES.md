@@ -12,7 +12,7 @@ Ordered steps:
 1. Add strict ProjectRef and ProjectInspection Zod schemas as specified.
 2. Add inspectProject RPC with unavailable fault.
 3. Add ProjectStore.hasRecoverableState using existing jobs and pending controls. Keep the existing per-project key derivation. Add one non-enumerable hashed-ID identity pin only after native canonical validation; it stores the last canonical path and refuses a mismatch without migration. Projects without config and without a pin do not create Taskfeed state.
-4. In config loader lstat .taskfeed and reject symlink/non-directory. Keep existing missing/invalid config statuses.
+4. In config loader prefer root `.taskfeed.yaml` and retain symlink-safe `.taskfeed/config.yaml` fallback. Keep existing missing/invalid config statuses.
 5. Implement ProjectCatalog.inspect. Validate ref, absolute path and no parent segment; use ctx.worktree.list({projectID}) and require exact no-strategy canonical row; realpath and check Git top-level/common-dir identity via NodeCommandRunner with argument array, 3-second timeout and bounded output; load only canonical config. Do not return filesystem error text.
 6. Compute effective enabled from override then YAML. shouldActivate is true for effective enabled or recoverable state: reservation, pending control, starting/running/paused/awaiting_approval, or blocked with executionRef/pendingDecision. Disabled queued/discovered alone is false.
 7. Add strict snapshot support without changing legacy getSnapshot fallback. Make setEnabled serialize with engine tick/admission using existing exclusive queue; false acknowledgement must fence later admissions.

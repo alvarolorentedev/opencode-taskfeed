@@ -7,7 +7,8 @@ import { stableHash } from "../util/ids.js"
 import { discoverRepository } from "./repository.js"
 import { TaskfeedConfigSchema, type TaskfeedConfig } from "./schema.js"
 
-export const CONFIG_RELATIVE_PATH = ".taskfeed/config.yaml"
+export const CONFIG_RELATIVE_PATH = ".taskfeed.yaml"
+export const LEGACY_CONFIG_RELATIVE_PATH = ".taskfeed/config.yaml"
 const MAX_CONFIG_BYTES = 256 * 1024
 
 export interface LoadedConfig {
@@ -18,6 +19,7 @@ export interface LoadedConfig {
   readonly repository: string
   readonly config: TaskfeedConfig
   readonly enqueueUsers: readonly string[]
+  readonly migrationWarning?: string
 }
 
 export interface MissingConfig {
@@ -31,9 +33,22 @@ export interface InvalidConfig {
   readonly path: string
   readonly canonicalDirectory: string
   readonly error: string
+  readonly migrationWarning?: string
 }
 
 export type ConfigState = LoadedConfig | MissingConfig | InvalidConfig
+
+async function hasLegacyConfig(canonicalDirectory: string): Promise<boolean> {
+  const directory = path.join(canonicalDirectory, ".taskfeed")
+  try {
+    const directoryInfo = await lstat(directory)
+    if (directoryInfo.isSymbolicLink() || !directoryInfo.isDirectory()) return false
+    await lstat(path.join(canonicalDirectory, LEGACY_CONFIG_RELATIVE_PATH))
+    return true
+  } catch {
+    return false
+  }
+}
 
 export function formatConfigError(error: unknown): string {
   if (error instanceof ZodError) {
@@ -48,54 +63,76 @@ export async function loadConfig(input: {
   canonicalDirectory: string
   runner: CommandRunner
 }): Promise<ConfigState> {
-  const directory = path.join(input.canonicalDirectory, ".taskfeed")
-  let directoryInfo
-  try {
-    directoryInfo = await lstat(directory)
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
-      return {
-        status: "missing",
-        path: path.join(directory, "config.yaml"),
-        canonicalDirectory: input.canonicalDirectory,
-      }
-    }
-    return {
-      status: "invalid",
-      path: path.join(directory, "config.yaml"),
-      canonicalDirectory: input.canonicalDirectory,
-      error: "cannot inspect configuration directory: " + (error instanceof Error ? error.message : String(error)),
-    }
-  }
-  if (directoryInfo.isSymbolicLink() || !directoryInfo.isDirectory()) {
-    return {
-      status: "invalid",
-      path: path.join(directory, "config.yaml"),
-      canonicalDirectory: input.canonicalDirectory,
-      error: ".taskfeed must be a regular directory, not a symlink",
-    }
-  }
-  const file = path.join(input.canonicalDirectory, CONFIG_RELATIVE_PATH)
+  const canonicalFile = path.join(input.canonicalDirectory, CONFIG_RELATIVE_PATH)
+  const legacyFile = path.join(input.canonicalDirectory, LEGACY_CONFIG_RELATIVE_PATH)
+  let file = canonicalFile
   let info
   try {
     info = await lstat(file)
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
-      return { status: "missing", path: file, canonicalDirectory: input.canonicalDirectory }
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+      return {
+        status: "invalid",
+        path: canonicalFile,
+        canonicalDirectory: input.canonicalDirectory,
+        error: "cannot inspect configuration: " + (error instanceof Error ? error.message : String(error)),
+      }
     }
-    return {
-      status: "invalid",
-      path: file,
-      canonicalDirectory: input.canonicalDirectory,
-      error: `cannot inspect configuration: ${error instanceof Error ? error.message : String(error)}`,
+
+    const directory = path.join(input.canonicalDirectory, ".taskfeed")
+    let directoryInfo
+    try {
+      directoryInfo = await lstat(directory)
+    } catch (directoryError) {
+      if ((directoryError as NodeJS.ErrnoException).code === "ENOENT") {
+        return { status: "missing", path: canonicalFile, canonicalDirectory: input.canonicalDirectory }
+      }
+      return {
+        status: "invalid",
+        path: legacyFile,
+        canonicalDirectory: input.canonicalDirectory,
+        error: "cannot inspect configuration directory: " +
+          (directoryError instanceof Error ? directoryError.message : String(directoryError)),
+      }
+    }
+
+    if (directoryInfo.isSymbolicLink() || !directoryInfo.isDirectory()) {
+      return {
+        status: "invalid",
+        path: legacyFile,
+        canonicalDirectory: input.canonicalDirectory,
+        error: ".taskfeed must be a regular directory, not a symlink",
+      }
+    }
+
+    file = legacyFile
+    try {
+      info = await lstat(file)
+    } catch (legacyError) {
+      if ((legacyError as NodeJS.ErrnoException).code === "ENOENT") {
+        return { status: "missing", path: canonicalFile, canonicalDirectory: input.canonicalDirectory }
+      }
+      return {
+        status: "invalid",
+        path: file,
+        canonicalDirectory: input.canonicalDirectory,
+        error: `cannot inspect configuration: ${legacyError instanceof Error ? legacyError.message : String(legacyError)}`,
+      }
     }
   }
+
+  const migrationWarning =
+    file === canonicalFile && (await hasLegacyConfig(input.canonicalDirectory))
+      ? "Both .taskfeed.yaml and .taskfeed/config.yaml exist; Taskfeed is using .taskfeed.yaml. Move any needed settings into .taskfeed.yaml and remove the legacy file manually."
+      : undefined
+  const warning = migrationWarning === undefined ? {} : { migrationWarning }
   if (info.isSymbolicLink() || !info.isFile()) {
     return {
       status: "invalid",
       path: file,
       canonicalDirectory: input.canonicalDirectory,
       error: "configuration must be a regular file, not a symlink",
+      ...warning,
     }
   }
   if (info.size > MAX_CONFIG_BYTES) {
@@ -104,6 +141,7 @@ export async function loadConfig(input: {
       path: file,
       canonicalDirectory: input.canonicalDirectory,
       error: `configuration exceeds ${MAX_CONFIG_BYTES} bytes`,
+      ...warning,
     }
   }
 
@@ -116,6 +154,7 @@ export async function loadConfig(input: {
       path: file,
       canonicalDirectory: input.canonicalDirectory,
       error: `cannot read configuration: ${error instanceof Error ? error.message : String(error)}`,
+      ...warning,
     }
   }
 
@@ -133,6 +172,7 @@ export async function loadConfig(input: {
       enqueueUsers: (config.approvals.enqueue_users ?? config.approvals.authorized_users).map((value) =>
         value.toLowerCase(),
       ),
+      ...warning,
     }
   } catch (error) {
     return {
@@ -140,6 +180,7 @@ export async function loadConfig(input: {
       path: file,
       canonicalDirectory: input.canonicalDirectory,
       error: formatConfigError(error),
+      ...warning,
     }
   }
 }

@@ -29,6 +29,7 @@ export interface ServerBackendsOptions {
 
 export class ServerBackendsProvider implements BackendsProvider {
   private cached?: { hash: string; backends: ReadyBackends }
+  private lastMigrationWarning?: string
 
   constructor(private readonly options: ServerBackendsOptions) {}
 
@@ -37,6 +38,11 @@ export class ServerBackendsProvider implements BackendsProvider {
       canonicalDirectory: this.options.canonicalDirectory,
       runner: this.options.runner,
     })
+    const migrationWarning = "migrationWarning" in state ? state.migrationWarning : undefined
+    if (migrationWarning !== this.lastMigrationWarning) {
+      if (migrationWarning) this.options.logger.warn(migrationWarning)
+      this.lastMigrationWarning = migrationWarning
+    }
     if (state.status !== "valid") {
       this.cached = undefined
       return { kind: "unavailable", configState: state }

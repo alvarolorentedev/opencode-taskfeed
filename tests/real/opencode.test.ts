@@ -529,7 +529,6 @@ async function makeRepo(input: {
   roots.push(root)
   const project = path.join(root, "project")
   const xdg = path.join(root, "xdg")
-  await mkdir(path.join(project, ".taskfeed"), { recursive: true })
   await mkdir(path.join(project, ".flowgraph", "workflows"), { recursive: true })
   await mkdir(path.join(xdg, "config"), { recursive: true })
   await mkdir(path.join(xdg, "data"), { recursive: true })
@@ -599,7 +598,7 @@ nodes:
     )
   }
   await writeFile(
-    path.join(project, ".taskfeed", "config.yaml"),
+    path.join(project, ".taskfeed.yaml"),
     `version: 1
 source:
   type: github
@@ -683,7 +682,7 @@ ${
 }
 
 async function setSchedulerEnabled(project: string, enabled: boolean): Promise<void> {
-  const file = path.join(project, ".taskfeed", "config.yaml")
+  const file = path.join(project, ".taskfeed.yaml")
   const config = await readFile(file, "utf8")
   const next = config.replace(/^scheduler:\n  enabled: (?:true|false)$/mu, `scheduler:\n  enabled: ${enabled}`)
   if (next === config) throw new Error(`could not find scheduler.enabled in ${file}`)
@@ -761,7 +760,7 @@ describe.skipIf(!enabled)("real OpenCode runtime", () => {
 
   it("opens the centralized Taskfeed dashboard and drills into a registered project in the real TUI", async () => {
     const repo = await makeRepo({ execution: "agent", publication: false })
-    const configPath = path.join(repo.project, ".taskfeed", "config.yaml")
+    const configPath = path.join(repo.project, ".taskfeed.yaml")
     const config = await readFile(configPath, "utf8")
     await writeFile(configPath, config.replace("  enabled: true\n", "  enabled: false\n"))
     const out = path.join(repo.root, "tui-dashboard.txt")

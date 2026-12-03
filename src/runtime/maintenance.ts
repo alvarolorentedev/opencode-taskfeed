@@ -170,7 +170,7 @@ export async function buildResetPreflight(
   const warnings: string[] = []
   if (automationEnabled) blocked.push("Disable Taskfeed automation before resetting")
   if (config?.scheduler.enabled) {
-    blocked.push("Set scheduler.enabled: false in .taskfeed/config.yaml before resetting; reset clears runtime overrides")
+    blocked.push("Set scheduler.enabled: false in .taskfeed.yaml before resetting; reset clears runtime overrides")
   }
   const jobs = await input.store.list()
   for (const job of jobs) {

@@ -24,7 +24,7 @@ export function queueReasons(input: {
       continue
     }
     if (input.configStatus === "missing") {
-      reasons.set(job.jobID, "Taskfeed configuration is missing; add .taskfeed/config.yaml")
+      reasons.set(job.jobID, "Taskfeed configuration is missing; add .taskfeed.yaml")
       continue
     }
     if (!input.enabled) {

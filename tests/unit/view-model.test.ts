@@ -24,7 +24,7 @@ function entry(id: string, canonical: string, issue: ProjectCatalogEntry["issue"
 function overview(id: string, canonical: string, values: Partial<ProjectOverview["counts"]> = {}): ProjectOverview {
   return {
     project: { id, canonical },
-    config: { status: "valid", path: canonical + "/.taskfeed/config.yaml", repository: "owner/" + id, execution: null, error: null },
+    config: { status: "valid", path: canonical + "/.taskfeed.yaml", repository: "owner/" + id, execution: null, error: null },
     scheduler: {
       enabled: true,
       paused: false,

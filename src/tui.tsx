@@ -557,7 +557,7 @@ function TaskfeedPage(props: { data?: Record<string, unknown> }) {
             <Show when={jobs().length === 0}>
               <text fg={context.theme.text.muted}>
                 {state().config.status === "missing"
-                  ? "Add .taskfeed/config.yaml to start watching GitHub."
+                  ? "Add .taskfeed.yaml to start watching GitHub."
                   : "No Taskfeed jobs yet. Label an issue agent-ready from an authorized account."}
               </text>
             </Show>

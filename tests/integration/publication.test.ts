@@ -88,7 +88,7 @@ async function fixture() {
     canonicalDirectory: repo,
     remote: "origin",
     branchPrefix: "taskfeed/",
-    protectedPaths: [".env", "**/.env", "*.key", "**/*.key"],
+    protectedPaths: [".taskfeed.yaml", ".taskfeed/config.yaml", ".env", "**/.env", "*.key", "**/*.key"],
     generatedArtifacts: ["**/dist/**"],
     maxFileBytes: 1_048_576,
   })
@@ -419,5 +419,32 @@ describe("GitHub publication", () => {
     })
     expect(blocked.status).toBe("local_only")
     expect(blocked.error).toMatch(/protected/i)
+  })
+
+  it("refuses publication of changes to either Taskfeed config path", async () => {
+    for (const configPath of [".taskfeed.yaml", ".taskfeed/config.yaml"]) {
+      const { workspace, publisher, tree } = await fixture()
+      const file = path.join(tree, configPath)
+      if (configPath.includes("/")) await mkdir(path.dirname(file))
+      await writeFile(file, "version: 1\n")
+      await git(tree, "add", configPath)
+      await git(tree, "commit", "-qm", `change ${configPath}`)
+      const changedSHA = await git(tree, "rev-parse", "HEAD")
+      const blocked = await publisher.publish({
+        jobID: "job-config",
+        repository: "owner/repo",
+        issueNumber: 1,
+        issueURL: "https://github.com/owner/repo/issues/1",
+        title: "Config change",
+        branch: workspace.branch,
+        baseSHA: workspace.baseSHA,
+        headSHA: changedSHA,
+        workspace,
+        summary: "Changed Taskfeed configuration.",
+        evidence: [],
+      })
+      expect(blocked.status).toBe("local_only")
+      expect(blocked.error).toContain(configPath)
+    }
   })
 })

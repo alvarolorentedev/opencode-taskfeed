@@ -135,7 +135,7 @@ describe.skipIf(!enabled)("real GitHub disposable repository", () => {
       })
       const loaded: LoadedConfig = {
         status: "valid",
-        path: path.join(clone, ".taskfeed/config.yaml"),
+        path: path.join(clone, ".taskfeed.yaml"),
         canonicalDirectory: clone,
         contentHash: "real-github",
         repository: repository!,

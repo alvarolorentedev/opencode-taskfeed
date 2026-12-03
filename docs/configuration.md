@@ -1,6 +1,8 @@
 # Configuration
 
-Configuration lives at `.taskfeed/config.yaml` in the canonical checkout. It is strict YAML validated with Zod. Unknown keys are rejected. Worktree copies are ignored by the scheduler.
+Configuration lives at `.taskfeed.yaml` in the canonical checkout. It is strict YAML validated with Zod. Unknown keys are rejected. Worktree copies are ignored by the scheduler.
+
+Existing installations can continue using `.taskfeed/config.yaml` as a legacy fallback. If both files exist, Taskfeed uses `.taskfeed.yaml` and logs a migration warning; it never merges them. Copy any needed settings into `.taskfeed.yaml` and remove the old file yourself. Taskfeed does not move or delete configuration files. An existing but malformed or unsafe `.taskfeed.yaml` fails closed instead of falling back to the legacy file.
 
 ## Full example
 
