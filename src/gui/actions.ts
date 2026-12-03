@@ -17,6 +17,14 @@ export interface TaskfeedActionUI {
   toast(options: ToastOptions): void
 }
 
+function errorMessage(error: unknown): string {
+  if (error instanceof Error) return error.message
+  if (typeof error === "object" && error !== null && "message" in error && typeof error.message === "string") {
+    return error.message
+  }
+  return String(error)
+}
+
 export class TaskfeedDesktopActions {
   private readonly rpc: () => TaskfeedRpcClient
   private readonly directory: string
@@ -61,7 +69,7 @@ export class TaskfeedDesktopActions {
       if (!this.scopeCurrent()) return
       this.ui.toast({
         title: label,
-        description: error instanceof Error ? error.message : String(error),
+        description: errorMessage(error),
         variant: "error",
       })
     }
@@ -198,7 +206,7 @@ export class TaskfeedDesktopActions {
   async maintenance(): Promise<void> {
     if (!this.scopeCurrent()) return
     const report = await this.rpc().maintenance({}, this.location()).catch((error) => {
-      this.ui.toast({ title: "Taskfeed maintenance", description: error instanceof Error ? error.message : String(error), variant: "error" })
+      this.ui.toast({ title: "Taskfeed maintenance", description: errorMessage(error), variant: "error" })
       return undefined
     })
     if (!report) return
@@ -260,7 +268,7 @@ export class TaskfeedDesktopActions {
   async reset(): Promise<void> {
     if (!this.scopeCurrent()) return
     const preview = await this.rpc().reset({ dryRun: true }, this.location()).catch((error) => {
-      this.ui.toast({ title: "Taskfeed reset", description: error instanceof Error ? error.message : String(error), variant: "error" })
+      this.ui.toast({ title: "Taskfeed reset", description: errorMessage(error), variant: "error" })
       return undefined
     })
     if (!preview) return
@@ -277,7 +285,7 @@ export class TaskfeedDesktopActions {
     }))) return
     if (!this.scopeCurrent()) return
     const result = await this.rpc().reset({ dryRun: false }, this.location()).catch((error) => {
-      this.ui.toast({ title: "Taskfeed reset", description: error instanceof Error ? error.message : String(error), variant: "error" })
+      this.ui.toast({ title: "Taskfeed reset", description: errorMessage(error), variant: "error" })
       return undefined
     })
     if (!result) return
@@ -291,7 +299,7 @@ export class TaskfeedDesktopActions {
       } catch (error) {
         this.ui.toast({
           title: "Taskfeed reset succeeded",
-          description: `The state was reset, but the refreshed snapshot could not be loaded: ${error instanceof Error ? error.message : String(error)}`,
+          description: `The state was reset, but the refreshed snapshot could not be loaded: ${errorMessage(error)}`,
           variant: "default",
         })
       }

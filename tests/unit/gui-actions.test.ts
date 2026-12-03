@@ -23,6 +23,10 @@ describe("Taskfeed Desktop actions", () => {
       calls.push({ name: "dispatch", input, options })
       return snapshot
     }),
+    reEnqueue: vi.fn(async (input, options) => {
+      calls.push({ name: "reEnqueue", input, options })
+      return snapshot
+    }),
     cancel: vi.fn(async (input, options) => {
       calls.push({ name: "cancel", input, options })
       return snapshot
@@ -53,7 +57,7 @@ describe("Taskfeed Desktop actions", () => {
   const confirm = vi.fn<(...args: never[]) => Promise<boolean>>()
   const toast = vi.fn()
   const alert = vi.fn(async () => undefined)
-  const prompt = vi.fn(async () => undefined)
+  const prompt = vi.fn(async (): Promise<string | undefined> => undefined)
   const select = vi.fn(async () => undefined)
   let actions: TaskfeedDesktopActions
 
@@ -76,6 +80,36 @@ describe("Taskfeed Desktop actions", () => {
       input: { jobID: "job-1" },
       options: { location: { directory: "/repos/project-a" } },
     }])
+  })
+
+  it("shows the message from a plain RPC error when re-enqueue fails", async () => {
+    prompt.mockResolvedValue("11")
+    vi.mocked(rpc.reEnqueue).mockRejectedValueOnce({
+      type: "unavailable",
+      message: "Issue #11 cannot be re-enqueued",
+      data: {},
+    })
+
+    await actions.enqueue()
+
+    expect(toast).toHaveBeenCalledWith(expect.objectContaining({
+      title: "Re-enqueue #11",
+      description: "Issue #11 cannot be re-enqueued",
+      variant: "error",
+    }))
+  })
+
+  it("keeps ordinary Error messages readable when re-enqueue fails", async () => {
+    prompt.mockResolvedValue("11")
+    vi.mocked(rpc.reEnqueue).mockRejectedValueOnce(new Error("location unavailable"))
+
+    await actions.enqueue()
+
+    expect(toast).toHaveBeenCalledWith(expect.objectContaining({
+      title: "Re-enqueue #11",
+      description: "location unavailable",
+      variant: "error",
+    }))
   })
 
   it("does not cancel when the user declines the confirmation", async () => {
