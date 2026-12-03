@@ -101,7 +101,7 @@ Native success requires a clean committed worktree; Taskfeed never creates a sna
 
 Before any push, an existing PR must be open, a draft, and target the expected repository branch/base. Draft status is mandatory and cannot be disabled by configuration. Review approval binds to the remote SHA and re-verifies the live PR and worktree immediately before acceptance and forwarding.
 
-Flowgraph publication remains Flowgraph's responsibility. Taskfeed requires a linked draft PR with a matching head SHA for commit-based review and does not create a competing PR.
+Successful Flowgraph runs use the same Taskfeed publication, final review gate and approval finalizer as native execution. Existing workflow-created draft PRs are reused only on the assigned Taskfeed branch; final review rework starts the configured workflow with the persisted original requirements and feedback. Flowgraph-owned human gates still route inside Flowgraph and do not consume Taskfeed's final review feedback allowance.
 
 ## Review artifacts
 
@@ -119,5 +119,5 @@ Flowgraph's current public `human_input` blocker does not expose a typed content
 - Native permission pending → blocked, capacity retained.
 - Publication disabled/failed after confirmed completion → local-only/blocked, no external gate.
 - Awaiting approval → capacity released, workspace retained. An already-admitted decision keeps capacity until the execution is reconciled.
-- Approval resume → capacity acquired before forwarding; a lost response retains capacity and is never automatically replayed.
+- Approval resume → capacity acquired before forwarding; a lost provider-decision response retains capacity and is not replayed. Final Taskfeed workflow rework instead retries the same persisted Flowgraph request ID and objective, never inspecting the prior completed run as evidence about replacement admission.
 - Restart → observe, adopt with a new capacity generation, never blindly replay.

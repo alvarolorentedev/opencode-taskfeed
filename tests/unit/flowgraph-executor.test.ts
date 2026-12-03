@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest"
 import { FlowgraphExecutor } from "../../src/executors/flowgraph/executor.js"
 import type { TrustedContextSnapshot } from "../../src/executors/native/bridge.js"
 import type { IssueTask, Workspace } from "../../src/core/types.js"
+import { PreAdmissionError } from "../../src/core/ports.js"
 import { MemoryLogger } from "../helpers/memory.js"
 import { stableHash } from "../../src/util/ids.js"
 
@@ -150,6 +151,14 @@ describe("Flowgraph trusted execution context", () => {
     await instance.validate({ name: "inventory", canonicalDirectory: canonical })
     await start(instance, "inventory")
     expect(fake.starts).toEqual([expect.objectContaining({ workflowID: "inventory" })])
+  })
+
+  it("classifies worktree workflow discovery failure as confirmed pre-admission", async () => {
+    const fake = client()
+    const instance = await executor({ client: fake })
+    await instance.validate({ name: "wf", canonicalDirectory: canonical })
+    await expect(start(instance, "missing")).rejects.toBeInstanceOf(PreAdmissionError)
+    expect(fake.calls).toEqual([])
   })
 
   it("fails closed before location activation when worktree executable policy differs", async () => {

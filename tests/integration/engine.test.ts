@@ -152,9 +152,12 @@ class FakeSource implements WorkSource {
 class FakeExecutor implements Executor {
   readonly mode: "agent" | "workflow"
   starts = 0
+  startInputs: Array<{ requestID?: string; objective?: string }> = []
+  private readonly requestRuns = new Map<string, string>()
   submits = 0
   responds: Array<{ kind: string; feedback: string }> = []
   cancels = 0
+  inspectedRunIDs: Array<string | undefined> = []
   cancelConfirmed = true
   startError?: Error
   submitError?: Error
@@ -166,8 +169,15 @@ class FakeExecutor implements Executor {
     this.mode = mode
   }
   async validate() {}
-  async start() {
+  async start(input?: { requestID?: string; objective?: string }) {
     this.starts++
+    this.startInputs.push(input ?? {})
+    if (this.startError instanceof PreAdmissionError) throw this.startError
+    if (this.mode === "workflow") {
+      const requestID = input?.requestID ?? `initial:${this.starts}`
+      this.runID = this.requestRuns.get(requestID) ?? `run_${this.starts}`
+      this.requestRuns.set(requestID, this.runID)
+    }
     if (this.startError) throw this.startError
     return this.mode === "agent" ? { sessionID: this.sessionID } : { runID: this.runID, runRevision: 1 }
   }
@@ -176,7 +186,8 @@ class FakeExecutor implements Executor {
     if (this.submitError) throw this.submitError
     return { promptMessageID: "msg_1" }
   }
-  async inspect() {
+  async inspect(input?: { runID?: string }) {
+    this.inspectedRunIDs.push(input?.runID)
     return this.state
   }
   async respond(input: { decision: { kind: string; feedback: string } }) {
@@ -229,11 +240,13 @@ class FakeWorkspace implements WorkspaceProvider {
 class FakePublisher implements Publisher {
   enabled: boolean
   publishes = 0
+  inputs: PublicationInput[] = []
   constructor(enabled: boolean) {
     this.enabled = enabled
   }
   async publish(input: PublicationInput) {
     this.publishes++
+    this.inputs.push(input)
     if (!this.enabled) return { status: "disabled" as const, error: "disabled" }
     return {
       status: "published" as const,
@@ -1495,20 +1508,170 @@ describe("scheduler and approval flows", () => {
     await engine.tick()
     const waiting = (await engine.snapshot()).jobs[0]!
     expect(waiting.status).toBe("awaiting_approval")
+    expect(waiting.feedbackIterations).toBe(0)
     expect(waiting.gate?.pullRequestURL).toContain("/pull/7")
     expect(source.comments.some((comment) => comment.body.includes("Taskfeed review requested"))).toBe(true)
     source.decisions = [
       {
         id: 51,
         author: "alice",
-        body: approvalCommand(waiting.gate!.id, waiting.gate!.revision),
+        body: `${changesCommand(waiting.gate!.id, waiting.gate!.revision).split("\n")[0]}\n\nPlease continue the workflow's internal review path.`,
         createdAt: decisionTime,
         updatedAt: decisionTime,
       },
     ]
     await engine.tick()
-    expect(executor.responds.at(-1)?.kind).toBe("approved")
+    expect(executor.responds.at(-1)?.kind).toBe("changes_requested")
     expect((await engine.snapshot()).jobs[0]?.status).toBe("running")
+    expect((await engine.snapshot()).jobs[0]?.feedbackIterations).toBe(0)
+  })
+
+  it("publishes a completed Flowgraph run, starts final-review rework once and approves the new commit", async () => {
+    const { engine, source, executor, workspace, publisher } = await setup({ execution: "workflow" })
+    await engine.tick()
+    executor.state = { state: "completed", runID: "run_1", runRevision: 3, summary: "Implemented the issue", evidence: [] }
+    await engine.tick()
+    const first = (await engine.snapshot()).jobs[0]!
+    expect(first.status).toBe("awaiting_approval")
+    expect(first.gate?.kind).toBe("native_review")
+    expect(first.gate?.pullRequestNumber).toBe(4)
+    expect(publisher.publishes).toBe(1)
+    expect(publisher.inputs[0]?.scanFromBase).toBe(true)
+
+    source.decisions = [{
+      id: 61,
+      author: "alice",
+      body: `${changesCommand(first.gate!.id, first.gate!.revision).split("\n")[0]}\n\nAdd the missing timeout test.`,
+      createdAt: decisionTime,
+      updatedAt: decisionTime,
+    }]
+    await engine.tick()
+    const rework = (await engine.snapshot()).jobs[0]!
+    expect(rework.status).toBe("running")
+    expect(executor.starts).toBe(2)
+    expect(executor.responds).toEqual([])
+    expect(executor.startInputs[1]?.requestID).toContain(":decision:")
+    expect(executor.startInputs[1]?.objective).toContain("Add the missing timeout test.")
+    expect(rework.attempts).toBe(1)
+    expect(rework.feedbackIterations).toBe(1)
+    expect(rework.runID).toBe("run_2")
+
+    workspace.stateValue = { ...workspace.stateValue, headSHA: "def456" }
+    executor.state = { state: "completed", runID: "run_2", runRevision: 5, summary: "Added the requested test", evidence: [] }
+    await engine.tick()
+    const revised = (await engine.snapshot()).jobs[0]!
+    expect(revised.status).toBe("awaiting_approval")
+    expect(revised.gate?.id).not.toBe(first.gate?.id)
+    expect(revised.gate?.commitSHA).toBe("def456")
+    expect(publisher.publishes).toBe(2)
+    expect(publisher.inputs[1]?.existingPullRequest).toEqual({
+      number: 4,
+      url: "https://github.com/owner/repo/pull/4",
+      headSHA: "abc123",
+    })
+    expect(publisher.inputs[1]?.preserveExistingPullRequestBody).toBe(true)
+
+    source.links = [{
+      number: 4,
+      url: "https://github.com/owner/repo/pull/4",
+      state: "open",
+      headSHA: "def456",
+      headRef: revised.branch!,
+      draft: true,
+    }]
+    source.decisions.push({
+      id: 62,
+      author: "alice",
+      body: approvalCommand(revised.gate!.id, revised.gate!.revision),
+      createdAt: decisionTime,
+      updatedAt: decisionTime,
+    })
+    await engine.tick()
+    const completed = (await engine.snapshot()).jobs[0]!
+    expect(completed.status).toBe("completed")
+    expect(completed.gate?.remoteHeadSHA).toBe("def456")
+    expect(source.comments.some((comment) => comment.body.includes("Taskfeed completed"))).toBe(true)
+  })
+
+  it("preserves publication-disabled Flowgraph completion without creating a PR", async () => {
+    const { engine, executor, publisher, store, source } = await setup({ execution: "workflow", publication: false })
+    await engine.tick()
+    executor.state = { state: "completed", runID: "run_1", summary: "Completed without Taskfeed publication", evidence: [] }
+    await engine.tick()
+
+    const job = (await store.list())[0]!
+    expect(job.status).toBe("completed")
+    expect(publisher.publishes).toBe(0)
+    expect(job.publication).toBeNull()
+    expect(source.comments.some((comment) => comment.body.includes("Taskfeed completed"))).toBe(true)
+  })
+
+  it("retries a confirmed Flowgraph rework rejection without retaining capacity", async () => {
+    const { engine, source, executor } = await setup({ execution: "workflow" })
+    await engine.tick()
+    executor.state = { state: "completed", runID: "run_1", summary: "Done", evidence: [] }
+    await engine.tick()
+    const waiting = (await engine.snapshot()).jobs[0]!
+    source.decisions = [{
+      id: 63,
+      author: "alice",
+      body: `${changesCommand(waiting.gate!.id, waiting.gate!.revision).split("\n")[0]}\n\nPlease revise this result.`,
+      createdAt: decisionTime,
+      updatedAt: decisionTime,
+    }]
+    executor.startError = new PreAdmissionError("worker rejected before admission")
+    await engine.tick()
+    let job = (await engine.snapshot()).jobs[0]!
+    expect(job.status).toBe("awaiting_approval")
+    expect(job.capacity).toBeNull()
+    expect(job.pendingDecision?.admission).toBeUndefined()
+
+    executor.startError = undefined
+    await engine.tick()
+    job = (await engine.snapshot()).jobs[0]!
+    expect(job.status).toBe("running")
+    expect(job.capacity).not.toBeNull()
+    expect(job.feedbackIterations).toBe(1)
+    expect(executor.responds).toEqual([])
+  })
+
+  it("reconciles an uncertain Flowgraph rework using the same request without inspecting the prior run", async () => {
+    const { engine, source, executor } = await setup({ execution: "workflow" })
+    await engine.tick()
+    executor.state = { state: "completed", runID: "run_1", summary: "Done", evidence: [] }
+    await engine.tick()
+    executor.inspectedRunIDs = []
+    const waiting = (await engine.snapshot()).jobs[0]!
+    source.decisions = [{
+      id: 64,
+      author: "alice",
+      body: `${changesCommand(waiting.gate!.id, waiting.gate!.revision).split("\n")[0]}\n\nHandle the edge case.`,
+      createdAt: decisionTime,
+      updatedAt: decisionTime,
+    }]
+    executor.startError = new Error("response lost after Flowgraph admitted the run")
+    await engine.tick()
+    let job = (await engine.snapshot()).jobs[0]!
+    expect(job.status).toBe("blocked")
+    expect(job.capacity?.state).toBe("ambiguous")
+    const requestID = job.pendingDecision?.admission?.requestID
+    const objective = job.pendingDecision?.admission?.objective
+    expect(objective).toContain("Handle the edge case.")
+    expect(executor.inspectedRunIDs).toEqual([])
+
+    await expect(engine.cancel(job.jobID)).rejects.toThrow("admission is still uncertain")
+    expect(executor.cancels).toBe(0)
+    expect(executor.inspectedRunIDs).toEqual([])
+
+    executor.startError = undefined
+    await engine.tick()
+    job = (await engine.snapshot()).jobs[0]!
+    expect(job.status).toBe("running")
+    expect(job.runID).toBe("run_2")
+    expect(job.pendingDecision).toBeNull()
+    expect(job.feedbackIterations).toBe(1)
+    expect(executor.startInputs.at(-1)?.requestID).toBe(requestID)
+    expect(executor.startInputs.at(-1)?.objective).toBe(objective)
   })
 
   it("opens a fresh commit review when the linked draft PR moves on the assigned branch", async () => {

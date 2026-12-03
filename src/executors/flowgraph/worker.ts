@@ -5,7 +5,7 @@ import { schedulerGenerationKey, type KVPort } from "../../storage/jobs.js"
 import { FileMutex, isLockOwnerCurrent, projectLockPath, taskfeedRoot } from "../../storage/locks.js"
 import { stableHash, uuid } from "../../util/ids.js"
 import type { TrustedContextSnapshot } from "../native/bridge.js"
-import type { CapacityPort } from "../../core/ports.js"
+import { PreAdmissionError, type CapacityPort } from "../../core/ports.js"
 import { JobSchema } from "../../core/types.js"
 
 const TrustSnapshot = z
@@ -52,6 +52,7 @@ export const WorkerResponseSchema = z
     errorCode: z
       .enum(["expired", "cancelled", "obsolete_generation", "untrusted_context", "claim_lost", "job_mismatch", "capacity_missing", "failed"])
       .optional(),
+    admission: z.enum(["rejected", "uncertain", "admitted"]).optional(),
     completedAt: z.number().int().nonnegative(),
   })
   .strict()
@@ -227,24 +228,26 @@ export class FlowgraphWorker {
       if (admitted) {
         const record = admissionValue as { fingerprint?: unknown }
         if (record?.fingerprint !== requestFingerprint(claimed)) {
-          await this.respond(key, claimed, this.failure(claimed, "job_mismatch", "Flowgraph request ID was reused for a different operation"))
+          await this.respond(key, claimed, this.failure(claimed, "job_mismatch", "Flowgraph request ID was reused for a different operation", "uncertain"))
           return
         }
       }
       if (SIDE_EFFECTS.has(claimed.method) && claimed.method !== "cancelRun") {
         if (!claimed.trust || !this.options.trust) {
-          await this.respond(key, claimed, this.failure(claimed, "untrusted_context", "Flowgraph side effects require a trusted context snapshot"))
+          await this.respond(key, claimed, this.failure(claimed, "untrusted_context", "Flowgraph side effects require a trusted context snapshot", admitted ? "uncertain" : "rejected"))
           return
         }
         const currentTrust = await this.options.trust()
         if (!sameTrust(currentTrust, claimed.trust)) {
-          await this.respond(key, claimed, this.failure(claimed, "untrusted_context", "Worktree agent or plugin definitions no longer match the canonical snapshot"))
+          await this.respond(key, claimed, this.failure(claimed, "untrusted_context", "Worktree agent or plugin definitions no longer match the canonical snapshot", admitted ? "uncertain" : "rejected"))
           return
         }
       }
       const rejected = await this.preconditions(key, claimed, claim, admitted)
       if (rejected) {
-        await this.respond(key, claimed, rejected)
+        await this.respond(key, claimed, SIDE_EFFECTS.has(claimed.method)
+          ? { ...rejected, admission: admitted ? "uncertain" : "rejected" }
+          : rejected)
         return
       }
       if (!admitted && SIDE_EFFECTS.has(claimed.method)) {
@@ -311,6 +314,23 @@ export class FlowgraphWorker {
     if (request.method !== "startRun" && input.runID !== job.data.executionRef?.runID) {
       return this.failure(request, "job_mismatch", "Flowgraph request does not match the recorded run")
     }
+    if (request.method === "startRun" && requestID.includes(":decision:")) {
+      const admission = job.data.pendingDecision?.admission
+      if (
+        !admission ||
+        admission.kind !== "workflow_rework" ||
+        admission.requestID !== requestID ||
+        job.data.pendingDecision?.kind !== "changes_requested" ||
+        job.data.gate?.kind !== "native_review" ||
+        job.data.gate.status !== "changes_requested" ||
+        job.data.execution.type !== "workflow" ||
+        input.workflowID !== job.data.execution.name ||
+        typeof input.objective !== "string" ||
+        input.objective !== admission.objective
+      ) {
+        return this.failure(request, "job_mismatch", "Flowgraph rework start does not match the admitted final review decision")
+      }
+    }
     if (request.method === "startRun" && !["starting", "running"].includes(job.data.status)) {
       return this.failure(request, "job_mismatch", "Flowgraph start is not admissible for the current job state")
     }
@@ -342,8 +362,13 @@ export class FlowgraphWorker {
     return await mutex.tryAcquire()
   }
 
-  private failure(request: WorkerRequest, errorCode: NonNullable<WorkerResponse["errorCode"]>, error: string): WorkerResponse {
-    return { version: 1, id: request.id, ok: false, error, errorCode, completedAt: this.now() }
+  private failure(
+    request: WorkerRequest,
+    errorCode: NonNullable<WorkerResponse["errorCode"]>,
+    error: string,
+    admission?: WorkerResponse["admission"],
+  ): WorkerResponse {
+    return { version: 1, id: request.id, ok: false, error, errorCode, ...(admission ? { admission } : {}), completedAt: this.now() }
   }
 
   private async respond(key: string, request: WorkerRequest, response: WorkerResponse): Promise<void> {
@@ -371,6 +396,7 @@ export class FlowgraphWorker {
         id: request.id,
         ok: true,
         output,
+        ...(SIDE_EFFECTS.has(request.method) ? { admission: "admitted" as const } : {}),
         completedAt: this.now(),
       }
     } catch (error) {
@@ -380,6 +406,7 @@ export class FlowgraphWorker {
         ok: false,
         error: error instanceof Error ? error.message : String(error),
         errorCode: "failed",
+        ...(SIDE_EFFECTS.has(request.method) ? { admission: "uncertain" as const } : {}),
         completedAt: this.now(),
       }
     }
@@ -477,7 +504,11 @@ export class WorkerFlowgraphClient {
         if (value !== undefined) {
           const response = WorkerResponseSchema.safeParse(value)
           if (!response.success) throw new Error("Flowgraph worker returned an invalid response")
-          if (!response.data.ok) throw new Error(response.data.error ?? `Flowgraph ${method} failed`)
+          if (!response.data.ok) {
+            const message = response.data.error ?? `Flowgraph ${method} failed`
+            if (response.data.admission === "rejected") throw new PreAdmissionError(message)
+            throw new Error(message)
+          }
           return response.data.output
         }
         if (this.now() >= responseDeadline) {

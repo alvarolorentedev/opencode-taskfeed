@@ -102,13 +102,14 @@ Reset removes only the current project's Taskfeed keys and releases only that pr
 | `publication_disabled` | Enable publication and retry; or accept local-only. |
 | `publication_failed` | Fix remote/auth/scan failure and use retry to publish the existing completed session. |
 | `dirty_worktree` | Review/commit manually; retry publication. |
-| `remote_artifact_missing` (Flowgraph) | Publish the workflow PR through the workflow's own publication step, or expose a typed content artifact for plan review. Taskfeed rechecks. |
+| `remote_artifact_missing` (Flowgraph human gate) | Publish a draft PR on the assigned Taskfeed branch for commit-based workflow review, or expose a typed content artifact for plan review. Taskfeed rechecks. |
 | `remote_sha_mismatch` | Update the PR or rerun explicitly. |
 | `decision_stale` | Wait for a fresh gate and decide the new revision. |
 | `review_artifact_changed` | The PR/draft state, worktree HEAD, content digest or original approval comment changed. Review the current artifact and start a fresh review; the old decision is not replayed. |
 | `trusted_context_changed` | Worktree executable policy, agent definitions or plugins no longer match the canonical snapshot. Restore them and start a fresh workflow; the run is cancelled. |
 | `decision_precheck_failed` | No provider side effect occurred. Taskfeed rechecks the persisted decision/artifact before forwarding. |
 | `decision_forward_ambiguous` | The provider may have admitted the decision. Capacity is retained; inspect the provider and do not replay automatically. |
+| `workflow_rework_ambiguous` | Taskfeed retries the same persisted Flowgraph request ID and objective. Capacity remains reserved until admission is confirmed or rejected; the previous completed run is not used to resolve the replacement. |
 | `execution_ambiguous` / `provider_error` | Inspect the native session/run; press `g` to recover once Taskfeed proves inactivity, or cancel. If the native session was deleted, press `o` and accept the documented uncertainty. |
 | `recovered_inactive` | Capacity was released and the stale execution reference was archived. Retry to start a new attempt. |
 | `manual_orphan_recovery` | The developer confirmed a deleted native session and accepted the remaining uncertainty. Capacity was released; workspace, branch, commits, admission evidence and attempt history were preserved. Retry to start a new attempt. |

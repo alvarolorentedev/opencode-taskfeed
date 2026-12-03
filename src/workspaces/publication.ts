@@ -109,7 +109,11 @@ export class GitHubPublisher implements Publisher {
       const candidate = input.headSHA
       const baseline = await this.remoteBaseline(input, candidate, baseBranch)
       const existing = await this.existingPullRequest(input, candidate, baseBranch)
-      const guard = await this.scanOutgoing(input, baseline, candidate)
+      const scanBaseline = input.scanFromBase ? await this.remoteSHA(baseBranch) : baseline
+      if (!scanBaseline || !(await this.isAncestor(scanBaseline, candidate))) {
+        throw new Error("Candidate commit is not a fast-forward of the trusted remote base")
+      }
+      const guard = await this.scanOutgoing(input, scanBaseline, candidate)
       if (guard) return { status: "local_only", branch: input.branch, error: guard }
 
       await this.push(input, candidate)
@@ -342,10 +346,24 @@ export class GitHubPublisher implements Publisher {
     baseBranch: string,
   ): Promise<PullRequest | undefined> {
     const pulls = await this.openPullRequests(input)
-    if (pulls.length === 0) return undefined
+    if (pulls.length === 0) {
+      if (input.existingPullRequest) throw new Error("Previously reviewed draft pull request is no longer open on the assigned branch")
+      return undefined
+    }
     if (pulls.length > 1) throw new Error("Multiple open pull requests use the Taskfeed branch")
     const found = await this.pullRequestDetail(input, pulls[0]!.number)
     this.assertReusablePull(input, found, baseBranch)
+    if (input.existingPullRequest) {
+      if (
+        found.number !== input.existingPullRequest.number ||
+        found.html_url !== input.existingPullRequest.url ||
+        !SHA.test(input.existingPullRequest.headSHA) ||
+        (found.head.sha !== input.existingPullRequest.headSHA &&
+          !(await this.isAncestor(input.existingPullRequest.headSHA, found.head.sha)))
+      ) {
+        throw new Error("Existing pull request no longer matches the previously reviewed Taskfeed artifact")
+      }
+    }
     if (found.head.sha !== candidate && !(await this.isAncestor(found.head.sha, candidate))) {
       throw new Error("Existing pull request head is not a fast-forward ancestor of the validated commit")
     }
@@ -421,7 +439,9 @@ export class GitHubPublisher implements Publisher {
       const found = await this.pullRequestDetail(input, existing.number)
       this.assertReusablePull(input, found, baseBranch)
       if (found.head.sha !== headSHA) throw new Error("Updated pull request head does not match the validated commit")
-      await this.updatePullRequestBody(found.number, this.body(input, found.number))
+      if (!input.preserveExistingPullRequestBody) {
+        await this.updatePullRequestBody(found.number, this.body(input, found.number))
+      }
       return found
     }
     const created = await this.options.client.api<PullRequest>(`${repositoryPath(this.options.repository)}/pulls`, {
@@ -464,7 +484,7 @@ export class GitHubPublisher implements Publisher {
       "",
       "## Summary",
       "",
-      input.summary.trim() || "The configured agent completed without a textual summary.",
+      input.summary.trim() || "The execution completed without a textual summary.",
       "",
       "## Evidence",
       "",

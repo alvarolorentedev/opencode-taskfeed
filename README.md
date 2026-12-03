@@ -11,7 +11,7 @@ Taskfeed is an OpenCode V2 plugin. It discovers GitHub issues that an authorized
 Taskfeed is not another coding harness, agent platform, model provider, SDLC engine, or dashboard. It brings your existing agents, models, permissions and workflows to work that already exists in GitHub.
 
 - npm package: `@alvarolorentedev/opencode-taskfeed`
-- Current release: `0.4.1` (TUI Kanban cards render in available board space)
+- Current release: `0.5.0` (Taskfeed publication and final review for Flowgraph runs)
 - License: Apache 2.0
 - OpenCode V2 plugin APIs are the integration boundary
 
@@ -59,7 +59,7 @@ Install the stable version through OpenCode's plugin configuration. A published 
 ```jsonc title="~/.config/opencode/opencode.jsonc"
 {
   "plugins": [
-    "@alvarolorentedev/opencode-taskfeed@0.4.1"
+    "@alvarolorentedev/opencode-taskfeed@0.5.0"
   ]
 }
 ```
@@ -68,11 +68,11 @@ Or project-local:
 
 ```jsonc title="opencode.jsonc"
 {
-  "plugins": ["@alvarolorentedev/opencode-taskfeed@0.4.1"]
+  "plugins": ["@alvarolorentedev/opencode-taskfeed@0.5.0"]
 }
 ```
 
-The stable `latest` channel is available; pin `@0.4.1` as above or omit the version suffix to follow it. A complete first-run example is in [`examples/playground`](examples/playground).
+The stable `latest` channel is available; pin `@0.5.0` as above or omit the version suffix to follow it. A complete first-run example is in [`examples/playground`](examples/playground).
 
 For a local checkout:
 
@@ -230,9 +230,9 @@ When enabled, Taskfeed:
 
 Draft enforcement is mandatory. `publication.draft_pull_request` must be `true`; configurations that disable it are rejected.
 
-If publication is disabled or fails, the result is shown as local-only and the job is blocked; no approval gate is published. Automatic merging and deployment are not implemented.
+For native agent execution, disabled or failed publication remains local-only and blocks the job without publishing a review gate. For Flowgraph execution, disabling Taskfeed publication preserves its existing behavior: Taskfeed records successful completion and publishes a result comment without pushing or creating a PR. Enabled publication failures block either backend before final review. Automatic merging and deployment are not implemented.
 
-For Flowgraph execution, Taskfeed does not create a second publication path. It requires the workflow's own publication step to produce a linked PR whose head SHA matches the worktree. Otherwise the external gate is blocked/local-only. This avoids duplicating Flowgraph SDLC behavior.
+For Flowgraph execution, Taskfeed publishes a successful completed run through the same publisher and final review gate used by native execution. If the workflow already created a draft PR on the assigned Taskfeed branch, Taskfeed validates and reuses it. Internal Flowgraph human gates remain owned by the workflow; only final Taskfeed review feedback uses `limits.max_feedback_iterations` and starts the configured workflow again with the original requirements and review feedback.
 
 ## Flowgraph integration (experimental)
 

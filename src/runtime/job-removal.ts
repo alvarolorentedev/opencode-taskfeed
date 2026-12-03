@@ -19,6 +19,14 @@ export async function verifyJobInactive(input: {
   executorFor: (backend: ReadyBackends, job: Pick<Job, "execution">) => Executor
 }): Promise<RemovalVerification> {
   const { job, backend, strict, now, executorFor } = input
+  if (job.execution.type === "workflow" && job.pendingDecision?.admission?.kind === "workflow_rework") {
+    return {
+      active: true,
+      verifiedInactive: false,
+      ambiguous: true,
+      reason: "A replacement Flowgraph run is admitted or its admission is still being reconciled",
+    }
+  }
   if (job.status === "starting" || job.status === "running" || job.status === "paused") {
     return { active: true, verifiedInactive: false, ambiguous: false, reason: `The job is ${job.status}` }
   }

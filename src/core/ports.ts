@@ -110,6 +110,8 @@ export interface Executor {
     idempotencyKey: string
     execution: ExecutionMode
     attempt: number
+    requestID?: string
+    objective?: string
   }): Promise<ExecutionStart>
   /** Native execution creates a session first, then admits its prompt. */
   submit?(input: {
@@ -163,6 +165,8 @@ export interface PublicationInput {
   readonly summary: string
   readonly evidence: readonly ExecutionEvidence[]
   readonly existingPullRequest?: { number: number; url: string; headSHA: string }
+  readonly scanFromBase?: boolean
+  readonly preserveExistingPullRequestBody?: boolean
 }
 
 export interface Publisher {

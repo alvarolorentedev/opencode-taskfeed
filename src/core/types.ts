@@ -118,6 +118,8 @@ export type Gate = z.infer<typeof GateSchema>
 export const DecisionAdmissionSchema = z.object({
   requestID: z.string().min(1),
   startedAt: z.number().int().nonnegative(),
+  kind: z.enum(["provider_decision", "workflow_rework"]).optional(),
+  objective: z.string().max(15_000).optional(),
   sessionID: z.string().optional(),
   runID: z.string().optional(),
 })

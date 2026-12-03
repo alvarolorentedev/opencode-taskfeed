@@ -142,7 +142,7 @@ OpenCode does not provide a native per-repository Taskfeed defaults mechanism. R
 {
   "plugins": [
     {
-      "package": "@alvarolorentedev/opencode-taskfeed@0.4.1",
+      "package": "@alvarolorentedev/opencode-taskfeed@0.5.0",
       "options": { "globalConcurrency": 2 }
     }
   ]

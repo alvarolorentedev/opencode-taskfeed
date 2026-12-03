@@ -52,11 +52,11 @@ Session creation adds scoped deny rules for external directories, `.taskfeed.yam
 
 Completion uses native session outcome, pending permissions, idle-hook background work, and the worktree state. The agent must commit and leave the worktree clean. Taskfeed does not auto-commit.
 
-Native-agent request-changes decisions continue the same session and worktree, bounded by `max_feedback_iterations`. Flowgraph request-changes decisions are forwarded to the configured workflow; Flowgraph owns its routing, limits, and internal lifecycle.
+Native-agent request-changes decisions continue the same session and worktree, bounded by `max_feedback_iterations`. Decisions at Flowgraph-owned human gates are forwarded to the same run; Flowgraph owns their routing, limits, and internal lifecycle. After a successful workflow run, Taskfeed uses its shared publisher and final review gate. Changes requested at that Taskfeed-owned gate start the configured workflow again in the existing Taskfeed worktree with the original issue requirements and untrusted review feedback. Those final review iterations use `max_feedback_iterations`; internal Flowgraph gate decisions do not.
 
 ## Flowgraph (experimental)
 
-Flowgraph execution is opt-in and experimental. The stable native-agent execution does not require Flowgraph.
+Flowgraph execution is opt-in and experimental. The stable native-agent execution does not require Flowgraph. A completed workflow run uses Taskfeed's existing publisher, draft review gate and finalizer, regardless of whether the workflow already opened a pull request.
 
 Taskfeed uses Flowgraph's public RPC:
 
@@ -83,4 +83,6 @@ The worktree must be able to load the Taskfeed and Flowgraph plugins. Use a glob
 
 ### Human outcomes
 
-Flowgraph gates expose declared outcomes. `approve` maps to `approved` and `request-changes` maps to `changes_requested` only when declared. Otherwise the external command uses a declared outcome. Taskfeed relays the decision through `respondRun` with the current revision and lets Flowgraph route.
+Flowgraph gates expose declared outcomes. `approve` maps to `approved` and `request-changes` maps to `changes_requested` only when declared. Otherwise the external command uses a declared outcome. Taskfeed relays the decision through `respondRun` with the current revision and lets Flowgraph route. These workflow-owned gate decisions do not consume Taskfeed's separate final review feedback allowance.
+
+When a workflow completes, Taskfeed publishes the assigned branch through its shared publisher and opens or reuses the draft PR for final review. Changes requested at this Taskfeed-owned gate start the configured workflow with the original issue requirements and persisted review feedback. The existing PR must remain open on the assigned branch and match the previously reviewed PR identity; unrelated PRs for the same issue do not affect admission.
