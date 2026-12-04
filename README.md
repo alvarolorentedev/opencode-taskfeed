@@ -145,7 +145,7 @@ Independent tools for the AI-assisted development lifecycle. Use one or combine 
 | **Taskfeed** | Turn your backlog into agent jobs and reviewed draft PRs. |
 | **[Flowgraph](https://github.com/alvarolorentedev/opencode-flowgraph)** | Define repeatable multi-agent workflows, review loops, parallel execution and human gates. |
 | **[OpenCode Mobile](https://github.com/alvarolorentedev/opencode-mobile)** | Start and follow OpenCode sessions from Android and iOS. [Get the app](https://getopencode.app/). |
-| **[CloudLink](https://opencodecloud.link/)** | Share a local app with clients through an HTTPS preview link, without deploying. Optional subscription service. |
+| **[CloudLink](https://opencodecloud.link/)** | Share a local app with clients through an HTTPS preview link, without deploying, and execute the engineering workflow directly from their feedback. Optional subscription service. |
 
 **Build with your agents. Manage work with Taskfeed. Define your process with Flowgraph. Stay connected with OpenCode Mobile. Share the result with CloudLink.**
 
