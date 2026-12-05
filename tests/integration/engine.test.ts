@@ -1593,6 +1593,33 @@ describe("scheduler and approval flows", () => {
     expect(source.comments.some((comment) => comment.body.includes("Taskfeed completed"))).toBe(true)
   })
 
+  it("retries publication for a completed Flowgraph run after a dirty worktree is committed manually", async () => {
+    const { engine, executor, workspace, publisher, store } = await setup({ execution: "workflow" })
+    await engine.tick()
+    executor.state = { state: "completed", runID: "run_1", summary: "Implemented the issue", evidence: [] }
+    workspace.stateValue = { ...workspace.stateValue, clean: false, dirtyFiles: ["src/fix.ts"] }
+    await engine.tick()
+
+    const blocked = (await store.list())[0]!
+    expect(blocked.status).toBe("blocked")
+    expect(blocked.blocker?.code).toBe("dirty_worktree")
+    expect(blocked.gate).toBeNull()
+    expect(publisher.publishes).toBe(0)
+    executor.inspectedRunIDs = []
+
+    workspace.stateValue = { ...workspace.stateValue, clean: true, headSHA: "def456", dirtyFiles: [] }
+    await engine.retry(blocked.jobID)
+
+    const waiting = (await store.list())[0]!
+    expect(executor.inspectedRunIDs).toEqual(["run_1"])
+    expect(executor.starts).toBe(1)
+    expect(publisher.publishes).toBe(1)
+    expect(publisher.inputs[0]?.headSHA).toBe("def456")
+    expect(waiting.status).toBe("awaiting_approval")
+    expect(waiting.gate?.kind).toBe("native_review")
+    expect(waiting.gate?.pullRequestURL).toBe("https://github.com/owner/repo/pull/4")
+  })
+
   it("preserves publication-disabled Flowgraph completion without creating a PR", async () => {
     const { engine, executor, publisher, store, source } = await setup({ execution: "workflow", publication: false })
     await engine.tick()

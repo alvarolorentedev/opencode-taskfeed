@@ -674,7 +674,7 @@ export class TaskfeedEngine {
         await this.recheckWorkflowArtifact(job, backend)
         return
       }
-      if (job.execution.type === "workflow" && job.gate?.kind === "native_review" && job.workspace) {
+      if (job.execution.type === "workflow" && job.workspace && job.executionRef.runID) {
         const observation = await withTimeout(
           this.executorFor(backend, job).inspect({
             jobID: job.jobID,
