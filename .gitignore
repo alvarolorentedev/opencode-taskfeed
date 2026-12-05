@@ -4,7 +4,9 @@ coverage/
 *.tgz
 .taskfeed/state/
 .taskfeed/locks/
-.opencode
+.opencode/*
+!.opencode/agents/
+!.opencode/agents/*.md
 !/tests/fixtures/phase2/project/.opencode/
 !/tests/fixtures/phase2/project/.opencode/agents/
 !/tests/fixtures/phase2/project/.opencode/agents/*.md

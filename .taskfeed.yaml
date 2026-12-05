@@ -16,7 +16,7 @@ execution:
   name: development
 
 scheduler:
-  enabled: false
+  enabled: true
   poll_interval_seconds: 300
   concurrency: 1
 
