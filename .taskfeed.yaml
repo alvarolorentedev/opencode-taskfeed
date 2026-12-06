@@ -43,5 +43,5 @@ publication:
   provider: github
   remote: origin
   base_branch: main
-  draft_pull_request: true
+  draft_pull_request: false
   branch_prefix: taskfeed/
