@@ -1,7 +1,8 @@
 {
   "$schema": "https://opencode.ai/config.json",
   "plugins": [
-    "@alvarolorentedev/opencode-taskfeed@0.5.2",
+    // The local pin resolves the same verified package at every worktree location.
+    "{file:~/.config/taskfeed/runtime-plugin}",
     "@alvarolorentedev/opencode-flowgraph@1.2.0"
   ],
   "commands": {
