@@ -84,7 +84,7 @@ Post one of these commands on the issue associated with an existing job:
 
 | Comment | Operation |
 |---|---|
-| `/taskfeed status` | Report the job, attempt, blocker and draft PR when available |
+| `/taskfeed status` | Report the job, attempt, blocker and pull request when available |
 | `/taskfeed resume` | Continue existing work |
 | `/taskfeed recover` | Reconcile the preceding execution |
 | `/taskfeed retry` | Retry execution or publication according to the saved outcome |
@@ -98,7 +98,7 @@ Run these in a session at the canonical checkout. They use OpenCode's authentica
 
 A blocked job publishes a single diagnostic comment per job. Taskfeed updates that comment when the blocker or capacity state changes. The comment and server status commands show the blocker code, reason, retained capacity and the next recovery action.
 
-An external merge of the associated PR at the reviewed SHA records a completed external outcome and invalidates the old gate. Closing or deleting the issue stops outstanding execution through the provider and retains ambiguous capacity until inactivity is confirmed. A closed unmerged, non-draft or changed PR invalidates its gate. Restore the associated open draft if review should continue, then retry publication from the saved candidate.
+An external merge of the associated PR at the reviewed SHA records a completed external outcome and invalidates the old gate. Closing or deleting the issue stops outstanding execution through the provider and retains ambiguous capacity until inactivity is confirmed. A closed unmerged or changed PR invalidates its gate; a draft-state change alone does not. Restore the associated open PR if review should continue, then retry publication from the saved candidate.
 
 Taskfeed refreshes the configured remote base before creating a worktree. If an existing Flowgraph worktree has different executable policy, bring its policy into agreement with the canonical checkout before resuming it. A fast-forward to the trusted base is appropriate when it preserves the assigned branch and all local work. Taskfeed checks the policy before activating the location.
 
@@ -135,10 +135,10 @@ Reset removes only the current project's Taskfeed keys and releases only that pr
 | `publication_disabled` | Enable publication and retry; or accept local-only. |
 | `publication_failed` | Fix remote/auth/scan failure and use retry to publish the existing completed session. |
 | `dirty_worktree` | Resume the configured execution in the existing worktree. Check its reported commit or permission blocker. |
-| `remote_artifact_missing` (Flowgraph human gate) | Publish a draft PR on the assigned Taskfeed branch for commit-based workflow review, or expose a typed content artifact for plan review. Taskfeed rechecks. |
+| `remote_artifact_missing` (Flowgraph human gate) | Publish a pull request on the assigned Taskfeed branch for commit-based workflow review, or expose a typed content artifact for plan review. Taskfeed rechecks. |
 | `remote_sha_mismatch` | Update the PR or rerun explicitly. |
 | `decision_stale` | Wait for a fresh gate and decide the new revision. |
-| `review_artifact_changed` | The PR/draft state, worktree HEAD, content digest or original approval comment changed. Review the current artifact and start a fresh review; the old decision is not replayed. |
+| `review_artifact_changed` | The PR state/head, worktree HEAD, content digest or original approval comment changed. Review the current artifact and start a fresh review; the old decision is not replayed. |
 | `trusted_context_changed` | Worktree executable policy, agent definitions or plugins no longer match the canonical snapshot. Restore them and start a fresh workflow; the run is cancelled. |
 | `decision_precheck_failed` | No provider side effect occurred. Taskfeed rechecks the persisted decision/artifact before forwarding. |
 | `decision_forward_ambiguous` | The provider may have admitted the decision. Capacity is retained; inspect the provider and do not replay automatically. |

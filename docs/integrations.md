@@ -32,7 +32,7 @@ Approval requests and results use hidden markers so a restart can find/edit its 
 - it is a comment on the same issue, created after the gate;
 - the actor is in `authorized_users`;
 - the gate, issue, job and revision match;
-- the live GitHub PR is open and a draft, and its current head SHA matches both the gate's reviewed SHA and the current worktree HEAD;
+- the live GitHub PR is open, and its current head SHA matches both the gate's reviewed SHA and the current worktree HEAD;
 - the gate is still open;
 - the decision is a declared outcome.
 
@@ -44,7 +44,7 @@ Rate-limit/auth/network failures are logged, surfaced in the TUI and retried wit
 
 ### Linked pull requests
 
-Taskfeed reads issue timeline cross-references and resolves current PR head SHAs and draft state directly for commit-based approval. Flowgraph `review: commit` gates require one linked remote draft PR on the assigned worktree branch with a matching head SHA; content-based gates use a verified GitHub comment and do not require a PR. Taskfeed does not create a second PR for a Flowgraph run.
+Taskfeed reads issue timeline cross-references and resolves current PR head SHAs and draft state directly for commit-based approval. Flowgraph `review: commit` gates require one linked open PR on the assigned worktree branch with a matching head SHA; draft status is informational. Content-based gates use a verified GitHub comment and do not require a PR. Taskfeed does not create a second PR for a Flowgraph run.
 
 ## Native OpenCode agents
 
@@ -58,7 +58,7 @@ Native-agent request-changes decisions continue the same session and worktree, b
 
 ## Flowgraph (experimental)
 
-Flowgraph execution is opt-in and experimental. The stable native-agent execution does not require Flowgraph. A completed workflow run uses Taskfeed's existing publisher, draft review gate and finalizer, regardless of whether the workflow already opened a pull request.
+Flowgraph execution is opt-in and experimental. The stable native-agent execution does not require Flowgraph. A completed workflow run uses Taskfeed's existing publisher, review gate and finalizer, regardless of whether the workflow already opened a pull request.
 
 Taskfeed uses Flowgraph's public RPC:
 
@@ -79,7 +79,7 @@ OpenCode server-plugin RPC is bound to the location where the plugin is loaded. 
 
 Mismatch cancels the run and blocks the job. An unverifiable session blocks external review. This is fail-closed.
 
-Human nodes can opt into a public review artifact with `review: content` or `review: commit`. Content exposes the immediately preceding completed agent report summary; commit lets Taskfeed verify the linked draft PR for the assigned branch and current SHA. If Flowgraph has no content summary or reports active work alongside a gate, Taskfeed keeps the run blocked without publishing an approval command. Unannotated human nodes remain compatible; a linked verifiable draft PR can still support the existing legacy review path.
+Human nodes can opt into a public review artifact with `review: content` or `review: commit`. Content exposes the immediately preceding completed agent report summary; commit lets Taskfeed verify the linked open PR for the assigned branch and current SHA. If Flowgraph has no content summary or reports active work alongside a gate, Taskfeed keeps the run blocked without publishing an approval command. Unannotated human nodes remain compatible; a linked verifiable PR can still support the existing legacy review path.
 
 The worktree must be able to load the Taskfeed and Flowgraph plugins. Use a global plugin install or commit the plugin `opencode.jsonc`/workflow files. Otherwise workflow execution fails clearly. Taskfeed does not install Flowgraph or fall back to the canonical checkout.
 
@@ -87,4 +87,4 @@ The worktree must be able to load the Taskfeed and Flowgraph plugins. Use a glob
 
 Flowgraph gates expose declared outcomes. `approve` maps to `approved` and `request-changes` maps to `changes_requested` only when declared. Otherwise the external command uses a declared outcome. Taskfeed relays the decision through `respondRun` with the current revision and lets Flowgraph route. These workflow-owned gate decisions do not consume Taskfeed's separate final review feedback allowance.
 
-When a workflow completes, Taskfeed publishes the assigned branch through its shared publisher and opens or reuses the draft PR for final review. Changes requested at this Taskfeed-owned gate start the configured workflow with the original issue requirements and persisted review feedback. The existing PR must remain open on the assigned branch and match the previously reviewed PR identity; unrelated PRs for the same issue do not affect admission.
+When a workflow completes, Taskfeed publishes the assigned branch through its shared publisher and opens or reuses the PR for final review. Changes requested at this Taskfeed-owned gate start the configured workflow with the original issue requirements and persisted review feedback. The existing PR must remain open on the assigned branch and match the previously reviewed PR identity; unrelated PRs for the same issue do not affect admission.

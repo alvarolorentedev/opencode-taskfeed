@@ -153,7 +153,7 @@ export const TaskfeedConfigSchema = z
         provider: z.literal("github").default("github"),
         remote: z.string().min(1).max(100).regex(/^[A-Za-z0-9._-]+$/u).default("origin"),
         base_branch: Ref.optional(),
-        draft_pull_request: z.literal(true).default(true),
+        draft_pull_request: z.boolean().default(false),
         branch_prefix: BranchPrefix.default("taskfeed/"),
         protected_paths: z
           .array(z.string().min(1).max(300))
@@ -170,7 +170,7 @@ export const TaskfeedConfigSchema = z
         enabled: false,
         provider: "github",
         remote: "origin",
-        draft_pull_request: true,
+        draft_pull_request: false,
         branch_prefix: "taskfeed/",
         protected_paths: [...DEFAULT_PROTECTED_PATHS],
         generated_artifacts: [...DEFAULT_GENERATED_ARTIFACTS],

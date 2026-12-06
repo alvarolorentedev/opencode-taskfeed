@@ -199,13 +199,17 @@ describe("configuration", () => {
     ).toThrow(/trigger/)
   })
 
-  it("rejects configurations that disable draft PR enforcement", () => {
-    expect(() =>
-      TaskfeedConfigSchema.parse({
-        ...base,
-        publication: { enabled: true, draft_pull_request: false },
-      }),
-    ).toThrow()
+  it("defaults draft pull requests off while preserving an explicit choice", () => {
+    expect(TaskfeedConfigSchema.parse(base).publication.draft_pull_request).toBe(false)
+    expect(
+      TaskfeedConfigSchema.parse({ ...base, publication: { enabled: true } }).publication.draft_pull_request,
+    ).toBe(false)
+    expect(
+      TaskfeedConfigSchema.parse({ ...base, publication: { enabled: true, draft_pull_request: true } }).publication.draft_pull_request,
+    ).toBe(true)
+    expect(
+      TaskfeedConfigSchema.parse({ ...base, publication: { enabled: true, draft_pull_request: false } }).publication.draft_pull_request,
+    ).toBe(false)
     const parsed = TaskfeedConfigSchema.parse(base)
     expect(parsed.publication.protected_paths).toContain("**/.env")
     expect(parsed.publication.protected_paths).toContain(".taskfeed.yaml")

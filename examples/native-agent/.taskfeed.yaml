@@ -27,5 +27,5 @@ approvals:
 publication:
   enabled: true
   remote: origin
-  draft_pull_request: true
+  # Set draft_pull_request: true to open draft pull requests.
   branch_prefix: taskfeed/

@@ -156,14 +156,14 @@ if ep.startswith("repos/owner/repo/pulls/9"):
         pull["head"]["sha"] = sha
         out(pull)
     sha, ref = worktree_head()
-    out({"number":9,"html_url":"https://github.com/owner/repo/pull/9","state":"open","draft":True,"head":{"ref":ref,"sha":sha},"base":{"ref":"main"}})
+    out({"number":9,"html_url":"https://github.com/owner/repo/pull/9","state":"open","draft":False,"head":{"ref":ref,"sha":sha},"base":{"ref":"main"}})
 if ep.startswith("repos/owner/repo/pulls"):
     store = os.path.join(root, "pulls.json")
     pulls = json.load(open(store)) if os.path.exists(store) else []
     if method == "POST":
         body = json.loads(sys.stdin.read() or "{}")
         branch = body.get("head","")
-        pull = {"number":9,"html_url":"https://github.com/owner/repo/pull/9","state":"open","draft":True,"head":{"ref":branch,"sha":head_sha(branch)},"base":{"ref":body.get("base","main")}}
+        pull = {"number":9,"html_url":"https://github.com/owner/repo/pull/9","state":"open","draft":bool(body.get("draft")),"head":{"ref":branch,"sha":head_sha(branch)},"base":{"ref":body.get("base","main")}}
         pulls = [pull]
         json.dump(pulls, open(store, "w"))
         out(pull)
@@ -1061,7 +1061,7 @@ describe.skipIf(!enabled)("real OpenCode runtime", () => {
     }
   }, 120_000)
 
-  it("publishes a real draft PR, reworks the same session and approves the exact new commit", async () => {
+  it("publishes a real pull request, reworks the same session and approves the exact new commit", async () => {
     const modelPort = await freePort()
     const modelServer = mockModelServer()
     const model = await modelServer.start(modelPort)
@@ -1672,7 +1672,7 @@ nodes:
       const review = await waitFor(async () => {
         const job = await readJob()
         return job?.status === "awaiting_approval" ? job : undefined
-      }, 70_000, "recovered Flowgraph job reached draft PR review")
+      }, 70_000, "recovered Flowgraph job reached pull request review")
       expect(review).toMatchObject({
         jobID: failed.jobID, workspaceDirectory: worktree, branch: failed.branch, attempts: 2,
         pullRequestNumber: 9, capacity: null,
@@ -1689,7 +1689,7 @@ nodes:
     }
   }, 150_000)
 
-  it("runs a real Flowgraph implementation agent and relays an authorized draft-PR approval", async () => {
+  it("runs a real Flowgraph implementation agent and relays an authorized pull-request approval", async () => {
     const modelPort = await freePort()
     const modelServer = mockModelServer()
     const model = await modelServer.start(modelPort)

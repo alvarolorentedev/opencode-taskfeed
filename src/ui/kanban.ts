@@ -63,7 +63,7 @@ export function jobCardSummary(job: JobView): string {
   if (job.status === "cancelled") return "Cancelled"
   if (job.status === "completed") return "Completed"
   if (job.status === "awaiting_approval") {
-    return job.pullRequestNumber ? `Draft PR #${job.pullRequestNumber}` : "Awaiting approval"
+    return job.pullRequestNumber ? `PR #${job.pullRequestNumber}` : "Awaiting approval"
   }
   if (job.blocker) return job.blocker.message
   if (job.status === "failed") return job.lastError ?? "Failed"
