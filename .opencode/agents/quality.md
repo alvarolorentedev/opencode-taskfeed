@@ -1,4 +1,3 @@
-
 ---
 description: Independently validates functionality, UX, correctness, security and maintainability
 mode: primary
