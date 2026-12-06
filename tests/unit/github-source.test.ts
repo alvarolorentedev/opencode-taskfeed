@@ -18,6 +18,9 @@ class FixtureRunner implements CommandRunner {
   readonly calls: string[][] = []
   labeledBy = "alice"
   issueLabels = ["agent-ready"]
+  dependencyIssue?: Record<string, unknown>
+  dependencyTimeline: Array<Record<string, unknown>> = []
+  missingDependency = false
   timeline: Array<Record<string, unknown>> = [
     {
       event: "labeled",
@@ -58,6 +61,13 @@ class FixtureRunner implements CommandRunner {
           updated_at: "2026-01-01T00:00:00Z",
         },
       ])
+    }
+    if (endpoint.endsWith("/issues/2/timeline?per_page=100&page=1")) {
+      return result(command, args, this.dependencyTimeline)
+    }
+    if (endpoint.endsWith("/issues/2")) {
+      if (this.missingDependency) return { ...result(command, args, "", 1), stderr: "HTTP 404: Not Found" }
+      return result(command, args, this.dependencyIssue)
     }
     if (endpoint.endsWith("/issues/1")) {
       return result(command, args, {
@@ -240,5 +250,81 @@ describe("GitHub source", () => {
     const ready = await source.listReady({ triggerLabels: ["agent-ready"], enqueueUsers: ["alice"] })
     expect(ready.issues).toHaveLength(0)
     expect(ready.skipped[0]?.reason).toMatch(/unauthorized user mallory/)
+  })
+
+  it("reads fresh same-repository dependency snapshots and normalizes completion state", async () => {
+    const runner = new FixtureRunner()
+    runner.dependencyIssue = {
+      number: 2,
+      title: "Prerequisite",
+      html_url: "https://github.com/owner/repo/issues/2",
+      body: "Depends on: #3",
+      state: "closed",
+      state_reason: "completed",
+      updated_at: "2026-01-01T00:00:00Z",
+      labels: [],
+    }
+    const source = new GitHubSource({
+      client: new GitHubClient({ runner, cwd: "/tmp" }),
+      repository: "owner/repo",
+      logger: new MemoryLogger(),
+    })
+    await expect(source.getDependencyIssue("owner/repo", 2)).resolves.toEqual({
+      repository: "owner/repo",
+      number: 2,
+      state: "closed",
+      stateReason: "completed",
+      body: "Depends on: #3",
+    })
+
+    runner.dependencyIssue = { ...runner.dependencyIssue, state_reason: "not_planned" }
+    expect((await source.getDependencyIssue("owner/repo", 2)).stateReason).toBe("not_planned")
+    runner.dependencyIssue = { ...runner.dependencyIssue, state_reason: "something-else" }
+    expect((await source.getDependencyIssue("owner/repo", 2)).stateReason).toBe("unknown")
+
+    runner.missingDependency = true
+    expect((await source.getDependencyIssue("owner/repo", 2)).state).toBe("missing")
+    expect((await source.getDependencyIssue("other/repo", 2)).state).toBe("invalid")
+  })
+
+  it("rejects dependency snapshots for pull requests and foreign repositories", async () => {
+    const runner = new FixtureRunner()
+    runner.dependencyIssue = {
+      number: 2,
+      title: "A pull request",
+      html_url: "https://github.com/owner/repo/pull/2",
+      body: "",
+      state: "open",
+      updated_at: "2026-01-01T00:00:00Z",
+      labels: [],
+      pull_request: {},
+    }
+    const source = new GitHubSource({
+      client: new GitHubClient({ runner, cwd: "/tmp" }),
+      repository: "owner/repo",
+      logger: new MemoryLogger(),
+    })
+    expect((await source.getDependencyIssue("owner/repo", 2)).state).toBe("invalid")
+  })
+
+  it("ignores cross-repository pull-request links when associating implementation", async () => {
+    const runner = new FixtureRunner()
+    runner.timeline = [
+      ...runner.timeline,
+      {
+        event: "cross-referenced",
+        source: {
+          issue: { number: 7, html_url: "https://github.com/other/repo/pull/7", state: "merged", pull_request: {} },
+        },
+      },
+    ]
+    const source = new GitHubSource({
+      client: new GitHubClient({ runner, cwd: "/tmp" }),
+      repository: "owner/repo",
+      logger: new MemoryLogger(),
+    })
+    const linked = await source.listLinkedPullRequests("owner/repo", 1)
+    expect(linked.map((pull) => pull.number)).toEqual([9])
+    await expect(source.listLinkedPullRequests("other/repo", 1)).rejects.toThrow(/configured source/)
   })
 })

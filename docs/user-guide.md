@@ -147,6 +147,44 @@ The label alone is not authorization. Taskfeed checks the current issue labels a
 
 5. The execution must commit its changes and leave the worktree clean for publication. Taskfeed does not auto-commit dirty files. With publication enabled it pushes the Taskfeed branch, creates/reuses a draft PR, and publishes a review gate. If publication fails, the job is blocked as local-only. With publication disabled, native jobs block as local-only; successful Flowgraph jobs complete without remote publication or a final review gate.
 
+## Task dependencies
+
+An issue body can declare prerequisites on their own lines:
+
+```text
+Depends on: #12, #14
+```
+
+- References are issue numbers in the same configured repository. Multiple `Depends on:` lines are combined and deduplicated, with a limit of 20 references per issue.
+- An empty list, `#0`, a URL, `owner/repo#N`, or any other token makes the declaration invalid. Taskfeed keeps the job queued and reports the invalid declaration instead of ignoring it.
+- Dependency text is untrusted issue data. It never grants authorization, enqueues a prerequisite, or instructs an agent.
+- Self-dependencies and cycles among reachable open declarations are reported. Traversal is bounded and stays within the configured repository.
+- Issues without a declaration are scheduled exactly as before.
+
+Taskfeed refreshes dependency evidence at most every 30 seconds per queued job. The `/taskfeed-refresh` server command forces an immediate re-read; the TUI `/taskfeed refresh` only asks the scheduler to poll sooner. A temporary GitHub failure keeps the job waiting; it never counts as completion. A prerequisite satisfies a dependency only when it is closed and one of these completion rules holds. "Closed successfully" means closed as completed or legacy closed without a state reason:
+
+| Prerequisite state | Satisfies? |
+|---|---|
+| Open, reopened, missing or inaccessible | No |
+| Closed as not planned or duplicate | No |
+| Closed with an unrecognized, reopened or otherwise unresolved state reason | No |
+| Closed successfully with a pull request recorded by its own Taskfeed gate or publication that is freshly verified as merged in this repository with matching number and URL | Yes, even when its Taskfeed job is not completed |
+| Closed successfully with recorded Taskfeed pull requests, none freshly verified merged, including any that is missing, unverifiable, not merged, or no longer matches the recorded repository, number or URL | No |
+| Closed successfully with no recorded Taskfeed pull request and a live, same-repository timeline cross-reference that is merged | Yes |
+| Closed successfully with no recorded Taskfeed pull request, timeline cross-references exist but none is merged | No |
+| Closed successfully with no recorded Taskfeed pull request, no timeline cross-references, and no non-completed Taskfeed job for that issue | Yes: explicitly closed non-code or manual completion |
+
+A pull request recorded by the prerequisite's own Taskfeed gate or publication is authoritative. Taskfeed re-fetches it and requires the same repository, number and any recorded URL; a merged timeline cross-reference cannot override it, because an incidental merged link does not prove the recorded implementation was integrated. Only when no Taskfeed pull request is recorded does Taskfeed fall back to live same-repository timeline cross-references. Foreign links are ignored. A label, including `agent-completed`, or a Taskfeed job status alone never proves a merge. A closed issue with a verified merged recorded pull request still satisfies even when its Taskfeed job is not completed; a closed issue whose recorded pull request is not merged never does.
+
+While waiting:
+
+- the job stays `queued` and consumes no execution capacity, attempt or retry backoff;
+- it does not block unrelated eligible jobs, and its ready label and admission evidence stay intact (no reapplication is needed);
+- `queueReason` in the TUI, status output and desktop app lists the blocking issue numbers and reasons;
+- edits to the declaration apply while queued, but active, paused, review, blocked or failed work is never restarted by a dependency edit;
+- explicit dispatch refuses with the waiting reason; no priority setting overrides an unmet dependency;
+- Taskfeed never closes, merges, labels or authorizes a prerequisite issue.
+
 ## GitHub labels
 
 Defaults:

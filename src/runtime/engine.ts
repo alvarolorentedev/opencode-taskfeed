@@ -13,6 +13,7 @@ import type {
   ControlOutcome,
   ControlRequest,
   DecisionComment,
+  DependencyState,
   ExecutionEvidence,
   ExecutionObservation,
   ExecutionRef,
@@ -61,6 +62,7 @@ import {
 } from "../core/comments.js"
 import { buildNativePrompt } from "../executors/native/prompt.js"
 import { workflowObjective } from "../executors/flowgraph/objective.js"
+import { dependencyEvidenceFresh, dependencyQueueReason, evaluateDependencies } from "./dependencies.js"
 import { queueReasons } from "./queue-reasons.js"
 import { PLUGIN_VERSION } from "../version.js"
 import { redact } from "../util/redact.js"
@@ -214,7 +216,7 @@ export class TaskfeedEngine {
     }
   }
 
-  private async runTick(): Promise<void> {
+  private async runTick(forceDependencyRefresh = false): Promise<void> {
     this.approvalReadsThisTick.clear()
     try {
       this.leaderActive = await this.options.leader.isLeader()
@@ -290,6 +292,10 @@ export class TaskfeedEngine {
             await this.reconcileActive(job, loaded.backends)
           } else if (job.status === "failed" && enabled && !settings.paused && job.retryAt !== undefined && job.retryAt <= now && job.attempts < config.limits.max_attempts + job.extraAttemptsUsed) {
             await this.retry(job.jobID)
+          } else if (job.status === "queued" && enabled && !settings.paused && this.prepared) {
+            // Refresh queued dependency evidence even when project capacity is
+            // full, so the queue reason names the actual prerequisite.
+            await this.refreshDependencies(job, loaded.backends, forceDependencyRefresh)
           }
         })
       }
@@ -493,7 +499,7 @@ export class TaskfeedEngine {
       this.nextPollAt = 0
       this.githubControls.refresh()
       this.externalPollAt.clear()
-      await this.runTick()
+      await this.runTick(true)
     })
   }
 
@@ -579,6 +585,10 @@ export class TaskfeedEngine {
       await this.retry(jobID)
       if ((await this.options.store.get(jobID))?.status !== "queued") return
     }
+    const refreshed = await this.refreshDependencies((await this.options.store.get(jobID))!, backend, true)
+    if (refreshed.dependencies?.blockers.length) {
+      throw new Refusal(dependencyQueueReason(refreshed.dependencies))
+    }
     const active = (await this.options.store.list()).filter(
       (item) => item.jobID !== job.jobID && item.capacity !== null && !isTerminal(item.status),
     )
@@ -592,6 +602,7 @@ export class TaskfeedEngine {
     const updated = await this.options.store.get(jobID)
     if (updated && !(await this.dispatchOne(updated, backend))) {
       const current = await this.options.store.get(jobID)
+      if (current?.dependencies?.blockers.length) throw new Refusal(dependencyQueueReason(current.dependencies))
       throw new Refusal(current?.blocker?.message ?? "The job remains queued for execution capacity")
     }
   }
@@ -883,6 +894,7 @@ export class TaskfeedEngine {
     await this.options.store.mutate(jobID, (current) =>
       transition(current, "queued", "Retry queued in the assigned worktree", this.now(), {
         ...this.retireExecution(current),
+        dependencies: undefined,
         blocker: null,
         retryAt: undefined,
         lastError: undefined,
@@ -2449,6 +2461,41 @@ export class TaskfeedEngine {
     }
   }
 
+  /**
+   * Refreshes persisted prerequisite evidence for queued work. Provider
+   * failures become blockers, never satisfaction, and a status change while
+   * awaiting the source is preserved.
+   */
+  private async refreshDependencies(job: Job, backend: ReadyBackends, force: boolean): Promise<Job> {
+    if (job.status !== "queued" || job.task.repository !== backend.config.repository) return job
+    if (!force && dependencyEvidenceFresh(job.dependencies, this.now())) return job
+    const now = this.now()
+    let dependencies: DependencyState
+    try {
+      dependencies = await evaluateDependencies({
+        repository: job.task.repository,
+        issueNumber: job.task.issueNumber,
+        source: backend.source,
+        ...(job.dependencies === undefined ? {} : { previous: job.dependencies }),
+        now,
+        findJob: (taskKey) => this.options.store.findByTaskKey(taskKey),
+      })
+    } catch (error) {
+      const message = errorMessage(error)
+      dependencies = {
+        declared: job.dependencies?.declared ?? [],
+        checkedAt: now,
+        blockers: [{ issueNumber: null, reason: `Could not evaluate dependencies: ${message}`.slice(0, 500) }],
+      }
+      this.addWarning(`Dependency check failed for #${job.task.issueNumber}: ${message}`)
+    }
+    return await this.options.store.mutate(job.jobID, (current) =>
+      current.status === "queued"
+        ? { ...current, dependencies, updatedAt: this.now() }
+        : current,
+    )
+  }
+
   private async dispatchOne(job: Job, backend: ReadyBackends): Promise<boolean> {
     if (!(await this.options.leader.isLeader())) return false
     // A job pending deletion must never dispatch or reacquire capacity.
@@ -2468,6 +2515,10 @@ export class TaskfeedEngine {
       )
       return false
     }
+    // Prerequisites gate dispatch before any capacity acquisition or attempt
+    // increment, so waiting work never consumes execution resources.
+    const refreshed = await this.refreshDependencies(job, backend, false)
+    if (refreshed.status !== "queued" || refreshed.dependencies?.blockers.length) return false
     if (job.executionRef || job.pendingDecision?.admission) throw new Refusal("A prior execution still requires reconciliation")
     const existingSlot = await this.projectCapacitySlot(job.jobID).catch(() => undefined)
     const capacity = await this.acquire(job, "active", existingSlot !== undefined)

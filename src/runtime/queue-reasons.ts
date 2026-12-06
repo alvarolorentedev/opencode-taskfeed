@@ -1,5 +1,6 @@
 import { isTerminal } from "../core/state.js"
 import type { Job } from "../core/types.js"
+import { dependencyQueueReason } from "./dependencies.js"
 
 export function queueReasons(input: {
   projectKey: string
@@ -45,6 +46,10 @@ export function queueReasons(input: {
     }
     if (job.attempts >= input.maxAttempts + job.extraAttemptsUsed) {
       reasons.set(job.jobID, "Attempt limit reached")
+      continue
+    }
+    if (job.dependencies && job.dependencies.blockers.length > 0) {
+      reasons.set(job.jobID, dependencyQueueReason(job.dependencies))
       continue
     }
     if (!input.capacityAvailable) {
