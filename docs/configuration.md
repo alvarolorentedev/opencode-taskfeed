@@ -62,7 +62,7 @@ publication:
 | `execution.type` | required | `agent` or `workflow`. No fallback. |
 | `execution.name` | required | Existing native agent or Flowgraph workflow ID. |
 | `scheduler.enabled` | `false` | Durable TUI override can change at runtime. |
-| `scheduler.poll_interval_seconds` | `60` | Minimum 5. |
+| `scheduler.poll_interval_seconds` | `60` | Minimum 5. Maximum normal GitHub discovery interval (idle backlog). |
 | `scheduler.concurrency` | `1` | Project cap; global cap also applies. |
 | `workspace.isolation` | `worktree` | Only worktree isolation is supported. |
 | `workspace.base_branch` | repository default | Starting ref for the worktree. |
@@ -100,6 +100,10 @@ The configured execution is validated at prepare time. Jobs pin their execution 
 `concurrency` is a project cap. A server-wide cap is configured through the plugin option `globalConcurrency` (default 1). Both must allow a new execution.
 
 Awaiting-approval jobs do not consume execution capacity. Pending native permissions and ambiguous executions retain capacity until resolved.
+
+## Adaptive GitHub polling
+
+`scheduler.poll_interval_seconds` is the maximum normal discovery interval. Taskfeed shortens it deterministically based on current state: 15 seconds while an external review gate is open awaiting approval, 30 seconds while work is queued or actively executing, 60 seconds for five minutes after meaningful activity (admission, job-state transition, or accepted review decision), and the configured interval when idle. Intervals are clamped to a 5-second minimum and never exceed the configured maximum. Empty polls, unchanged observations, routine timestamp updates, and terminal or indefinitely blocked jobs do not keep polling fast. Discovery failures keep exponential backoff and are not bypassed by activity changes; a successful discovery resets backoff. Approval comments keep their separate throttle.
 
 ## Approvals and enqueue authorization
 
