@@ -4,6 +4,8 @@ import os from "node:os"
 import path from "node:path"
 import { promisify } from "node:util"
 import { afterEach, describe, expect, it } from "vitest"
+
+const pem = (label: string) => ["-----", "BEGIN ", label, "-----"].join("")
 import { GitHubPublisher } from "../../src/workspaces/publication.js"
 import { NodeCommandRunner, type CommandRunner } from "../../src/util/process.js"
 import { MemoryLogger } from "../helpers/memory.js"
@@ -165,7 +167,7 @@ describe("GitHub publication", () => {
 
     await git(tree, "reset", "--hard", headSHA)
     await mkdir(path.join(tree, "assets"), { recursive: true })
-    await writeFile(path.join(tree, "assets", "blob.bin"), Buffer.from("\0-----BEGIN PRIVATE KEY-----\nMIIE\n\0"))
+    await writeFile(path.join(tree, "assets", "blob.bin"), Buffer.from("\0" + pem("PRIVATE KEY") + "\nMIIE\n\0"))
     await git(tree, "add", ".")
     await git(tree, "commit", "-qm", "binary secret")
     const binary = await publish(await git(tree, "rev-parse", "HEAD"))
@@ -225,7 +227,7 @@ describe("GitHub publication", () => {
         summary: "history",
         evidence: [],
       })
-    await writeFile(path.join(tree, "intermediate.key"), "-----BEGIN PRIVATE KEY-----\nMIIE\n")
+    await writeFile(path.join(tree, "intermediate.key"), pem("PRIVATE KEY") + "\nMIIE\n")
     await git(tree, "add", ".")
     await git(tree, "commit", "-qm", "unsafe intermediate")
     await git(tree, "rm", "-q", "intermediate.key")
