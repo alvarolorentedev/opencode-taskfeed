@@ -121,9 +121,14 @@ export const TaskfeedConfigSchema = z
       .object({
         isolation: z.literal("worktree").default("worktree"),
         base_branch: Ref.optional(),
+        /**
+         * Explicit opt-in for repositories without a remote. Remote-backed is
+         * the default so losing the remote cannot silently downgrade freshness.
+         */
+        local_only: z.boolean().default(false),
       })
       .strict()
-      .default({ isolation: "worktree" }),
+      .default({ isolation: "worktree", local_only: false }),
     limits: z
       .object({
         max_attempts: z.number().int().min(1).max(10).default(2),
@@ -200,6 +205,13 @@ export const TaskfeedConfigSchema = z
         code: "custom",
         path: ["approvals", "authorized_users"],
         message: "native agent execution requires at least one authorized approval user",
+      })
+    }
+    if (value.workspace.local_only && value.publication.enabled) {
+      context.addIssue({
+        code: "custom",
+        path: ["workspace", "local_only"],
+        message: "local_only cannot be combined with publication.enabled; publishing requires the configured remote",
       })
     }
     if (value.publication.enabled && !value.publication.branch_prefix.endsWith("/")) {

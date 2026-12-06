@@ -23,6 +23,8 @@ export interface NativeWorkspaceProviderOptions {
   readonly canonicalDirectory: string
   readonly branchPrefix: string
   readonly remote?: string
+  /** Explicit trusted-config opt-in for a repository that never fetches. */
+  readonly localOnly: boolean
   readonly now?: () => number
 }
 
@@ -233,14 +235,25 @@ export class NativeWorkspaceProvider implements WorkspaceProvider {
     }
   }
 
-  /** Whether the repository has a usable configured remote; no remotes means local-only. */
+  /**
+   * Resolve the remote a fresh workspace may start from. Only the explicit
+   * `workspace.local_only` policy disables fetching; a remote-backed project
+   * with no remotes fails closed instead of silently using a local branch.
+   */
   private async effectiveRemote(): Promise<string | undefined> {
+    if (this.options.localOnly) return undefined
     const remotes = (await this.git(this.options.canonicalDirectory, ["remote"]))
       .split(/\r?\n/u)
       .map((value) => value.trim())
       .filter(Boolean)
-    if (remotes.length === 0) return undefined
     const remote = this.options.remote ?? "origin"
+    if (remotes.length === 0) {
+      throw new WorkspacePreparationError(
+        "remote_unavailable",
+        `Repository ${this.options.canonicalDirectory} has no Git remotes, but workspace.local_only is false and the configured remote is "${remote}". Add the "${remote}" remote, or set workspace.local_only: true to explicitly base new worktrees on the canonical checkout.`,
+        false,
+      )
+    }
     if (!remotes.includes(remote)) {
       throw new WorkspacePreparationError(
         "remote_unavailable",
@@ -291,7 +304,7 @@ export class NativeWorkspaceProvider implements WorkspaceProvider {
     if (result.exitCode === 0 && branch && branch !== "HEAD") return assertSafeRef(branch, "local checkout branch")
     throw new WorkspacePreparationError(
       "default_branch_unresolved",
-      "This repository has no Git remotes (local-only mode), and the canonical checkout has no current branch. Configure workspace.base_branch explicitly.",
+      "This repository is configured with workspace.local_only: true, and the canonical checkout has no current branch. Configure workspace.base_branch explicitly.",
       false,
     )
   }

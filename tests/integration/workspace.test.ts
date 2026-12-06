@@ -31,6 +31,7 @@ interface FixtureOptions {
   remote?: boolean
   remoteName?: string
   providerRemote?: string
+  localOnly?: boolean
   createdDirectory?: (repo: string, worktree: string) => Promise<string>
   onCreate?: () => void
   failCreate?: number
@@ -61,7 +62,13 @@ async function fixture(options: FixtureOptions = {}) {
   }
   const runner = options.runner ?? new NodeCommandRunner()
   const worktrees = makeWorktrees(repo, trees, options)
-  const provider = makeProvider(repo, worktrees, runner, options.providerRemote ?? (options.remote === false ? "origin" : remoteName))
+  const provider = makeProvider(
+    repo,
+    worktrees,
+    runner,
+    options.providerRemote ?? (options.remote === false ? "origin" : remoteName),
+    options.localOnly ?? false,
+  )
   const plans: WorkspacePlan[] = []
   const prepare = async (input: PrepareInput) =>
     await provider.prepare({
@@ -100,7 +107,7 @@ function makeWorktrees(repo: string, trees: string, options: FixtureOptions = {}
   }
 }
 
-function makeProvider(repo: string, worktree: NativeWorktreeApi, runner: CommandRunner, remote: string) {
+function makeProvider(repo: string, worktree: NativeWorktreeApi, runner: CommandRunner, remote: string, localOnly: boolean) {
   return new NativeWorkspaceProvider({
     worktree,
     runner,
@@ -109,6 +116,7 @@ function makeProvider(repo: string, worktree: NativeWorktreeApi, runner: Command
     canonicalDirectory: repo,
     branchPrefix: "taskfeed/",
     remote,
+    localOnly,
   })
 }
 
@@ -425,8 +433,33 @@ describe("native worktree isolation", () => {
     expect((await git(repo, "worktree", "list", "--porcelain")).match(/^worktree /gmu)).toHaveLength(1)
   })
 
-  it("uses the current local branch without fetching when the repository has no remotes", async () => {
-    const { repo, prepare } = await fixture({ remote: false })
+  it("fails closed when the last remote disappears from a remote-backed project", async () => {
+    const { repo, prepare, plans } = await fixture()
+    const inventory = await git(repo, "worktree", "list", "--porcelain")
+    await git(repo, "remote", "remove", "origin")
+
+    const error = await rejection(prepare({ jobID: "job-no-remote", issueNumber: 29, title: "No remote" }))
+    expect(error).toMatchObject({ code: "remote_unavailable", transient: false })
+    expect(error.message).toContain("workspace.local_only")
+    expect(plans).toHaveLength(0)
+    expect(await git(repo, "branch", "--list", "taskfeed/*")).toBe("")
+    expect(await git(repo, "worktree", "list", "--porcelain")).toBe(inventory)
+  })
+
+  it("uses the local base without fetching when workspace.local_only is explicit", async () => {
+    const { repo, prepare, plans } = await fixture({ localOnly: true })
+    const head = await git(repo, "rev-parse", "HEAD")
+    const latest = await advanceRemote(repo, "origin", "local-only-remote.txt")
+    expect(latest).not.toBe(head)
+
+    const workspace = await prepare({ jobID: "job-explicit-local", issueNumber: 30, title: "Explicit local" })
+    expect(workspace).toMatchObject({ baseBranch: "main", baseSHA: head })
+    expect(await git(workspace.directory, "rev-parse", "HEAD")).toBe(head)
+    expect(plans[0]).not.toHaveProperty("remote")
+  })
+
+  it("uses the current local branch without fetching when local-only is explicit and there is no remote", async () => {
+    const { repo, prepare } = await fixture({ remote: false, localOnly: true })
     const head = await git(repo, "rev-parse", "HEAD")
     const workspace = await prepare({ jobID: "job-local", issueNumber: 25, title: "Local only" })
     expect(workspace).toMatchObject({ baseBranch: "main", baseSHA: head })
