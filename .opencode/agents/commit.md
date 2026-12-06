@@ -1,4 +1,3 @@
-
 ---
 description: Creates a scoped local commit for independently approved changes
 mode: primary
