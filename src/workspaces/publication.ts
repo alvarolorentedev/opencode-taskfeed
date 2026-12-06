@@ -3,7 +3,7 @@ import { CommandFailure } from "../util/process.js"
 import type { Logger } from "../util/logger.js"
 import type { ExecutionEvidence, PublicationResult, Workspace } from "../core/types.js"
 import type { PublicationInput, Publisher } from "../core/ports.js"
-import { GitHubClient, repositoryPath } from "../sources/github/client.js"
+import { GitHubClient, GitHubError, repositoryPath } from "../sources/github/client.js"
 import { redact } from "../util/redact.js"
 
 export interface GitHubPublisherOptions {
@@ -96,7 +96,9 @@ export class GitHubPublisher implements Publisher {
     }
     try {
       const baseBranch = await this.resolveBaseBranch(input.baseBranch)
-      if (!input.branch.startsWith(this.options.branchPrefix) || input.branch === baseBranch) {
+      if (input.repository !== this.options.repository ||
+          !input.branch.startsWith(this.options.branchPrefix) || input.branch === baseBranch ||
+          input.workspace.branch !== input.branch) {
         return { status: "failed", branch: input.branch, error: "Branch is not a Taskfeed-owned branch" }
       }
       const state = await this.state(input)
@@ -111,24 +113,24 @@ export class GitHubPublisher implements Publisher {
         return { status: "failed", branch: input.branch, error: "Workspace HEAD changed before publication" }
       }
       const candidate = input.headSHA
-      const baseline = await this.remoteBaseline(input, candidate, baseBranch)
-      await this.existingPullRequest(input, candidate, baseBranch)
+      const { remoteHead, baseline, remoteBase } = await this.remoteBaseline(input, candidate, baseBranch)
       // After a lost push response or external pre-push, the remote branch can
       // already equal the candidate. A zero-length scan cannot validate it.
       const scanBaseline = input.scanFromBase || baseline === candidate
-        ? await this.trustedScanBase(input, candidate, baseBranch)
+        ? await this.trustedScanBase(input, candidate, baseBranch, remoteBase)
         : input.existingPullRequest?.headSHA === baseline
           ? baseline
-          : await this.trustedScanBase(input, candidate, baseBranch)
+          : await this.trustedScanBase(input, candidate, baseBranch, remoteBase)
       if (!scanBaseline || !(await this.isAncestor(scanBaseline, candidate))) {
         throw new Error("Candidate commit is not a fast-forward of the trusted remote base")
       }
+      const baseAdvanced = remoteBase !== scanBaseline && !(await this.isAncestor(remoteBase, candidate))
       const guard = await this.scanOutgoing(input, scanBaseline, candidate)
       if (guard) return { status: "local_only", branch: input.branch, error: guard }
 
       const existing = await this.existingPullRequest(input, candidate, baseBranch)
       await this.requireLeader()
-      await this.push(input, candidate)
+      if (remoteHead !== candidate) await this.push(input, candidate)
       const remoteSHA = await this.remoteSHA(input.branch)
       if (remoteSHA !== candidate) {
         return {
@@ -148,6 +150,7 @@ export class GitHubPublisher implements Publisher {
         pullRequestNumber: pullRequest.number,
         pullRequestURL: pullRequest.html_url,
         headSHA: candidate,
+        ...(baseAdvanced ? { baseAdvanced: true } : {}),
       }
     } catch (error) {
       this.options.logger.warn("publication failed", {
@@ -159,6 +162,9 @@ export class GitHubPublisher implements Publisher {
         status: "failed",
         branch: input.branch,
         error: redact(error instanceof Error ? error.message : String(error)),
+        retryable: error instanceof GitHubError ? error.retryable : error instanceof CommandFailure &&
+          /timed out|timeout|connection reset|could not resolve host|temporary failure|remote end hung up|early EOF|HTTP (?:408|429|50[0234])/iu
+            .test(error.message),
       }
     }
   }
@@ -187,6 +193,10 @@ export class GitHubPublisher implements Publisher {
   private async state(input: PublicationInput): Promise<{ clean: boolean; headSHA: string; dirtyFiles: string[] }> {
     const status = await this.run(input.workspace.directory, ["status", "--porcelain=v1", "--untracked-files=all"])
     if (status.exitCode !== 0) throw new CommandFailure(status)
+    const branch = await this.run(input.workspace.directory, ["symbolic-ref", "--quiet", "HEAD"])
+    if (branch.stdout.trim() !== `refs/heads/${input.branch}` || branch.exitCode !== 0) {
+      throw new Error("The publication worktree is no longer on the assigned branch")
+    }
     const head = await this.run(input.workspace.directory, ["rev-parse", "HEAD"])
     if (head.exitCode !== 0) throw new CommandFailure(head)
     return {
@@ -221,12 +231,14 @@ export class GitHubPublisher implements Publisher {
     throw new CommandFailure(result)
   }
 
-  private async remoteBaseline(input: PublicationInput, candidate: string, baseBranch: string): Promise<string> {
+  private async remoteBaseline(input: PublicationInput, candidate: string, baseBranch: string): Promise<{
+    remoteHead?: string; baseline: string; remoteBase: string
+  }> {
     const branchSHA = await this.remoteSHA(input.branch)
     const baseSHA = await this.remoteSHA(baseBranch)
     if (!baseSHA) throw new Error(`Remote base branch ${baseBranch} does not exist`)
     if (branchSHA) {
-      if (branchSHA === candidate) return branchSHA
+      if (branchSHA === candidate) return { remoteHead: branchSHA, baseline: branchSHA, remoteBase: baseSHA }
       if (!(await this.isAncestor(branchSHA, candidate))) {
         const behind = await this.isAncestor(candidate, branchSHA)
         throw new Error(
@@ -235,11 +247,11 @@ export class GitHubPublisher implements Publisher {
             : "The Taskfeed branch has diverged from the current remote branch. Taskfeed does not rebase, merge, reset or force-push existing work; reconcile it manually before retrying publication.",
         )
       }
-      return branchSHA
+      return { remoteHead: branchSHA, baseline: branchSHA, remoteBase: baseSHA }
     }
     // A new task branch may fork before the current base tip. Its outgoing
     // commits must still descend from the recorded, trusted workspace base.
-    return await this.trustedScanBase(input, candidate, baseBranch, baseSHA)
+    return { baseline: await this.trustedScanBase(input, candidate, baseBranch, baseSHA), remoteBase: baseSHA }
   }
 
   private async trustedScanBase(input: PublicationInput, candidate: string, baseBranch: string, currentBase?: string): Promise<string> {
@@ -415,7 +427,7 @@ export class GitHubPublisher implements Publisher {
       env: { GIT_TERMINAL_PROMPT: "0" },
     })
     if (result.exitCode !== 0) {
-      throw new Error(`Git push failed; refusing to overwrite the remote branch: ${redact(result.stderr).trim()}`)
+      throw new CommandFailure(result)
     }
   }
 
@@ -466,10 +478,13 @@ export class GitHubPublisher implements Publisher {
         found = await this.pullRequestDetail(input, existing.number)
       }
       this.assertReusablePull(input, found, baseBranch)
-      if (found.head.sha !== headSHA) throw new Error("GitHub pull request head is temporarily behind the validated commit")
-      if (!input.preserveExistingPullRequestBody) {
+      if (found.head.sha !== headSHA) {
+        throw new GitHubError("GitHub pull request head is temporarily behind the validated commit", "network", true)
+      }
+      const body = this.body(input, found.number)
+      if (!input.preserveExistingPullRequestBody && found.body !== body) {
         await this.requireLeader()
-        await this.updatePullRequestBody(found.number, this.body(input, found.number))
+        await this.updatePullRequestBody(found.number, body)
       }
       return found
     }

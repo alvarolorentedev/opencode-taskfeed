@@ -1,6 +1,7 @@
 import type {
   AdmissionAuthorization,
   DecisionComment,
+  ExecutionContext,
   ExecutionEvidence,
   ExecutionMode,
   ExecutionObservation,
@@ -162,6 +163,8 @@ export interface OrphanRecoveryEvidence {
 export interface Executor {
   readonly mode: ExecutionMode["type"]
   validate(input: { name: string; canonicalDirectory: string }): Promise<void>
+  captureContext?(name: string): ExecutionContext | undefined
+  forContext?(context: ExecutionContext, name: string): Executor
   start(input: {
     jobID: string
     task: IssueTask
@@ -212,7 +215,7 @@ export interface Executor {
     attempt: number
   }): Promise<OrphanRecoveryEvidence>
   pause?(input: ExecutionInspectionInput): Promise<void>
-  resume?(input: ExecutionInspectionInput): Promise<void>
+  resume?(input: ExecutionInspectionInput & { interruptedRevision?: number }): Promise<void>
 }
 
 export interface PublicationInput {

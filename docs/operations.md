@@ -84,7 +84,15 @@ On restart Taskfeed observes rather than replays:
 - Queued Flowgraph worker requests expire and are cancellable. Immediately before admission the worker rechecks the live lease, generation, claim, job/run identity and capacity. A worker restart does not revive an expired or cancelled request.
 - Dirty worktrees are preserved and block publication/cleanup.
 
-### Recover, resume and retry
+#### Execution policy and recovery
+
+New executions save the authorized OpenCode configuration, agent and plugin fingerprints, and the Flowgraph workflow hash when applicable. Advancing canonical main or changing its configuration affects new admissions. Existing jobs still compare the assigned worktree to their saved policy. Review rework uses that same policy and worktree. Older jobs without a saved snapshot continue to require a matching canonical configuration. A worktree policy or executable plugin change requires restoring the authorized policy or explicit maintainer intervention.
+
+A failed preparation uses its own retry budget. After implementation completes, Taskfeed retries transient publication and review notice errors from their saved checkpoints. Status shows the next retry time and exhausted notice attempts. Use `/taskfeed retry` or `/taskfeed-retry <issue>` to retry a stopped delivery stage. If a repair changed a completed candidate, an explicit retry of the clean assigned branch records the replacement SHA, preserves the earlier evidence, scans the complete outgoing history and requests fresh review. Check application-specific test results in that review. The previous approval is tied to the previous artifact.
+
+An interrupted Flowgraph checkpoint can resume in the original run when Flowgraph and OpenCode both confirm that all affected turns stopped and no permission is pending. With the scheduler enabled and unpaused, Taskfeed records at most two automatic attempts per run. It retains capacity when admission or inactivity is uncertain. Use `/taskfeed-resume-job <issue>` to retry a confirmed interrupted checkpoint explicitly.
+
+## Recover, resume and retry
 
 - **Recover** checks the existing execution and reconciles its current state. Confirmed inactive references go into job history. Recovery preserves the assigned branch and worktree and does not spend an implementation attempt.
 - **Resume** uses the existing Flowgraph run when it is safely paused. For a terminal or interrupted attempt, it queues the configured execution in the same worktree after inactivity is proven. The next execution gets the issue, recovery reason and previous summary when available.
@@ -154,7 +162,8 @@ Reset removes only the current project's Taskfeed keys and releases only that pr
 |---|---|
 | `permission_pending` | Resolve the native permission in the session; Taskfeed resumes observation. |
 | `publication_disabled` | Enable publication and retry; or accept local-only. |
-| `publication_failed` | Fix remote/auth/scan failure and use retry to publish the existing completed session. A behind/diverged branch is reported explicitly; Taskfeed will not rebase, merge or reset it. |
+| `publication_failed` | Use retry to publish the completed work after fixing the reported problem. If the task branch diverged, reconcile it manually. Rotate confirmed credentials and remove them from the outgoing history before retrying. |
+| `publication_head_changed` | Commit the repair in the assigned worktree, then explicitly retry to scan the new commit and request fresh review. |
 | `workspace_fetch_failed` | A transient remote fetch/authentication/network or worktree creation failure occurred before any execution side effect. Capacity is released, the attempt count is unchanged, and Taskfeed retries with bounded backoff. If it persists, fix the reported environment and retry explicitly. |
 | `workspace_preparation_failed` | The configured remote, base branch or default branch could not be resolved, no remote exists while `workspace.local_only` is false, the repository/worktree was ambiguous, or preparation retries were exhausted. No execution was admitted. Fix the reported remote/branch/worktree problem and retry; existing branches, commits and dirty files are preserved. |
 | `base_unrecorded` (workspace preparation detail) | A legacy task branch exists without a persisted original base. Inspect it manually; Taskfeed will not recompute a base or delete/reset the work. |

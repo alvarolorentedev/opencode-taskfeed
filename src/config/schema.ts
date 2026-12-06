@@ -143,6 +143,11 @@ export const TaskfeedConfigSchema = z
         execution_timeout_seconds: 4 * 60 * 60,
         retry_backoff_seconds: 30,
       }),
+    blocker_validation: z.object({
+      agent: z.string().min(1).max(100),
+      max_attempts: z.number().int().min(1).max(3).default(1),
+      timeout_seconds: z.number().int().min(10).max(600).default(90),
+    }).strict().optional(),
     approvals: z
       .object({
         provider: z.literal("github").default("github"),

@@ -30,6 +30,15 @@ export const ExecutionModeSchema = z.object({
 })
 export type ExecutionMode = z.infer<typeof ExecutionModeSchema>
 
+const ContextDigest = z.string().regex(/^[0-9a-f]{64}$/u)
+export const ExecutionContextSchema = z.object({
+  configHash: ContextDigest,
+  agents: z.record(z.string(), ContextDigest),
+  plugins: z.record(z.string(), ContextDigest),
+  workflowHash: z.string().min(1).max(256).optional(),
+}).strict()
+export type ExecutionContext = z.infer<typeof ExecutionContextSchema>
+
 export const WorkspaceSchema = z.object({
   directory: z.string().min(1),
   branch: z.string().min(1),
@@ -126,6 +135,11 @@ export const GateSchema = z.object({
   sessionID: z.string().optional(),
   commentID: z.number().int().positive().optional(),
   status: z.enum(["open", "approved", "changes_requested", "cancelled", "stale"]).default("open"),
+  noticeFailure: z.object({
+    attempts: z.number().int().positive(),
+    error: z.string(),
+    retryAt: z.number().int().nonnegative().optional(),
+  }).optional(),
   decidedBy: z.string().optional(),
   decidedAt: z.number().int().nonnegative().optional(),
   decisionCommentID: z.number().int().positive().optional(),
@@ -167,6 +181,8 @@ export const PublicationSchema = z.object({
   pullRequestURL: z.string().url().optional(),
   headSHA: z.string().optional(),
   error: z.string().optional(),
+  retryable: z.boolean().optional(),
+  baseAdvanced: z.literal(true).optional(),
 })
 export type Publication = z.infer<typeof PublicationSchema>
 
@@ -260,6 +276,14 @@ export const JobTaskSchema = z.object({
 })
 export type JobTask = z.infer<typeof JobTaskSchema>
 
+const CompletionSchema = z.object({
+  summary: z.string(),
+  evidence: z.array(z.object({ kind: z.enum(["file", "command", "url", "note", "commit"]), value: z.string() })),
+  headSHA: z.string().optional(),
+  retryAt: z.number().int().nonnegative().optional(),
+  failures: z.number().int().nonnegative().optional(),
+})
+
 export const JobSchema = z.object({
   schemaVersion: z.literal(1),
   jobID: z.string().min(1),
@@ -275,6 +299,7 @@ export const JobSchema = z.object({
   feedbackIterations: z.number().int().nonnegative(),
   idempotencyKey: z.string().min(1),
   execution: ExecutionModeSchema,
+  executionContext: ExecutionContextSchema.optional(),
   workspace: WorkspaceSchema.nullable(),
   /** Durable base decision written before any worktree side effect. */
   workspacePlan: WorkspacePlanSchema.optional(),
@@ -282,12 +307,34 @@ export const JobSchema = z.object({
   preparationFailures: z.number().int().nonnegative().optional(),
   executionRef: ExecutionRefSchema.nullable(),
   launch: z.enum(["preparing", "admitting"]).optional(),
-  completion: z.object({
-    summary: z.string(),
-    evidence: z.array(z.object({ kind: z.enum(["file", "command", "url", "note", "commit"]), value: z.string() })),
-    headSHA: z.string().optional(),
-    retryAt: z.number().int().nonnegative().optional(),
-    failures: z.number().int().nonnegative().optional(),
+  completion: CompletionSchema.optional(),
+  candidateHistory: z.array(z.object({
+    at: z.number().int().nonnegative(),
+    completion: CompletionSchema,
+    gate: GateSchema.nullable(),
+    publication: PublicationSchema.nullable(),
+  })).optional(),
+  blockerValidation: z.object({
+    attempts: z.number().int().positive(),
+    agent: z.string().min(1).max(100),
+    headSHA: z.string().regex(/^[0-9a-f]{40}$/u),
+    startedAt: z.number().int().nonnegative(),
+    deadlineAt: z.number().int().nonnegative(),
+    originalAction: z.string().optional(),
+    sessionID: z.string().min(1).optional(),
+    promptMessageID: z.string().min(1).optional(),
+    stopRequestedAt: z.number().int().nonnegative().optional(),
+    stopAttempts: z.number().int().nonnegative().optional(),
+    result: z.object({
+      action: z.enum(["retry", "human_required"]),
+      reason: z.string().min(1).max(1000),
+      evidence: z.array(z.string().max(250)).max(4),
+    }).strict().optional(),
+  }).optional(),
+  interruptedRecovery: z.object({
+    runID: z.string().min(1),
+    revision: z.number().int().nonnegative(),
+    attempts: z.number().int().positive(),
   }).optional(),
   recovery: z.object({ reason: z.string(), summary: z.string().optional() }).optional(),
   executionHistory: z.array(ExecutionRefSchema).default([]),
@@ -614,6 +661,7 @@ export interface ExecutionObservation {
   readonly error?: { code: string; message: string; action?: string }
   readonly promptObserved?: boolean
   readonly resumable?: boolean
+  readonly interruptedRevision?: number
   readonly pendingPermission?: { requestID: string; action: string; resources: readonly string[] }
   readonly usage?: {
     input?: number
@@ -632,4 +680,6 @@ export interface PublicationResult {
   readonly pullRequestURL?: string
   readonly headSHA?: string
   readonly error?: string
+  readonly retryable?: boolean
+  readonly baseAdvanced?: true
 }

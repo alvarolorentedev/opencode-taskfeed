@@ -125,14 +125,14 @@ export class TaskfeedService {
           logger: options.logger,
         })
     let disposeTrust: (() => Promise<void>) | undefined
-    const nativeJobOwnsLocation = !canLead && (await store.list()).some((job) =>
+    const nativeJob = !canLead ? (await store.list()).find((job) =>
       job.execution.type === "agent" &&
       !isTerminal(job.status) &&
       job.workspace !== null &&
       path.resolve(job.workspace.directory) === path.resolve(options.ctx.location.directory),
-    )
-    if (nativeJobOwnsLocation) {
-      const definitions = await kv.get(trustedAgentsKey(projectKey)).catch(() => undefined)
+    ) : undefined
+    if (nativeJob) {
+      const definitions = await kv.get(trustedAgentsKey(projectKey, nativeJob.executionContext)).catch(() => undefined)
       if (definitions !== null && typeof definitions === "object" && !Array.isArray(definitions)) {
         const registration = await options.ctx.agent.transform((editor) =>
           applyTrustedAgents(editor as unknown as AgentEditorLike, definitions as Record<string, unknown>),

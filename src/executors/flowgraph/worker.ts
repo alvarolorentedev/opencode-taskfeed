@@ -7,6 +7,7 @@ import { FileMutex, isLockOwnerCurrent, projectLockPath, taskfeedRoot } from "..
 import { stableHash, uuid } from "../../util/ids.js"
 import type { TrustedContextSnapshot } from "../native/bridge.js"
 import { PreAdmissionError, type CapacityPort } from "../../core/ports.js"
+import { changedKeys, contextDigests } from "../native/trust.js"
 import { JobSchema } from "../../core/types.js"
 
 const TrustSnapshot = z
@@ -106,10 +107,15 @@ function requestFingerprint(request: WorkerRequest): string {
   return stableHash(JSON.stringify({ method: request.method, input: request.input, directory: request.directory }), 64)
 }
 
+function requestIdentity(input: unknown): RegExpExecArray | null {
+  const requestID = input && typeof input === "object" && "requestID" in input ? input.requestID : undefined
+  return typeof requestID === "string" ? /^tf:([^:]+):(\d+)(?::|$)/u.exec(requestID) : null
+}
+
 function sameTrust(left: TrustedContextSnapshot, right: TrustedContextSnapshot): boolean {
   return (
-    JSON.stringify(left.agents) === JSON.stringify(right.agents) &&
-    JSON.stringify(left.plugins) === JSON.stringify(right.plugins) &&
+    changedKeys(left.agents, right.agents).length === 0 &&
+    changedKeys(left.plugins, right.plugins).length === 0 &&
     left.configHash === right.configHash
   )
 }
@@ -236,23 +242,23 @@ export class FlowgraphWorker {
           return
         }
       }
-      if (SIDE_EFFECTS.has(claimed.method) && claimed.method !== "cancelRun") {
-        if (!claimed.trust || !this.options.trust) {
-          await this.respond(key, claimed, this.failure(claimed, "untrusted_context", "Flowgraph side effects require a trusted context snapshot", admitted ? "uncertain" : "rejected"))
-          return
-        }
-        const currentTrust = await this.options.trust()
-        if (!sameTrust(currentTrust, claimed.trust)) {
-          await this.respond(key, claimed, this.failure(claimed, "untrusted_context", "Worktree agent or plugin definitions no longer match the canonical snapshot", admitted ? "uncertain" : "rejected"))
-          return
-        }
-      }
       const rejected = await this.preconditions(key, claimed, claim)
       if (rejected) {
         await this.respond(key, claimed, SIDE_EFFECTS.has(claimed.method)
           ? { ...rejected, admission: admitted ? "uncertain" : "rejected" }
           : rejected)
         return
+      }
+      if (SIDE_EFFECTS.has(claimed.method) && claimed.method !== "cancelRun") {
+        if (!claimed.trust || !this.options.trust) {
+          await this.respond(key, claimed, this.failure(claimed, "untrusted_context", "Flowgraph side effects require a trusted context snapshot", admitted ? "uncertain" : "rejected"))
+          return
+        }
+        const currentTrust = await this.options.trust().catch(() => undefined)
+        if (!currentTrust || !sameTrust(currentTrust, claimed.trust)) {
+          await this.respond(key, claimed, this.failure(claimed, "untrusted_context", "Worktree agent or plugin definitions no longer match the job's authorized snapshot", admitted ? "uncertain" : "rejected"))
+          return
+        }
       }
       if (!admitted && SIDE_EFFECTS.has(claimed.method)) {
         await this.options.kv.set(admissionKey, {
@@ -307,7 +313,7 @@ export class FlowgraphWorker {
     if (!SIDE_EFFECTS.has(request.method)) return undefined
     const input = request.input !== null && typeof request.input === "object" ? (request.input as Record<string, unknown>) : {}
     const requestID = typeof input.requestID === "string" ? input.requestID : ""
-    const match = /^tf:([^:]+):(\d+)(?::|$)/u.exec(requestID)
+    const match = requestIdentity(request.input)
     if (!match) return this.failure(request, "job_mismatch", "Flowgraph side effect has no Taskfeed job identity")
     const jobID = match[1]!
     const attempt = Number(match[2])
@@ -315,6 +321,15 @@ export class FlowgraphWorker {
     const job = JobSchema.safeParse(stored)
     if (!job.success || job.data.workspace?.directory !== request.directory) {
       return this.failure(request, "job_mismatch", "Flowgraph request does not match the admitted job and worktree")
+    }
+    if (request.method !== "cancelRun" && job.data.executionContext &&
+        (!request.trust || !latest.trust || !sameTrust(request.trust, latest.trust) ||
+         !sameTrust(job.data.executionContext, request.trust))) {
+      return this.failure(request, "untrusted_context", "Flowgraph request does not match the authorized execution context")
+    }
+    if (request.method === "startRun" && job.data.executionContext &&
+        (job.data.execution.type !== "workflow" || input.workflowID !== job.data.execution.name)) {
+      return this.failure(request, "job_mismatch", "Flowgraph request does not match the authorized workflow")
     }
     if (attempt > 0 && job.data.attempts !== attempt) {
       return this.failure(request, "job_mismatch", "Flowgraph request belongs to a different execution attempt")
@@ -487,10 +502,13 @@ export class WorkerFlowgraphClient {
     const id = `fgrpc_${uuid()}`
     const generation = this.generation()
     if (!generation) throw new Error("Taskfeed scheduler generation is unavailable; refusing a Flowgraph side effect")
-    const snapshot = SIDE_EFFECTS.has(method) ? await this.trust?.() : undefined
-    const trust = snapshot ? { agents: snapshot.agents, plugins: snapshot.plugins, configHash: snapshot.configHash } : undefined
-    if (SIDE_EFFECTS.has(method) && !trust) {
-      throw new Error("Taskfeed cannot establish a canonical trusted context for the Flowgraph worker")
+    let trust: WorkerRequest["trust"]
+    if (SIDE_EFFECTS.has(method) && method !== "cancelRun") {
+      const jobID = requestIdentity(input)?.[1]
+      const job = jobID ? JobSchema.safeParse(await this.kv.get(`${this.projectKey}/jobs/${jobID}`)) : undefined
+      const snapshot = (job?.success ? job.data.executionContext : undefined) ?? await this.trust?.()
+      if (!snapshot) throw new PreAdmissionError("Taskfeed has no authorized context for the Flowgraph worker")
+      trust = contextDigests(snapshot)
     }
     const request: WorkerRequest = {
       version: 1,

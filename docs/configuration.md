@@ -72,6 +72,9 @@ publication:
 | `limits.max_feedback_iterations` | `3` | Bounded native-agent rework decisions. Flowgraph applies limits from its configured workflow. |
 | `limits.execution_timeout_seconds` | `14400` | Cancels overrunning execution. |
 | `limits.retry_backoff_seconds` | `30` | Retry backoff. |
+| `blocker_validation.agent` | unset | Optional independent native OpenCode agent for diagnosing publication failures on a completed candidate. Configure the agent’s tools and permissions in OpenCode. |
+| `blocker_validation.max_attempts` | `1` | Maximum diagnostic attempts per job, from 1 to 3. |
+| `blocker_validation.timeout_seconds` | `90` | Diagnostic session timeout, from 10 to 600 seconds. |
 | `approvals.authorized_users` | `[]` | Required for native approval; a GitHub account allowlist. |
 | `approvals.enqueue_users` | authorized users | Who may apply the ready label. |
 | `publication.enabled` | `false` | Explicit opt-in for push/pull request. |
@@ -176,3 +179,6 @@ OpenCode does not provide a native per-repository Taskfeed defaults mechanism. R
 Missing, non-regular or oversized files, symlinks, invalid YAML, unknown keys, invalid labels, unavailable agents/workflows and incomplete authorization are surfaced in the TUI and stop new work. They never cause a silent fallback.
 
 Flowgraph execution additionally requires the effective worktree agent/plugin context to match the canonical snapshot. Taskfeed compares that context but leaves agent resolution and execution to Flowgraph and OpenCode. The native-agent executor may apply the canonical agent transform in its own worktree. An upgraded installation keeps its explicit `draft_pull_request` value; omitted settings now mean regular pull requests.
+
+
+When enabled, the validator runs after deterministic publication retries finish. It uses the assigned worktree, the saved execution policy and normal capacity and permission controls. Its structured response can request a retry of the same candidate or give the maintainer a reason to intervene. Secret and protected-path diagnostics require direct inspection. A validator that cannot be confirmed stopped retains capacity.

@@ -184,7 +184,7 @@ describe("Flowgraph worker lifecycle", () => {
       generation: "gen2",
       trust: { agents: { build: "changed" }, plugins: { taskfeed: "p" }, configHash: "config" },
     })
-    const instance = await worker({ kv, calls, claimRoot: root, capacity })
+    const instance = await worker({ kv, calls, claimRoot: root, capacity, leaseGeneration: () => "gen2" })
     await instance.tick()
     expect(calls).toEqual([])
     expect((await kv.get(workerResponseKey(projectKey, directory, obsolete.id))) as { errorCode?: string }).toMatchObject({

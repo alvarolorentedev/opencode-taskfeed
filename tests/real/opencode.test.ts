@@ -425,6 +425,7 @@ afterAll(cleanup)
 function mockModelServer() {
   let calls = 0
   let toolCalls = 0
+  let initialDelayMs = 0
   let hanging = false
   let slowTool = false
   const parked: import("node:http").ServerResponse[] = []
@@ -447,7 +448,7 @@ function mockModelServer() {
     }
     let body = ""
     request.on("data", (chunk) => (body += chunk))
-    request.on("end", () => {
+    request.on("end", async () => {
       calls++
       const payload = JSON.parse(body) as { messages?: Array<{ role?: string; content?: unknown }> }
       const messages = payload.messages ?? []
@@ -458,6 +459,10 @@ function mockModelServer() {
       const flowgraph = JSON.stringify(messages).includes("Workflow node:")
       const id = `chatcmpl-${calls}`
       const created = Math.floor(Date.now() / 1000)
+      if (!hasToolResult && initialDelayMs > 0) {
+        await new Promise((resolve) => setTimeout(resolve, initialDelayMs))
+        if (response.destroyed) return
+      }
       response.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache" })
       const send = (value: unknown) => response.write(`data: ${JSON.stringify(value)}\n\n`)
       if (!hasToolResult) {
@@ -521,6 +526,7 @@ function mockModelServer() {
             for (const response of parked.splice(0)) response.destroy()
           }
         },
+        delay: (ms: number) => { initialDelayMs = ms },
         slow: (value: boolean) => {
           slowTool = value
         },
@@ -547,6 +553,7 @@ async function makeRepo(input: {
   customAgent?: boolean
   executionTimeoutSeconds?: number
   extraIssues?: readonly number[]
+  concurrency?: number
 }): Promise<{ root: string; project: string; xdg: string; baseSHA: string; fake: { bin: string; fakeRoot: string } }> {
   const root = await mkdtemp(path.join(os.tmpdir(), "taskfeed-real-"))
   roots.push(root)
@@ -641,7 +648,7 @@ execution:
 scheduler:
   enabled: true
   poll_interval_seconds: 5
-  concurrency: 1
+  concurrency: ${input.concurrency ?? 1}
 approvals:
   authorized_users: [alice]
   enqueue_users: [alice]
@@ -660,7 +667,9 @@ ${
   const plugins = [...(flowgraphCopy ? [flowgraphCopy] : []), taskfeedCopy]
   const config: Record<string, unknown> = {
     $schema: "https://opencode.ai/config.json",
-    plugin: plugins,
+    ...(input.concurrency ? {
+      plugins: [...(flowgraphCopy ? [flowgraphCopy] : []), { package: taskfeedCopy, options: { globalConcurrency: input.concurrency } }],
+    } : { plugin: plugins }),
     experimental: { location_idle_timeout: false },
   }
   if (input.modelBaseUrl) {
@@ -1665,6 +1674,88 @@ describe.skipIf(!enabled)("real OpenCode runtime", () => {
     }
   }, 180_000)
 
+  it("runs four Flowgraph jobs across a canonical policy change and remote main advance", async () => {
+    const modelServer = mockModelServer()
+    const model = await modelServer.start(await freePort())
+    const repo = await makeRepo({
+      execution: "workflow", publication: false, workflow: true, workflowKind: "inventory",
+      modelBaseUrl: model.url, agentName: "inventory-scout", extraIssues: [2, 3, 4], concurrency: 4,
+    })
+    model.delay(20_000)
+    const server = await startServer({
+      root: repo.root, project: repo.project, xdg: repo.xdg, fakeRoot: repo.fake.fakeRoot, port: await freePort(),
+    })
+    try {
+      await server.session(repo.project)
+      const active = await waitFor(async () => {
+        const { jobs, scheduler } = await server.rpc("taskfeed", "getSnapshot", {}, repo.project)
+        return scheduler.globalUsed === 4 && jobs.length === 4 && jobs.every((job: any) => job.status === "running" && job.runID)
+          ? jobs : undefined
+      }, 70_000, "four concurrently admitted Flowgraph jobs")
+      const config = path.join(repo.project, "opencode.jsonc")
+      await writeFile(config, `${await readFile(config, "utf8")}
+// Maintainer changed canonical config after admission.
+`)
+      await git(repo.project, "add", "opencode.jsonc")
+      await git(repo.project, "commit", "-qm", "advance canonical execution config")
+      await git(repo.project, "push", "-q", "origin", "main")
+      model.delay(0)
+
+      const completed = await waitFor(async () => {
+        const { jobs, scheduler } = await server.rpc("taskfeed", "getSnapshot", {}, repo.project)
+        return scheduler.globalUsed === 0 && jobs.length === 4 && jobs.every((job: any) => job.status === "completed")
+          ? jobs : undefined
+      }, 100_000, "completion of all four original workflows after main moved")
+      for (const job of completed) {
+        const previous = active.find((item: any) => item.jobID === job.jobID)
+        expect(job).toMatchObject({ runID: previous.runID, workspaceDirectory: previous.workspaceDirectory, attempts: 1 })
+        expect(await git(job.workspaceDirectory, "merge-base", "HEAD", "origin/main")).toBe(repo.baseSHA)
+      }
+    } finally {
+      await server.close()
+      await modelServer.close()
+    }
+  }, 185_000)
+
+  it("recovers an interrupted Flowgraph node in the original run", async () => {
+    const modelServer = mockModelServer()
+    const model = await modelServer.start(await freePort())
+    const repo = await makeRepo({
+      execution: "workflow", publication: false, workflow: true, workflowKind: "inventory",
+      modelBaseUrl: model.url, agentName: "inventory-scout",
+    })
+    model.delay(20_000)
+    const server = await startServer({
+      root: repo.root, project: repo.project, xdg: repo.xdg, fakeRoot: repo.fake.fakeRoot, port: await freePort(),
+    })
+    try {
+      await server.session(repo.project)
+      const original = await waitFor(async () => {
+        const job = (await server.rpc("taskfeed", "getSnapshot", {}, repo.project)).jobs[0]
+        if (job?.status !== "running" || !job.runID || model.calls() < 1) return
+        const detail = await server.rpc("flowgraph", "getRun", { runID: job.runID }, job.workspaceDirectory)
+        const step = detail.currentSteps[0]
+        if (step?.sessionID) return { job, step }
+      }, 70_000, "first Flowgraph model turn")
+      await server.client().session.interrupt({ sessionID: original.step.sessionID, resume: false })
+      model.delay(0)
+      const completed = await waitFor(async () => {
+        const { jobs, scheduler } = await server.rpc("taskfeed", "getSnapshot", {}, repo.project)
+        return jobs[0]?.status === "completed" && scheduler.globalUsed === 0 ? jobs[0] : undefined
+      }, 80_000, "interrupted node recovered by Taskfeed")
+      expect(completed).toMatchObject({ runID: original.job.runID, workspaceDirectory: original.job.workspaceDirectory, attempts: 1 })
+      const detail = await server.rpc("flowgraph", "getRun", { runID: completed.runID }, completed.workspaceDirectory)
+      expect(detail.run.steps.at(-1)?.sessionID).not.toBe(original.step.sessionID)
+      await waitFor(async () => {
+        const parent = await server.client().session.get({ sessionID: completed.sessionID })
+        return parent.time.idle !== undefined || parent.time.busy === undefined ? true : undefined
+      }, 20_000, "terminal Flowgraph parent session")
+    } finally {
+      await server.close()
+      await modelServer.close()
+    }
+  }, 180_000)
+
   it("recovers a real Flowgraph job whose worktree used a stale relative plugin config", async () => {
     const modelServer = mockModelServer()
     const model = await modelServer.start(await freePort())
@@ -1746,13 +1837,14 @@ nodes:
     const modelServer = mockModelServer()
     const model = await modelServer.start(modelPort)
     const repo = await makeRepo({ execution: "workflow", publication: true, workflow: true, workflowKind: "implementation", modelBaseUrl: model.url })
-    const server = await startServer({
+    const start = async () => startServer({
       root: repo.root,
       project: repo.project,
       xdg: repo.xdg,
       fakeRoot: repo.fake.fakeRoot,
       port: await freePort(),
     })
+    let server = await start()
     try {
       await new Promise((resolve) => setTimeout(resolve, 8_000))
       await server.session(repo.project)
@@ -1776,18 +1868,36 @@ nodes:
       expect(await readFile(path.join(worktree, "taskfeed-result.txt"), "utf8")).toContain("created by mock agent")
       const observer = await server.rpc("taskfeed", "getSnapshot", {}, worktree)
       expect(observer.scheduler.leader).toBe(false)
+      await server.close()
+      const config = path.join(repo.project, "opencode.jsonc")
+      await writeFile(config, `${await readFile(config, "utf8")}
+// Canonical policy changed during review.
+`)
+      await git(repo.project, "add", "opencode.jsonc")
+      await git(repo.project, "commit", "-qm", "change canonical config during review")
+      await git(repo.project, "push", "-q", "origin", "main")
+      server = await start()
+      await server.session(repo.project)
+      await readySnapshot(server, repo.project, 45_000)
+      const restored = await waitFor(async () => {
+        const run = await server.rpc("flowgraph", "getRun", { runID: waiting.job.runID }, worktree)
+        const job = (await server.rpc("taskfeed", "getSnapshot", {}, repo.project)).jobs[0]
+        return job?.gate?.commentID && job.gate.status === "open" && job.gate.providerRevision === run.run.revision
+          ? job : undefined
+      }, 45_000, "current review revision after restart")
+      expect(restored).toMatchObject({ runID: waiting.job.runID, commitSHA: waiting.job.commitSHA, workspaceDirectory: worktree })
       await writeApproval(
         repo.fake.fakeRoot,
-        `/taskfeed request-changes ${waiting.job.gate.id} ${waiting.job.gate.revision}\n\nAdd the rework marker.\n`,
+        `/taskfeed request-changes ${restored.gate.id} ${restored.gate.revision}\n\nAdd the rework marker.\n`,
       )
       const reworked = await waitFor(async () => {
         const snapshot = await server.rpc("taskfeed", "getSnapshot", {}, repo.project)
         const job = snapshot.jobs[0]
-        return job?.gate?.id !== waiting.job.gate?.id && job.gate?.pullRequestURL && job.commitSHA !== waiting.job.commitSHA
+        return job?.gate?.id !== restored.gate.id && job.gate?.pullRequestURL && job.commitSHA !== waiting.job.commitSHA
           ? { snapshot, job }
           : undefined
       }, 120_000, "Flowgraph reworked review gate").catch(async (error) => {
-        console.error("flowgraph rework snapshot", JSON.stringify(await server.rpc("taskfeed", "getSnapshot", {}, repo.project), null, 2).slice(0, 5000))
+        console.error("flowgraph rework snapshot", JSON.stringify(await server.rpc("taskfeed", "getSnapshot", {}, repo.project), null, 2).slice(0, 10000))
         console.error(server.output().split("\n").filter((line) => /taskfeed|flowgraph|warning|error|failed|prepare/i.test(line)).slice(-100).join("\n"))
         throw error
       })

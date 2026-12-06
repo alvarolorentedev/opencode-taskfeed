@@ -1,4 +1,6 @@
 import { PreAdmissionError, WorkspacePreparationError } from "../core/ports.js"
+import { validationOutcome, validationPending, validationPrompt } from "./blocker-validation.js"
+import { GitHubError } from "../sources/github/client.js"
 import type {
   CapacityPort,
   ExecutionInspectionInput,
@@ -258,6 +260,10 @@ export class TaskfeedEngine {
             this.addWarning(`Issue #${job.task.issueNumber} belongs to ${job.task.repository}; restore its repository configuration to reconcile it.`)
             return
           }
+          if (validationPending(job)) {
+            await this.observeBlockerValidation(job, loaded.backends)
+            return
+          }
           if (isTerminal(job.status)) {
             await this.releaseCapacity(job)
             if ((job.status === "completed" || (job.externalOutcome !== undefined && job.externalOutcome.kind !== "missing")) && job.resultCommentID === undefined) {
@@ -288,9 +294,11 @@ export class TaskfeedEngine {
             if (job.status !== "blocked" || job.blocker?.code === "capacity_release_unconfirmed" ||
                 (job.completion.retryAt !== undefined && job.completion.retryAt <= now)) {
               await this.handleSuccessfulCompletion(job, { state: "completed", ...job.completion }, loaded.backends)
+            } else if (enabled && !settings.paused) {
+              await this.startBlockerValidation(job, loaded.backends)
             }
           } else if (ACTIVE.has(job.status) && (job.status !== "blocked" || job.capacity)) {
-            await this.reconcileActive(job, loaded.backends)
+            await this.reconcileActive(job, loaded.backends, enabled && !settings.paused)
           } else if (job.status === "failed" && enabled && !settings.paused && job.retryAt !== undefined && job.retryAt <= now && job.attempts < config.limits.max_attempts + job.extraAttemptsUsed) {
             await this.retry(job.jobID, false, false, false)
           } else if (job.status === "queued" && enabled && !settings.paused && this.prepared) {
@@ -617,6 +625,12 @@ export class TaskfeedEngine {
     const backend = this.backend
     if (!backend) throw new Error("Taskfeed configuration is not ready")
 
+    if (validationPending(job)) {
+      await this.observeBlockerValidation(job, backend, true)
+      job = (await this.options.store.get(jobID))!
+      if (validationPending(job)) throw new Refusal("The validator has not confirmed that its session stopped; capacity is retained")
+    }
+
     if (job.execution.type === "workflow" && job.pendingDecision?.admission?.kind === "workflow_rework") {
       await this.startWorkflowRework(job, backend)
       job = (await this.options.store.get(jobID)) ?? job
@@ -858,9 +872,17 @@ export class TaskfeedEngine {
     if (!job) throw new Refusal("Taskfeed job not found")
     const backend = this.backend
     if (!backend || job.task.repository !== backend.config.repository) throw new Refusal("Restore the configured repository to retry this job")
+    if (manual && job.status === "awaiting_approval" && job.gate?.status === "open" && job.gate.noticeFailure) {
+      if (await this.reconcileExternalState(job, backend)) return
+      await this.publishGate(job, backend, true)
+      const current = await this.options.store.get(jobID)
+      if (current?.gate?.noticeFailure) throw new Refusal(current.gate.noticeFailure.error)
+      return
+    }
     if (job.status !== "failed" && job.status !== "blocked" && job.status !== "cancelled") {
       throw new Refusal(`Issue #${job.task.issueNumber} cannot be retried from ${job.status}`)
     }
+    if (validationPending(job)) throw new Refusal("Wait for the independent validator to finish or cancel its session first")
     if (job.status !== "cancelled" && await this.reconcileExternalState(job, backend)) return
     if (job.status === "cancelled" && (await backend.source.getIssueState(job.task)).state !== "open") {
       throw new Refusal("Reopen the GitHub issue before retrying this job.")
@@ -878,8 +900,35 @@ export class TaskfeedEngine {
     if (job.completion && job.status !== "cancelled") {
       const state = job.workspace && await backend.workspace.state(job.workspace)
       const candidate = job.completion.headSHA
-      const changed = candidate !== undefined && candidate !== state?.headSHA
-      if ((!continueExistingWork && candidate) || (state?.clean && !changed)) {
+      if (candidate && state?.clean && state.headSHA && state.headSHA !== candidate && manual && !continueExistingWork) {
+        const headSHA = state.headSHA
+        const directory = job.workspace?.directory
+        if (!/^[0-9a-f]{40}$/u.test(headSHA)) throw new Refusal("The assigned worktree has no valid candidate commit")
+        const at = this.now()
+        job = await this.options.store.mutate(jobID, (current) => {
+          if (current.capacity || current.pendingDecision || current.launch === "admitting" ||
+              current.completion?.headSHA !== candidate || current.workspace?.directory !== directory ||
+              !["failed", "blocked"].includes(current.status)) {
+            throw new Refusal("Reconcile execution and pending decisions before validating a replacement candidate")
+          }
+          return {
+            ...current,
+            candidateHistory: [...(current.candidateHistory ?? []), {
+              at, completion: current.completion, gate: current.gate, publication: current.publication,
+            }],
+            completion: {
+              headSHA,
+              summary: "A maintainer requested review of a replacement commit in the assigned worktree.",
+              evidence: [{ kind: "commit", value: headSHA }],
+              // A due checkpoint lets the scheduler continue if interrupted before publication.
+              retryAt: at,
+            },
+            gate: current.gate ? { ...current.gate, status: "stale" } : null,
+            updatedAt: at,
+          }
+        })
+      }
+      if (state?.clean || (!continueExistingWork && candidate)) {
         await this.handleSuccessfulCompletion(job, { state: "completed", ...job.completion }, backend)
         await this.requirePublicationOutcome(jobID)
         return
@@ -943,6 +992,7 @@ export class TaskfeedEngine {
     await this.requireLeader("recover a job")
     let job = await this.options.store.get(jobID)
     if (!job) throw new Refusal("Taskfeed job not found")
+    if (validationPending(job)) throw new Refusal("The independent validator is still being reconciled")
     if (!["failed", "blocked", "starting", "running"].includes(job.status)) {
       throw new Refusal(`Issue #${job.task.issueNumber} cannot be recovered from ${job.status}`)
     }
@@ -1123,6 +1173,7 @@ export class TaskfeedEngine {
       for (const warning of warnings) this.addWarning(warning)
       return { removed: true, capacityReleased, warnings }
     }
+    if (validationPending(job)) throw new Refusal("Cancel or reconcile the independent validator before deleting this job")
     if (job.status === "awaiting_approval") {
       throw new Error("Refusing to delete a job awaiting review; cancel it first so its gate is closed explicitly.")
     }
@@ -1357,6 +1408,7 @@ export class TaskfeedEngine {
     backend: ReadyBackends | undefined,
     strict: boolean,
   ): Promise<RemovalVerification> {
+    if (validationPending(job)) return { active: true, ambiguous: true, verifiedInactive: false, reason: "The independent validator is still being reconciled" }
     return verifyRemovalInactive({
       job,
       backend,
@@ -1468,7 +1520,7 @@ export class TaskfeedEngine {
     })
   }
 
-  async resumeWorkflow(jobID: string): Promise<void> {
+  async resumeWorkflow(jobID: string, automaticRevision?: number): Promise<void> {
     this.assertSchedulerOwner("resume a workflow")
     await this.requireLeader("resume a workflow")
     let job = await this.options.store.get(jobID)
@@ -1484,6 +1536,7 @@ export class TaskfeedEngine {
     if (before.state !== "paused" && !before.resumable) {
       throw new Refusal(before.error?.message ?? `Workflow is ${before.state} and cannot safely resume`)
     }
+    if (automaticRevision !== undefined && before.interruptedRevision !== automaticRevision) return
     if (!job.capacity) {
       const active = (await this.options.store.list()).filter((item) => item.capacity && !isTerminal(item.status)).length
       if (active >= backend.config.config.scheduler.concurrency || !(await this.acquire(job, "active"))) {
@@ -1493,7 +1546,9 @@ export class TaskfeedEngine {
     }
     if (!(await this.options.leader.isLeader())) throw new Refusal("The scheduler lease changed before workflow resume")
     try {
-      await withTimeout(executor.resume(reference), PROVIDER_TIMEOUT_MS, "Workflow resume")
+      await withTimeout(executor.resume({
+        ...reference, interruptedRevision: before.interruptedRevision,
+      }), PROVIDER_TIMEOUT_MS, "Workflow resume")
     } catch (error) {
       await this.markAmbiguous(job)
       throw error
@@ -1615,7 +1670,7 @@ export class TaskfeedEngine {
     )
   }
 
-  private async reconcileActive(job: Job, backend: ReadyBackends): Promise<void> {
+  private async reconcileActive(job: Job, backend: ReadyBackends, allowRecovery = false): Promise<void> {
     if (job.status === "starting" && job.launch === "preparing" && !job.executionRef) {
       if (!(await this.releaseCapacity(job))) return
       // The attempt is only incremented at admission, so a crash while
@@ -1788,6 +1843,33 @@ export class TaskfeedEngine {
     // Execution state is inspected before timeout handling: a finished, failed,
     // interrupted or cancelled execution must be reconciled even after timeout.
     if (!timedOut) {
+      if (allowRecovery && job.executionContext && job.status === "blocked" &&
+          observation.interruptedRevision !== undefined && observation.runID &&
+          !job.pendingDecision && job.capacity && !job.cancellation) {
+        const { runID, interruptedRevision: revision } = observation
+        const saved = job.interruptedRecovery?.runID === runID ? job.interruptedRecovery : undefined
+        const attempts = saved?.attempts ?? 0
+        if (saved?.revision !== revision && attempts < 2) {
+          const outcome = await this.options.store.mutate(job.jobID, (current) => ({
+            ...current, interruptedRecovery: { runID, revision, attempts: attempts + 1 },
+          }))
+          try {
+            await this.resumeWorkflow(outcome.jobID, revision)
+            return
+          } catch (error) {
+            this.addWarning(`Interrupted Flowgraph checkpoint for #${job.task.issueNumber} could not resume: ${errorMessage(error)}`)
+            return
+          }
+        }
+        observation = {
+          ...observation,
+          error: {
+            code: "node_interrupted",
+            message: observation.error?.message ?? "The workflow is waiting on an interrupted node",
+            action: `Taskfeed recorded ${attempts} automatic recovery attempt(s). The checkpoint still requires review. Inspect the run and use /taskfeed-resume-job to retry the verified stopped node.`,
+          },
+        }
+      }
       await this.handleObservation(job, observation, backend)
       return
     }
@@ -2041,7 +2123,7 @@ export class TaskfeedEngine {
       }
       return
     }
-    if (job.gate.status === "open" && job.gate.commentID === undefined) {
+    if (job.gate.status === "open" && (job.gate.commentID === undefined || job.gate.noticeFailure)) {
       await this.publishGate(job, backend)
     }
     if (!paused && job.gate.status === "open" && job.gate.commentID !== undefined) {
@@ -2049,10 +2131,12 @@ export class TaskfeedEngine {
     }
   }
 
-  private executorFor(backend: ReadyBackends, job: Pick<Job, "execution">) {
+  private executorFor(backend: ReadyBackends, job: Pick<Job, "execution" | "executionContext">) {
     const executor = backend.executors[job.execution.type]
     if (executor.mode !== job.execution.type) throw new Error("Taskfeed executor mode mismatch")
-    return executor
+    return job.executionContext && executor.forContext
+      ? executor.forContext(job.executionContext, job.execution.name)
+      : executor
   }
 
   private async verifyAdmission(job: Job): Promise<void> {
@@ -2571,17 +2655,19 @@ export class TaskfeedEngine {
       const task = await this.loadTask(current, backend)
       if (!task) throw new Error("Could not load the issue for execution")
       const prompt = this.promptFor(current, task, backend.config.config)
-      const executor = this.executorFor(backend, current)
-      await executor.validate({
-        name: current.execution.name,
-        canonicalDirectory: this.options.canonicalDirectory,
-      })
+      let executor = this.executorFor(backend, current)
+      if (!current.executionContext) {
+        await executor.validate({ name: current.execution.name, canonicalDirectory: this.options.canonicalDirectory })
+      }
+      const executionContext = current.executionContext ?? executor.captureContext?.(current.execution.name)
       current = await this.options.store.mutate(current.jobID, (value) => ({
         ...value,
+        ...(executionContext ? { executionContext } : {}),
         launch: "admitting",
         attempts: attempt,
         updatedAt: this.now(),
       }))
+      executor = this.executorFor(backend, current)
       // Re-check ownership immediately before the provider side effect.
       if (!(await this.options.leader.isLeader())) return false
       admissionPossible = true
@@ -3021,7 +3107,7 @@ export class TaskfeedEngine {
         code: "external_state_unavailable",
         message: `GitHub state could not be verified before publication: ${errorMessage(error)}`,
         action: "Restore GitHub access and retry publication from the saved completion.",
-      }, { status: "failed", error: errorMessage(error) }, backend)
+      }, { status: "failed", error: errorMessage(error), retryable: error instanceof GitHubError && error.retryable }, backend)
       return
     }
     if (job.execution.type === "workflow" && !backend.publisher.enabled && (!job.publication || job.gate?.kind === "workflow_human")) {
@@ -3063,7 +3149,7 @@ export class TaskfeedEngine {
       await this.blockForPublication(job, {
         code: "publication_head_changed",
         message: "The worktree HEAD changed after Taskfeed recorded the completed commit",
-        action: "Restore the recorded commit or resolve the changed branch before retrying publication.",
+        action: "If the change was intentional, leave the assigned worktree clean and use /taskfeed retry to validate the current commit and request fresh review.",
       }, { status: "failed", branch: job.workspace.branch, headSHA: candidate }, backend)
       return
     }
@@ -3124,8 +3210,8 @@ export class TaskfeedEngine {
       workspace,
       summary: job.completion?.summary || "The execution completed without a summary.",
       evidence: job.completion?.evidence ?? [],
-      ...(job.gate?.kind === "native_review" &&
-        job.gate.pullRequestNumber !== undefined &&
+      ...((job.gate?.kind === "native_review" || job.candidateHistory?.length) &&
+        job.gate?.pullRequestNumber !== undefined &&
         job.gate.pullRequestURL !== undefined &&
         job.gate.remoteHeadSHA !== undefined
         ? {
@@ -3136,9 +3222,8 @@ export class TaskfeedEngine {
             },
           }
         : {}),
-      ...(job.execution.type === "workflow"
-        ? { scanFromBase: true, preserveExistingPullRequestBody: true }
-        : {}),
+      ...(job.execution.type === "workflow" ? { preserveExistingPullRequestBody: true } : {}),
+      ...(job.execution.type === "workflow" || job.candidateHistory?.length ? { scanFromBase: true } : {}),
     })
     if (publication.status !== "published" || !publication.pullRequestURL || !publication.headSHA) {
       await this.blockForPublication(
@@ -3152,7 +3237,9 @@ export class TaskfeedEngine {
           action:
             publication.status === "disabled"
               ? "Enable publication in .taskfeed.yaml and retry the job."
-              : "Resolve the publication failure; Taskfeed will not advertise local-only code as ready.",
+              : /probable secret/iu.test(publication.error ?? "")
+                ? "Inspect the flagged object locally. Rotate any confirmed credential and remove it from the entire outgoing history before retrying."
+                : "Resolve the publication failure, then retry the saved candidate.",
         },
         publication,
         backend,
@@ -3620,6 +3707,149 @@ export class TaskfeedEngine {
     return `msg_tf-${stableHash(`${jobID}\0${attempt}\0${kind}`, 32)}`
   }
 
+  private async startBlockerValidation(job: Job, backend: ReadyBackends): Promise<void> {
+    const config = backend.config.config.blocker_validation
+    const workspace = job.workspace
+    const headSHA = job.completion?.headSHA
+    const prior = job.blockerValidation
+    if (!config || !workspace || !headSHA || !/^[0-9a-f]{40}$/u.test(headSHA) ||
+        !job.executionContext?.agents[config.agent] || (job.execution.type === "agent" && job.execution.name === config.agent) ||
+        job.capacity || job.pendingDecision || job.cancellation || job.launch === "admitting" ||
+        job.blocker?.code !== "publication_failed" || prior?.result?.action === "human_required" ||
+        /probable secret|protected path|generated artifact/iu.test(job.blocker.message) ||
+        (prior?.attempts ?? 0) >= config.max_attempts) return
+    const jobs = await this.options.store.list()
+    if (jobs.filter((item) => item.capacity && !isTerminal(item.status)).length >= backend.config.config.scheduler.concurrency) return
+    const state = await backend.workspace.state(workspace)
+    if (!state.clean || state.headSHA !== headSHA) return
+    const task = await this.loadTask(job, backend)
+    const executor = backend.executors.agent.forContext?.(job.executionContext, config.agent)
+    if (!task || !executor?.submit || !(await this.options.leader.isLeader())) return
+    if (!(await this.acquire(job, "active"))) return
+    const startedAt = this.now()
+    const validation = {
+      agent: config.agent, headSHA, attempts: (prior?.attempts ?? 0) + 1,
+      startedAt, deadlineAt: startedAt + config.timeout_seconds * 1_000, originalAction: job.blocker.action,
+    }
+    const current = await this.options.store.mutate(job.jobID, (value) => ({
+      ...value,
+      blockerValidation: validation,
+      blocker: value.blocker ? { ...value.blocker, action: "Independent validation is running in the assigned worktree." } : null,
+    }))
+    const jobID = `${job.jobID}-validator`
+    try {
+      const session = await withTimeout(executor.start({
+        jobID, task, workspace, prompt: "", idempotencyKey: jobID,
+        attempt: validation.attempts, execution: { type: "agent", name: validation.agent },
+        verifyAdmission: () => this.verifyAdmission(current),
+      }), PROVIDER_TIMEOUT_MS, "Blocker validator session creation")
+      await this.options.store.mutate(job.jobID, (value) => ({
+        ...value, blockerValidation: { ...validation, sessionID: session.sessionID },
+      }))
+    } catch (error) {
+      if (!(error instanceof PreAdmissionError)) {
+        await this.markAmbiguous(current)
+        return
+      }
+      await this.finishBlockerValidation(current, {
+        action: "human_required", reason: `Validator admission failed. ${redact(errorMessage(error)).slice(0, 800)}`, evidence: [],
+      })
+    }
+  }
+
+  private async observeBlockerValidation(job: Job, backend: ReadyBackends, cancel = false): Promise<void> {
+    const validation = job.blockerValidation
+    if (!validation || validation.result || !job.workspace || !job.executionContext) return
+    const executor = backend.executors.agent.forContext?.(job.executionContext, validation.agent)
+    if (!executor?.submit) return
+    const workspace = job.workspace
+    const jobID = `${job.jobID}-validator`
+    const attempt = validation.attempts
+    const recovered = !validation.sessionID || !validation.promptMessageID
+      ? await withTimeout(executor.recover?.({ jobID, workspace, attempt }) ?? Promise.resolve(undefined), PROVIDER_TIMEOUT_MS, "Blocker validator recovery")
+        .catch(() => undefined)
+      : undefined
+    const sessionID = validation.sessionID ?? recovered?.sessionID
+    if (!sessionID) {
+      if ((this.now() >= validation.deadlineAt || cancel) && job.capacity?.state !== "ambiguous") {
+        await this.blockAmbiguous(job, {
+          code: job.blocker?.code ?? "publication_failed",
+          message: job.blocker?.message ?? "The validator could not be reconciled",
+          action: "The validator session could not be verified using its saved job and attempt. Inspect OpenCode before retrying. Capacity is retained.",
+        })
+      }
+      return
+    }
+    let promptMessageID = validation.promptMessageID ?? recovered?.promptMessageID
+    if (!promptMessageID && !cancel && this.now() < validation.deadlineAt) {
+      const task = await this.loadTask(job, backend)
+      if (!task) return
+      const requestID = this.nativeRequestID(jobID, attempt, "diagnosis")
+      const admitted = await withTimeout(executor.submit({
+        jobID, task, workspace, sessionID, prompt: validationPrompt(job, validation), attempt,
+        requestID, verifyAdmission: () => this.verifyAdmission(job),
+      }), PROVIDER_TIMEOUT_MS, "Blocker validator prompt").catch(() => undefined)
+      if (!admitted?.promptMessageID) {
+        await this.markAmbiguous(job)
+        return
+      }
+      promptMessageID = admitted.promptMessageID
+    }
+    const current = await this.options.store.mutate(job.jobID, (value) => ({
+      ...value, blockerValidation: { ...validation, sessionID, promptMessageID },
+    }))
+    const reference = { jobID, sessionID, workspaceDirectory: workspace.directory }
+    const overdue = cancel || this.now() >= validation.deadlineAt
+    if (overdue && (cancel || (validation.stopAttempts ?? 0) < 2) &&
+        (validation.stopRequestedAt === undefined || this.now() - validation.stopRequestedAt >= 15_000)) {
+      if (!(await this.options.leader.isLeader())) return
+      await this.options.store.mutate(job.jobID, (value) => ({
+        ...value,
+        blockerValidation: {
+          ...value.blockerValidation!, stopRequestedAt: this.now(), stopAttempts: (validation.stopAttempts ?? 0) + 1,
+        },
+        blocker: value.blocker ? {
+          ...value.blocker,
+          action: "Taskfeed requested validator interruption and is waiting for authoritative confirmation. Capacity is retained.",
+        } : null,
+      }))
+      await withTimeout(executor.cancel(reference), PROVIDER_TIMEOUT_MS, "Blocker validator interruption").catch(() => undefined)
+    }
+    const observation = await withTimeout(executor.inspect({ ...reference, promptMessageID }), PROVIDER_TIMEOUT_MS, "Blocker validator inspection")
+      .catch(() => undefined)
+    if (!observation || !this.provesInactive(observation)) {
+      if (overdue && current.capacity?.state !== "ambiguous") await this.markAmbiguous(current)
+      return
+    }
+    const outcome = observation.state === "completed" && !cancel
+      ? validationOutcome(observation.summary)
+      : { action: "human_required" as const, reason: "The validator stopped before delivering a diagnosis.", evidence: [] }
+    await this.finishBlockerValidation(current, outcome)
+  }
+
+  private async finishBlockerValidation(job: Job, result: ReturnType<typeof validationOutcome>): Promise<void> {
+    if (!(await this.releaseCapacity(job))) return
+    await this.options.store.mutate(job.jobID, (current) => ({
+      ...current,
+      blockerValidation: { ...current.blockerValidation!, result },
+      completion: current.completion && result.action === "retry"
+        ? { ...current.completion, retryAt: this.now() + 5_000 }
+        : current.completion,
+      blocker: current.blocker ? {
+        ...current.blocker,
+        action: result.action === "retry"
+          ? `Independent validation scheduled a retry of the same commit. ${result.reason}`
+          : `Independent validation requires maintainer action. ${result.reason} ${current.blockerValidation?.originalAction ?? ""}`.trim(),
+      } : null,
+    }))
+  }
+
+  private deliveryRetryAt(jobID: string, failures: number, retryable: boolean): number | undefined {
+    if (!retryable || failures > 5) return undefined
+    const jitter = Number.parseInt(stableHash(`${jobID}:${failures}`, 6), 16) % 1_000
+    return this.now() + 5_000 * 2 ** (failures - 1) + jitter
+  }
+
   private async blockForPublication(
     job: Job,
     blocker: { code: string; message: string; action?: string },
@@ -3627,13 +3857,20 @@ export class TaskfeedEngine {
     backend: ReadyBackends,
   ): Promise<void> {
     const failures = (job.completion?.failures ?? 0) + 1
-    const temporary = blocker.code === "external_state_unavailable" || (blocker.code === "publication_failed" &&
-      /timed out|timeout|temporar|unavailable|connection reset|rate limit|HTTP (?:429|50[0234])/iu.test(blocker.message))
+    const temporary = publication.retryable === true
     const completion = job.completion ? {
       ...job.completion,
       failures,
-      retryAt: temporary && failures <= 5 ? this.now() + 5_000 * 2 ** (failures - 1) : undefined,
+      retryAt: this.deliveryRetryAt(job.jobID, failures, temporary),
     } : undefined
+    blocker = {
+      ...blocker,
+      action: completion?.retryAt !== undefined
+        ? `Automatic publication retry ${failures} of 5 scheduled for ${new Date(completion.retryAt).toISOString()}.`
+        : temporary
+          ? `Automatic publication retries exhausted after ${failures} failures. ${blocker.action ?? "Inspect GitHub and retry publication."}`
+          : blocker.action,
+    }
     if (!(await this.releaseCapacity(job))) {
       await this.options.store.mutate(job.jobID, (current) => {
         const patch = {
@@ -3675,6 +3912,10 @@ export class TaskfeedEngine {
     if (!(await this.options.leader.isLeader())) return
     let gate = job.gate
     if (!gate || gate.status !== "open") return
+    const failure = gate.noticeFailure
+    if (!force && failure && (failure.retryAt === undefined || failure.retryAt > this.now())) return
+    const gateID = gate.id
+    const revision = gate.revision
     try {
       if (gate.artifact?.type === "content" && gate.artifact.commentID === undefined) {
         const published = await backend.source.upsertComment({
@@ -3700,7 +3941,7 @@ export class TaskfeedEngine {
         job = (await this.options.store.get(job.jobID)) ?? { ...job, gate }
       }
       if (!gate.pullRequestURL && gate.artifact?.type !== "content") return
-      if (gate.commentID !== undefined && !force) return
+      if (gate.commentID !== undefined && !force && !failure) return
       const published = await backend.source.upsertComment({
         repository: job.task.repository,
         issueNumber: job.task.issueNumber,
@@ -3715,11 +3956,22 @@ export class TaskfeedEngine {
       })
       await this.options.store.mutate(job.jobID, (current) => ({
         ...current,
-        gate: current.gate ? { ...current.gate, commentID: published.commentID } : null,
+        gate: current.gate?.id === gateID && current.gate.revision === revision
+          ? { ...current.gate, commentID: published.commentID, noticeFailure: undefined }
+          : current.gate,
         updatedAt: this.now(),
       }))
     } catch (error) {
-      this.addWarning(`Could not publish approval request for #${job.task.issueNumber}: ${errorMessage(error)}`)
+      const attempts = (failure?.attempts ?? 0) + 1
+      const message = redact(errorMessage(error))
+      const retryAt = this.deliveryRetryAt(job.jobID, attempts, error instanceof GitHubError && error.retryable)
+      await this.options.store.mutate(job.jobID, (current) => ({
+        ...current,
+        gate: current.gate?.id === gateID && current.gate.revision === revision
+          ? { ...current.gate, noticeFailure: { attempts, error: message, retryAt } }
+          : current.gate,
+      }))
+      this.addWarning(`Could not publish approval request for #${job.task.issueNumber}: ${message}`)
       this.options.logger.warn("approval comment failed", { jobID: job.jobID, error: errorMessage(error) })
     }
   }
@@ -4431,7 +4683,7 @@ export class TaskfeedEngine {
   }
 
   private async publishBlocker(job: Job, backend: ReadyBackends): Promise<void> {
-    if (job.externalOutcome?.kind === "missing") return
+    if (job.externalOutcome?.kind === "missing" || validationPending(job) || job.completion?.retryAt !== undefined) return
     if (job.status !== "blocked" && job.status !== "failed" && !job.blocker) return
     const body = redact(blockerComment(job))
     const hash = stableHash(body, 64)

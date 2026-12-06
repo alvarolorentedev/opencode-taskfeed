@@ -72,11 +72,14 @@ export class GitHubClient {
 function classify(error: unknown): GitHubError {
   if (error instanceof GitHubError) return error
   const message = error instanceof Error ? error.message : String(error)
-  if (/auth|login|credential|token/iu.test(message) && !/rate limit/iu.test(message)) {
-    return new GitHubError(`GitHub authentication failed: ${message}`, "auth", false)
-  }
-  if (/rate limit|secondary rate|429/iu.test(message)) {
+  if (/rate limit|HTTP 429/iu.test(message)) {
     return new GitHubError(`GitHub request was rate limited: ${message}`, "rate_limit", true)
+  }
+  if (/HTTP (?:408|50[0234])\b/iu.test(message)) {
+    return new GitHubError(`GitHub is temporarily unavailable: ${message}`, "network", true)
+  }
+  if (/auth|login|credential|token/iu.test(message)) {
+    return new GitHubError(`GitHub authentication failed: ${message}`, "auth", false)
   }
   if (/not found|404/iu.test(message)) return new GitHubError(message, "not_found", false)
   if (/forbidden|403/iu.test(message)) return new GitHubError(message, "forbidden", false)
