@@ -13,6 +13,7 @@ import type {
   PublishedComment,
   PullRequestInfo,
   Workspace,
+  WorkspacePlan,
 } from "./types.js"
 
 /** A provider failure proven to happen before session creation or prompt submission. */
@@ -20,6 +21,28 @@ export class PreAdmissionError extends Error {
   constructor(message: string, options?: { cause?: unknown }) {
     super(message, options)
     this.name = "PreAdmissionError"
+  }
+}
+
+export type WorkspacePreparationCode =
+  | "remote_unavailable"
+  | "base_branch_missing"
+  | "default_branch_unresolved"
+  | "fetch_failed"
+  | "base_unrecorded"
+  | "base_mismatch"
+  | "workspace_conflict"
+  | "worktree_invalid"
+
+export class WorkspacePreparationError extends Error {
+  constructor(
+    readonly code: WorkspacePreparationCode,
+    message: string,
+    readonly transient: boolean = false,
+    options?: { cause?: unknown },
+  ) {
+    super(message, options)
+    this.name = "WorkspacePreparationError"
   }
 }
 
@@ -73,7 +96,17 @@ export interface WorkspaceState {
 }
 
 export interface WorkspaceProvider {
-  prepare(input: { jobID: string; issueNumber: number; title: string; baseBranch?: string }): Promise<Workspace>
+  prepare(input: {
+    jobID: string
+    issueNumber: number
+    title: string
+    /** Explicit configured base; omitted means the configured remote's default. */
+    baseBranch?: string
+    /** Persisted plan from an interrupted preparation; never recalculated. */
+    plan?: WorkspacePlan
+    /** Persists the plan before the first worktree side effect. */
+    onPlan?: (plan: WorkspacePlan) => Promise<void>
+  }): Promise<Workspace>
   state(workspace: Workspace): Promise<WorkspaceState>
   cleanup(workspace: Workspace): Promise<void>
 }
@@ -164,6 +197,8 @@ export interface PublicationInput {
   readonly issueURL: string
   readonly branch: string
   readonly baseSHA: string
+  /** Selected base branch name; omitted only for jobs recorded before it existed. */
+  readonly baseBranch?: string
   readonly headSHA: string
   readonly workspace: Workspace
   readonly summary: string

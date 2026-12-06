@@ -129,7 +129,6 @@ async function setup(input: {
     executors: { agent: executor, workflow: executor } as never,
     workspace,
     publisher,
-    defaultBranch: "main",
   }
   const provider: BackendsProvider = {
     async get() {

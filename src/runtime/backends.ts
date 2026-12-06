@@ -7,7 +7,6 @@ export interface ReadyBackends {
   readonly executors: Readonly<Record<"agent" | "workflow", Executor>>
   readonly workspace: WorkspaceProvider
   readonly publisher: Publisher
-  defaultBranch: string
 }
 
 export type BackendsResult =

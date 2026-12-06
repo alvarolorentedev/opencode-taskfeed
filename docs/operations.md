@@ -54,12 +54,13 @@ Capacity slots are file-backed and shared across projects in the local server bo
 On restart Taskfeed observes rather than replays:
 
 - Existing worktrees and branches are never reset.
-- Fresh task worktrees start from the latest fetched commit of the configured remote base branch. Fetching updates only remote-tracking refs; the canonical checkout's HEAD, index and working files are never modified, so a dirty or behind canonical checkout does not block fresh worktree creation.
-- If the configured remote or base branch is missing, or fetching fails, Taskfeed refuses to create execution from stale refs and reports an actionable error.
-- Intentionally local-only repositories (no configured remote) resolve the base from the local checkout's current branch or `main`/`master`; this mode does not fetch and is not the default for remote-backed projects.
+- Before creating a new task worktree, Taskfeed resolves the configured remote and base branch, fetches that exact branch, and records the fetched commit as the workspace plan and original base SHA. The canonical checkout's HEAD, index and working files are never modified, so a dirty or behind canonical checkout does not block fresh worktree creation.
+- If the configured remote or base branch is missing, the remote default cannot be resolved, or fetching fails, Taskfeed refuses to create execution from stale refs. No worktree or branch is created, capacity is released, and the implementation attempt count is unchanged. Transient failures retry with bounded backoff; permanent failures block.
+- An interrupted preparation at any stage reuses the persisted plan and original base SHA; recovery never recomputes the base from mutable refs or the task HEAD and never duplicates a branch or worktree. A legacy/ambiguous branch without a recorded base blocks with `base_unrecorded` and its work is preserved.
+- Local-only repositories are only those with no Git remotes at all. They resolve `workspace.base_branch` or the canonical checkout's current branch without fetching; a configured remote that is missing while other remotes exist is an error.
 - Recorded native sessions/Flowgraph runs are reused.
 - Native session recovery requires metadata for the exact job, attempt and worktree. A recovered session without a persisted prompt message is resubmitted with the same deterministic message ID, so a prompt that was already accepted is never duplicated.
-- A starting job with no execution reference tries provider recovery; if it cannot prove admission, it blocks.
+- A starting job with no execution reference tries provider recovery; if it cannot prove admission, it blocks. A start interrupted while preparing is queued without spending an attempt and reuses its persisted workspace plan.
 - A running job with an unprovable outcome blocks instead of launching a duplicate.
 - Existing capacity obligations are adopted with a new generation; old tokens cannot heartbeat or release them.
 - Native completion is tied to the latest prompt message; the previous turn's success cannot complete a newly submitted rework.
@@ -136,7 +137,10 @@ Reset removes only the current project's Taskfeed keys and releases only that pr
 |---|---|
 | `permission_pending` | Resolve the native permission in the session; Taskfeed resumes observation. |
 | `publication_disabled` | Enable publication and retry; or accept local-only. |
-| `publication_failed` | Fix remote/auth/scan failure and use retry to publish the existing completed session. |
+| `publication_failed` | Fix remote/auth/scan failure and use retry to publish the existing completed session. A behind/diverged branch is reported explicitly; Taskfeed will not rebase, merge or reset it. |
+| `workspace_fetch_failed` | A transient remote fetch/authentication/network or worktree creation failure occurred before any execution side effect. Capacity is released, the attempt count is unchanged, and Taskfeed retries with bounded backoff. If it persists, fix the reported environment and retry explicitly. |
+| `workspace_preparation_failed` | The configured remote, base branch or default branch could not be resolved, the repository/worktree was ambiguous, or preparation retries were exhausted. No execution was admitted. Fix the reported remote/branch/worktree problem and retry; existing branches, commits and dirty files are preserved. |
+| `base_unrecorded` (workspace preparation detail) | A legacy task branch exists without a persisted original base. Inspect it manually; Taskfeed will not recompute a base or delete/reset the work. |
 | `dirty_worktree` | Resume the configured execution in the existing worktree. Check its reported commit or permission blocker. |
 | `remote_artifact_missing` (Flowgraph human gate) | Publish a draft PR on the assigned Taskfeed branch for commit-based workflow review, or expose a typed content artifact for plan review. Taskfeed rechecks. |
 | `remote_sha_mismatch` | Update the PR or rerun explicitly. |

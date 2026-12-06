@@ -39,9 +39,10 @@ interface ChangedFile {
 }
 
 const SHA = /^[0-9a-f]{40}$/u
+const pem = (label: string) => new RegExp(`-----${"BEGIN"} ${label}-----`, "u")
 const SECRET_CONTENT = [
-  /-----BEGIN (?:RSA |DSA |EC |OPENSSH |PGP )?PRIVATE KEY-----/u,
-  /-----BEGIN CERTIFICATE-----/u,
+  pem("(?:RSA |DSA |EC |OPENSSH |PGP )?PRIVATE KEY"),
+  pem("CERTIFICATE"),
   /PuTTY-User-Key-File-\d+:/u,
   /\bgh[pousr]_[A-Za-z0-9_]{20,}\b/u,
   /\bgithub_pat_[A-Za-z0-9_]{20,}\b/u,
@@ -92,7 +93,7 @@ export class GitHubPublisher implements Publisher {
       return { status: "failed", branch: input.branch, error: "Candidate commit SHA is invalid" }
     }
     try {
-      const baseBranch = await this.resolveBaseBranch()
+      const baseBranch = await this.resolveBaseBranch(input.baseBranch)
       if (!input.branch.startsWith(this.options.branchPrefix) || input.branch === baseBranch) {
         return { status: "failed", branch: input.branch, error: "Branch is not a Taskfeed-owned branch" }
       }
@@ -225,7 +226,12 @@ export class GitHubPublisher implements Publisher {
     if (branchSHA) {
       if (branchSHA === candidate) return branchSHA
       if (!(await this.isAncestor(branchSHA, candidate))) {
-        throw new Error("Taskfeed branch is not a fast-forward of the current remote branch")
+        const behind = await this.isAncestor(candidate, branchSHA)
+        throw new Error(
+          behind
+            ? "The Taskfeed branch is behind the current remote branch. Taskfeed does not rebase, merge or reset existing work; update it manually before retrying publication."
+            : "The Taskfeed branch has diverged from the current remote branch. Taskfeed does not rebase, merge, reset or force-push existing work; reconcile it manually before retrying publication.",
+        )
       }
       return branchSHA
     }
@@ -239,7 +245,7 @@ export class GitHubPublisher implements Publisher {
     if (!remoteBase) throw new Error("The trusted remote base is unavailable")
     if (await this.isAncestor(remoteBase, candidate)) return remoteBase
     if (await this.isAncestor(input.baseSHA, remoteBase) && await this.isAncestor(input.baseSHA, candidate)) return input.baseSHA
-    throw new Error("The candidate no longer descends from the trusted workspace base")
+    throw new Error("The candidate has diverged from the trusted workspace base. Taskfeed does not rebase, merge or reset existing work; reconcile it manually before retrying publication.")
   }
 
   private async scanOutgoing(input: PublicationInput, baseline: string, candidate: string): Promise<string | undefined> {
@@ -425,13 +431,9 @@ export class GitHubPublisher implements Publisher {
     return line || undefined
   }
 
-  private async resolveBaseBranch(): Promise<string> {
+  private async resolveBaseBranch(preferred?: string): Promise<string> {
     if (this.options.baseBranch) return this.options.baseBranch
-    const local = await this.run(this.options.canonicalDirectory, ["symbolic-ref", "--short", "refs/remotes/origin/HEAD"])
-    if (local.exitCode === 0) {
-      const ref = local.stdout.trim().replace(/^origin\//u, "")
-      if (ref) return ref
-    }
+    if (preferred) return preferred
     const repo = await this.options.client.api<{ default_branch?: string }>(
       `${repositoryPath(this.options.repository)}`,
     )

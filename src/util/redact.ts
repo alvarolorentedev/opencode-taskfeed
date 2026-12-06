@@ -5,6 +5,7 @@ const SECRET_PATTERNS: ReadonlyArray<[RegExp, string]> = [
   [/\bAKIA[0-9A-Z]{16}\b/gu, "[redacted-aws-key]"],
   [/(authorization\s*:\s*bearer\s+)[^\s]+/giu, "$1[redacted]"],
   [/\b(password|token|secret|api[_-]?key)\s*[=:]\s*["']?[^"'\s]+/giu, "$1=[redacted]"],
+  [/\b([a-z][a-z0-9+.-]*:\/\/)[^/@\s]+@/giu, "$1[redacted]@"],
 ]
 
 export function redact(value: string): string {

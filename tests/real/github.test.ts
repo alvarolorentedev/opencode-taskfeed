@@ -170,7 +170,6 @@ describe.skipIf(!enabled)("real GitHub disposable repository", () => {
             return publisher.publish(input)
           },
         },
-        defaultBranch: "main",
       }
       const provider: BackendsProvider = {
         async get() {

@@ -3,9 +3,11 @@ import { lstat, realpath } from "node:fs/promises"
 import type { CommandRunner } from "../util/process.js"
 import { CommandFailure } from "../util/process.js"
 import type { Logger } from "../util/logger.js"
-import type { Workspace } from "../core/types.js"
+import type { Workspace, WorkspacePlan } from "../core/types.js"
 import type { WorkspaceProvider, WorkspaceState } from "../core/ports.js"
+import { WorkspacePreparationError } from "../core/ports.js"
 import { stableHash, slug } from "../util/ids.js"
+import { redact } from "../util/redact.js"
 
 export interface NativeWorktreeApi {
   create(input: { projectID: string; name?: string; branch?: string; from?: string }): Promise<{ directory: string }>
@@ -24,6 +26,9 @@ export interface NativeWorkspaceProviderOptions {
   readonly now?: () => number
 }
 
+const SHA = /^[0-9a-f]{40}$/u
+const SAFE_REF = /^[A-Za-z0-9._/-]+$/u
+
 export class NativeWorkspaceProvider implements WorkspaceProvider {
   private readonly options: NativeWorkspaceProviderOptions
   private readonly now: () => number
@@ -38,84 +43,72 @@ export class NativeWorkspaceProvider implements WorkspaceProvider {
     issueNumber: number
     title: string
     baseBranch?: string
+    plan?: WorkspacePlan
+    onPlan?: (plan: WorkspacePlan) => Promise<void>
   }): Promise<Workspace> {
     const short = stableHash(`${this.options.projectID}:${input.jobID}`, 8)
     const branch = `${this.options.branchPrefix}issue-${input.issueNumber}-${short}`
     const name = `taskfeed-${input.issueNumber}-${slug(input.title, 20)}-${short}`
-    const registered = await this.branchDirectory(branch)
-    if (registered) {
-      await this.assertOwned(registered, branch)
-      const baseSHA = await this.mergeBaseForExisting(input.baseBranch, branch, registered)
-      return { directory: registered, branch, baseSHA, strategy: "opencode-worktree", createdAt: this.now() }
-    }
-    const inventory = await this.options.worktree.list({ projectID: this.options.projectID })
-    const existing = inventory.filter((item) => path.basename(item.directory) === name)
-    if (existing.length > 1) throw new Error("Multiple OpenCode worktrees have the reserved Taskfeed name")
-    const adoptedExisting = Boolean(existing[0])
-    // A task branch that already exists is recovery of an interrupted/assigned
-    // branch: never refresh or move its base.
-    const branchAlreadyExists = await this.branchExists(branch)
+    if (input.plan) return await this.recover(input.plan, branch, name)
 
-    let baseBranchName: string | undefined
-    let baseSHA: string | undefined
-    if (!adoptedExisting && !branchAlreadyExists) {
-      // Resolve and fetch the configured base before creating anything. A missing
-      // remote/branch or failed fetch throws here, before worktree creation.
-      baseBranchName = await this.resolveBaseName(input.baseBranch)
-      await this.fetchBase(baseBranchName)
-      baseSHA = await this.resolveBaseSHA(baseBranchName)
+    if (await this.branchDirectory(branch)) {
+      throw new WorkspacePreparationError(
+        "base_unrecorded",
+        `Task branch ${branch} already exists but its original base was never recorded. Taskfeed will not recompute the base from a mutable ref or the task HEAD.`,
+        false,
+      )
+    }
+    // A branch without a registered worktree is an interrupted or legacy task.
+    // Never fetch a new base and adopt it: that would invent a new original base.
+    if (await this.branchExists(branch)) {
+      throw new WorkspacePreparationError(
+        "base_unrecorded",
+        `Task branch ${branch} already exists without a recorded base plan. Inspect it and restore the job record; Taskfeed will not recompute its original base or create a new worktree.`,
+        false,
+      )
+    }
+    const reserved = (await this.options.worktree.list({ projectID: this.options.projectID }))
+      .filter((item) => path.basename(item.directory) === name)
+    if (reserved.length > 1) {
+      throw new WorkspacePreparationError("workspace_conflict", `Multiple OpenCode worktrees have the reserved Taskfeed name ${name}`, false)
+    }
+    if (reserved.length === 1) {
+      throw new WorkspacePreparationError(
+        "workspace_conflict",
+        `Reserved worktree directory ${reserved[0]!.directory} exists without a recorded Taskfeed base plan. Inspect it and retry after restoring the job record; Taskfeed will not delete or reset it.`,
+        false,
+      )
     }
 
-    const created = existing[0] ?? await this.options.worktree.create({
-      projectID: this.options.projectID,
+    const remote = await this.effectiveRemote()
+    const baseBranch = input.baseBranch
+      ? assertSafeRef(input.baseBranch, "configured workspace base branch")
+      : remote
+        ? await this.remoteDefaultBranch(remote)
+        : await this.localDefaultBranch()
+    if (remote) {
+      await this.fetchBase(remote, baseBranch)
+    }
+    const baseCommit = await this.baseSHA(
+      remote ? `refs/remotes/${remote}/${baseBranch}` : `refs/heads/${baseBranch}`,
+      remote
+        ? `Fetched base ${remote}/${baseBranch} did not resolve to a commit`
+        : `Local-only base branch ${baseBranch} is unavailable in the canonical checkout`,
+    )
+    const plan: WorkspacePlan = {
+      branch,
       name,
-      ...(baseSHA === undefined ? {} : { branch: baseSHA }),
-    })
-    const requestedDirectory = path.resolve(created.directory)
-    if (await sameDirectory(requestedDirectory, this.options.canonicalDirectory)) {
-      throw new Error("OpenCode returned the canonical checkout instead of a worktree")
+      baseBranch,
+      baseSHA: baseCommit,
+      ...(remote === undefined ? {} : { remote }),
+      plannedAt: this.now(),
     }
-    const directoryInfo = await lstat(requestedDirectory)
-    if (!directoryInfo.isDirectory() || directoryInfo.isSymbolicLink()) {
-      throw new Error("OpenCode returned a worktree path that is not a real directory")
-    }
-    const directory = await realpath(requestedDirectory)
-    try {
-      const exists = branchAlreadyExists || await this.branchExists(branch)
-      const args = exists
-        ? ["switch", branch]
-        : baseSHA === undefined
-          ? ["switch", "-c", branch]
-          : ["switch", "-c", branch, baseSHA]
-      const switched = await this.options.runner.run("git", args, {
-        cwd: directory,
-        timeoutMs: 30_000,
-        env: { GIT_TERMINAL_PROMPT: "0" },
-      })
-      if (switched.exitCode !== 0) throw new CommandFailure(switched)
-      await this.assertOwned(directory, branch)
-      const head = (await this.git(directory, ["rev-parse", "HEAD"])).trim()
-      const currentBranch = (await this.git(directory, ["rev-parse", "--abbrev-ref", "HEAD"])).trim()
-      if (currentBranch !== branch) {
-        throw new Error(`Created worktree is on ${currentBranch}, expected ${branch}`)
-      }
-      if (!adoptedExisting && !branchAlreadyExists && baseSHA !== undefined && head !== baseSHA) {
-        throw new Error("Created worktree HEAD does not match the resolved base commit")
-      }
-      if (baseSHA === undefined) {
-        baseSHA = await this.mergeBaseForExisting(input.baseBranch, branch, directory, head)
-      }
-      return {
-        directory,
-        branch,
-        baseSHA,
-        strategy: "opencode-worktree",
-        createdAt: this.now(),
-      }
-    } catch (error) {
-      if (!existing[0]) await this.removeOwned(directory).catch(() => undefined)
-      throw error
-    }
+    // Persist the selected base before any worktree side effect so an
+    // interrupted preparation can never invent a different original base.
+    if (!input.onPlan) throw new Error("Taskfeed requires the workspace plan to be persisted before worktree creation")
+    await input.onPlan(plan)
+    const directory = await this.createAndSwitch(name, branch, plan.baseSHA)
+    return { directory, branch, baseBranch: plan.baseBranch, baseSHA: plan.baseSHA, strategy: "opencode-worktree", createdAt: this.now() }
   }
 
   async state(workspace: Workspace): Promise<WorkspaceState> {
@@ -170,124 +163,285 @@ export class NativeWorkspaceProvider implements WorkspaceProvider {
     })
   }
 
-  private async resolveBaseName(baseBranch?: string): Promise<string> {
-    if (baseBranch) return baseBranch
-    const remote = this.options.remote
-    if (remote) {
-      if (!(await this.gitRemoteExists(remote))) {
-        throw new Error(`Configured workspace remote is unavailable: ${remote}`)
-      }
-      try {
-        const ref = (await this.git(this.options.canonicalDirectory, ["symbolic-ref", `refs/remotes/${remote}/HEAD`])).trim()
-        const prefix = `refs/remotes/${remote}/`
-        if (ref.startsWith(prefix)) return ref.slice(prefix.length)
-      } catch {
-        // Fall through to common default branch names below.
-      }
-      for (const candidate of ["main", "master"]) {
-        if (await this.refExists(`refs/remotes/${remote}/${candidate}`)) return candidate
-      }
-      // No local tracking ref yet: ask the remote for its HEAD/default branch.
-      try {
-        const result = await this.options.runner.run("git", ["ls-remote", "--symref", remote, "HEAD"], {
-          cwd: this.options.canonicalDirectory,
-          timeoutMs: 15_000,
-          env: { GIT_TERMINAL_PROMPT: "0" },
-        })
-        if (result.exitCode === 0) {
-          const match = result.stdout.match(/^ref:\s+refs\/heads\/(\S+)\s+HEAD/mu)
-          if (match?.[1]) return match[1]
-        }
-      } catch {
-        // Fall through to the final default guess below.
-      }
-      // Let fetchBase/resolveBaseSHA report a precise error if this guess is wrong.
-      return "main"
+  private async recover(plan: WorkspacePlan, branch: string, name: string): Promise<Workspace> {
+    if (plan.branch !== branch) {
+      throw new WorkspacePreparationError(
+        "workspace_conflict",
+        `Recorded workspace branch ${plan.branch} does not match the assigned branch ${branch}`,
+        false,
+      )
     }
-    // Intentionally local-only repository: resolve from the local checkout without
-    // fetching. This is the only mode that does not require a remote.
-    try {
-      const branch = (await this.git(this.options.canonicalDirectory, ["symbolic-ref", "--short", "HEAD"])).trim()
-      if (branch && branch !== "HEAD") return branch
-    } catch {
-      // Fall through to common default branch names below.
+    await this.assertCommitExists(plan.baseSHA)
+
+    const registered = await this.branchDirectory(branch)
+    if (registered) {
+      await this.assertOwned(registered, branch)
+      await this.assertAncestor(plan.baseSHA, "HEAD", registered)
+      return this.workspace(registered, plan)
     }
-    for (const candidate of ["main", "master"]) {
-      if (await this.refExists(`refs/heads/${candidate}`)) return candidate
+
+    const reserved = (await this.options.worktree.list({ projectID: this.options.projectID }))
+      .filter((item) => path.basename(item.directory) === plan.name)
+    if (reserved.length > 1) {
+      throw new WorkspacePreparationError("workspace_conflict", `Multiple worktrees use the recorded Taskfeed name ${plan.name}`, false)
     }
-    throw new Error("Could not resolve a default base branch from the local checkout")
+    if (reserved.length === 1) {
+      const entry = reserved[0]!
+      const directory = await this.validateDirectory(entry.directory)
+      if (!(await this.isLinkedWorktree(directory))) {
+        throw new WorkspacePreparationError(
+          "workspace_conflict",
+          `Reserved directory ${directory} is not a linked Git worktree of the canonical checkout. Inspect it manually; nothing was deleted.`,
+          false,
+        )
+      }
+      const head = await this.revParse(directory, "HEAD")
+      const status = await this.git(directory, ["status", "--porcelain=v1", "--untracked-files=all"])
+      if (head !== plan.baseSHA || status.trim() !== "") {
+        throw new WorkspacePreparationError(
+          "workspace_conflict",
+          `Reserved worktree ${directory} is not a clean checkout of the recorded base ${plan.baseSHA}. Inspect it manually; nothing was deleted.`,
+          false,
+        )
+      }
+      await this.switchToBranch(directory, branch, plan.baseSHA)
+      return this.workspace(directory, plan)
+    }
+
+    // A branch without a worktree means an earlier creation was interrupted
+    // after the branch was written. Attach it without recreating or moving it.
+    if (await this.branchExists(branch)) {
+      await this.assertAncestor(plan.baseSHA, `refs/heads/${branch}`, this.options.canonicalDirectory)
+    }
+    const directory = await this.createAndSwitch(name, branch, plan.baseSHA)
+    if (!(await this.branchExists(branch))) {
+      throw new WorkspacePreparationError("worktree_invalid", `Recovered worktree for ${branch} is missing its branch`, false)
+    }
+    await this.assertOwned(directory, branch)
+    await this.assertAncestor(plan.baseSHA, "HEAD", directory)
+    return this.workspace(directory, plan)
   }
 
-  private async fetchBase(baseBranch: string): Promise<void> {
-    const remote = this.options.remote
-    if (!remote) return
-    if (!(await this.gitRemoteExists(remote))) {
-      throw new Error(`Configured workspace remote is unavailable: ${remote}`)
+  private workspace(directory: string, plan: WorkspacePlan): Workspace {
+    return {
+      directory,
+      branch: plan.branch,
+      baseBranch: plan.baseBranch,
+      baseSHA: plan.baseSHA,
+      strategy: "opencode-worktree",
+      createdAt: this.now(),
     }
+  }
+
+  /** Whether the repository has a usable configured remote; no remotes means local-only. */
+  private async effectiveRemote(): Promise<string | undefined> {
+    const remotes = (await this.git(this.options.canonicalDirectory, ["remote"]))
+      .split(/\r?\n/u)
+      .map((value) => value.trim())
+      .filter(Boolean)
+    if (remotes.length === 0) return undefined
+    const remote = this.options.remote ?? "origin"
+    if (!remotes.includes(remote)) {
+      throw new WorkspacePreparationError(
+        "remote_unavailable",
+        `Configured workspace remote "${remote}" is not available in ${this.options.canonicalDirectory}. Add the remote or set publication.remote; Taskfeed will not create the task branch from a local branch or stale tracking ref.`,
+        false,
+      )
+    }
+    return remote
+  }
+
+  private async remoteDefaultBranch(remote: string): Promise<string> {
+    const result = await this.options.runner.run("git", ["ls-remote", "--symref", remote, "HEAD"], {
+      cwd: this.options.canonicalDirectory,
+      timeoutMs: 30_000,
+      env: { GIT_TERMINAL_PROMPT: "0" },
+    })
+    if (result.exitCode !== 0 || result.truncated) {
+      const detail = redact(result.stderr).trim().slice(0, 500) || "git ls-remote failed"
+      throw /does not appear to be a git repository/iu.test(result.stderr)
+        ? new WorkspacePreparationError(
+            "remote_unavailable",
+            `Configured workspace remote "${remote}" is not a Git repository: ${detail}`,
+            false,
+          )
+        : new WorkspacePreparationError(
+            "fetch_failed",
+            `Could not resolve the default branch of remote "${remote}": ${detail}`,
+            true,
+          )
+    }
+    const match = result.stdout.match(/^ref:\s+refs\/heads\/(\S+)\s+HEAD/mu)
+    if (!match?.[1]) {
+      throw new WorkspacePreparationError(
+        "default_branch_unresolved",
+        `Remote "${remote}" did not report a default HEAD branch. Set workspace.base_branch explicitly; Taskfeed will not guess main or use a stale tracking ref.`,
+        false,
+      )
+    }
+    return assertSafeRef(match[1], `default branch of remote "${remote}"`)
+  }
+
+  private async localDefaultBranch(): Promise<string> {
+    const result = await this.options.runner.run("git", ["symbolic-ref", "--quiet", "--short", "HEAD"], {
+      cwd: this.options.canonicalDirectory,
+      timeoutMs: 10_000,
+    })
+    const branch = result.stdout.trim()
+    if (result.exitCode === 0 && branch && branch !== "HEAD") return assertSafeRef(branch, "local checkout branch")
+    throw new WorkspacePreparationError(
+      "default_branch_unresolved",
+      "This repository has no Git remotes (local-only mode), and the canonical checkout has no current branch. Configure workspace.base_branch explicitly.",
+      false,
+    )
+  }
+
+  private async fetchBase(remote: string, baseBranch: string): Promise<void> {
     const tracking = `refs/remotes/${remote}/${baseBranch}`
     const fetched = await this.options.runner.run(
       "git",
-      ["fetch", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head", "--", remote, `refs/heads/${baseBranch}:${tracking}`],
+      ["fetch", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head", "--", remote, `+refs/heads/${baseBranch}:${tracking}`],
       { cwd: this.options.canonicalDirectory, timeoutMs: 30_000, env: { GIT_TERMINAL_PROMPT: "0" } },
     )
-    if (fetched.exitCode !== 0 || fetched.truncated) throw new CommandFailure(fetched)
+    if (fetched.exitCode === 0 && !fetched.truncated) return
+    const detail = redact(fetched.stderr).trim().slice(0, 500) || "git fetch failed"
+    if (/couldn't find remote ref|remote ref does not exist/iu.test(fetched.stderr)) {
+      throw new WorkspacePreparationError(
+        "base_branch_missing",
+        `Remote "${remote}" has no branch ${baseBranch}. Configure workspace.base_branch or the remote's default branch; Taskfeed will not fall back to a local ref.`,
+        false,
+      )
+    }
+    if (/does not appear to be a git repository/iu.test(fetched.stderr)) {
+      throw new WorkspacePreparationError(
+        "remote_unavailable",
+        `Configured workspace remote "${remote}" is not a Git repository: ${detail}`,
+        false,
+      )
+    }
+    throw new WorkspacePreparationError(
+      "fetch_failed",
+      `Could not fetch ${baseBranch} from remote "${remote}": ${detail}`,
+      true,
+    )
   }
 
-  private async resolveBaseSHA(baseBranch: string): Promise<string> {
-    const remote = this.options.remote
-    const ref = remote ? `refs/remotes/${remote}/${baseBranch}` : `refs/heads/${baseBranch}`
-    const result = await this.options.runner.run("git", ["rev-parse", "--verify", `${ref}^{commit}`], {
-      cwd: this.options.canonicalDirectory,
-      timeoutMs: 10_000,
-    })
-    if (result.exitCode !== 0) throw new Error(`Configured workspace base branch is unavailable: ${baseBranch}`)
-    return result.stdout.trim()
+  private async baseSHA(ref: string, missingMessage: string): Promise<string> {
+    const sha = await this.revParse(this.options.canonicalDirectory, `${ref}^{commit}`, true)
+    if (!SHA.test(sha)) throw new WorkspacePreparationError("base_branch_missing", missingMessage, false)
+    return sha
   }
 
-  private async mergeBaseForExisting(
-    baseBranch: string | undefined,
-    taskBranch: string,
-    directory?: string,
-    head?: string,
-  ): Promise<string> {
+  private async createAndSwitch(name: string, branch: string, baseSHA: string): Promise<string> {
+    let created: { directory: string }
     try {
-      const baseName = await this.resolveBaseName(baseBranch)
-      const ref = this.options.remote
-        ? `refs/remotes/${this.options.remote}/${baseName}`
-        : `refs/heads/${baseName}`
-      // Ensure the ref exists before using it; otherwise fall back to HEAD.
-      const refCheck = await this.options.runner.run("git", ["rev-parse", "--verify", `${ref}^{commit}`], {
-        cwd: this.options.canonicalDirectory,
-        timeoutMs: 10_000,
-      })
-      if (refCheck.exitCode !== 0) throw new Error("base ref unavailable")
-      const mergeBase = (await this.git(this.options.canonicalDirectory, ["merge-base", ref, taskBranch])).trim()
-      return mergeBase
-    } catch {
-      if (head) return head
-      if (directory) {
-        const result = await this.options.runner.run("git", ["rev-parse", "HEAD"], { cwd: directory, timeoutMs: 10_000 })
-        if (result.exitCode === 0) return result.stdout.trim()
+      created = await this.options.worktree.create({ projectID: this.options.projectID, name, branch: baseSHA })
+    } catch (error) {
+      throw new WorkspacePreparationError(
+        "worktree_invalid",
+        `Could not create the Taskfeed worktree: ${redact(error instanceof Error ? error.message : String(error)).slice(0, 500)}`,
+        true,
+        { cause: error },
+      )
+    }
+    const requestedDirectory = path.resolve(created.directory)
+    let directory: string
+    try {
+      directory = await this.validateDirectory(requestedDirectory)
+      if (path.basename(directory) !== name) {
+        throw new WorkspacePreparationError(
+          "workspace_conflict",
+          `OpenCode created ${directory} instead of the reserved Taskfeed name ${name}`,
+          false,
+        )
       }
-      throw new Error("Could not resolve the original base commit for the existing worktree")
+      const existing = await this.switchToBranch(directory, branch, baseSHA)
+      await this.assertOwned(directory, branch)
+      const head = await this.revParse(directory, "HEAD")
+      if (!existing && head !== baseSHA) {
+        throw new WorkspacePreparationError("worktree_invalid", "Created worktree HEAD does not match the fetched base commit", false)
+      }
+      return directory
+    } catch (error) {
+      if (requestedDirectory && !(await sameDirectory(requestedDirectory, this.options.canonicalDirectory).catch(() => true))) {
+        await this.removeOwned(requestedDirectory).catch(() => undefined)
+      }
+      throw error
     }
   }
 
-  private async gitRemoteExists(remote: string): Promise<boolean> {
-    try {
-      const output = await this.git(this.options.canonicalDirectory, ["remote"])
-      return output.split(/\r?\n/u).map((value) => value.trim()).includes(remote)
-    } catch {
-      return false
+  private async switchToBranch(directory: string, branch: string, baseSHA: string): Promise<boolean> {
+    const existing = await this.branchExists(branch)
+    if (existing) {
+      await this.assertAncestor(baseSHA, `refs/heads/${branch}`, this.options.canonicalDirectory)
+      await this.git(directory, ["switch", branch])
+      return true
     }
+    await this.git(directory, ["switch", "-c", branch, baseSHA])
+    return false
   }
 
-  private async refExists(ref: string): Promise<boolean> {
-    const result = await this.options.runner.run("git", ["rev-parse", "--verify", `${ref}^{commit}`], {
+  private async validateDirectory(requestedDirectory: string): Promise<string> {
+    if (await sameDirectory(requestedDirectory, this.options.canonicalDirectory).catch(() => false)) {
+      throw new WorkspacePreparationError("worktree_invalid", "OpenCode returned the canonical checkout instead of a worktree", false)
+    }
+    const directoryInfo = await lstat(requestedDirectory).catch((error: NodeJS.ErrnoException) => {
+      if (error.code === "ENOENT") {
+        throw new WorkspacePreparationError("worktree_invalid", "OpenCode reported a worktree path that does not exist", false)
+      }
+      throw error
+    })
+    if (!directoryInfo.isDirectory() || directoryInfo.isSymbolicLink()) {
+      throw new WorkspacePreparationError("worktree_invalid", "OpenCode returned a worktree path that is not a real directory", false)
+    }
+    return await realpath(requestedDirectory)
+  }
+
+  private async assertCommitExists(sha: string): Promise<void> {
+    const result = await this.options.runner.run("git", ["cat-file", "-e", `${sha}^{commit}`], {
       cwd: this.options.canonicalDirectory,
       timeoutMs: 10_000,
     })
-    return result.exitCode === 0
+    if (result.exitCode !== 0) {
+      throw new WorkspacePreparationError(
+        "base_mismatch",
+        `The recorded original base ${sha} is no longer present in the repository. Restore the object before recovering this worktree.`,
+        false,
+      )
+    }
+  }
+
+  private async assertAncestor(ancestor: string, descendant: string, cwd: string): Promise<void> {
+    const result = await this.options.runner.run("git", ["merge-base", "--is-ancestor", ancestor, descendant], {
+      cwd,
+      timeoutMs: 10_000,
+    })
+    if (result.exitCode === 0) return
+    if (result.exitCode === 1) {
+      throw new WorkspacePreparationError(
+        "base_mismatch",
+        `Existing task history does not descend from the recorded original base ${ancestor}. Taskfeed will not rebase, merge or reset the worktree; inspect it manually.`,
+        false,
+      )
+    }
+    throw new CommandFailure(result)
+  }
+
+  private async revParse(cwd: string, ref: string, optional = false): Promise<string> {
+    const result = await this.options.runner.run("git", ["rev-parse", "--verify", ref], { cwd, timeoutMs: 10_000 })
+    if (result.exitCode === 0) return result.stdout.trim()
+    if (optional) return ""
+    throw new CommandFailure(result)
+  }
+
+  private async isLinkedWorktree(directory: string): Promise<boolean> {
+    const raw = await this.git(this.options.canonicalDirectory, ["worktree", "list", "--porcelain", "-z"])
+    for (const record of raw.split("\0\0")) {
+      const recordPath = record.split("\0")[0]
+      if (!recordPath?.startsWith("worktree ")) continue
+      if (await sameDirectory(recordPath.slice("worktree ".length), directory).catch(() => false)) return true
+    }
+    return false
   }
 
   private async branchExists(branch: string): Promise<boolean> {
@@ -329,6 +483,13 @@ export class NativeWorkspaceProvider implements WorkspaceProvider {
     if (!entry) return
     await this.options.worktree.remove({ projectID: this.options.projectID, directory: entry.directory, force: false })
   }
+}
+
+function assertSafeRef(value: string, label: string): string {
+  if (!SAFE_REF.test(value) || value.startsWith("/") || value.endsWith("/") || value.includes("..")) {
+    throw new WorkspacePreparationError("base_branch_missing", `Invalid ${label}: ${value}`, false)
+  }
+  return value
 }
 
 async function sameDirectory(first: string, second: string): Promise<boolean> {

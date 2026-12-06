@@ -48,7 +48,7 @@ class FakeGitHubClient {
   }
 }
 
-async function fixture() {
+async function fixture(options: { baseBranch?: string } = {}) {
   const root = await mkdtemp(path.join(os.tmpdir(), "taskfeed-publish-"))
   dirs.push(root)
   const remote = path.join(root, "remote.git")
@@ -88,6 +88,7 @@ async function fixture() {
     logger: new MemoryLogger(),
     repository: "owner/repo",
     canonicalDirectory: repo,
+    ...(options.baseBranch === undefined ? {} : { baseBranch: options.baseBranch }),
     remote: "origin",
     branchPrefix: "taskfeed/",
     protectedPaths: [".taskfeed.yaml", ".taskfeed/config.yaml", ".env", "**/.env", "*.key", "**/*.key"],
@@ -138,6 +139,120 @@ describe("GitHub publication", () => {
     expect(result.headSHA).toBe(headSHA)
     expect(result.pullRequestURL).toContain("/pull/1")
     expect(await git(repo, "ls-remote", "--heads", "origin", workspace.branch)).toContain(headSHA)
+  })
+
+  it("uses the recorded workspace base branch instead of origin/HEAD or the GitHub default", async () => {
+    const { workspace, headSHA, publisher, repo, client } = await fixture()
+    await git(repo, "branch", "release", "main")
+    await git(repo, "push", "-q", "origin", "release")
+    await git(repo, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/release")
+    const result = await publisher.publish({
+      jobID: "job-base",
+      repository: "owner/repo",
+      issueNumber: 1,
+      issueURL: "https://github.com/owner/repo/issues/1",
+      title: "Base selection",
+      branch: workspace.branch,
+      baseSHA: workspace.baseSHA,
+      baseBranch: "main",
+      headSHA,
+      workspace,
+      summary: "Uses the recorded base.",
+      evidence: [],
+    })
+    expect(result.status).toBe("published")
+    expect(client.pulls[0]?.base.ref).toBe("main")
+  })
+
+  it("prefers publication.base_branch over the recorded workspace base for the pull request base", async () => {
+    const { workspace, headSHA, publisher, repo, client } = await fixture({ baseBranch: "release" })
+    await git(repo, "branch", "release", "main")
+    await git(repo, "push", "-q", "origin", "release")
+    const result = await publisher.publish({
+      jobID: "job-configured-base",
+      repository: "owner/repo",
+      issueNumber: 1,
+      issueURL: "https://github.com/owner/repo/issues/1",
+      title: "Configured base",
+      branch: workspace.branch,
+      baseSHA: workspace.baseSHA,
+      baseBranch: "main",
+      headSHA,
+      workspace,
+      summary: "Uses the configured publication base.",
+      evidence: [],
+    })
+    expect(result.status).toBe("published")
+    expect(client.pulls[0]?.base.ref).toBe("release")
+  })
+
+  it("falls back to the GitHub default branch, not a stale local remote HEAD", async () => {
+    const { workspace, headSHA, publisher, repo, client } = await fixture()
+    await git(repo, "branch", "release", "main")
+    await git(repo, "push", "-q", "origin", "release")
+    await git(repo, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/release")
+    const result = await publisher.publish({
+      jobID: "job-default-base",
+      repository: "owner/repo",
+      issueNumber: 1,
+      issueURL: "https://github.com/owner/repo/issues/1",
+      title: "Default base",
+      branch: workspace.branch,
+      baseSHA: workspace.baseSHA,
+      headSHA,
+      workspace,
+      summary: "Uses the GitHub default.",
+      evidence: [],
+    })
+    expect(result.status).toBe("published")
+    expect(client.pulls[0]?.base.ref).toBe("main")
+  })
+
+  it("reports a task branch that is behind its remote branch without rebasing", async () => {
+    const { workspace, headSHA, publisher, tree } = await fixture()
+    await git(tree, "push", "-q", "origin", `HEAD:refs/heads/${workspace.branch}`)
+    const newer = await git(tree, "commit-tree", `${headSHA}^{tree}`, "-p", headSHA, "-m", "remote newer commit")
+    await git(tree, "push", "-q", "origin", `${newer}:refs/heads/${workspace.branch}`)
+    const result = await publisher.publish({
+      jobID: "job-behind",
+      repository: "owner/repo",
+      issueNumber: 1,
+      issueURL: "https://github.com/owner/repo/issues/1",
+      title: "Behind",
+      branch: workspace.branch,
+      baseSHA: workspace.baseSHA,
+      headSHA,
+      workspace,
+      summary: "Behind remote.",
+      evidence: [],
+    })
+    expect(result.status).toBe("failed")
+    expect(result.error).toMatch(/behind/iu)
+    expect(result.error).toMatch(/does not rebase/iu)
+    expect(await git(tree, "rev-parse", "HEAD")).toBe(headSHA)
+  })
+
+  it("reports a diverged task branch without resetting or force-pushing it", async () => {
+    const { workspace, headSHA, publisher, tree } = await fixture()
+    const remoteOnly = await git(tree, "commit-tree", `${workspace.baseSHA}^{tree}`, "-p", workspace.baseSHA, "-m", "remote only")
+    await git(tree, "push", "-q", "origin", `${remoteOnly}:refs/heads/${workspace.branch}`)
+    const result = await publisher.publish({
+      jobID: "job-diverged",
+      repository: "owner/repo",
+      issueNumber: 1,
+      issueURL: "https://github.com/owner/repo/issues/1",
+      title: "Diverged",
+      branch: workspace.branch,
+      baseSHA: workspace.baseSHA,
+      headSHA,
+      workspace,
+      summary: "Diverged from remote.",
+      evidence: [],
+    })
+    expect(result.status).toBe("failed")
+    expect(result.error).toMatch(/diverged/iu)
+    expect(result.error).toMatch(/does not rebase/iu)
+    expect(await git(tree, "rev-parse", "HEAD")).toBe(headSHA)
   })
 
   it("blocks nested protected files, binary secrets, generated artifacts, renamed secrets and oversized files", async () => {

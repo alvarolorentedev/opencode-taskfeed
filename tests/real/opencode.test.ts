@@ -539,6 +539,7 @@ function mockModelServer() {
 async function makeRepo(input: {
   execution: "agent" | "workflow"
   publication: boolean
+  withRemote?: boolean
   workflow?: boolean
   workflowKind?: "plan" | "implementation" | "inventory"
   modelBaseUrl?: string
@@ -687,12 +688,13 @@ ${
   await git(project, "add", ".")
   await git(project, "commit", "-qm", "fixture")
   const baseSHA = await git(project, "rev-parse", "HEAD")
-  if (input.publication) {
+  if (input.publication || input.withRemote) {
     const remote = path.join(root, "remote.git")
     await mkdir(remote)
     await git(remote, "init", "--bare", "-q")
     await git(project, "remote", "add", "origin", remote)
     await git(project, "push", "-q", "-u", "origin", "main")
+    await git(remote, "symbolic-ref", "HEAD", "refs/heads/main")
     await git(project, "remote", "set-head", "origin", "main")
   }
   const fake = await writeFakeGh(root)
@@ -779,6 +781,55 @@ describe.skipIf(!enabled)("real OpenCode runtime", () => {
       await modelServer.close()
     }
   }, 180_000)
+
+  it("creates a fresh remote base worktree while the canonical checkout stays stale", async () => {
+    const modelPort = await freePort()
+    const modelServer = mockModelServer()
+    const model = await modelServer.start(modelPort)
+    const repo = await makeRepo({
+      execution: "agent",
+      publication: false,
+      withRemote: true,
+      modelBaseUrl: model.url,
+    })
+    const tree = await git(repo.project, "rev-parse", `${repo.baseSHA}^{tree}`)
+    const remoteTip = await git(repo.project, "commit-tree", tree, "-p", repo.baseSHA, "-m", "advance remote main")
+    await git(repo.project, "push", "-q", "origin", `${remoteTip}:refs/heads/main`)
+    await git(repo.project, "update-ref", "refs/remotes/origin/main", repo.baseSHA)
+    await writeFile(path.join(repo.project, "README.md"), "dirty canonical checkout\n")
+    const server = await startServer({
+      root: repo.root,
+      project: repo.project,
+      xdg: repo.xdg,
+      fakeRoot: repo.fake.fakeRoot,
+      port: await freePort(),
+    })
+    try {
+      await new Promise((resolve) => setTimeout(resolve, 8_000))
+      await server.session(repo.project)
+      const first = await waitFor(async () => {
+        const snapshot = await server.rpc("taskfeed", "getSnapshot", {}, repo.project)
+        const job = snapshot.jobs[0]
+        return job?.sessionID && job.status === "blocked" ? { snapshot, job } : undefined
+      }, 90_000, "fresh remote execution session").catch(async (error) => {
+        await reportNativeFailure(server, repo.project, "fresh remote execution")
+        throw error
+      })
+      expect(first.job.publication?.status).toBe("disabled")
+      const auth = { authorization: `Basic ${Buffer.from(`opencode:${server.password}`).toString("base64")}` }
+      const session = (await fetch(`${server.base}/api/session/${first.job.sessionID}`, { headers: auth }).then((response) =>
+        response.json(),
+      )) as any
+      const worktree = session.data.location.directory as string
+      expect(worktree).not.toBe(repo.project)
+      expect(await git(worktree, "rev-parse", "HEAD^")).toBe(remoteTip)
+      expect(await git(repo.project, "rev-parse", "HEAD")).toBe(repo.baseSHA)
+      expect(await readFile(path.join(repo.project, "README.md"), "utf8")).toBe("dirty canonical checkout\n")
+    } finally {
+      await server.close()
+      await modelServer.close()
+    }
+  }, 120_000)
 
   it("opens the centralized Taskfeed dashboard and drills into a registered project in the real TUI", async () => {
     const repo = await makeRepo({ execution: "agent", publication: false })

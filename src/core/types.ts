@@ -30,11 +30,26 @@ export type ExecutionMode = z.infer<typeof ExecutionModeSchema>
 export const WorkspaceSchema = z.object({
   directory: z.string().min(1),
   branch: z.string().min(1),
+  baseBranch: z.string().min(1).optional(),
   baseSHA: z.string().min(1),
   strategy: z.string().min(1),
   createdAt: z.number().int().nonnegative(),
 })
 export type Workspace = z.infer<typeof WorkspaceSchema>
+
+/**
+ * Resolved before a worktree is created and persisted first, so an interrupted
+ * preparation recovers the exact original base instead of recomputing it.
+ */
+export const WorkspacePlanSchema = z.object({
+  branch: z.string().min(1),
+  name: z.string().min(1),
+  baseBranch: z.string().min(1),
+  baseSHA: z.string().regex(/^[0-9a-f]{40}$/u),
+  remote: z.string().min(1).optional(),
+  plannedAt: z.number().int().nonnegative(),
+})
+export type WorkspacePlan = z.infer<typeof WorkspacePlanSchema>
 
 export const AdmissionAuthorizationSchema = z.object({
   repository: z.string(),
@@ -239,6 +254,10 @@ export const JobSchema = z.object({
   idempotencyKey: z.string().min(1),
   execution: ExecutionModeSchema,
   workspace: WorkspaceSchema.nullable(),
+  /** Durable base decision written before any worktree side effect. */
+  workspacePlan: WorkspacePlanSchema.optional(),
+  /** Consecutive workspace preparation failures; manual retry resets it. */
+  preparationFailures: z.number().int().nonnegative().optional(),
   executionRef: ExecutionRefSchema.nullable(),
   launch: z.enum(["preparing", "admitting"]).optional(),
   completion: z.object({

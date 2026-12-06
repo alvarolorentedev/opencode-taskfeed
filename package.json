@@ -30,7 +30,7 @@
     "test:unit": "vitest run tests/unit",
     "test:integration": "vitest run tests/integration",
     "test:real": "vitest run tests/real",
-    "test:real:native": "RUN_REAL_OPENCODE=1 vitest run tests/real/opencode.test.ts -t 'native agent|draft PR'",
+    "test:real:native": "RUN_REAL_OPENCODE=1 vitest run tests/real/opencode.test.ts -t 'native agent|draft PR|fresh remote base'",
     "test:real:flowgraph": "RUN_REAL_OPENCODE=1 vitest run tests/real/opencode.test.ts -t 'Flowgraph'",
     "test:real:github": "vitest run tests/real/github.test.ts",
     "check:version": "bun run scripts/release.ts check-version",

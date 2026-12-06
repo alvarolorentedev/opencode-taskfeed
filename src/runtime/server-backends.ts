@@ -141,7 +141,6 @@ export class ServerBackendsProvider implements BackendsProvider {
       executors,
       workspace,
       publisher,
-      defaultBranch: config.workspace.base_branch ?? config.publication.base_branch ?? "main",
     }
   }
 }

@@ -1,4 +1,4 @@
-import { PreAdmissionError } from "../core/ports.js"
+import { PreAdmissionError, WorkspacePreparationError } from "../core/ports.js"
 import type {
   CapacityPort,
   ExecutionInspectionInput,
@@ -71,6 +71,7 @@ const DISPATCH_TIMEOUT_MS = 120_000
 const CANCEL_RETRY_MS = 60_000
 const MAX_CANCEL_ATTEMPTS = 3
 const CONTROL_OUTCOME_TTL_MS = 15 * 60_000
+const MAX_WORKSPACE_PREPARATION_FAILURES = 4
 
 
 export interface EngineOptions {
@@ -285,7 +286,7 @@ export class TaskfeedEngine {
           } else if (ACTIVE.has(job.status) && (job.status !== "blocked" || job.capacity)) {
             await this.reconcileActive(job, loaded.backends)
           } else if (job.status === "failed" && enabled && !settings.paused && job.retryAt !== undefined && job.retryAt <= now && job.attempts < config.limits.max_attempts + job.extraAttemptsUsed) {
-            await this.retry(job.jobID)
+            await this.retry(job.jobID, false, false, false)
           }
         })
       }
@@ -823,7 +824,7 @@ export class TaskfeedEngine {
     await this.retry(jobID, false, true)
   }
 
-  async retry(jobID: string, authorizeExtraAttempt = false, continueExistingWork = false): Promise<void> {
+  async retry(jobID: string, authorizeExtraAttempt = false, continueExistingWork = false, manual = true): Promise<void> {
     this.assertSchedulerOwner("retry a job")
     await this.requireLeader("retry a job")
     let job = await this.options.store.get(jobID)
@@ -877,6 +878,7 @@ export class TaskfeedEngine {
         blocker: null,
         retryAt: undefined,
         lastError: undefined,
+        ...(manual ? { preparationFailures: undefined } : {}),
         completedAt: undefined,
         completion: undefined,
         recovery: current.workspace ? {
@@ -1491,8 +1493,7 @@ export class TaskfeedEngine {
     if (this.preparedHash === backend.config.contentHash && this.prepared) return true
     if (this.preparedHash === backend.config.contentHash && this.now() < this.prepareRetryAt) return false
     try {
-      const validation = await backend.source.validate()
-      backend.defaultBranch = backend.config.config.workspace.base_branch ?? validation.defaultBranch
+      await backend.source.validate()
       const labels = [
         ...backend.config.config.source.labels,
         ...Object.values(backend.config.config.source.status_labels),
@@ -1572,9 +1573,12 @@ export class TaskfeedEngine {
   private async reconcileActive(job: Job, backend: ReadyBackends): Promise<void> {
     if (job.status === "starting" && job.launch === "preparing" && !job.executionRef) {
       if (!(await this.releaseCapacity(job))) return
+      // The attempt is only incremented at admission, so a crash while
+      // preparing does not consume an implementation attempt. The persisted
+      // workspace plan, if any, is kept for the next dispatch to recover from.
       await this.options.store.mutate(job.jobID, (current) =>
         transition(current, "queued", "Recovered before execution admission", this.now(), {
-          attempts: current.attempts - 1, capacity: null, launch: undefined,
+          capacity: null, launch: undefined,
         }),
       )
       return
@@ -2417,9 +2421,10 @@ export class TaskfeedEngine {
       return false
     }
     const attempt = job.attempts + 1
+    // The implementation attempt is recorded only when the worktree has been
+    // prepared and the provider is about to be admitted.
     let current = await this.options.store.mutate(job.jobID, (value) =>
-      transition(value, "starting", `Attempt ${attempt} starting`, this.now(), {
-        attempts: attempt,
+      transition(value, "starting", `Attempt ${attempt} preparing`, this.now(), {
         launch: "preparing",
         startedAt: this.now(),
         capacity,
@@ -2434,17 +2439,7 @@ export class TaskfeedEngine {
     let admissionPossible = false
     try {
       if (!current.workspace) {
-        const workspace = await backend.workspace.prepare({
-          jobID: current.jobID,
-          issueNumber: current.task.issueNumber,
-          title: current.task.title,
-          baseBranch: backend.config.config.workspace.base_branch ?? backend.defaultBranch,
-        })
-        current = await this.options.store.mutate(current.jobID, (value) => ({
-          ...value,
-          workspace,
-          updatedAt: this.now(),
-        }))
+        current = await this.prepareWorkspace(current, backend)
       }
       const workspace = current.workspace
       if (!workspace || !(await backend.workspace.state(workspace)).exists) {
@@ -2458,7 +2453,12 @@ export class TaskfeedEngine {
         name: current.execution.name,
         canonicalDirectory: this.options.canonicalDirectory,
       })
-      current = await this.options.store.mutate(current.jobID, (value) => ({ ...value, launch: "admitting" }))
+      current = await this.options.store.mutate(current.jobID, (value) => ({
+        ...value,
+        launch: "admitting",
+        attempts: attempt,
+        updatedAt: this.now(),
+      }))
       // Re-check ownership immediately before the provider side effect.
       if (!(await this.options.leader.isLeader())) return false
       admissionPossible = true
@@ -2529,6 +2529,14 @@ export class TaskfeedEngine {
     } catch (error) {
       if (!(await this.options.leader.isLeader())) return false
       const message = errorMessage(error)
+      if (error instanceof WorkspacePreparationError && current.workspace === null) {
+        await this.handleWorkspacePreparationFailure(current, error, backend)
+        this.addWarning(`Workspace preparation failed for ${current.taskKey}: ${message}`)
+        this.options.logger.warn("workspace preparation failed", { jobID: current.jobID, code: error.code, error: message })
+        const failed = await this.options.store.get(current.jobID)
+        if (failed) await this.isolateJob(failed, () => this.publishBlocker(failed, backend))
+        return false
+      }
       const preAdmission = error instanceof PreAdmissionError
       const partial = !preAdmission && (current.executionRef !== null || admissionPossible)
       if (partial) {
@@ -2559,15 +2567,19 @@ export class TaskfeedEngine {
           }),
         )
       } else {
+        const preAdmissionFailures = !admissionPossible && current.executionRef === null
+          ? (current.preparationFailures ?? 0) + 1
+          : (current.preparationFailures ?? 0)
         const retryable = /timeout|network|rate|temporar|unavailable|ECONN|ENOTFOUND|503|429/iu.test(message)
         const retryAt =
-          retryable && attempt < backend.config.config.limits.max_attempts
+          retryable && attempt < backend.config.config.limits.max_attempts && preAdmissionFailures < MAX_WORKSPACE_PREPARATION_FAILURES
             ? this.now() + backend.config.config.limits.retry_backoff_seconds * 1_000 * attempt
             : undefined
         await this.options.store.mutate(current.jobID, (value) =>
           transition(value, "failed", message, this.now(), {
             capacity: null,
             launch: undefined,
+            ...(preAdmissionFailures > 0 ? { preparationFailures: preAdmissionFailures } : {}),
             blocker: {
               code: "launch_failed",
               message,
@@ -2587,6 +2599,94 @@ export class TaskfeedEngine {
       if (failed) await this.isolateJob(failed, () => this.publishBlocker(failed, backend))
       return false
     }
+  }
+
+  private async prepareWorkspace(current: Job, backend: ReadyBackends): Promise<Job> {
+    const config = backend.config.config
+    const baseBranch = config.workspace.base_branch ?? config.publication.base_branch
+    const workspace = await backend.workspace.prepare({
+      jobID: current.jobID,
+      issueNumber: current.task.issueNumber,
+      title: current.task.title,
+      ...(baseBranch === undefined ? {} : { baseBranch }),
+      ...(current.workspacePlan === undefined ? {} : { plan: current.workspacePlan }),
+      onPlan: async (plan) => {
+        await this.options.store.mutate(current.jobID, (value) => ({
+          ...value,
+          workspacePlan: plan,
+          updatedAt: this.now(),
+        }))
+      },
+    })
+    return await this.options.store.mutate(current.jobID, (value) => ({
+      ...value,
+      workspace,
+      workspacePlan: undefined,
+      preparationFailures: undefined,
+      updatedAt: this.now(),
+    }))
+  }
+
+  /**
+   * A workspace preparation failure happens before any execution side effect.
+   * It never consumes an implementation attempt: transient failures retry with
+   * bounded backoff, permanent or exhausted ones block until explicit repair.
+   */
+  private async handleWorkspacePreparationFailure(
+    current: Job,
+    error: WorkspacePreparationError,
+    backend: ReadyBackends,
+  ): Promise<void> {
+    const failures = (current.preparationFailures ?? 0) + 1
+    if (!(await this.releaseCapacity(current))) {
+      await this.markAmbiguous(current)
+      await this.options.store.mutate(current.jobID, (value) =>
+        transition(value, "blocked", "Workspace preparation failed and capacity release is unconfirmed", this.now(), {
+          launch: undefined,
+          preparationFailures: failures,
+          capacity: current.capacity,
+          blocker: {
+            code: "release_unconfirmed",
+            message: error.message,
+            at: this.now(),
+            action: "Inspect local capacity state before retrying.",
+          },
+          lastError: error.message,
+        }),
+      )
+      return
+    }
+    const transient = error.transient && failures < MAX_WORKSPACE_PREPARATION_FAILURES
+    const retryAt = transient
+      ? this.now() + Math.min(3_600, backend.config.config.limits.retry_backoff_seconds * 2 ** (failures - 1)) * 1_000
+      : undefined
+    await this.options.store.mutate(current.jobID, (value) =>
+      transition(value, transient ? "failed" : "blocked", `Workspace preparation failed (${error.code})`, this.now(), {
+        capacity: null,
+        launch: undefined,
+        preparationFailures: failures,
+        retryAt,
+        lastError: error.message,
+        blocker: {
+          code: transient ? "workspace_fetch_failed" : "workspace_preparation_failed",
+          message: error.message,
+          at: this.now(),
+          action: transient
+            ? `Taskfeed will retry automatically after backoff (preparation failure ${failures} of ${MAX_WORKSPACE_PREPARATION_FAILURES}).`
+            : this.workspacePreparationAction(error),
+        },
+      }),
+    )
+  }
+
+  private workspacePreparationAction(error: WorkspacePreparationError): string {
+    if (error.code === "base_unrecorded" || error.code === "workspace_conflict" || error.code === "base_mismatch") {
+      return "Inspect the assigned branch and worktree manually. Taskfeed preserves the existing work and will not delete, rebase, merge or reset it."
+    }
+    if (error.code === "worktree_invalid") {
+      return "Check the OpenCode worktree directory, permissions and the assigned branch, then retry explicitly. No execution was admitted."
+    }
+    return "Fix the configured remote, base branch, credentials or network access, then use /taskfeed resume on this issue or /taskfeed-resume-job in OpenCode. Taskfeed will not create execution from stale refs."
   }
 
   private async syncLabels(job: Job | undefined, backend: ReadyBackends): Promise<void> {
@@ -2894,6 +2994,7 @@ export class TaskfeedEngine {
       issueURL: job.task.issueURL,
       branch: workspace.branch,
       baseSHA: workspace.baseSHA,
+      ...(workspace.baseBranch === undefined ? {} : { baseBranch: workspace.baseBranch }),
       headSHA: state.headSHA,
       workspace,
       summary: job.completion?.summary || "The execution completed without a summary.",

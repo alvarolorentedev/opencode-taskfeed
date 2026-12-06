@@ -65,7 +65,7 @@ publication:
 | `scheduler.poll_interval_seconds` | `60` | Minimum 5. Maximum normal GitHub discovery interval (idle backlog). |
 | `scheduler.concurrency` | `1` | Project cap; global cap also applies. |
 | `workspace.isolation` | `worktree` | Only worktree isolation is supported. |
-| `workspace.base_branch` | repository default | Starting ref for the worktree. Taskfeed resolves this branch on the configured publication remote, fetches it immediately before creating a task worktree, and starts the branch at the fetched commit. |
+| `workspace.base_branch` | remote default | Starting branch for new worktrees. Taskfeed fetches this exact branch on the configured publication remote immediately before creating a task worktree. |
 | `limits.max_attempts` | `2` | Bounded attempts. |
 | `limits.max_feedback_iterations` | `3` | Bounded native-agent rework decisions. Flowgraph applies limits from its configured workflow. |
 | `limits.execution_timeout_seconds` | `14400` | Cancels overrunning execution. |
@@ -74,7 +74,7 @@ publication:
 | `approvals.enqueue_users` | authorized users | Who may apply the ready label. |
 | `publication.enabled` | `false` | Explicit opt-in for push/draft PR. |
 | `publication.remote` | `origin` | Git remote. |
-| `publication.base_branch` | repository default | PR base. |
+| `publication.base_branch` | repository default | Pull-request base and fallback for the new-worktree base when `workspace.base_branch` is unset. |
 | `publication.draft_pull_request` | `true` | Must be `true`; draft enforcement cannot be disabled. |
 | `publication.branch_prefix` | `taskfeed/` | Taskfeed-owned branches only. |
 | `publication.protected_paths` | safe defaults | Nested secret/credential paths block publication when changed. |
@@ -89,9 +89,17 @@ Unknown keys and unsupported modes are rejected. Configuration is read only from
 
 ## Workspace base freshness
 
-Taskfeed treats the configured publication remote as the source of truth for a new task worktree's base commit. It resolves `workspace.base_branch` (or `publication.base_branch`/the repository default), fetches that exact branch immediately before creation, and creates the task branch at the fetched SHA. It never uses a stale local `main`, `HEAD` or outdated tracking ref for a remote-backed project. If the remote, branch, default-branch resolution or fetch fails, preparation fails before any worktree is created.
+Every new Taskfeed task branch starts at the exact commit of its configured remote base branch, fetched immediately before the worktree is created. Precedence is `workspace.base_branch`, then `publication.base_branch`, then the remote's own default branch (resolved live with `git ls-remote --symref <remote> HEAD`). A stale local `main`, the canonical checkout's `HEAD`, an existing `main`/`master` tracking ref, or a guessed name is never used for a remote-backed project. The fetched commit SHA is persisted in the job's workspace plan before any worktree side effect and recorded as the workspace `baseSHA` and `baseBranch` for diagnostics and recovery.
 
-A repository with no configured remote is treated as intentionally local-only: Taskfeed resolves the base from the local checkout's current branch (or `main`/`master`) without fetching. Standard configuration still defaults `publication.remote` to `origin`, so local-only operation requires leaving that remote unset in the provider wiring or using a repository without that remote.
+If the configured remote does not exist, the branch is missing on the remote, the remote default cannot be resolved, or the fetch fails, preparation fails before any worktree or branch is created. Taskfeed never admits execution from stale refs. Transient fetch/network/authentication failures release capacity, leave the implementation attempt count unchanged, and retry with bounded exponential backoff (at most four preparation failures). Permanent failures and exhausted retries block with `workspace_preparation_failed`; transient retries use `workspace_fetch_failed`. Fix the remote, branch, credentials or network, then retry explicitly.
+
+Fetching only updates remote-tracking refs. The canonical checkout's `HEAD`, index and working files are never modified, so a dirty or behind canonical checkout does not prevent fresh worktree creation. Publication still uses the canonical checkout for its Git inspection.
+
+An interrupted preparation reuses the persisted original base SHA and never recalculates it from a mutable ref or the task branch HEAD. Recovery adopts an existing assigned branch only when the recorded base is an ancestor of its tip; a branch that exists without a recorded plan blocks with `base_unrecorded` instead of inventing a base. Taskfeed does not delete, rebase, merge, reset or overwrite an existing branch or worktree to refresh it.
+
+Local-only operation is explicit: Taskfeed treats a repository as local-only only when it has no Git remotes at all. In that mode it uses `workspace.base_branch` or the canonical checkout's current branch and does not fetch. `publication.remote` still defaults to `origin`; a configured remote that is absent while other remotes exist is an error, not a reason to fall back to local refs.
+
+When fresh evidence shows an existing task branch is behind or has diverged from its own remote branch, publication fails with an actionable `publication_failed` message. A task branch that forked before newer remote base commits is still published from its recorded original base; Taskfeed does not rebase, merge, reset or force-push existing work. Reconcile such a branch manually.
 
 ## Execution
 
