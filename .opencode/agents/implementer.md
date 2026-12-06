@@ -2,7 +2,7 @@
 ---
 description: Implements scoped changes with tests and documentation
 mode: primary
-model: opencode-go/beam-contributor
+model: opencode-go/deepseek-v4.1-flash#max
 permissions:
   - action: shell
     resource: "*"

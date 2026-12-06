@@ -2,7 +2,7 @@
 ---
 description: Creates a scoped local commit for independently approved changes
 mode: primary
-model: opencode-go/beam-contributor
+model: opencode-go/deepseek-v4.1-flash#max
 permissions:
   - action: shell
     resource: "*"
