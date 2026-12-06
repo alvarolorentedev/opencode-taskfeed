@@ -132,6 +132,7 @@ export class TaskfeedEngine {
   private preparedHash: string | undefined
   private prepared = false
   private prepareRetryAt = 0
+  private dispatchCapacityAvailable = false
   private tickPromise: Promise<void> | undefined
   private exclusiveTail: Promise<void> = Promise.resolve()
 
@@ -317,6 +318,8 @@ export class TaskfeedEngine {
         await this.dispatchQueued(loaded.backends, jobs, pendingRemoval)
         jobs = await this.options.store.list()
         if (this.hasMeaningfulTransition(beforeDispatchStates, jobs)) this.lastMeaningfulActivityAt = now
+      } else {
+        this.dispatchCapacityAvailable = false
       }
       jobs = await this.options.store.list()
       const beforeDecisionStates = jobs.map((job) => ({ jobID: job.jobID, status: job.status }))
@@ -2403,15 +2406,40 @@ export class TaskfeedEngine {
   ): Promise<void> {
     const config = backend.config.config
     let active = jobs.filter((job) => job.capacity && !isTerminal(job.status)).length
-    const candidates = jobs
-      .filter((job) => job.status === "queued" && job.task.repository === backend.config.repository && !pendingRemoval.has(job.jobID))
-      .sort(compareByPriority)
+    const eligible = (job: Job) =>
+      job.status === "queued" && job.task.repository === backend.config.repository && !pendingRemoval.has(job.jobID)
+    let candidates = jobs.filter(eligible).sort(compareByPriority)
+    // Priorities are cached and polled at a bounded interval. When capacity
+    // becomes available, read the queued candidates once before ordering so a
+    // label change since the last poll cannot start the wrong task.
+    const dispatchable = await this.hasDispatchCapacity(active, config.scheduler.concurrency)
+    if (dispatchable && !this.dispatchCapacityAvailable && candidates.length > 1) {
+      for (const job of candidates) {
+        await this.isolateJob(job, async () => {
+          const issue = await backend.source.getIssueState(job.task)
+          if (issue.state !== "missing") await this.refreshPriority(job, issue.labels)
+        })
+      }
+      candidates = (await this.options.store.list()).filter(eligible).sort(compareByPriority)
+    }
     for (const job of candidates) {
       if (active >= config.scheduler.concurrency) break
       await this.isolateJob(job, async () => {
         await this.dispatchOne(job, backend)
       })
       if ((await this.options.store.get(job.jobID))?.capacity) active++
+    }
+    this.dispatchCapacityAvailable = await this.hasDispatchCapacity(active, config.scheduler.concurrency)
+  }
+
+  /** Capacity for the next dispatch, read from the shared boundary. Unavailable capacity is never assumed. */
+  private async hasDispatchCapacity(active: number, concurrency: number): Promise<boolean> {
+    if (active >= concurrency) return false
+    try {
+      const snapshot = await this.options.capacity.snapshot()
+      return snapshot.used < snapshot.limit
+    } catch {
+      return false
     }
   }
 
