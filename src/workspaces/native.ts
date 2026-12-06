@@ -264,12 +264,22 @@ export class NativeWorkspaceProvider implements WorkspaceProvider {
     return remote
   }
 
+  private async runRemote(args: string[]) {
+    try {
+      return await this.options.runner.run("git", args, {
+        cwd: this.options.canonicalDirectory,
+        timeoutMs: 30_000,
+        env: { GIT_TERMINAL_PROMPT: "0" },
+      })
+    } catch (error) {
+      // The runner rejects on timeout; classify that result with other remote failures.
+      if (error instanceof CommandFailure && error.result.exitCode === 124) return error.result
+      throw error
+    }
+  }
+
   private async remoteDefaultBranch(remote: string): Promise<string> {
-    const result = await this.options.runner.run("git", ["ls-remote", "--symref", remote, "HEAD"], {
-      cwd: this.options.canonicalDirectory,
-      timeoutMs: 30_000,
-      env: { GIT_TERMINAL_PROMPT: "0" },
-    })
+    const result = await this.runRemote(["ls-remote", "--symref", remote, "HEAD"])
     if (result.exitCode !== 0 || result.truncated) {
       const detail = redact(result.stderr).trim().slice(0, 500) || "git ls-remote failed"
       throw /does not appear to be a git repository/iu.test(result.stderr)
@@ -311,11 +321,10 @@ export class NativeWorkspaceProvider implements WorkspaceProvider {
 
   private async fetchBase(remote: string, baseBranch: string): Promise<void> {
     const tracking = `refs/remotes/${remote}/${baseBranch}`
-    const fetched = await this.options.runner.run(
-      "git",
-      ["fetch", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head", "--", remote, `+refs/heads/${baseBranch}:${tracking}`],
-      { cwd: this.options.canonicalDirectory, timeoutMs: 30_000, env: { GIT_TERMINAL_PROMPT: "0" } },
-    )
+    const fetched = await this.runRemote([
+      "fetch", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head", "--",
+      remote, `+refs/heads/${baseBranch}:${tracking}`,
+    ])
     if (fetched.exitCode === 0 && !fetched.truncated) return
     const detail = redact(fetched.stderr).trim().slice(0, 500) || "git fetch failed"
     if (/couldn't find remote ref|remote ref does not exist/iu.test(fetched.stderr)) {

@@ -540,7 +540,6 @@ function mockModelServer() {
 async function makeRepo(input: {
   execution: "agent" | "workflow"
   publication: boolean
-  withRemote?: boolean
   workflow?: boolean
   workflowKind?: "plan" | "implementation" | "inventory"
   modelBaseUrl?: string
@@ -689,15 +688,13 @@ ${
   await git(project, "add", ".")
   await git(project, "commit", "-qm", "fixture")
   const baseSHA = await git(project, "rev-parse", "HEAD")
-  if (input.publication || input.withRemote) {
-    const remote = path.join(root, "remote.git")
-    await mkdir(remote)
-    await git(remote, "init", "--bare", "-q")
-    await git(project, "remote", "add", "origin", remote)
-    await git(project, "push", "-q", "-u", "origin", "main")
-    await git(remote, "symbolic-ref", "HEAD", "refs/heads/main")
-    await git(project, "remote", "set-head", "origin", "main")
-  }
+  const remote = path.join(root, "remote.git")
+  await mkdir(remote)
+  await git(remote, "init", "--bare", "-q")
+  await git(project, "remote", "add", "origin", remote)
+  await git(project, "push", "-q", "-u", "origin", "main")
+  await git(remote, "symbolic-ref", "HEAD", "refs/heads/main")
+  await git(project, "remote", "set-head", "origin", "main")
   const fake = await writeFakeGh(root)
   await writeFile(path.join(fake.fakeRoot, "base-sha"), baseSHA)
   if (input.extraIssues && input.extraIssues.length > 0) {
@@ -790,7 +787,6 @@ describe.skipIf(!enabled)("real OpenCode runtime", () => {
     const repo = await makeRepo({
       execution: "agent",
       publication: false,
-      withRemote: true,
       modelBaseUrl: model.url,
     })
     const tree = await git(repo.project, "rev-parse", `${repo.baseSHA}^{tree}`)

@@ -7,7 +7,7 @@ import { afterEach, describe, expect, it } from "vitest"
 import { NativeWorkspaceProvider, type NativeWorktreeApi } from "../../src/workspaces/native.js"
 import { WorkspacePreparationError } from "../../src/core/ports.js"
 import type { WorkspacePlan } from "../../src/core/types.js"
-import { NodeCommandRunner, type CommandRunner, type CommandResult } from "../../src/util/process.js"
+import { CommandFailure, NodeCommandRunner, type CommandRunner, type CommandResult } from "../../src/util/process.js"
 import { MemoryLogger } from "../helpers/memory.js"
 
 const exec = promisify(execFile)
@@ -302,6 +302,26 @@ describe("native worktree isolation", () => {
     expect(missingBranch.code).toBe("base_branch_missing")
     expect(await git(repo, "branch", "--list", "taskfeed/*")).toBe("")
     expect((await git(repo, "worktree", "list", "--porcelain")).match(/^worktree /gmu)).toHaveLength(1)
+  })
+
+  it.each(["ls-remote", "fetch"])("retries a rejected %s timeout before worktree creation", async (operation) => {
+    const real = new NodeCommandRunner()
+    let timeout = true
+    const runner: CommandRunner = {
+      async run(command, args, options) {
+        if (timeout && args[0] === operation) {
+          timeout = false
+          throw new CommandFailure({ command, args, exitCode: 124, stdout: "", stderr: "command timed out" })
+        }
+        return await real.run(command, args, options)
+      },
+    }
+    const { prepare, plans } = await fixture({ runner })
+    const task = { jobID: "job-timeout", issueNumber: 16, title: "Retry timed-out fetch" }
+
+    await expect(prepare(task)).rejects.toMatchObject({ code: "fetch_failed", transient: true })
+    expect(plans).toHaveLength(0)
+    await expect(prepare(task)).resolves.toMatchObject({ baseBranch: "main" })
   })
 
   it("does not use stale refs when fetching fails, and succeeds on retry", async () => {
