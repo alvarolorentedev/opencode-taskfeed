@@ -114,6 +114,7 @@ export class TaskfeedEngine {
   private nextPollAt = 0
   private lastPollAt: number | null = null
   private lastSuccessfulPollAt: number | null = null
+  private lastMeaningfulActivityAt: number | null = null
   private pollFailures = 0
   private pollError: string | null = null
   private lastError: string | null = null
@@ -132,6 +133,38 @@ export class TaskfeedEngine {
     this.now = options.now ?? Date.now
     this.newID = options.newID ?? (() => uuid())
     this.decisionPollMs = options.decisionPollMs ?? DEFAULT_DECISION_POLL_MS
+  }
+
+  /** Status transitions that should extend the recent-activity window.
+   *  Terminal and indefinitely blocked outcomes do not keep polling fast. */
+  private hasMeaningfulTransition(
+    previous: readonly { jobID: string; status: JobStatus }[],
+    current: readonly { jobID: string; status: JobStatus }[],
+  ): boolean {
+    const previousMap = new Map(previous.map((job) => [job.jobID, job.status]))
+    for (const job of current) {
+      const previousStatus = previousMap.get(job.jobID)
+      if (previousStatus === undefined) return true
+      if (previousStatus !== job.status && !isTerminal(job.status) && job.status !== "blocked") {
+        return true
+      }
+    }
+    return false
+  }
+
+  private computePollIntervalMs(now: number, jobs: readonly Job[], maxSeconds: number): number {
+    const maxMs = maxSeconds * 1_000
+    let desired: number
+    if (jobs.some((job) => job.status === "awaiting_approval" && job.gate?.status === "open")) {
+      desired = 15_000
+    } else if (jobs.some((job) => ["queued", "starting", "running", "paused"].includes(job.status))) {
+      desired = 30_000
+    } else if (this.lastMeaningfulActivityAt !== null && now - this.lastMeaningfulActivityAt < 300_000) {
+      desired = 60_000
+    } else {
+      desired = maxMs
+    }
+    return Math.max(5_000, Math.min(desired, maxMs))
   }
 
   async tick(): Promise<void> {
@@ -180,9 +213,14 @@ export class TaskfeedEngine {
       const now = this.now()
       const controls = await this.options.store.controls()
       if (enabled || controls.some((control) => control.status === "pending")) await this.prepare(loaded.backends)
+      const preProcessJobs = await this.options.store.list()
       await this.processControls()
       await this.reconcileRemovals()
       let jobs = await this.options.store.list()
+      const initialJobStates = jobs.map((job) => ({ jobID: job.jobID, status: job.status }))
+      if (this.hasMeaningfulTransition(preProcessJobs.map((job) => ({ jobID: job.jobID, status: job.status })), initialJobStates)) {
+        this.lastMeaningfulActivityAt = now
+      }
       const pendingRemoval = new Set((await this.options.store.removals()).map((removal) => removal.jobID))
       await this.reconcileCapacity(jobs, pendingRemoval)
       for (const job of jobs) {
@@ -213,6 +251,7 @@ export class TaskfeedEngine {
         })
       }
       jobs = await this.options.store.list()
+      if (this.hasMeaningfulTransition(initialJobStates, jobs)) this.lastMeaningfulActivityAt = now
       for (const job of jobs) {
         if (pendingRemoval.has(job.jobID)) continue
         try {
@@ -222,17 +261,29 @@ export class TaskfeedEngine {
         }
       }
       if (enabled && !settings.paused && this.prepared) {
+        if (this.pollFailures === 0 && this.nextPollAt > 0) {
+          const candidate = now + this.computePollIntervalMs(now, jobs, config.scheduler.poll_interval_seconds)
+          if (candidate < this.nextPollAt) this.nextPollAt = candidate
+        }
+        const beforePollStates = jobs.map((job) => ({ jobID: job.jobID, status: job.status }))
         if (now >= this.nextPollAt) await this.poll(loaded.backends, jobs)
         jobs = await this.options.store.list()
+        if (this.hasMeaningfulTransition(beforePollStates, jobs)) this.lastMeaningfulActivityAt = now
+        const beforeDispatchStates = jobs.map((job) => ({ jobID: job.jobID, status: job.status }))
         await this.dispatchQueued(loaded.backends, jobs, pendingRemoval)
+        jobs = await this.options.store.list()
+        if (this.hasMeaningfulTransition(beforeDispatchStates, jobs)) this.lastMeaningfulActivityAt = now
       }
       jobs = await this.options.store.list()
+      const beforeDecisionStates = jobs.map((job) => ({ jobID: job.jobID, status: job.status }))
       for (const job of jobs) {
         if (pendingRemoval.has(job.jobID)) continue
         if (job.status === "awaiting_approval" && job.gate?.status === "open") {
           await this.isolateJob(job, () => this.pollDecisions(job, loaded.backends))
         }
       }
+      jobs = await this.options.store.list()
+      if (this.hasMeaningfulTransition(beforeDecisionStates, jobs)) this.lastMeaningfulActivityAt = now
       await this.options.store.pruneControls(now - CONTROL_OUTCOME_TTL_MS).catch(() => undefined)
       this.lastError = null
     } catch (error) {
@@ -1013,6 +1064,7 @@ export class TaskfeedEngine {
     this.lastError = null
     this.lastPollAt = null
     this.lastSuccessfulPollAt = null
+    this.lastMeaningfulActivityAt = null
     this.pollFailures = 0
     this.pollError = null
     this.nextPollAt = 0
@@ -1949,6 +2001,7 @@ export class TaskfeedEngine {
   private async poll(backend: ReadyBackends, jobs: readonly Job[]): Promise<void> {
     const now = this.now()
     this.lastPollAt = now
+    let admittedAny = false
     try {
       const removals = new Set((await this.options.store.removals()).map((removal) => removal.taskKey))
       const listing = await backend.source.listReady({
@@ -1995,13 +2048,16 @@ export class TaskfeedEngine {
             jobID: `tf_${this.newID()}`,
           }),
         )
+        admittedAny = true
       }
       // Admission evidence is durable. Consuming the trigger label at dispatch
       // does not withdraw an already admitted queued or retried job.
       this.lastSuccessfulPollAt = now
       this.pollFailures = 0
       this.pollError = null
-      this.nextPollAt = now + backend.config.config.scheduler.poll_interval_seconds * 1_000
+      if (admittedAny) this.lastMeaningfulActivityAt = now
+      const postJobs = await this.options.store.list()
+      this.nextPollAt = now + this.computePollIntervalMs(now, postJobs, backend.config.config.scheduler.poll_interval_seconds)
     } catch (error) {
       this.pollFailures = Math.min(this.pollFailures + 1, 4)
       const delaySeconds = Math.min(
@@ -3111,6 +3167,7 @@ export class TaskfeedEngine {
           this.addWarning(`Feedback limit reached for #${job.task.issueNumber}; decision was not accepted`)
           return
         }
+        this.lastMeaningfulActivityAt = now
         const decidedGate: Gate = {
           ...gate,
           status: validated.decision.kind === "approved" ? "approved" : "changes_requested",
