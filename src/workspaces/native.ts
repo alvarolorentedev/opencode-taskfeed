@@ -45,18 +45,31 @@ export class NativeWorkspaceProvider implements WorkspaceProvider {
     const registered = await this.branchDirectory(branch)
     if (registered) {
       await this.assertOwned(registered, branch)
-      const baseRef = await this.resolveBase(input.baseBranch)
-      const baseSHA = (await this.git(this.options.canonicalDirectory, ["merge-base", baseRef ?? "HEAD", branch])).trim()
+      const baseSHA = await this.mergeBaseForExisting(input.baseBranch, branch, registered)
       return { directory: registered, branch, baseSHA, strategy: "opencode-worktree", createdAt: this.now() }
     }
     const inventory = await this.options.worktree.list({ projectID: this.options.projectID })
     const existing = inventory.filter((item) => path.basename(item.directory) === name)
     if (existing.length > 1) throw new Error("Multiple OpenCode worktrees have the reserved Taskfeed name")
-    const baseRef = existing[0] ? undefined : await this.resolveBase(input.baseBranch, true)
+    const adoptedExisting = Boolean(existing[0])
+    // A task branch that already exists is recovery of an interrupted/assigned
+    // branch: never refresh or move its base.
+    const branchAlreadyExists = await this.branchExists(branch)
+
+    let baseBranchName: string | undefined
+    let baseSHA: string | undefined
+    if (!adoptedExisting && !branchAlreadyExists) {
+      // Resolve and fetch the configured base before creating anything. A missing
+      // remote/branch or failed fetch throws here, before worktree creation.
+      baseBranchName = await this.resolveBaseName(input.baseBranch)
+      await this.fetchBase(baseBranchName)
+      baseSHA = await this.resolveBaseSHA(baseBranchName)
+    }
+
     const created = existing[0] ?? await this.options.worktree.create({
       projectID: this.options.projectID,
       name,
-      ...(baseRef === undefined ? {} : { branch: baseRef }),
+      ...(baseSHA === undefined ? {} : { branch: baseSHA }),
     })
     const requestedDirectory = path.resolve(created.directory)
     if (await sameDirectory(requestedDirectory, this.options.canonicalDirectory)) {
@@ -68,8 +81,12 @@ export class NativeWorkspaceProvider implements WorkspaceProvider {
     }
     const directory = await realpath(requestedDirectory)
     try {
-      const exists = await this.branchExists(branch)
-      const args = exists ? ["switch", branch] : ["switch", "-c", branch]
+      const exists = branchAlreadyExists || await this.branchExists(branch)
+      const args = exists
+        ? ["switch", branch]
+        : baseSHA === undefined
+          ? ["switch", "-c", branch]
+          : ["switch", "-c", branch, baseSHA]
       const switched = await this.options.runner.run("git", args, {
         cwd: directory,
         timeoutMs: 30_000,
@@ -77,11 +94,21 @@ export class NativeWorkspaceProvider implements WorkspaceProvider {
       })
       if (switched.exitCode !== 0) throw new CommandFailure(switched)
       await this.assertOwned(directory, branch)
-      const head = await this.git(directory, ["rev-parse", "HEAD"])
+      const head = (await this.git(directory, ["rev-parse", "HEAD"])).trim()
+      const currentBranch = (await this.git(directory, ["rev-parse", "--abbrev-ref", "HEAD"])).trim()
+      if (currentBranch !== branch) {
+        throw new Error(`Created worktree is on ${currentBranch}, expected ${branch}`)
+      }
+      if (!adoptedExisting && !branchAlreadyExists && baseSHA !== undefined && head !== baseSHA) {
+        throw new Error("Created worktree HEAD does not match the resolved base commit")
+      }
+      if (baseSHA === undefined) {
+        baseSHA = await this.mergeBaseForExisting(input.baseBranch, branch, directory, head)
+      }
       return {
         directory,
         branch,
-        baseSHA: head.trim(),
+        baseSHA,
         strategy: "opencode-worktree",
         createdAt: this.now(),
       }
@@ -143,29 +170,124 @@ export class NativeWorkspaceProvider implements WorkspaceProvider {
     })
   }
 
-  private async resolveBase(baseBranch?: string, refresh = false): Promise<string | undefined> {
-    if (!baseBranch) return undefined
-    const remote = this.options.remote ?? "origin"
-    const tracking = `refs/remotes/${remote}/${baseBranch}`
-    if (refresh && this.options.remote) {
-      const remotes = await this.git(this.options.canonicalDirectory, ["remote"])
-      if (remotes.split(/\r?\n/u).includes(remote)) {
-        const fetched = await this.options.runner.run(
-          "git",
-          ["fetch", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head", "--", remote, `refs/heads/${baseBranch}:${tracking}`],
-          { cwd: this.options.canonicalDirectory, timeoutMs: 30_000, env: { GIT_TERMINAL_PROMPT: "0" } },
-        )
-        if (fetched.exitCode !== 0 || fetched.truncated) throw new CommandFailure(fetched)
+  private async resolveBaseName(baseBranch?: string): Promise<string> {
+    if (baseBranch) return baseBranch
+    const remote = this.options.remote
+    if (remote) {
+      if (!(await this.gitRemoteExists(remote))) {
+        throw new Error(`Configured workspace remote is unavailable: ${remote}`)
       }
+      try {
+        const ref = (await this.git(this.options.canonicalDirectory, ["symbolic-ref", `refs/remotes/${remote}/HEAD`])).trim()
+        const prefix = `refs/remotes/${remote}/`
+        if (ref.startsWith(prefix)) return ref.slice(prefix.length)
+      } catch {
+        // Fall through to common default branch names below.
+      }
+      for (const candidate of ["main", "master"]) {
+        if (await this.refExists(`refs/remotes/${remote}/${candidate}`)) return candidate
+      }
+      // No local tracking ref yet: ask the remote for its HEAD/default branch.
+      try {
+        const result = await this.options.runner.run("git", ["ls-remote", "--symref", remote, "HEAD"], {
+          cwd: this.options.canonicalDirectory,
+          timeoutMs: 15_000,
+          env: { GIT_TERMINAL_PROMPT: "0" },
+        })
+        if (result.exitCode === 0) {
+          const match = result.stdout.match(/^ref:\s+refs\/heads\/(\S+)\s+HEAD/mu)
+          if (match?.[1]) return match[1]
+        }
+      } catch {
+        // Fall through to the final default guess below.
+      }
+      // Let fetchBase/resolveBaseSHA report a precise error if this guess is wrong.
+      return "main"
     }
-    for (const ref of [tracking, `refs/heads/${baseBranch}`]) {
-      const result = await this.options.runner.run("git", ["rev-parse", "--verify", `${ref}^{commit}`], {
+    // Intentionally local-only repository: resolve from the local checkout without
+    // fetching. This is the only mode that does not require a remote.
+    try {
+      const branch = (await this.git(this.options.canonicalDirectory, ["symbolic-ref", "--short", "HEAD"])).trim()
+      if (branch && branch !== "HEAD") return branch
+    } catch {
+      // Fall through to common default branch names below.
+    }
+    for (const candidate of ["main", "master"]) {
+      if (await this.refExists(`refs/heads/${candidate}`)) return candidate
+    }
+    throw new Error("Could not resolve a default base branch from the local checkout")
+  }
+
+  private async fetchBase(baseBranch: string): Promise<void> {
+    const remote = this.options.remote
+    if (!remote) return
+    if (!(await this.gitRemoteExists(remote))) {
+      throw new Error(`Configured workspace remote is unavailable: ${remote}`)
+    }
+    const tracking = `refs/remotes/${remote}/${baseBranch}`
+    const fetched = await this.options.runner.run(
+      "git",
+      ["fetch", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head", "--", remote, `refs/heads/${baseBranch}:${tracking}`],
+      { cwd: this.options.canonicalDirectory, timeoutMs: 30_000, env: { GIT_TERMINAL_PROMPT: "0" } },
+    )
+    if (fetched.exitCode !== 0 || fetched.truncated) throw new CommandFailure(fetched)
+  }
+
+  private async resolveBaseSHA(baseBranch: string): Promise<string> {
+    const remote = this.options.remote
+    const ref = remote ? `refs/remotes/${remote}/${baseBranch}` : `refs/heads/${baseBranch}`
+    const result = await this.options.runner.run("git", ["rev-parse", "--verify", `${ref}^{commit}`], {
+      cwd: this.options.canonicalDirectory,
+      timeoutMs: 10_000,
+    })
+    if (result.exitCode !== 0) throw new Error(`Configured workspace base branch is unavailable: ${baseBranch}`)
+    return result.stdout.trim()
+  }
+
+  private async mergeBaseForExisting(
+    baseBranch: string | undefined,
+    taskBranch: string,
+    directory?: string,
+    head?: string,
+  ): Promise<string> {
+    try {
+      const baseName = await this.resolveBaseName(baseBranch)
+      const ref = this.options.remote
+        ? `refs/remotes/${this.options.remote}/${baseName}`
+        : `refs/heads/${baseName}`
+      // Ensure the ref exists before using it; otherwise fall back to HEAD.
+      const refCheck = await this.options.runner.run("git", ["rev-parse", "--verify", `${ref}^{commit}`], {
         cwd: this.options.canonicalDirectory,
         timeoutMs: 10_000,
       })
-      if (result.exitCode === 0) return result.stdout.trim()
+      if (refCheck.exitCode !== 0) throw new Error("base ref unavailable")
+      const mergeBase = (await this.git(this.options.canonicalDirectory, ["merge-base", ref, taskBranch])).trim()
+      return mergeBase
+    } catch {
+      if (head) return head
+      if (directory) {
+        const result = await this.options.runner.run("git", ["rev-parse", "HEAD"], { cwd: directory, timeoutMs: 10_000 })
+        if (result.exitCode === 0) return result.stdout.trim()
+      }
+      throw new Error("Could not resolve the original base commit for the existing worktree")
     }
-    throw new Error(`Configured workspace base branch is unavailable: ${baseBranch}`)
+  }
+
+  private async gitRemoteExists(remote: string): Promise<boolean> {
+    try {
+      const output = await this.git(this.options.canonicalDirectory, ["remote"])
+      return output.split(/\r?\n/u).map((value) => value.trim()).includes(remote)
+    } catch {
+      return false
+    }
+  }
+
+  private async refExists(ref: string): Promise<boolean> {
+    const result = await this.options.runner.run("git", ["rev-parse", "--verify", `${ref}^{commit}`], {
+      cwd: this.options.canonicalDirectory,
+      timeoutMs: 10_000,
+    })
+    return result.exitCode === 0
   }
 
   private async branchExists(branch: string): Promise<boolean> {

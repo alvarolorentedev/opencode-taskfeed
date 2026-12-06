@@ -65,7 +65,7 @@ publication:
 | `scheduler.poll_interval_seconds` | `60` | Minimum 5. Maximum normal GitHub discovery interval (idle backlog). |
 | `scheduler.concurrency` | `1` | Project cap; global cap also applies. |
 | `workspace.isolation` | `worktree` | Only worktree isolation is supported. |
-| `workspace.base_branch` | repository default | Starting ref for the worktree. |
+| `workspace.base_branch` | repository default | Starting ref for the worktree. Taskfeed resolves this branch on the configured publication remote, fetches it immediately before creating a task worktree, and starts the branch at the fetched commit. |
 | `limits.max_attempts` | `2` | Bounded attempts. |
 | `limits.max_feedback_iterations` | `3` | Bounded native-agent rework decisions. Flowgraph applies limits from its configured workflow. |
 | `limits.execution_timeout_seconds` | `14400` | Cancels overrunning execution. |
@@ -86,6 +86,12 @@ Unknown keys and unsupported modes are rejected. Configuration is read only from
 ## Repository resolution
 
 `repository: auto` looks at Git remotes, preferring `origin`. One unique GitHub remote is required. Multiple/ambiguous remotes are an error; set `repository: owner/repo` explicitly. Credentials embedded in remotes are discarded.
+
+## Workspace base freshness
+
+Taskfeed treats the configured publication remote as the source of truth for a new task worktree's base commit. It resolves `workspace.base_branch` (or `publication.base_branch`/the repository default), fetches that exact branch immediately before creation, and creates the task branch at the fetched SHA. It never uses a stale local `main`, `HEAD` or outdated tracking ref for a remote-backed project. If the remote, branch, default-branch resolution or fetch fails, preparation fails before any worktree is created.
+
+A repository with no configured remote is treated as intentionally local-only: Taskfeed resolves the base from the local checkout's current branch (or `main`/`master`) without fetching. Standard configuration still defaults `publication.remote` to `origin`, so local-only operation requires leaving that remote unset in the provider wiring or using a repository without that remote.
 
 ## Execution
 

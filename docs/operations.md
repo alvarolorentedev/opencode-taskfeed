@@ -54,6 +54,9 @@ Capacity slots are file-backed and shared across projects in the local server bo
 On restart Taskfeed observes rather than replays:
 
 - Existing worktrees and branches are never reset.
+- Fresh task worktrees start from the latest fetched commit of the configured remote base branch. Fetching updates only remote-tracking refs; the canonical checkout's HEAD, index and working files are never modified, so a dirty or behind canonical checkout does not block fresh worktree creation.
+- If the configured remote or base branch is missing, or fetching fails, Taskfeed refuses to create execution from stale refs and reports an actionable error.
+- Intentionally local-only repositories (no configured remote) resolve the base from the local checkout's current branch or `main`/`master`; this mode does not fetch and is not the default for remote-backed projects.
 - Recorded native sessions/Flowgraph runs are reused.
 - Native session recovery requires metadata for the exact job, attempt and worktree. A recovered session without a persisted prompt message is resubmitted with the same deterministic message ID, so a prompt that was already accepted is never duplicated.
 - A starting job with no execution reference tries provider recovery; if it cannot prove admission, it blocks.
