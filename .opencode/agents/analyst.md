@@ -2,7 +2,7 @@
 ---
 description: Investigates requests and defines functional, UX and technical requirements
 mode: primary
-model: opencode-go/muse-spark-1.3-contributor#xhigh
+model: opencode-go/deepseek-v4.1-flash#max
 permissions:
   - action: shell
     resource: "*"
