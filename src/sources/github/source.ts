@@ -11,7 +11,7 @@ import type {
   PublishedComment,
   PullRequestInfo,
 } from "../../core/types.js"
-import type { ReadyListing, SourceValidation, WorkSource } from "../../core/ports.js"
+import type { DependencyIssueSnapshot, ReadyListing, SourceValidation, WorkSource } from "../../core/ports.js"
 import { GitHubClient, GitHubError, issuePath, repositoryPath } from "./client.js"
 
 interface GhLabel {
@@ -24,6 +24,7 @@ interface GhIssue {
   readonly html_url: string
   readonly body?: string | null
   readonly state?: string
+  readonly state_reason?: string | null
   readonly updated_at: string
   readonly labels: readonly (GhLabel | string)[]
   readonly pull_request?: unknown
@@ -352,6 +353,45 @@ export class GitHubSource implements WorkSource {
     }
   }
 
+  async getDependencyIssue(
+    repository: string,
+    issueNumber: number,
+    signal?: AbortSignal,
+  ): Promise<DependencyIssueSnapshot> {
+    if (signal?.aborted) throw new Error("dependency lookup cancelled")
+    const invalid = (state: DependencyIssueSnapshot["state"]): DependencyIssueSnapshot => ({
+      repository,
+      number: issueNumber,
+      state,
+      stateReason: null,
+      body: "",
+    })
+    // Dependencies are same-repository only. A malformed or foreign reference
+    // fails closed instead of being used for cross-repository traversal.
+    if (repository !== this.repository || !Number.isSafeInteger(issueNumber) || issueNumber <= 0) {
+      return invalid("invalid")
+    }
+    try {
+      const issue = await this.client.api<GhIssue>(issuePath(repository, issueNumber))
+      const expectedURL = `https://github.com/${repository}/issues/${issueNumber}`.toLowerCase()
+      if (issue.pull_request || issue.number !== issueNumber ||
+          typeof issue.html_url !== "string" || issue.html_url.toLowerCase() !== expectedURL ||
+          (issue.state !== "open" && issue.state !== "closed")) {
+        return invalid("invalid")
+      }
+      return {
+        repository,
+        number: issueNumber,
+        state: issue.state,
+        stateReason: stateReason(issue.state, issue.state_reason),
+        body: (issue.body ?? "").slice(0, 32_000),
+      }
+    } catch (error) {
+      if (error instanceof GitHubError && error.code === "not_found") return invalid("missing")
+      throw error
+    }
+  }
+
   async readDecisions(job: { task: { repository: string; issueNumber: number } }): Promise<readonly DecisionComment[]> {
     const comments = await this.comments(job.task.issueNumber)
     return comments.slice(-100).map((comment) => ({
@@ -432,6 +472,7 @@ export class GitHubSource implements WorkSource {
   }
 
   async listLinkedPullRequests(repository: string, issueNumber: number): Promise<readonly LinkedPullRequest[]> {
+    if (repository !== this.repository) throw new Error("pull request repository does not match the configured source")
     const timeline = await this.timeline(issueNumber)
     const found = this.linkedPullRequestsFrom(timeline)
     return await Promise.all(
@@ -519,10 +560,17 @@ export class GitHubSource implements WorkSource {
 
   private linkedPullRequestsFrom(timeline: readonly TimelineEvent[]): LinkedPullRequest[] {
     const found = new Map<number, LinkedPullRequest>()
+    const prefix = `https://github.com/${this.repository.toLowerCase()}/pull/`
     for (const event of timeline) {
       if (event.event !== "cross-referenced") continue
       const issue = event.source?.issue
       if (!issue?.pull_request || typeof issue.number !== "number" || typeof issue.html_url !== "string") continue
+      // Cross-references from another repository are not part of this issue's
+      // implementation and must never be traversed or associated.
+      const url = issue.html_url.toLowerCase()
+      if (!url.startsWith(prefix)) continue
+      const tail = url.slice(prefix.length)
+      if (!/^\d+$/u.test(tail) || Number(tail) !== issue.number || issue.number <= 0) continue
       found.set(issue.number, {
         number: issue.number,
         url: issue.html_url,
@@ -531,6 +579,17 @@ export class GitHubSource implements WorkSource {
     }
     return [...found.values()]
   }
+}
+
+function stateReason(
+  state: "open" | "closed",
+  reason: string | null | undefined,
+): DependencyIssueSnapshot["stateReason"] {
+  if (state === "open") return reason === "reopened" ? "reopened" : null
+  if (reason === "completed" || reason === "not_planned" || reason === "duplicate" || reason === "reopened") {
+    return reason
+  }
+  return reason ? "unknown" : null
 }
 
 export function bodyHash(body: string): string {

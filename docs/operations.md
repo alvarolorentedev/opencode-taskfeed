@@ -200,4 +200,5 @@ The suite refuses the production Taskfeed repository, requires an exact allowlis
 - **Flowgraph unavailable:** ensure Flowgraph is configured and visible in the worktree, not only the canonical checkout.
 - **Flowgraph worker inactive:** commit plugin config/workflow files and/or install plugins globally. Taskfeed fails closed.
 - **Publication blocked:** check remote credentials, branch fast-forward state, clean worktree, protected paths/secrets and PR head SHA.
+- **Queued issue waits on dependencies:** read `queueReason` in the TUI or status output. Verify each prerequisite is closed as completed (or explicitly closed non-code) with no unmerged associated pull request, and correct any invalid `Depends on:` syntax. Taskfeed retries within 30 seconds; `/taskfeed refresh` forces an immediate re-read.
 - **No jobs:** automation disabled, config invalid, GitHub auth/permission failure, no ready label, or ready label applied by an unauthorized account.

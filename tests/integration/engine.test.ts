@@ -8,6 +8,7 @@ import { approvalCommand, changesCommand } from "../../src/core/approval.js"
 import { PreAdmissionError } from "../../src/core/ports.js"
 import type {
   CapacityPort,
+  DependencyIssueSnapshot,
   Executor,
   ExecutionStart,
   OrphanRecoveryEvidence,
@@ -60,6 +61,10 @@ class FakeSource implements WorkSource {
   listReadyError?: Error
   listReadyCalls = 0
   issueState: "open" | "closed" | "missing" = "open"
+  dependencyIssues = new Map<number, Pick<DependencyIssueSnapshot, "state" | "stateReason" | "body">>()
+  dependencyLinks = new Map<number, LinkedPullRequest[]>()
+  dependencyErrors = new Map<number, Error>()
+  dependencyCalls: number[] = []
   private nextComment = 100
   constructor(issue: IssueTask) {
     this.issues = [issue]
@@ -110,6 +115,23 @@ class FakeSource implements WorkSource {
   async getIssueState() {
     return this.issueState
   }
+  async getDependencyIssue(repository: string, issueNumber: number): Promise<DependencyIssueSnapshot> {
+    this.dependencyCalls.push(issueNumber)
+    const error = this.dependencyErrors.get(issueNumber)
+    if (error) throw error
+    const override = this.dependencyIssues.get(issueNumber)
+    const known = this.issues.find((item) => item.number === issueNumber)
+    if (!override && !known) {
+      return { repository, number: issueNumber, state: "missing", stateReason: null, body: "" }
+    }
+    return {
+      repository,
+      number: issueNumber,
+      state: override?.state ?? "open",
+      stateReason: override?.stateReason ?? null,
+      body: override?.body ?? known?.body ?? "",
+    }
+  }
   async getComment(_repository: string, _issueNumber: number, commentID: number) {
     const published = this.comments.find((comment) => comment.id === commentID)
     if (published) {
@@ -149,7 +171,9 @@ class FakeSource implements WorkSource {
     this.comments.push(item)
     return { commentID: item.id, url: `https://github.com/owner/repo/issues/${issue().number}#issuecomment-${item.id}` }
   }
-  async listLinkedPullRequests() {
+  async listLinkedPullRequests(_repository: string, issueNumber: number) {
+    const dependency = this.dependencyLinks.get(issueNumber)
+    if (dependency) return dependency
     const branch = `taskfeed/issue-${this.issues[0]?.number ?? 1}-abcdef12`
     return this.links.map((link) => ({ ...link, headRef: link.headRef ?? branch }))
   }
@@ -2516,5 +2540,191 @@ describe("scheduler and approval flows", () => {
     await engine.tick()
     expect((await engine.snapshot()).jobs[0]?.status).toBe("awaiting_approval")
     expect(executor.responds).toHaveLength(0)
+  })
+})
+
+function issueWith(overrides: Partial<IssueTask>): IssueTask {
+  return {
+    ...issue(),
+    ...overrides,
+    url: overrides.url ?? `https://github.com/owner/repo/issues/${overrides.number ?? 12}`,
+  }
+}
+
+function mergedPull(number: number): LinkedPullRequest {
+  return { number, url: `https://github.com/owner/repo/pull/${number}`, state: "merged" }
+}
+
+describe("task dependencies", () => {
+  it("keeps dependent work queued without capacity, attempts, ready-label loss or per-tick polling", async () => {
+    let now = 100_000
+    const source = new FakeSource(issueWith({ body: "Depends on: #14" }))
+    source.dependencyIssues.set(14, { state: "open", stateReason: null, body: "" })
+    const { engine, executor, store, capacity } = await setup({ execution: "agent", source, now: () => now })
+
+    await engine.tick()
+    let job = (await store.list())[0]!
+    expect(job.status).toBe("queued")
+    expect(job.attempts).toBe(0)
+    expect(job.dependencies?.declared).toEqual([14])
+    expect(job.dependencies?.blockers[0]?.issueNumber).toBe(14)
+    expect(job.admission).toBeDefined()
+    expect(job.labels.ready).toContain("agent-ready")
+    expect(source.issues[0]?.labels).toContain("agent-ready")
+    expect(executor.starts).toBe(0)
+    expect(await capacity.snapshot()).toMatchObject({ used: 0, ambiguous: 0 })
+    const view = (await engine.snapshot()).jobs[0]!
+    expect(view.status).toBe("queued")
+    expect(view.queueReason).toContain("#14")
+    expect(view.queueReason).toContain("still open")
+
+    const calls = source.dependencyCalls.filter((number) => number === 12).length
+    await engine.tick()
+    expect(source.dependencyCalls.filter((number) => number === 12)).toHaveLength(calls)
+    now += 30_000
+    await engine.tick()
+    expect(source.dependencyCalls.filter((number) => number === 12).length).toBeGreaterThan(calls)
+    expect((await store.list())[0]?.attempts).toBe(0)
+    expect((await capacity.snapshot()).used).toBe(0)
+  })
+
+  it("dispatches only after every prerequisite is verifiably complete", async () => {
+    let now = 100_000
+    const source = new FakeSource(issueWith({ body: "Depends on: #14, #15" }))
+    source.dependencyIssues.set(14, { state: "closed", stateReason: "completed", body: "" })
+    source.dependencyIssues.set(15, { state: "open", stateReason: null, body: "" })
+    source.dependencyLinks.set(14, [mergedPull(20)])
+    const { engine, executor, store } = await setup({ execution: "agent", source, now: () => now })
+
+    await engine.tick()
+    expect(executor.starts).toBe(0)
+    expect((await store.list())[0]?.dependencies?.blockers.map((blocker) => blocker.issueNumber)).toEqual([15])
+
+    source.dependencyIssues.set(15, { state: "closed", stateReason: "completed", body: "" })
+    source.dependencyLinks.set(15, [mergedPull(21)])
+    now += 30_000
+    await engine.tick()
+    const dispatched = (await store.list())[0]!
+    expect(dispatched.status).toBe("running")
+    expect(dispatched.attempts).toBe(1)
+    expect(dispatched.dependencies?.blockers).toEqual([])
+    expect(executor.starts).toBe(1)
+  })
+
+  it("lets unrelated eligible work dispatch while another job waits for prerequisites", async () => {
+    const source = new FakeSource(issueWith({ body: "Depends on: #14" }))
+    source.issues.push(issueWith({ number: 13, title: "Independent work", body: "No dependencies." }))
+    source.dependencyIssues.set(14, { state: "open", stateReason: null, body: "" })
+    const { engine, executor, store, capacity } = await setup({ execution: "agent", source })
+
+    await engine.tick()
+    const jobs = await store.list()
+    expect(jobs.find((job) => job.task.issueNumber === 12)?.status).toBe("queued")
+    expect(jobs.find((job) => job.task.issueNumber === 13)?.status).toBe("running")
+    expect(jobs.find((job) => job.task.issueNumber === 12)?.attempts).toBe(0)
+    expect((await capacity.snapshot()).used).toBe(1)
+    expect(executor.starts).toBe(1)
+    const waiting = (await engine.snapshot()).jobs.find((job) => job.task.issueNumber === 12)!
+    expect(waiting.queueReason).toContain("#14")
+    expect(waiting.queueReason).not.toContain("capacity")
+  })
+
+  it("re-evaluates persisted dependencies after a restart and releases waiting work", async () => {
+    let now = 100_000
+    const source = new FakeSource(issueWith({ body: "Depends on: #14" }))
+    source.dependencyIssues.set(14, { state: "open", stateReason: null, body: "" })
+    const first = await setup({ execution: "agent", source, now: () => now })
+    await first.engine.tick()
+    expect((await first.store.list())[0]?.status).toBe("queued")
+    expect(first.executor.starts).toBe(0)
+
+    const restarted = await setup({
+      execution: "agent",
+      source,
+      store: first.store,
+      capacity: first.capacity,
+      now: () => now,
+    })
+    await restarted.engine.tick()
+    expect(restarted.executor.starts).toBe(0)
+
+    source.dependencyIssues.set(14, { state: "closed", stateReason: "completed", body: "" })
+    source.dependencyLinks.set(14, [mergedPull(22)])
+    now += 30_000
+    await restarted.engine.tick()
+    expect(restarted.executor.starts).toBe(1)
+    expect((await restarted.store.list())[0]?.status).toBe("running")
+  })
+
+  it("applies edited or removed declarations while the job is queued", async () => {
+    let now = 100_000
+    const source = new FakeSource(issueWith({ body: "Depends on: #14" }))
+    source.dependencyIssues.set(14, { state: "open", stateReason: null, body: "" })
+    source.dependencyIssues.set(15, { state: "open", stateReason: null, body: "" })
+    const { engine, executor, store } = await setup({ execution: "agent", source, now: () => now })
+    await engine.tick()
+    expect(executor.starts).toBe(0)
+
+    const editable = source.issues[0] as { body: string }
+    editable.body = "Depends on: #15"
+    now += 30_000
+    await engine.tick()
+    const edited = (await store.list())[0]!
+    expect(edited.dependencies?.declared).toEqual([15])
+    expect(edited.dependencies?.blockers[0]?.issueNumber).toBe(15)
+    expect(executor.starts).toBe(0)
+
+    editable.body = "Dependencies were removed."
+    now += 30_000
+    await engine.tick()
+    expect((await store.list())[0]?.status).toBe("running")
+    expect(executor.starts).toBe(1)
+  })
+
+  it("refuses an explicit dispatch with the prerequisite reason and acquires nothing", async () => {
+    const source = new FakeSource(issueWith({ body: "Depends on: #14" }))
+    source.dependencyIssues.set(14, { state: "open", stateReason: null, body: "" })
+    const { engine, store, capacity, executor } = await setup({ execution: "agent", source })
+    await engine.tick()
+    const job = (await store.list())[0]!
+    await expect(engine.dispatch(job.jobID)).rejects.toThrow(/Waiting for dependencies: #14/)
+    expect((await store.list())[0]?.attempts).toBe(0)
+    expect((await capacity.snapshot()).used).toBe(0)
+    expect(executor.starts).toBe(0)
+  })
+
+  it("forces a fresh dependency read on explicit manual refresh", async () => {
+    let now = 100_000
+    const source = new FakeSource(issueWith({ body: "Depends on: #14" }))
+    source.dependencyIssues.set(14, { state: "open", stateReason: null, body: "" })
+    const { engine, executor } = await setup({ execution: "agent", source, now: () => now })
+    await engine.tick()
+    expect(executor.starts).toBe(0)
+
+    source.dependencyIssues.set(14, { state: "closed", stateReason: "completed", body: "" })
+    source.dependencyLinks.set(14, [mergedPull(24)])
+    // Still inside the normal 30-second cache window.
+    await engine.refreshNow()
+    expect(executor.starts).toBe(1)
+  })
+
+  it("fails closed on a transient dependency read and recovers on fresh evidence", async () => {
+    let now = 100_000
+    const source = new FakeSource(issueWith({ body: "Depends on: #14" }))
+    source.dependencyIssues.set(14, { state: "closed", stateReason: "completed", body: "" })
+    source.dependencyLinks.set(14, [mergedPull(23)])
+    source.dependencyErrors.set(14, new Error("GitHub unavailable"))
+    const { engine, executor, store } = await setup({ execution: "agent", source, now: () => now })
+    await engine.tick()
+    const waiting = (await store.list())[0]!
+    expect(waiting.status).toBe("queued")
+    expect(waiting.dependencies?.blockers[0]?.reason).toContain("could not be verified")
+    expect(executor.starts).toBe(0)
+
+    source.dependencyErrors.delete(14)
+    now += 30_000
+    await engine.tick()
+    expect((await store.list())[0]?.status).toBe("running")
+    expect(executor.starts).toBe(1)
   })
 })

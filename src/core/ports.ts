@@ -33,7 +33,26 @@ export interface ReadyListing {
   readonly skipped: readonly { number: number; reason: string }[]
 }
 
-export interface WorkSource {
+export type DependencyIssueState = "open" | "closed" | "missing" | "invalid"
+export type DependencyIssueStateReason = "completed" | "not_planned" | "duplicate" | "reopened" | "unknown" | null
+
+/** A fresh, same-repository snapshot used only for dependency eligibility. */
+export interface DependencyIssueSnapshot {
+  readonly repository: string
+  readonly number: number
+  readonly state: DependencyIssueState
+  readonly stateReason: DependencyIssueStateReason
+  readonly body: string
+}
+
+/** The bounded read surface dependency evaluation needs. */
+export interface DependencySource {
+  getDependencyIssue(repository: string, issueNumber: number, signal?: AbortSignal): Promise<DependencyIssueSnapshot>
+  listLinkedPullRequests(repository: string, issueNumber: number, signal?: AbortSignal): Promise<readonly LinkedPullRequest[]>
+  getPullRequest(repository: string, pullRequestNumber: number, signal?: AbortSignal): Promise<PullRequestInfo | undefined>
+}
+
+export interface WorkSource extends DependencySource {
   readonly repository: string
   validate(signal?: AbortSignal): Promise<SourceValidation>
   ensureLabels(labels: readonly string[], signal?: AbortSignal): Promise<void>
@@ -61,8 +80,6 @@ export interface WorkSource {
       signal?: AbortSignal
     },
   ): Promise<PublishedComment>
-  listLinkedPullRequests(repository: string, issueNumber: number, signal?: AbortSignal): Promise<readonly LinkedPullRequest[]>
-  getPullRequest(repository: string, pullRequestNumber: number, signal?: AbortSignal): Promise<PullRequestInfo | undefined>
 }
 
 export interface WorkspaceState {
