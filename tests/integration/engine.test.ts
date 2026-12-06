@@ -1989,6 +1989,37 @@ describe("scheduler and approval flows", () => {
     expect((await base.store.get(job.jobID))?.workspace).toEqual(job.workspace)
   })
 
+  it("does not reconsider a completed job from a fresh ready label", async () => {
+    let now = Date.now()
+    const base = await setup({ execution: "agent", now: () => now })
+    await base.engine.tick()
+    const job = (await base.store.list())[0]!
+    base.executor.state = { state: "completed", sessionID: base.executor.sessionID, summary: "Implemented", evidence: [] }
+    await base.engine.tick()
+    const waiting = (await base.store.get(job.jobID))!
+    const at = new Date(now + 5_000).toISOString()
+    base.source.decisions = [{
+      id: 702,
+      author: "alice",
+      body: approvalCommand(waiting.gate!.id, waiting.gate!.revision),
+      createdAt: at,
+      updatedAt: at,
+    }]
+    now += 5_000
+    await base.engine.tick()
+    expect((await base.store.get(job.jobID))?.status).toBe("completed")
+
+    base.source.decisions = []
+    now += 5_001
+    base.source.issues[0] = { ...base.source.issues[0]!, labels: ["agent-ready", "unrelated"], enqueuedAt: now }
+    await base.engine.tick()
+
+    expect((await base.store.get(job.jobID))?.status).toBe("completed")
+    expect(base.source.issues[0]?.labels).toContain("agent-ready")
+    expect(await base.store.controls()).toHaveLength(0)
+    expect(base.source.comments.some((comment) => comment.body.includes("reconsider"))).toBe(false)
+  })
+
   it("invalidates a PR converted out of draft before a decision arrives", async () => {
     const { engine, store, executor, source } = await setup({ execution: "agent" })
     await engine.tick()

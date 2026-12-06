@@ -332,7 +332,7 @@ Keys:
 | `w` | Pause/resume a Flowgraph run where supported |
 | `r` | Refresh |
 
-`/taskfeed on`, `/taskfeed off`, `/taskfeed pause`, `/taskfeed resume` and `/taskfeed refresh` are also available. Administrative commands are `/taskfeed maintenance`, `/taskfeed enqueue <issue-number>`, `/taskfeed reset preview` and `/taskfeed reset`. In headless mode, `/taskfeed-status` prints the current status without shadowing the interactive command.
+`/taskfeed on`, `/taskfeed off`, `/taskfeed pause`, `/taskfeed resume` and `/taskfeed refresh` are also available. Administrative commands are `/taskfeed maintenance`, `/taskfeed enqueue <issue-number>`, `/taskfeed reset preview` and `/taskfeed reset`. In headless or server sessions, OpenCode's location-scoped command catalog exposes `/taskfeed-status [issue-number]`, `/taskfeed-on`, `/taskfeed-off`, `/taskfeed-pause`, `/taskfeed-resume`, `/taskfeed-refresh`, `/taskfeed-resume-job <issue-number>`, `/taskfeed-recover <issue-number>`, `/taskfeed-retry <issue-number>`, `/taskfeed-cancel <issue-number>` and `/taskfeed-enqueue <issue-number>`. They return synthetic responses without model prompts; `/taskfeed` remains the interactive dashboard.
 
 Both native interfaces control Taskfeed through the typed RPC. A worktree interface queues control requests through shared storage; the canonical scheduler owner executes them. No separate daemon or web dashboard is created.
 

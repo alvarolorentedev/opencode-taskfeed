@@ -32,6 +32,7 @@ export class GitHubJobControls {
   }
 
   async queueReadyReconsideration(job: Job, issue: IssueSummary, backend: ReadyBackends): Promise<void> {
+    if (!["failed", "blocked", "cancelled"].includes(job.status)) return
     const admission = await backend.source.authorizeAdmission(issue, this.enqueuePolicy(backend))
     if (admission.repository !== job.task.repository || admission.issueNumber !== job.task.issueNumber || admission.issueURL !== job.task.issueURL) {
       throw new Refusal("The ready event does not match the admitted issue")
