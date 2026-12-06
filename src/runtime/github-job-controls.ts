@@ -55,6 +55,8 @@ export class GitHubJobControls {
   }
 
   async discoverRemoteComments(job: Job, backend: ReadyBackends): Promise<void> {
+    // A confirmed missing/deleted issue has no comments to discover.
+    if (job.externalOutcome?.kind === "missing") return
     const now = this.options.now()
     if (now - (this.remotePollAt.get(job.jobID) ?? -Infinity) < this.options.decisionPollMs) return
     this.remotePollAt.set(job.jobID, now)
@@ -82,7 +84,7 @@ export class GitHubJobControls {
       if (!control.remote || !control.jobID || control.reported) continue
       if (!(await this.options.isLeader())) return
       const job = await this.options.store.get(control.jobID)
-      if (!job || job.task.repository !== backend.config.repository || await this.options.store.removalForJob(job.jobID)) continue
+      if (!job || job.task.repository !== backend.config.repository || await this.options.store.removalForJob(job.jobID) || job.externalOutcome?.kind === "missing") continue
       await this.options.isolateJob(job, async () => {
         const remote = control.remote!
         let result = control
