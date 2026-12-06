@@ -170,6 +170,36 @@ describe("native worktree isolation", () => {
       .rejects.toMatchObject({ code: "worktree_invalid" })
   })
 
+  it("leaves a different existing linked worktree untouched when OpenCode returns it", async () => {
+    const { repo, trees, prepare } = await fixture({
+      createdDirectory: async (_repo, requested) => path.join(path.dirname(requested), "other-job"),
+    })
+    const other = path.join(trees, "other-job")
+    await git(repo, "worktree", "add", "-b", "taskfeed/other-job", other)
+    const head = await git(other, "rev-parse", "HEAD")
+
+    await expect(prepare({ jobID: "job-new", issueNumber: 9, title: "Protect another job" }))
+      .rejects.toMatchObject({ code: "workspace_conflict" })
+    expect(await git(other, "branch", "--show-current")).toBe("taskfeed/other-job")
+    expect(await git(other, "rev-parse", "HEAD")).toBe(head)
+    expect(await git(repo, "branch", "--list", "taskfeed/issue-9-*")).toBe("")
+  })
+
+  it("rejects a foreign repository that matches the requested worktree name", async () => {
+    let foreign = ""
+    const { prepare } = await fixture({
+      createdDirectory: async (repo, requested) => {
+        await git(repo, "clone", "--quiet", repo, requested)
+        foreign = requested
+        return requested
+      },
+    })
+
+    await expect(prepare({ jobID: "job-new", issueNumber: 9, title: "Protect foreign Git checkout" }))
+      .rejects.toMatchObject({ code: "workspace_conflict" })
+    expect(await git(foreign, "branch", "--show-current")).toBe("main")
+  })
+
   it("creates a branch in a linked worktree and preserves the canonical checkout", async () => {
     const { repo, prepare, provider } = await fixture()
     const before = await readFile(path.join(repo, "README.md"), "utf8")

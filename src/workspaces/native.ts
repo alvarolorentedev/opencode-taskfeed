@@ -346,6 +346,7 @@ export class NativeWorkspaceProvider implements WorkspaceProvider {
   }
 
   private async createAndSwitch(name: string, branch: string, baseSHA: string): Promise<string> {
+    const previous = await this.linkedWorktrees()
     let created: { directory: string }
     try {
       created = await this.options.worktree.create({ projectID: this.options.projectID, name, branch: baseSHA })
@@ -357,30 +358,27 @@ export class NativeWorkspaceProvider implements WorkspaceProvider {
         { cause: error },
       )
     }
-    const requestedDirectory = path.resolve(created.directory)
-    let directory: string
-    try {
-      directory = await this.validateDirectory(requestedDirectory)
-      if (path.basename(directory) !== name) {
-        throw new WorkspacePreparationError(
-          "workspace_conflict",
-          `OpenCode created ${directory} instead of the reserved Taskfeed name ${name}`,
-          false,
-        )
-      }
-      const existing = await this.switchToBranch(directory, branch, baseSHA)
-      await this.assertOwned(directory, branch)
-      const head = await this.revParse(directory, "HEAD")
-      if (!existing && head !== baseSHA) {
-        throw new WorkspacePreparationError("worktree_invalid", "Created worktree HEAD does not match the fetched base commit", false)
-      }
-      return directory
-    } catch (error) {
-      if (requestedDirectory && !(await sameDirectory(requestedDirectory, this.options.canonicalDirectory).catch(() => true))) {
-        await this.removeOwned(requestedDirectory).catch(() => undefined)
-      }
-      throw error
+    const directory = await this.validateDirectory(path.resolve(created.directory))
+    if (path.basename(directory) !== name ||
+        await findSameDirectory(previous, directory) ||
+        !(await this.isLinkedWorktree(directory))) {
+      // Leave ambiguous artifacts intact for persisted-plan recovery.
+      throw new WorkspacePreparationError(
+        "workspace_conflict",
+        `OpenCode returned ${directory} instead of a new linked worktree named ${name}. Nothing was removed.`,
+        false,
+      )
     }
+    if (await this.revParse(directory, "HEAD") !== baseSHA ||
+        (await this.git(directory, ["status", "--porcelain=v1", "--untracked-files=all"])).trim() !== "") {
+      throw new WorkspacePreparationError("worktree_invalid", "Created worktree is not a clean checkout of the recorded base", false)
+    }
+    const existing = await this.switchToBranch(directory, branch, baseSHA)
+    await this.assertOwned(directory, branch)
+    if (!existing && await this.revParse(directory, "HEAD") !== baseSHA) {
+      throw new WorkspacePreparationError("worktree_invalid", "Created worktree HEAD does not match the fetched base commit", false)
+    }
+    return directory
   }
 
   private async switchToBranch(directory: string, branch: string, baseSHA: string): Promise<boolean> {
@@ -447,14 +445,16 @@ export class NativeWorkspaceProvider implements WorkspaceProvider {
     throw new CommandFailure(result)
   }
 
-  private async isLinkedWorktree(directory: string): Promise<boolean> {
+  private async linkedWorktrees(): Promise<Array<{ directory: string }>> {
     const raw = await this.git(this.options.canonicalDirectory, ["worktree", "list", "--porcelain", "-z"])
-    for (const record of raw.split("\0\0")) {
-      const recordPath = record.split("\0")[0]
-      if (!recordPath?.startsWith("worktree ")) continue
-      if (await sameDirectory(recordPath.slice("worktree ".length), directory).catch(() => false)) return true
-    }
-    return false
+    return raw.split("\0\0").flatMap((record) => {
+      const first = record.split("\0")[0]
+      return first?.startsWith("worktree ") ? [{ directory: first.slice("worktree ".length) }] : []
+    })
+  }
+
+  private async isLinkedWorktree(directory: string): Promise<boolean> {
+    return Boolean(await findSameDirectory(await this.linkedWorktrees(), directory))
   }
 
   private async branchExists(branch: string): Promise<boolean> {
@@ -487,15 +487,6 @@ export class NativeWorkspaceProvider implements WorkspaceProvider {
     }
   }
 
-  private async removeOwned(directory: string): Promise<void> {
-    if (await sameDirectory(directory, this.options.canonicalDirectory)) {
-      throw new Error("Refusing to remove the canonical checkout")
-    }
-    const inventory = await this.options.worktree.list({ projectID: this.options.projectID })
-    const entry = await findSameDirectory(inventory, directory)
-    if (!entry) return
-    await this.options.worktree.remove({ projectID: this.options.projectID, directory: entry.directory, force: false })
-  }
 }
 
 function assertSafeRef(value: string, label: string): string {
