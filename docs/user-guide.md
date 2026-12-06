@@ -161,6 +161,18 @@ Defaults:
 
 Taskfeed removes and adds only its configured automation labels. It does not remove unrelated labels. Status labels can be overridden under `source.status_labels`.
 
+### Task priority
+
+Priority labels are optional and fixed. They are not configuration keys, and Taskfeed never creates or removes them:
+
+| Label | Meaning |
+|---|---|
+| `priority-high` | Highest dispatch priority. |
+| `priority-normal` | Default when no priority label is present. |
+| `priority-low` | Lowest dispatch priority. |
+
+Priority only changes the order in which queued jobs are dispatched: high, then normal, then low. Within one priority, jobs keep their durable admission order (creation time, then the stable task key). A label change is read during normal bounded GitHub polling and also once when dispatch capacity becomes available, immediately before Taskfeed orders the next dispatch; nothing extra is read while capacity is full. It affects the issue's next eligible dispatch; Taskfeed never preempts or restarts running work. Priority labels never grant enqueue authorization and never bypass retry backoff, blockers, paused/disabled automation, concurrency or capacity limits. If several priority labels are present, the highest wins and Taskfeed reports a warning. Existing jobs without a priority are treated as normal, and the job status views show the effective priority.
+
 ## External decisions
 
 Review gates publish commands like:

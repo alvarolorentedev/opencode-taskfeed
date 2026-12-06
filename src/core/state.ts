@@ -1,5 +1,6 @@
 import type { AdmissionAuthorization, IssueTask } from "./types.js"
 import { JobSchema, type ExecutionMode, type Job, type JobStatus, type JobView, type StatusLabels } from "./types.js"
+import { parsePriority } from "./priority.js"
 
 const ALLOWED: Readonly<Record<JobStatus, readonly JobStatus[]>> = {
   discovered: ["queued", "blocked", "cancelled"],
@@ -90,6 +91,7 @@ export function createJob(input: {
     },
     originalRequirements: { bodyHash: input.issue.bodyHash, body: input.issue.body.slice(0, 8_000) },
     status: "queued",
+    priority: parsePriority(input.issue.labels).priority,
     revision: 1,
     attempts: 0,
     feedbackIterations: 0,
@@ -164,6 +166,7 @@ export function toJobView(job: Job, queueReason: string | null = null): JobView 
     jobID: job.jobID,
     task: job.task,
     status: job.status,
+    priority: job.priority,
     revision: job.revision,
     attempts: job.attempts,
     feedbackIterations: job.feedbackIterations,

@@ -83,6 +83,8 @@ publication:
 
 Unknown keys and unsupported modes are rejected. Configuration is read only from the canonical checkout; edits made by an agent inside a worktree cannot change scheduler permissions or trusted configuration.
 
+Dispatch priority labels are also fixed: `priority-high`, `priority-normal` (the default when absent) and `priority-low`. They are not part of `.taskfeed.yaml`; Taskfeed does not create or remove them. See the user guide for ordering and conflict behavior.
+
 ## Repository resolution
 
 `repository: auto` looks at Git remotes, preferring `origin`. One unique GitHub remote is required. Multiple/ambiguous remotes are an error; set `repository: owner/repo` explicitly. Credentials embedded in remotes are discarded.

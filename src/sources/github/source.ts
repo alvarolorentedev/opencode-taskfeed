@@ -5,6 +5,7 @@ import type {
   AdmissionAuthorization,
   DecisionComment,
   IssueComment,
+  IssueState,
   IssueSummary,
   IssueContext,
   LinkedPullRequest,
@@ -337,7 +338,7 @@ export class GitHubSource implements WorkSource {
     }
   }
 
-  async getIssueState(task: { repository: string; issueNumber: number; issueURL: string }): Promise<"open" | "closed" | "missing"> {
+  async getIssueState(task: { repository: string; issueNumber: number; issueURL: string }): Promise<IssueState> {
     if (task.repository !== this.repository) throw new Error("issue repository does not match the configured source")
     try {
       const issue = await this.client.api<GhIssue>(issuePath(task.repository, task.issueNumber))
@@ -345,9 +346,12 @@ export class GitHubSource implements WorkSource {
           (issue.state !== "open" && issue.state !== "closed")) {
         throw new Error(`Could not verify the state and identity of issue #${task.issueNumber}`)
       }
-      return issue.state
+      return {
+        state: issue.state,
+        labels: issue.labels.map((label) => (typeof label === "string" ? label : label.name)),
+      }
     } catch (error) {
-      if (error instanceof GitHubError && error.code === "not_found") return "missing"
+      if (error instanceof GitHubError && error.code === "not_found") return { state: "missing", labels: [] }
       throw error
     }
   }

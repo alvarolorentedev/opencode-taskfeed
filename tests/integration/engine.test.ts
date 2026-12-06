@@ -111,8 +111,11 @@ class FakeSource implements WorkSource {
     if (!issue) throw new Error("missing issue")
     return { ...issue, linkedPullRequests: this.links }
   }
-  async getIssueState() {
-    return this.issueState
+  async getIssueState(task: { repository: string; issueNumber: number }) {
+    const issue = this.issues.find((item) => item.number === task.issueNumber)
+    if (this.issueState === "missing") return { state: "missing" as const, labels: [] }
+    if (!issue) return { state: this.issueState, labels: [] }
+    return { state: this.issueState, labels: issue.labels }
   }
   async getComment(_repository: string, _issueNumber: number, commentID: number) {
     const published = this.comments.find((comment) => comment.id === commentID)
@@ -143,9 +146,10 @@ class FakeSource implements WorkSource {
     }
     return this.decisions
   }
-  async applyLabels(input: { add: readonly string[]; remove: readonly string[] }) {
+  async applyLabels(input: { issueNumber: number; add: readonly string[]; remove: readonly string[] }) {
     this.labels.push({ add: [...input.add], remove: [...input.remove] })
-    const issue = this.issues[0]! as IssueTask & { labels: string[] }
+    const issue = this.issues.find((item) => item.number === input.issueNumber) as (IssueTask & { labels: string[] }) | undefined
+    if (!issue) return
     issue.labels = issue.labels.filter((label: string) => !input.remove.includes(label))
     for (const label of input.add) if (!issue.labels.includes(label)) issue.labels.push(label)
   }
@@ -168,6 +172,7 @@ class FakeSource implements WorkSource {
 class FakeExecutor implements Executor {
   readonly mode: "agent" | "workflow"
   starts = 0
+  startedJobIDs: string[] = []
   startInputs: Array<{ requestID?: string; objective?: string }> = []
   private readonly requestRuns = new Map<string, string>()
   submits = 0
@@ -185,8 +190,9 @@ class FakeExecutor implements Executor {
     this.mode = mode
   }
   async validate() {}
-  async start(input?: { requestID?: string; objective?: string }) {
+  async start(input?: { jobID?: string; requestID?: string; objective?: string }) {
     this.starts++
+    if (input?.jobID) this.startedJobIDs.push(input.jobID)
     this.startInputs.push(input ?? {})
     if (this.startError instanceof PreAdmissionError) throw this.startError
     if (this.mode === "workflow") {
@@ -290,6 +296,29 @@ function issue(): IssueTask {
     comments: [],
     linkedPullRequests: [],
   }
+}
+
+function priorityIssue(number: number, labels: string[], enqueuedAt: number): IssueTask {
+  return {
+    ...issue(),
+    number,
+    title: `Task ${number}`,
+    url: `https://github.com/owner/repo/issues/${number}`,
+    labels,
+    enqueuedAt,
+  }
+}
+
+function priorityJob(config: LoadedConfig, task: IssueTask, jobID: string, now: number) {
+  return createJob({
+    projectKey: "project",
+    issue: task,
+    execution: { type: "workflow", name: "development" },
+    idempotencyKey: `github:owner/repo#${task.number}`,
+    statusLabels: config.config.source.status_labels,
+    now,
+    jobID,
+  })
 }
 
 function loaded(execution: "agent" | "workflow", publication: boolean, schedulerEnabled = true, concurrency = 1, pollIntervalSeconds = 5): LoadedConfig {
@@ -631,7 +660,7 @@ describe("scheduler and approval flows", () => {
     const base = await setup({ execution: "agent", publication: true })
     await base.engine.tick()
     const original = (await base.store.list())[0]!
-    const { executionHistory: _history, extraAttemptsUsed: _extra, ...legacy } = original
+    const { executionHistory: _history, extraAttemptsUsed: _extra, priority: _priority, ...legacy } = original
     await base.store.replace(
       JobSchema.parse({
         ...legacy,
@@ -690,7 +719,7 @@ describe("scheduler and approval flows", () => {
     const base = await setup({ execution: "agent", publication: true })
     await base.engine.tick()
     const original = (await base.store.list())[0]!
-    const { executionHistory: _history, extraAttemptsUsed: _extra, ...legacy } = original
+    const { executionHistory: _history, extraAttemptsUsed: _extra, priority: _priority, ...legacy } = original
     const deletedSessionID = "sess_deleted"
     if (!original.capacity || !original.executionRef || !original.workspace || !original.admission) {
       throw new Error("expected a durable alpha.1 execution")
@@ -3094,5 +3123,313 @@ describe("adaptive polling extras", () => {
     now += 30_000
     await engine.tick()
     expect(src.listReadyCalls).toBe(2)
+  })
+})
+
+describe("priority scheduling", () => {
+  it("dispatches high before normal before low, then admission time and task key", async () => {
+    const now = 1_000_000
+    const entries = [
+      { jobID: "tf_low", number: 16, labels: ["priority-low"], createdAt: 100 },
+      { jobID: "tf_normal_late", number: 15, labels: ["priority-normal"], createdAt: 300 },
+      { jobID: "tf_normal_early_b", number: 14, labels: ["priority-normal"], createdAt: 200 },
+      { jobID: "tf_default", number: 13, labels: [], createdAt: 200 },
+      { jobID: "tf_high", number: 12, labels: ["priority-high"], createdAt: 400 },
+    ]
+    const source = new FakeSource(priorityIssue(entries[0]!.number, entries[0]!.labels, entries[0]!.createdAt))
+    for (const entry of entries.slice(1)) {
+      source.issues.push(priorityIssue(entry.number, entry.labels, entry.createdAt))
+    }
+    const base = await setup({
+      execution: "workflow",
+      publication: false,
+      source,
+      concurrency: entries.length,
+      capacityLimit: entries.length,
+      now: () => now,
+    })
+    for (const entry of entries) {
+      const task = source.issues.find((item) => item.number === entry.number)!
+      await base.store.create(
+        createJob({
+          projectKey: "project",
+          issue: task,
+          execution: { type: "workflow", name: "development" },
+          idempotencyKey: `github:owner/repo#${entry.number}`,
+          statusLabels: base.config.config.source.status_labels,
+          now: entry.createdAt,
+          jobID: entry.jobID,
+        }),
+      )
+    }
+    await base.engine.tick()
+    expect(base.executor.startedJobIDs).toEqual([
+      "tf_high",
+      "tf_default",
+      "tf_normal_early_b",
+      "tf_normal_late",
+      "tf_low",
+    ])
+  })
+
+  it("applies a queued priority change on the next poll without changing admission order", async () => {
+    let now = 1_100_000
+    const normal = priorityIssue(20, ["agent-ready", "priority-normal"], now - 10)
+    const changing = priorityIssue(21, ["agent-ready", "priority-low"], now - 5)
+    const source = new FakeSource(normal)
+    source.issues.push(changing)
+    const base = await setup({
+      execution: "workflow",
+      publication: false,
+      source,
+      now: () => now,
+    })
+    const blocker = await base.capacity.acquire({ projectKey: "other", jobID: "other-job" })
+    expect(blocker).toBeDefined()
+    await base.engine.tick()
+    const before = await base.store.list()
+    expect(before).toHaveLength(2)
+    const normalJob = before.find((job) => job.task.issueNumber === 20)!
+    const changingJob = before.find((job) => job.task.issueNumber === 21)!
+    expect(normalJob.priority).toBe("normal")
+    expect(changingJob.priority).toBe("low")
+    expect(normalJob.createdAt).toBe(changingJob.createdAt)
+    expect(base.executor.starts).toBe(0)
+
+    source.issues[1] = { ...source.issues[1]!, labels: ["agent-ready", "priority-high"] }
+    await base.capacity.release(blocker!)
+    now += 5_000
+    await base.engine.tick()
+    const after = await base.store.list()
+    expect(after.find((job) => job.jobID === changingJob.jobID)?.priority).toBe("high")
+    expect(after.find((job) => job.jobID === normalJob.jobID)?.createdAt).toBe(normalJob.createdAt)
+    expect(base.executor.startedJobIDs).toEqual([changingJob.jobID])
+    expect((await base.store.get(normalJob.jobID))?.status).toBe("queued")
+  })
+
+  it("refreshes queued priorities when capacity becomes available before the next poll", async () => {
+    let now = 1_900_000
+    const first = priorityIssue(70, ["agent-ready", "priority-high"], now - 10)
+    const second = priorityIssue(71, ["agent-ready", "priority-normal"], now - 5)
+    const source = new FakeSource(first)
+    source.issues.push(second)
+    const base = await setup({ execution: "workflow", publication: false, source, now: () => now })
+    const blocker = await base.capacity.acquire({ projectKey: "other", jobID: "other-job" })
+    expect(blocker).toBeDefined()
+
+    await base.engine.tick()
+    now += 1_000
+    await base.engine.tick()
+    const before = await base.store.list()
+    expect(before).toHaveLength(2)
+    const priorHigh = before.find((job) => job.task.issueNumber === 70)!
+    const priorNormal = before.find((job) => job.task.issueNumber === 71)!
+    expect(base.executor.starts).toBe(0)
+    expect(base.source.listReadyCalls).toBe(1)
+
+    source.issues[0] = { ...source.issues[0]!, labels: ["agent-ready", "priority-low"] }
+    source.issues[1] = { ...source.issues[1]!, labels: ["agent-ready", "priority-high"] }
+    await base.capacity.release(blocker!)
+    now += 1_000
+    await base.engine.tick()
+
+    expect(base.source.listReadyCalls).toBe(1)
+    expect(base.executor.startedJobIDs).toEqual([priorNormal.jobID])
+    const after = await base.store.list()
+    expect(after).toHaveLength(2)
+    expect(after.find((job) => job.jobID === priorNormal.jobID)).toMatchObject({ status: "running", priority: "high" })
+    expect(after.find((job) => job.jobID === priorHigh.jobID)).toMatchObject({
+      status: "queued",
+      priority: "low",
+      attempts: 0,
+    })
+  })
+
+  it("refreshes queued priorities when a running job releases capacity", async () => {
+    let now = 1_950_000
+    const runningTask = priorityIssue(80, ["agent-ready", "priority-high"], now - 10)
+    const normalTask = priorityIssue(81, ["agent-ready", "priority-normal"], now - 5)
+    const lowTask = priorityIssue(82, ["agent-ready", "priority-low"], now)
+    const source = new FakeSource(runningTask)
+    source.issues.push(normalTask, lowTask)
+    const base = await setup({ execution: "workflow", publication: false, source, now: () => now })
+
+    await base.engine.tick()
+    const first = await base.store.list()
+    const running = first.find((job) => job.task.issueNumber === 80)!
+    const normal = first.find((job) => job.task.issueNumber === 81)!
+    const low = first.find((job) => job.task.issueNumber === 82)!
+    expect(running.status).toBe("running")
+    expect(running.executionRef?.runID).toBeDefined()
+    now += 1_000
+    await base.engine.tick()
+    expect(base.source.listReadyCalls).toBe(1)
+    expect(base.executor.startedJobIDs).toEqual([running.jobID])
+
+    source.issues[1] = { ...source.issues[1]!, labels: ["agent-ready", "priority-low"] }
+    source.issues[2] = { ...source.issues[2]!, labels: ["agent-ready", "priority-high"] }
+    base.executor.state = {
+      state: "completed",
+      runID: running.executionRef?.runID,
+      sessionID: running.executionRef?.sessionID,
+    }
+    now += 1_000
+    await base.engine.tick()
+
+    expect(base.source.listReadyCalls).toBe(1)
+    expect(base.executor.startedJobIDs).toEqual([running.jobID, low.jobID])
+    const after = await base.store.list()
+    expect(after.find((job) => job.jobID === low.jobID)).toMatchObject({ status: "running", priority: "high" })
+    expect(after.find((job) => job.jobID === normal.jobID)).toMatchObject({
+      status: "queued",
+      priority: "low",
+      attempts: 0,
+    })
+  })
+
+  it("uses the highest conflicting priority label and explains the conflict", async () => {
+    const now = 1_200_000
+    const source = new FakeSource(priorityIssue(30, ["agent-ready", "priority-low", "priority-normal", "priority-high"], now))
+    const base = await setup({ execution: "workflow", publication: false, source, now: () => now })
+    await base.engine.tick()
+    const job = (await base.store.list())[0]!
+    expect(job.priority).toBe("high")
+    const conflicts = (await base.engine.snapshot()).warnings.filter((warning) =>
+      warning.includes("conflicting priority labels"),
+    )
+    expect(conflicts).toEqual([
+      "Issue #30 has conflicting priority labels priority-high, priority-normal, priority-low; using high.",
+    ])
+  })
+
+  it("does not admit priority-only or unauthorized ready issues", async () => {
+    const now = 1_300_000
+    const priorityOnly = priorityIssue(31, ["priority-high"], now)
+    const unauthorized = { ...priorityIssue(32, ["agent-ready", "priority-high"], now), enqueuedBy: "mallory" }
+    const source = new FakeSource(priorityOnly)
+    source.issues.push(unauthorized)
+    const base = await setup({ execution: "workflow", publication: false, source, now: () => now })
+    await base.engine.tick()
+    expect(await base.store.list()).toHaveLength(0)
+    expect(base.executor.starts).toBe(0)
+  })
+
+  it("never lets priority bypass disabled or paused automation", async () => {
+    const now = 1_400_000
+    const disabledSource = new FakeSource(priorityIssue(40, ["priority-high"], now))
+    const disabled = await setup({
+      execution: "workflow",
+      publication: false,
+      schedulerEnabled: false,
+      source: disabledSource,
+      now: () => now,
+    })
+    const disabledJob = await disabled.store.create(priorityJob(disabled.config, disabledSource.issues[0]!, "tf_disabled", now))
+    await disabled.engine.tick()
+    expect((await disabled.store.get(disabledJob.jobID))?.status).toBe("queued")
+    expect(disabled.executor.starts).toBe(0)
+
+    const pausedSource = new FakeSource(priorityIssue(41, ["priority-high"], now))
+    const paused = await setup({ execution: "workflow", publication: false, source: pausedSource, now: () => now })
+    const pausedJob = await paused.store.create(priorityJob(paused.config, pausedSource.issues[0]!, "tf_paused", now))
+    await paused.engine.setPaused(true)
+    await paused.engine.tick()
+    expect((await paused.store.get(pausedJob.jobID))?.status).toBe("queued")
+    expect(paused.executor.starts).toBe(0)
+  })
+
+  it("does not dispatch a high-priority job beyond global capacity", async () => {
+    const now = 1_500_000
+    const source = new FakeSource(priorityIssue(42, ["priority-high"], now))
+    const base = await setup({ execution: "workflow", publication: false, source, now: () => now })
+    const blocker = await base.capacity.acquire({ projectKey: "other", jobID: "other-job" })
+    const job = await base.store.create(priorityJob(base.config, source.issues[0]!, "tf_capacity", now))
+    await base.engine.tick()
+    expect((await base.store.get(job.jobID))?.status).toBe("queued")
+    expect(base.executor.starts).toBe(0)
+    await base.capacity.release(blocker!)
+    await base.engine.tick()
+    expect((await base.store.get(job.jobID))?.status).toBe("running")
+    expect(base.executor.starts).toBe(1)
+  })
+
+  it("keeps high-priority work behind retry backoff and a blocked state", async () => {
+    const now = 1_600_000
+    const source = new FakeSource(priorityIssue(43, ["priority-high"], now))
+    source.issues.push(priorityIssue(44, ["priority-high"], now))
+    const base = await setup({ execution: "workflow", publication: false, source, now: () => now })
+    const failed = await base.store.create(priorityJob(base.config, source.issues[0]!, "tf_backoff", now))
+    await base.store.mutate(failed.jobID, (current) => ({
+      ...current,
+      status: "failed",
+      attempts: 1,
+      retryAt: now + 60_000,
+      lastError: "retry later",
+    }))
+    const blocked = await base.store.create(priorityJob(base.config, source.issues[1]!, "tf_blocked", now))
+    await base.store.mutate(blocked.jobID, (current) => ({
+      ...current,
+      status: "blocked",
+      blocker: { code: "dependency_blocked", message: "waiting for an external dependency", at: now },
+    }))
+    await base.engine.tick()
+    expect((await base.store.get(failed.jobID))?.status).toBe("failed")
+    expect((await base.store.get(blocked.jobID))?.status).toBe("blocked")
+    expect(base.executor.starts).toBe(0)
+  })
+
+  it("does not preempt a running lower-priority job when a higher-priority job is queued", async () => {
+    const now = 1_700_000
+    const source = new FakeSource(priorityIssue(50, ["agent-ready", "priority-low"], now))
+    source.issues.push(priorityIssue(51, ["priority-high"], now))
+    const base = await setup({ execution: "workflow", publication: false, source, now: () => now })
+    await base.engine.tick()
+    const running = (await base.store.list())[0]!
+    expect(running.status).toBe("running")
+    expect(running.priority).toBe("low")
+    const high = await base.store.create(priorityJob(base.config, source.issues[1]!, "tf_waiting_high", now))
+    await base.engine.tick()
+    expect((await base.store.get(running.jobID))?.status).toBe("running")
+    expect((await base.store.get(running.jobID))?.attempts).toBe(1)
+    expect((await base.store.get(high.jobID))?.status).toBe("queued")
+    expect(base.executor.starts).toBe(1)
+  })
+
+  it("keeps priority ordering and one job per issue across repeated polls and restart", async () => {
+    let now = 1_800_000
+    const high = priorityIssue(60, ["agent-ready", "priority-high"], now)
+    const low = priorityIssue(61, ["agent-ready", "priority-low"], now)
+    const source = new FakeSource(high)
+    source.issues.push(low)
+    const base = await setup({ execution: "workflow", publication: false, source, now: () => now })
+    const blocker = await base.capacity.acquire({ projectKey: "other", jobID: "other-job" })
+    await base.engine.tick()
+    now += 5_000
+    await base.engine.tick()
+    const before = await base.store.list()
+    expect(before).toHaveLength(2)
+    const highJob = before.find((job) => job.task.issueNumber === 60)!
+    const lowJob = before.find((job) => job.task.issueNumber === 61)!
+    expect(highJob.priority).toBe("high")
+    expect(lowJob.priority).toBe("low")
+    expect(highJob.createdAt).toBe(lowJob.createdAt)
+
+    await base.capacity.release(blocker!)
+    now += 10_000
+    const restarted = await setup({
+      execution: "workflow",
+      publication: false,
+      source,
+      store: base.store,
+      capacity: base.capacity,
+      executor: base.executor,
+      workspace: base.workspace,
+      publisher: base.publisher,
+      now: () => now,
+    })
+    await restarted.engine.tick()
+    expect(base.executor.startedJobIDs).toEqual([highJob.jobID])
+    expect(await base.store.list()).toHaveLength(2)
+    expect((await base.store.get(lowJob.jobID))?.priority).toBe("low")
   })
 })

@@ -1,4 +1,5 @@
 export * from "./types.js"
+export * from "./priority.js"
 export * from "./state.js"
 export * from "./approval.js"
 export * from "./comments.js"
