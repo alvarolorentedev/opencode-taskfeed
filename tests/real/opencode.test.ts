@@ -220,7 +220,7 @@ if m:
     number = int(m.group(1))
     if number not in issue_numbers():
         print("unhandled "+ep, file=sys.stderr); sys.exit(1)
-    out({"number":number,"title":issue_summary(number)["title"],"html_url":"https://github.com/owner/repo/issues/%d" % number,"body":"Implement this in an isolated worktree.","updated_at":now,"labels":issue_summary(number)["labels"]})
+    out({"number":number,"title":issue_summary(number)["title"],"html_url":"https://github.com/owner/repo/issues/%d" % number,"body":"Implement this in an isolated worktree.","state":"open","updated_at":now,"labels":issue_summary(number)["labels"]})
 print("unhandled "+ep, file=sys.stderr); sys.exit(1)
 `
 
@@ -1613,11 +1613,87 @@ describe.skipIf(!enabled)("real OpenCode runtime", () => {
     }
   }, 180_000)
 
+  it("recovers a real Flowgraph job whose worktree used a stale relative plugin config", async () => {
+    const modelServer = mockModelServer()
+    const model = await modelServer.start(await freePort())
+    const repo = await makeRepo({ execution: "workflow", publication: true, workflow: true, workflowKind: "implementation", modelBaseUrl: model.url })
+    const configPath = path.join(repo.project, "opencode.jsonc")
+    const stableConfig = await readFile(configPath, "utf8")
+    const config = JSON.parse(stableConfig) as { plugin: string[] }
+    await setPlugins(repo.project, [config.plugin[0]!, "./"])
+    const workflow = path.join(repo.project, ".flowgraph", "workflows", "taskfeed-implementation.yaml")
+    await writeFile(workflow, `version: 1
+name: taskfeed-implementation
+entry: implement
+limits:
+  max_steps: 6
+nodes:
+  implement:
+    agent: build
+    next: complete
+`)
+    await git(repo.project, "add", ".")
+    await git(repo.project, "commit", "-qm", "stale plugin policy")
+    await git(repo.project, "push", "-q", "origin", "main")
+    await writeFile(configPath, stableConfig)
+    await git(repo.project, "add", "opencode.jsonc")
+    await git(repo.project, "commit", "-qm", "pin shared runtime")
+    const server = await startServer({
+      root: repo.root, project: repo.project, xdg: repo.xdg, fakeRoot: repo.fake.fakeRoot, port: await freePort(),
+    })
+    try {
+      await server.session(repo.project)
+      const readJob = async () => (await server.rpc("taskfeed", "getSnapshot", {}, repo.project)).jobs[0]
+      const failed = await waitFor(async () => {
+        const snapshot = await server.rpc("taskfeed", "getSnapshot", {}, repo.project)
+        const job = snapshot.jobs[0]
+        if (!job) throw new Error(snapshot.scheduler.lastError ?? snapshot.warnings.join("\n") ?? "no job")
+        return job?.blocker?.code === "launch_failed" ? job : undefined
+      }, 45_000, "stale worktree blocked before Flowgraph admission")
+      expect(failed.blocker.message).toContain("before location activation")
+      expect(failed.capacity).toBeNull()
+      expect(failed.runID).toBeNull()
+      const diagnostics = await waitFor(async () => {
+        const raw = await readFile(path.join(repo.fake.fakeRoot, "comments.json"), "utf8")
+        const comments = JSON.parse(raw) as Array<{ body: string }>
+        return comments.filter(({ body }) => body.includes("taskfeed:blocker:"))
+          .find(({ body }) => body.includes("[launch_failed]"))
+      }, 10_000, "blocked issue comment")
+      expect(diagnostics.body).toContain("Capacity reservation: none")
+      expect(model.calls()).toBe(0)
+
+      const worktree = failed.workspaceDirectory as string
+      await writeFile(path.join(worktree, "taskfeed-result.txt"), "preserve this unfinished change\n")
+      await git(repo.project, "push", "-q", "origin", "main")
+      await git(worktree, "merge", "--ff-only", "origin/main")
+      const baseline = await git(worktree, "rev-parse", "HEAD")
+      const admin = await server.session(repo.project)
+      await server.client().session.command({ sessionID: admin.id, name: "taskfeed-resume-job", text: "1" })
+      const review = await waitFor(async () => {
+        const job = await readJob()
+        return job?.status === "awaiting_approval" ? job : undefined
+      }, 70_000, "recovered Flowgraph job reached draft PR review")
+      expect(review).toMatchObject({
+        jobID: failed.jobID, workspaceDirectory: worktree, branch: failed.branch, attempts: 2,
+        pullRequestNumber: 9, capacity: null,
+      })
+      expect(review.runID).toBeTruthy()
+      expect(await readFile(path.join(worktree, "taskfeed-result.txt"), "utf8")).toContain("preserve this unfinished change")
+      await git(worktree, "merge-base", "--is-ancestor", baseline, "HEAD")
+      expect(await git(repo.project, "ls-remote", "--heads", "origin", review.branch)).toContain(review.commitSHA)
+      const { runs } = await server.rpc("flowgraph", "listRuns", { limit: 20 }, worktree)
+      expect(runs).toEqual([expect.objectContaining({ runID: review.runID, status: "completed" })])
+    } finally {
+      await server.close()
+      await modelServer.close()
+    }
+  }, 150_000)
+
   it("runs a real Flowgraph implementation agent and relays an authorized draft-PR approval", async () => {
     const modelPort = await freePort()
     const modelServer = mockModelServer()
     const model = await modelServer.start(modelPort)
-    const repo = await makeRepo({ execution: "workflow", publication: false, workflow: true, workflowKind: "implementation", modelBaseUrl: model.url })
+    const repo = await makeRepo({ execution: "workflow", publication: true, workflow: true, workflowKind: "implementation", modelBaseUrl: model.url })
     const server = await startServer({
       root: repo.root,
       project: repo.project,

@@ -20,6 +20,7 @@ export interface NativeWorkspaceProviderOptions {
   readonly projectID: string
   readonly canonicalDirectory: string
   readonly branchPrefix: string
+  readonly remote?: string
   readonly now?: () => number
 }
 
@@ -41,16 +42,17 @@ export class NativeWorkspaceProvider implements WorkspaceProvider {
     const short = stableHash(`${this.options.projectID}:${input.jobID}`, 8)
     const branch = `${this.options.branchPrefix}issue-${input.issueNumber}-${short}`
     const name = `taskfeed-${input.issueNumber}-${slug(input.title, 20)}-${short}`
-    const baseRef = await this.resolveBase(input.baseBranch)
     const registered = await this.branchDirectory(branch)
     if (registered) {
       await this.assertOwned(registered, branch)
-      const baseSHA = baseRef ?? (await this.git(this.options.canonicalDirectory, ["merge-base", "HEAD", branch])).trim()
+      const baseRef = await this.resolveBase(input.baseBranch)
+      const baseSHA = (await this.git(this.options.canonicalDirectory, ["merge-base", baseRef ?? "HEAD", branch])).trim()
       return { directory: registered, branch, baseSHA, strategy: "opencode-worktree", createdAt: this.now() }
     }
     const inventory = await this.options.worktree.list({ projectID: this.options.projectID })
     const existing = inventory.filter((item) => path.basename(item.directory) === name)
     if (existing.length > 1) throw new Error("Multiple OpenCode worktrees have the reserved Taskfeed name")
+    const baseRef = existing[0] ? undefined : await this.resolveBase(input.baseBranch, true)
     const created = existing[0] ?? await this.options.worktree.create({
       projectID: this.options.projectID,
       name,
@@ -141,9 +143,22 @@ export class NativeWorkspaceProvider implements WorkspaceProvider {
     })
   }
 
-  private async resolveBase(baseBranch?: string): Promise<string | undefined> {
+  private async resolveBase(baseBranch?: string, refresh = false): Promise<string | undefined> {
     if (!baseBranch) return undefined
-    for (const ref of [`refs/remotes/origin/${baseBranch}`, `refs/heads/${baseBranch}`, baseBranch]) {
+    const remote = this.options.remote ?? "origin"
+    const tracking = `refs/remotes/${remote}/${baseBranch}`
+    if (refresh && this.options.remote) {
+      const remotes = await this.git(this.options.canonicalDirectory, ["remote"])
+      if (remotes.split(/\r?\n/u).includes(remote)) {
+        const fetched = await this.options.runner.run(
+          "git",
+          ["fetch", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head", "--", remote, `refs/heads/${baseBranch}:${tracking}`],
+          { cwd: this.options.canonicalDirectory, timeoutMs: 30_000, env: { GIT_TERMINAL_PROMPT: "0" } },
+        )
+        if (fetched.exitCode !== 0 || fetched.truncated) throw new CommandFailure(fetched)
+      }
+    }
+    for (const ref of [tracking, `refs/heads/${baseBranch}`]) {
       const result = await this.options.runner.run("git", ["rev-parse", "--verify", `${ref}^{commit}`], {
         cwd: this.options.canonicalDirectory,
         timeoutMs: 10_000,

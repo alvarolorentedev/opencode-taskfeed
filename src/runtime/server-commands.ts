@@ -1,5 +1,6 @@
 import type { OpenCodePluginContext } from "../executors/native/bridge.js"
 import type { JobView, TaskfeedSnapshot } from "../core/types.js"
+import { blockerDetails } from "../core/comments.js"
 import { SERVER_STATUS_COMMAND } from "../commands.js"
 import { redact } from "../util/redact.js"
 import { Refusal } from "./job-controls.js"
@@ -30,8 +31,8 @@ const jobActions = {
 function jobStatus(job: JobView): string {
   return [
     `#${job.task.issueNumber} ${job.status} (attempt ${job.attempts})`,
-    job.blocker?.message,
-    job.blocker?.action,
+    ...blockerDetails(job, Boolean(job.sessionID || job.runID)),
+    job.externalOutcome?.message,
     job.queueReason,
     job.pullRequestURL,
   ].filter(Boolean).join(" · ")

@@ -44,6 +44,7 @@ export interface WorkSource {
     signal?: AbortSignal,
   ): Promise<AdmissionAuthorization>
   loadContext(summary: IssueSummary, signal?: AbortSignal): Promise<IssueContext>
+  getIssueState(task: { repository: string; issueNumber: number; issueURL: string }): Promise<"open" | "closed" | "missing">
   readDecisions(job: { task: { repository: string; issueNumber: number } }, signal?: AbortSignal): Promise<readonly DecisionComment[]>
   getComment(repository: string, issueNumber: number, commentID: number, signal?: AbortSignal): Promise<DecisionComment | undefined>
   applyLabels(

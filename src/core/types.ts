@@ -198,6 +198,12 @@ export const BlockerSchema = z.object({
 })
 export type Blocker = z.infer<typeof BlockerSchema>
 
+const ExternalOutcomeSchema = z.object({
+  kind: z.enum(["merged", "closed", "missing"]),
+  message: z.string().min(1),
+})
+export type ExternalOutcome = z.infer<typeof ExternalOutcomeSchema>
+
 export const JobEventSchema = z.object({
   at: z.number().int().nonnegative(),
   status: JobStatusSchema,
@@ -262,6 +268,8 @@ export const JobSchema = z.object({
   retryAt: z.number().int().nonnegative().optional(),
   lastError: z.string().optional(),
   resultCommentID: z.number().int().positive().optional(),
+  blockerCommentHash: z.string().optional(),
+  externalOutcome: ExternalOutcomeSchema.optional(),
   events: z.array(JobEventSchema).max(50).default([]),
 })
 export type Job = z.infer<typeof JobSchema>
@@ -361,6 +369,7 @@ export const JobViewSchema = z.object({
   startedAt: z.number().int().nonnegative().nullable(),
   completedAt: z.number().int().nonnegative().nullable(),
   lastError: z.string().nullable(),
+  externalOutcome: ExternalOutcomeSchema.optional(),
 })
 export type JobView = z.infer<typeof JobViewSchema>
 

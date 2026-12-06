@@ -188,6 +188,7 @@ export function toJobView(job: Job, queueReason: string | null = null): JobView 
     startedAt: job.startedAt ?? null,
     completedAt: job.completedAt ?? null,
     lastError: job.lastError ?? null,
+    ...(job.externalOutcome === undefined ? {} : { externalOutcome: job.externalOutcome }),
   }
 }
 

@@ -130,19 +130,9 @@ export class FlowgraphExecutor implements Executor {
     requestID?: string
     objective?: string
   }): Promise<{ runID: string; runRevision: number; rootSessionID?: string }> {
-    // The server only mounts location plugins after that location has been
-    // activated. Create an archived native session (no prompt, no model) to
-    // activate the worktree, then confirm the location-scoped RPC is present.
+    // Validate executable policy before mounting any worktree plugin.
     try {
-      if (!this.trusted) throw new FlowgraphIsolationError("Taskfeed has no canonical trusted execution snapshot")
-      const configHash = await this.trust.configSnapshot(input.workspace.directory)
-      if (configHash !== this.trusted.configHash) {
-        throw new FlowgraphIsolationError(
-          "Worktree executable policy differs from the canonical checkout before location activation",
-        )
-      }
-      await this.sessions.ensureLocation(input.workspace.directory)
-      await this.assertTrustedContext(input.workspace.directory, this.verificationTimeoutMs)
+      await this.ensureTrustedLocation(input.workspace.directory)
       const mountDeadline = Date.now() + this.verificationTimeoutMs
       for (;;) {
         try {
@@ -224,14 +214,15 @@ export class FlowgraphExecutor implements Executor {
   async recover(input: { jobID: string; workspace: Workspace; attempt: number }) {
     const directory = input.workspace.directory
     // An evicted location must be mounted before a worker can read its public RPC.
-    await this.sessions.ensureLocation(directory)
+    await this.ensureTrustedLocation(directory)
     const result = await this.client.listRuns({ limit: 200 }, callOptions(directory))
     const runs = result.runs.filter((run) => run.objective.startsWith(recoveryIdentity(input)))
     if (runs.length > 1) throw new Error("Multiple Flowgraph runs match the Taskfeed job and attempt")
     const run = runs[0]
     if (!run) return undefined
     const detail = await this.detail(run.runID, directory)
-    if (await this.verifySessions(detail.run, directory) !== "verified") {
+    const verification = await this.verifySessions(detail.run, directory)
+    if (verification === "mismatch" || (verification !== "verified" && !runInactive(detail))) {
       throw new Error("The matching Flowgraph run has no verified sessions in the assigned worktree")
     }
     return { runID: run.runID, runRevision: detail.run.revision, rootSessionID: detail.run.runSessionID ?? undefined }
@@ -249,8 +240,7 @@ export class FlowgraphExecutor implements Executor {
       }
     }
     try {
-      await this.sessions.ensureLocation(input.workspaceDirectory)
-      await this.assertTrustedContext(input.workspaceDirectory, this.verificationTimeoutMs)
+      await this.ensureTrustedLocation(input.workspaceDirectory)
     } catch (error) {
       return {
         state: "blocked",
@@ -563,6 +553,17 @@ export class FlowgraphExecutor implements Executor {
         `Plugin configuration at the worktree location does not match the canonical trusted configuration (${pluginDiff.slice(0, 10).join(", ")})`,
       )
     }
+  }
+
+  private async ensureTrustedLocation(directory: string): Promise<void> {
+    if (!this.trusted) throw new FlowgraphIsolationError("Taskfeed has no canonical trusted execution snapshot")
+    if (await this.trust.configSnapshot(directory) !== this.trusted.configHash) {
+      throw new FlowgraphIsolationError(
+        "Worktree executable policy differs from the canonical checkout before location activation. Compare opencode.json(c) and .opencode with canonical, then update the existing worktree without discarding changes.",
+      )
+    }
+    await this.sessions.ensureLocation(directory)
+    await this.assertTrustedContext(directory, this.verificationTimeoutMs)
   }
 
   private async verifySessions(run: FlowgraphRun, workspaceDirectory: string): Promise<"verified" | "mismatch" | "unknown"> {

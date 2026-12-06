@@ -70,7 +70,7 @@ class FakeWorkspace implements WorkspaceProvider {
     }
   }
   async state() {
-    return { exists: true, clean: true, headSHA: "abc123", dirtyFiles: [] }
+    return { exists: true, clean: true, headSHA: "a".repeat(40), dirtyFiles: [] }
   }
   async cleanup() {}
 }
@@ -201,7 +201,7 @@ describe("enqueue authorization lifecycle", () => {
       html_url: "https://github.com/owner/repo/pull/9",
       state: "open",
       draft: true,
-      head: { ref: "taskfeed/issue-1", sha: "abc123" },
+      head: { ref: "taskfeed/issue-1", sha: "a".repeat(40) },
       base: { ref: "main" },
     })
     const context = await setup({ github })
@@ -245,7 +245,7 @@ describe("enqueue authorization lifecycle", () => {
       html_url: "https://github.com/owner/repo/pull/9",
       state: "open",
       draft: true,
-      head: { ref: "taskfeed/issue-1", sha: "abc123" },
+      head: { ref: "taskfeed/issue-1", sha: "a".repeat(40) },
       base: { ref: "main" },
     })
     const context = await setup({ github })

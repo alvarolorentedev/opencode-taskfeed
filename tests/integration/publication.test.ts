@@ -102,6 +102,21 @@ afterEach(async () => {
 })
 
 describe("GitHub publication", () => {
+  it("publishes a new task branch from a trusted workspace base after upstream advances", async () => {
+    const { workspace, headSHA, publisher, repo } = await fixture()
+    await writeFile(path.join(repo, "upstream.txt"), "already on the remote base\n")
+    await git(repo, "add", "upstream.txt")
+    await git(repo, "commit", "-qm", "advance upstream independently")
+    await git(repo, "push", "-q", "origin", "main")
+    const outcome = await publisher.publish({
+      jobID: "older-worktree", repository: "owner/repo", issueNumber: 1,
+      issueURL: "https://github.com/owner/repo/issues/1", title: "Older worktree",
+      branch: workspace.branch, baseSHA: workspace.baseSHA, headSHA, workspace,
+      summary: "Ready for review", evidence: [],
+    })
+    expect(outcome).toMatchObject({ status: "published", headSHA })
+  })
+
   it("pushes the Taskfeed branch, creates a draft PR and returns the exact remote SHA", async () => {
     const { workspace, headSHA, publisher, repo } = await fixture()
     const result = await publisher.publish({

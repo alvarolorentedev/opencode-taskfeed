@@ -337,6 +337,21 @@ export class GitHubSource implements WorkSource {
     }
   }
 
+  async getIssueState(task: { repository: string; issueNumber: number; issueURL: string }): Promise<"open" | "closed" | "missing"> {
+    if (task.repository !== this.repository) throw new Error("issue repository does not match the configured source")
+    try {
+      const issue = await this.client.api<GhIssue>(issuePath(task.repository, task.issueNumber))
+      if (issue.pull_request || issue.number !== task.issueNumber || issue.html_url !== task.issueURL ||
+          (issue.state !== "open" && issue.state !== "closed")) {
+        throw new Error(`Could not verify the state and identity of issue #${task.issueNumber}`)
+      }
+      return issue.state
+    } catch (error) {
+      if (error instanceof GitHubError && error.code === "not_found") return "missing"
+      throw error
+    }
+  }
+
   async readDecisions(job: { task: { repository: string; issueNumber: number } }): Promise<readonly DecisionComment[]> {
     const comments = await this.comments(job.task.issueNumber)
     return comments.slice(-100).map((comment) => ({
@@ -433,7 +448,11 @@ export class GitHubSource implements WorkSource {
     }
     try {
       const detail = await this.client.api<GhPullRequest>(`${repositoryPath(repository)}/pulls/${pullRequestNumber}`)
-      if (typeof detail.head?.sha !== "string" || !detail.head.sha || typeof detail.head.ref !== "string") return undefined
+      if (detail.number !== pullRequestNumber || detail.html_url !== `https://github.com/${repository}/pull/${pullRequestNumber}` ||
+          (detail.state !== "open" && detail.state !== "closed") ||
+          typeof detail.head?.sha !== "string" || !/^[0-9a-f]{40,64}$/u.test(detail.head.sha) || typeof detail.head.ref !== "string") {
+        throw new Error(`Could not verify the state and identity of pull request #${pullRequestNumber}`)
+      }
       return {
         number: detail.number,
         url: detail.html_url,

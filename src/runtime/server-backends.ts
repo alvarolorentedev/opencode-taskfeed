@@ -83,6 +83,7 @@ export class ServerBackendsProvider implements BackendsProvider {
       projectID: this.options.projectID,
       canonicalDirectory: this.options.canonicalDirectory,
       branchPrefix: config.publication.branch_prefix,
+      remote: config.publication.remote,
     })
     const publisher = new GitHubPublisher({
       enabled: config.publication.enabled,

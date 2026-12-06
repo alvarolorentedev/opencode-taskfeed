@@ -229,14 +229,13 @@ export class GitHubPublisher implements Publisher {
       }
       return branchSHA
     }
-    if (!(await this.isAncestor(baseSHA, candidate))) {
-      throw new Error("Candidate commit is not a fast-forward of the remote base branch")
-    }
-    return baseSHA
+    // A new task branch may fork before the current base tip. Its outgoing
+    // commits must still descend from the recorded, trusted workspace base.
+    return await this.trustedScanBase(input, candidate, baseBranch, baseSHA)
   }
 
-  private async trustedScanBase(input: PublicationInput, candidate: string, baseBranch: string): Promise<string> {
-    const remoteBase = await this.remoteSHA(baseBranch)
+  private async trustedScanBase(input: PublicationInput, candidate: string, baseBranch: string, currentBase?: string): Promise<string> {
+    const remoteBase = currentBase ?? await this.remoteSHA(baseBranch)
     if (!remoteBase) throw new Error("The trusted remote base is unavailable")
     if (await this.isAncestor(remoteBase, candidate)) return remoteBase
     if (await this.isAncestor(input.baseSHA, remoteBase) && await this.isAncestor(input.baseSHA, candidate)) return input.baseSHA

@@ -137,11 +137,11 @@ export function resultComment(input: {
 }): string {
   const { job } = input
   return [
-    `## Taskfeed completed #${job.task.issueNumber}`,
+    `## Taskfeed ${job.status === "cancelled" ? "stopped" : "completed"} #${job.task.issueNumber}`,
     "",
     `**${job.task.title}**`,
     "",
-    ...(job.gate?.pullRequestURL ? [`- Draft pull request: ${job.gate.pullRequestURL}`] : []),
+    ...(job.gate?.pullRequestURL ? [`- Pull request: ${job.gate.pullRequestURL}`] : []),
     ...(job.gate?.remoteHeadSHA
       ? [`- Reviewed commit: \`${job.gate.remoteHeadSHA}\``]
       : job.gate?.commitSHA
@@ -161,15 +161,28 @@ export function resultComment(input: {
   ].join("\n")
 }
 
-export function blockerComment(job: Job): string {
+export function blockerDetails(job: Pick<Job, "blocker" | "capacity" | "status"> & { lastError?: string | null }, hasExecution: boolean): string[] {
+  const blocker = job.blocker
+  if (!blocker && job.status !== "blocked" && job.status !== "failed") return []
   return [
-    `## Taskfeed blocked #${job.task.issueNumber}`,
+    `[${blocker?.code ?? job.status}] ${blocker?.message ?? job.lastError ?? "Execution needs attention."}`,
+    job.capacity
+      ? `Capacity reservation: ${job.capacity.state}; execution may still be active.`
+      : hasExecution
+        ? "Capacity reservation: none. An execution reference is retained for inspection."
+        : "Capacity reservation: none. No execution reference was recorded.",
+    `Next action: ${blocker?.action ?? "Inspect the saved outcome with /taskfeed-recover, then resume if inactivity is confirmed."}`,
+  ]
+}
+
+export function blockerComment(job: Job): string {
+  const details = blockerDetails(job, job.executionRef !== null)
+  const literal = (value: string) => value.slice(0, 2_000).replace(/[&<>@]/gu, (char) =>
+    ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", "@": "&#64;" })[char]!,
+  ).split(/\r?\n/u).join("\n> ")
+  return [
+    `## Taskfeed blocked #${job.task.issueNumber} (attempt ${job.attempts})`,
     "",
-    `**${job.task.title}**`,
-    "",
-    `\`${job.blocker?.code ?? "blocked"}\`: ${quote(job.blocker?.message ?? "Execution needs attention.", 2_000)}`,
-    ...(job.blocker?.action ? ["", `Required action: ${job.blocker.action}`] : []),
-    "",
-    "The workspace and session state were retained. Taskfeed will not guess whether it is safe to replay this execution.",
+    ...details.flatMap((detail) => [`> ${literal(detail)}`, ""]),
   ].join("\n")
 }

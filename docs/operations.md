@@ -96,7 +96,11 @@ The commands use the enqueue allowlist. Taskfeed re-fetches the exact original u
 
 Run these in a session at the canonical checkout. They use OpenCode's authenticated, location-scoped server command catalog and deliver synthetic responses without model prompts. Project controls are `/taskfeed-status`, `/taskfeed-on`, `/taskfeed-off`, `/taskfeed-pause`, `/taskfeed-resume` and `/taskfeed-refresh`. For one issue, append its number to `/taskfeed-status`, `/taskfeed-resume-job`, `/taskfeed-recover`, `/taskfeed-retry`, `/taskfeed-cancel` or `/taskfeed-enqueue`. Enqueue still requires a current authorized ready label. A queued retry waits for scheduling and execution capacity. The interactive dashboard remains at `/taskfeed`.
 
-A closed, merged, non-draft or changed review artifact invalidates the current gate. Restore the original draft and valid commit if external review should continue, then retry publication to get a new gate.
+A blocked job publishes a single diagnostic comment per job. Taskfeed updates that comment when the blocker or capacity state changes. The comment and server status commands show the blocker code, reason, retained capacity and the next recovery action.
+
+An external merge of the associated PR at the reviewed SHA records a completed external outcome and invalidates the old gate. Closing or deleting the issue stops outstanding execution through the provider and retains ambiguous capacity until inactivity is confirmed. A closed unmerged, non-draft or changed PR invalidates its gate. Restore the associated open draft if review should continue, then retry publication from the saved candidate.
+
+Taskfeed refreshes the configured remote base before creating a worktree. If an existing Flowgraph worktree has different executable policy, bring its policy into agreement with the canonical checkout before resuming it. A fast-forward to the trusted base is appropriate when it preserves the assigned branch and all local work. Taskfeed checks the policy before activating the location.
 
 ## Job removal
 

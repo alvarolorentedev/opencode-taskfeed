@@ -59,6 +59,7 @@ class FakeSource implements WorkSource {
   loadContextError?: Error
   listReadyError?: Error
   listReadyCalls = 0
+  issueState: "open" | "closed" | "missing" = "open"
   private nextComment = 100
   constructor(issue: IssueTask) {
     this.issues = [issue]
@@ -105,6 +106,9 @@ class FakeSource implements WorkSource {
     const issue = this.issues.find((item) => item.number === summary.number)
     if (!issue) throw new Error("missing issue")
     return { ...issue, linkedPullRequests: this.links }
+  }
+  async getIssueState() {
+    return this.issueState
   }
   async getComment(_repository: string, _issueNumber: number, commentID: number) {
     const published = this.comments.find((comment) => comment.id === commentID)
@@ -565,6 +569,22 @@ describe("scheduler and approval flows", () => {
     expect((await capacity.snapshot()).used).toBe(0)
   })
 
+  it("resumes a still-running record only after the provider confirms the historical attempt stopped", async () => {
+    const { engine, executor, store, capacity } = await setup({ execution: "agent" })
+    await engine.tick()
+    const job = (await store.list())[0]!
+    await expect(engine.resumeJob(job.jobID)).rejects.toThrow("Execution is running")
+    expect(await store.get(job.jobID)).toMatchObject({ status: "running" })
+    expect((await capacity.snapshot()).used).toBe(1)
+    executor.state = { state: "interrupted", error: { code: "interrupted", message: "Provider stopped the session" } }
+    await engine.resumeJob(job.jobID)
+    expect(await store.get(job.jobID)).toMatchObject({
+      status: "queued", attempts: 1, workspace: job.workspace, capacity: null,
+      executionHistory: [expect.objectContaining({ sessionID: executor.sessionID })],
+    })
+    expect(executor.starts).toBe(1)
+  })
+
   it("upgrades an alpha.1 blocked ambiguous job, recovers, retries the same issue and publishes", async () => {
     const base = await setup({ execution: "agent", publication: true })
     await base.engine.tick()
@@ -1001,14 +1021,82 @@ describe("scheduler and approval flows", () => {
 
   it("releases capacity when a failure is proven pre-admission", async () => {
     const executor = new FakeExecutor("agent")
-    executor.startError = new PreAdmissionError("worktree agent is unavailable")
-    const { engine, store, capacity } = await setup({ execution: "agent", executor })
+    executor.startError = new PreAdmissionError("Worktree executable policy differs before location activation")
+    const { engine, store, capacity, source } = await setup({ execution: "agent", executor })
     await engine.tick()
     const job = (await store.list())[0]!
     expect(job.status).toBe("failed")
     expect(job.capacity).toBeNull()
     expect((await capacity.snapshot()).used).toBe(0)
     expect((await capacity.snapshot()).ambiguous).toBe(0)
+    await engine.tick()
+    const diagnostics = source.comments.filter(({ marker }) => marker.includes(":blocker:"))
+    expect(diagnostics).toHaveLength(1)
+    expect(diagnostics[0]?.body).toContain("[launch_failed] Worktree executable policy differs")
+    expect(diagnostics[0]?.body).toContain("Capacity reservation: none")
+    expect(diagnostics[0]?.body).toContain("Next action:")
+  })
+
+  it("reconciles an externally merged PR during saved rework without executing or publishing again", async () => {
+    const base = await setup({ execution: "workflow", publication: true })
+    await base.engine.tick()
+    const original = (await base.store.list())[0]!
+    base.executor.state = { state: "completed", runID: original.executionRef?.runID, summary: "First implementation" }
+    await base.engine.tick()
+    const pending = (await base.store.list())[0]!
+    expect(pending.status).toBe("awaiting_approval")
+    base.source.links = [{ number: 4, url: pending.gate!.pullRequestURL!, state: "merged", headSHA: pending.gate!.remoteHeadSHA }]
+    base.source.issueState = "closed"
+    await base.store.mutate(original.jobID, (job) => ({
+      ...job,
+      status: "blocked",
+      gate: { ...job.gate!, status: "changes_requested" },
+      completion: { summary: "New local changes", evidence: [], headSHA: "local-rework" },
+      blocker: { code: "publication_failed", at: 1, message: "Candidate commit is not a fast-forward of the remote base branch" },
+    }))
+    const restarted = await setup({ execution: "workflow", publication: true, source: base.source, store: base.store,
+      executor: base.executor, capacity: base.capacity, workspace: base.workspace, publisher: base.publisher })
+    await restarted.engine.tick()
+    await restarted.engine.tick()
+    expect(await base.store.get(original.jobID)).toMatchObject({
+      status: "completed", workspace: original.workspace, executionRef: pending.executionRef,
+      gate: { status: "stale" }, completion: { headSHA: "local-rework" }, capacity: null,
+      externalOutcome: { kind: "merged", message: expect.stringContaining("merged externally") },
+    })
+    expect(base.executor.starts).toBe(1)
+    expect(base.executor.cancels).toBe(0)
+    expect(base.publisher.publishes).toBe(1)
+    expect(base.source.comments.find(({ marker }) => marker.includes(":result:"))?.body).toContain("merged externally")
+  })
+
+  it("blocks a closed unmerged review PR and preserves its publication candidate", async () => {
+    let now = Date.now()
+    const { engine, store, source, executor, publisher } = await setup({ execution: "agent", publication: true, now: () => now })
+    await engine.tick()
+    executor.state = { state: "completed", summary: "Committed changes" }
+    await engine.tick()
+    const job = (await store.list())[0]!
+    expect(job.status).toBe("awaiting_approval")
+    source.links = [{ number: 4, url: job.gate!.pullRequestURL!, state: "closed", headSHA: job.gate!.remoteHeadSHA }]
+    now += 31_000
+    await engine.tick()
+    expect(await store.get(job.jobID)).toMatchObject({
+      status: "blocked", gate: { status: "stale" }, blocker: { code: "review_artifact_changed" }, completion: { headSHA: "abc123" },
+    })
+    expect(publisher.publishes).toBe(1)
+    expect(executor.starts).toBe(1)
+  })
+
+  it("keeps capacity when a closed issue has a potentially active execution", async () => {
+    const { engine, source, executor, store, capacity } = await setup({ execution: "agent" })
+    await engine.tick()
+    const job = (await store.list())[0]!
+    source.issueState = "closed"
+    executor.cancelConfirmed = false
+    await engine.tick()
+    expect(await store.get(job.jobID)).toMatchObject({ status: "blocked", blocker: { code: "cancel_unconfirmed" } })
+    expect((await capacity.snapshot()).ambiguous).toBe(1)
+    expect(executor.starts).toBe(1)
   })
 
   it("keeps ambiguous capacity when session creation was attempted", async () => {
@@ -2179,7 +2267,7 @@ describe("scheduler and approval flows", () => {
     expect(job.blocker?.code).toBe("review_content_missing")
     expect(job.gate).toMatchObject({ providerGateID: "fg_missing_content", reviewType: "content" })
     expect(job.gate?.artifact).toBeUndefined()
-    expect(source.comments).toHaveLength(0)
+    expect(source.comments).toEqual([expect.objectContaining({ marker: expect.stringContaining(":blocker:") })])
     expect((await capacity.snapshot()).used).toBe(0)
   })
 
