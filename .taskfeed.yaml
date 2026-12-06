@@ -1,3 +1,4 @@
+# Shared server capacity is configured as globalConcurrency=4 in opencode.jsonc.
 version: 1
 
 source:
