@@ -19,9 +19,10 @@ export interface ControlActions {
   cleanupWorkspace(jobID: string): Promise<void>
   pauseWorkflow(jobID: string): Promise<void>
   resumeWorkflow(jobID: string): Promise<void>
+  resumeJob(jobID: string): Promise<void>
 }
 
-function executeControl(control: ControlRequest, actions: ControlActions): Promise<void> {
+export function executeControl(control: ControlRequest, actions: ControlActions): Promise<void> {
   const requireJobID = (action: string): string => {
     if (!control.jobID) throw new Refusal(`${action} request is missing a job ID`)
     return control.jobID
@@ -43,6 +44,10 @@ function executeControl(control: ControlRequest, actions: ControlActions): Promi
       return actions.pauseWorkflow(requireJobID("pause"))
     case "resume_workflow":
       return actions.resumeWorkflow(requireJobID("resume"))
+    case "resume_job":
+      return actions.resumeJob(requireJobID("resume"))
+    default:
+      throw new Refusal("Unsupported local control")
   }
 }
 
@@ -50,15 +55,17 @@ export async function processJobControls(input: {
   store: Pick<ProjectStore, "controls" | "completeControl">
   isLeader: () => Promise<boolean>
   actions: ControlActions
+  verify: (control: ControlRequest) => Promise<string>
   onFailure: (control: ControlRequest, outcome: "failed" | "refused", message: string) => void
 }): Promise<void> {
   const controls = await input.store.controls()
   for (const control of controls) {
-    if (control.status !== "pending") continue
+    if (control.status !== "pending" || control.remote) continue
     if (!(await input.isLeader())) return
     try {
       await executeControl(control, input.actions)
-      await input.store.completeControl(control.id, "succeeded", `${control.action} completed`)
+      const message = await input.verify(control)
+      await input.store.completeControl(control.id, "succeeded", message)
     } catch (error) {
       const message = errorMessage(error)
       const outcome = error instanceof Refusal ? "refused" : "failed"

@@ -97,6 +97,10 @@ export const FlowgraphRpc = Rpc.define({
       input: z.object({ workflowID: z.string(), objective: z.string(), requestID: z.string() }).strict(),
       output: z.object({ runID: z.string(), status: z.string(), revision: z.number() }).passthrough(),
     },
+    listRuns: {
+      input: z.object({ limit: z.number().int().min(1).max(200) }).strict(),
+      output: z.object({ runs: z.array(RunSummary.extend({ objective: z.string() })) }).strict(),
+    },
     getRun: {
       input: z.object({ runID: z.string() }).strict(),
       output: RunDetail,

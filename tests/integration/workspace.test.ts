@@ -90,6 +90,21 @@ describe("native worktree isolation", () => {
     expect((await provider.state(workspace)).clean).toBe(true)
   })
 
+  it("adopts a partially persisted dirty worktree by its assigned branch and preserves its history", async () => {
+    const { provider } = await fixture()
+    const request = { jobID: "interrupted", issueNumber: 8, title: "Test restart" }
+    const original = await provider.prepare(request)
+    await writeFile(path.join(original.directory, "committed.txt"), "preserved commit\n")
+    await git(original.directory, "add", "committed.txt")
+    await git(original.directory, "commit", "-qm", "implementation checkpoint")
+    const commit = await git(original.directory, "rev-parse", "HEAD")
+    await writeFile(path.join(original.directory, "untracked.txt"), "preserved user work\n")
+    const recovered = await provider.prepare(request)
+    expect(recovered).toMatchObject({ directory: original.directory, branch: original.branch, baseSHA: original.baseSHA })
+    expect(await provider.state(recovered)).toMatchObject({ clean: false, headSHA: commit, dirtyFiles: ["untracked.txt"] })
+    expect(await readFile(path.join(recovered.directory, "untracked.txt"), "utf8")).toBe("preserved user work\n")
+  })
+
   it("refuses to delete a dirty worktree and deletes a clean one without deleting the branch", async () => {
     const { repo, provider } = await fixture()
     const workspace = await provider.prepare({ jobID: "job-2", issueNumber: 8, title: "Dirty safety" })

@@ -371,6 +371,46 @@ describe("GitHub publication", () => {
     expect(await git(repo, "ls-remote", "--heads", "origin", workspace.branch)).not.toContain(next)
   })
 
+  it("reuses the exact draft when GitHub created it but Taskfeed lost the response", async () => {
+    const { workspace, headSHA, publisher, client, repo } = await fixture()
+    const original = client.api.bind(client)
+    let createCalls = 0
+    client.api = async (endpoint, options) => {
+      const result = await original(endpoint, options)
+      if (options?.method === "POST") {
+        createCalls++
+        throw new Error("response lost after draft creation")
+      }
+      return result
+    }
+    const input = {
+      jobID: "recover-publication", repository: "owner/repo", issueNumber: 1,
+      issueURL: "https://github.com/owner/repo/issues/1", title: "Recover publication",
+      branch: workspace.branch, baseSHA: workspace.baseSHA, headSHA, workspace, summary: "Complete", evidence: [],
+    }
+    expect(await publisher.publish(input)).toMatchObject({ status: "failed" })
+    expect(await git(repo, "ls-remote", "--heads", "origin", workspace.branch)).toContain(headSHA)
+    expect(await publisher.publish(input)).toMatchObject({ status: "published", pullRequestNumber: 1, headSHA })
+    expect(createCalls).toBe(1)
+    expect(client.pulls).toHaveLength(1)
+  })
+
+  it("scans outgoing history even when the candidate already exists on the remote branch", async () => {
+    const { workspace, publisher, client, tree } = await fixture()
+    await writeFile(path.join(tree, ".env"), "SECRET=1\n")
+    await git(tree, "add", ".env")
+    await git(tree, "commit", "-qm", "protected path pushed externally")
+    const headSHA = await git(tree, "rev-parse", "HEAD")
+    await git(tree, "push", "origin", `HEAD:refs/heads/${workspace.branch}`)
+    const result = await publisher.publish({
+      jobID: "unverified-remote-head", repository: "owner/repo", issueNumber: 1,
+      issueURL: "https://github.com/owner/repo/issues/1", title: "Recover publication",
+      branch: workspace.branch, baseSHA: workspace.baseSHA, headSHA, workspace, summary: "Complete", evidence: [],
+    })
+    expect(result).toMatchObject({ status: "local_only", error: expect.stringMatching(/protected path/u) })
+    expect(client.pulls).toHaveLength(0)
+  })
+
   it("reuses the existing draft PR and refuses protected paths", async () => {
     const { workspace, headSHA, publisher, tree } = await fixture()
     const first = await publisher.publish({

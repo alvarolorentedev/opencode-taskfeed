@@ -1,5 +1,7 @@
 # Integrations
 
+Remote issue controls and authorized ready-label reconsideration are described in [Operations and recovery](operations.md). OpenCode clients can also discover the Taskfeed server commands through the location-scoped command catalog and invoke them through the session command API.
+
 ## GitHub
 
 Taskfeed uses the authenticated `gh` CLI. It never asks for a separate GitHub token or stores one. All calls use argument arrays and JSON output; untrusted issue text never enters a shell.

@@ -42,24 +42,29 @@ export class NativeWorkspaceProvider implements WorkspaceProvider {
     const branch = `${this.options.branchPrefix}issue-${input.issueNumber}-${short}`
     const name = `taskfeed-${input.issueNumber}-${slug(input.title, 20)}-${short}`
     const baseRef = await this.resolveBase(input.baseBranch)
-    let created: { directory: string }
-    try {
-      created = await this.options.worktree.create({
-        projectID: this.options.projectID,
-        name,
-        ...(baseRef === undefined ? {} : { branch: baseRef }),
-      })
-    } catch (error) {
-      throw new Error(`Could not create isolated worktree: ${error instanceof Error ? error.message : String(error)}`)
+    const registered = await this.branchDirectory(branch)
+    if (registered) {
+      await this.assertOwned(registered, branch)
+      const baseSHA = baseRef ?? (await this.git(this.options.canonicalDirectory, ["merge-base", "HEAD", branch])).trim()
+      return { directory: registered, branch, baseSHA, strategy: "opencode-worktree", createdAt: this.now() }
     }
-    const directory = path.resolve(created.directory)
-    if (await sameDirectory(directory, this.options.canonicalDirectory)) {
+    const inventory = await this.options.worktree.list({ projectID: this.options.projectID })
+    const existing = inventory.filter((item) => path.basename(item.directory) === name)
+    if (existing.length > 1) throw new Error("Multiple OpenCode worktrees have the reserved Taskfeed name")
+    const created = existing[0] ?? await this.options.worktree.create({
+      projectID: this.options.projectID,
+      name,
+      ...(baseRef === undefined ? {} : { branch: baseRef }),
+    })
+    const requestedDirectory = path.resolve(created.directory)
+    if (await sameDirectory(requestedDirectory, this.options.canonicalDirectory)) {
       throw new Error("OpenCode returned the canonical checkout instead of a worktree")
     }
-    const directoryInfo = await lstat(directory)
+    const directoryInfo = await lstat(requestedDirectory)
     if (!directoryInfo.isDirectory() || directoryInfo.isSymbolicLink()) {
       throw new Error("OpenCode returned a worktree path that is not a real directory")
     }
+    const directory = await realpath(requestedDirectory)
     try {
       const exists = await this.branchExists(branch)
       const args = exists ? ["switch", branch] : ["switch", "-c", branch]
@@ -69,20 +74,17 @@ export class NativeWorkspaceProvider implements WorkspaceProvider {
         env: { GIT_TERMINAL_PROMPT: "0" },
       })
       if (switched.exitCode !== 0) throw new CommandFailure(switched)
-      const head = await this.options.runner.run("git", ["rev-parse", "HEAD"], {
-        cwd: directory,
-        timeoutMs: 10_000,
-      })
-      if (head.exitCode !== 0) throw new CommandFailure(head)
+      await this.assertOwned(directory, branch)
+      const head = await this.git(directory, ["rev-parse", "HEAD"])
       return {
         directory,
         branch,
-        baseSHA: head.stdout.trim(),
+        baseSHA: head.trim(),
         strategy: "opencode-worktree",
         createdAt: this.now(),
       }
     } catch (error) {
-      await this.removeOwned(directory, true).catch(() => undefined)
+      if (!existing[0]) await this.removeOwned(directory).catch(() => undefined)
       throw error
     }
   }
@@ -91,9 +93,11 @@ export class NativeWorkspaceProvider implements WorkspaceProvider {
     try {
       const info = await lstat(workspace.directory)
       if (!info.isDirectory() || info.isSymbolicLink()) return { exists: false, clean: false, dirtyFiles: [] }
-    } catch {
-      return { exists: false, clean: false, dirtyFiles: [] }
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return { exists: false, clean: false, dirtyFiles: [] }
+      throw error
     }
+    await this.assertOwned(workspace.directory, workspace.branch)
     const status = await this.options.runner.run("git", ["status", "--porcelain=v1", "--untracked-files=all"], {
       cwd: workspace.directory,
       timeoutMs: 20_000,
@@ -157,14 +161,36 @@ export class NativeWorkspaceProvider implements WorkspaceProvider {
     return result.exitCode === 0
   }
 
-  private async removeOwned(directory: string, force: boolean): Promise<void> {
+  private async git(cwd: string, args: string[]): Promise<string> {
+    const result = await this.options.runner.run("git", args, { cwd, timeoutMs: 20_000 })
+    if (result.exitCode !== 0 || result.truncated) throw new CommandFailure(result)
+    return result.stdout
+  }
+
+  private async branchDirectory(branch: string): Promise<string | undefined> {
+    const raw = await this.git(this.options.canonicalDirectory, ["worktree", "list", "--porcelain", "-z"])
+    const match = raw.split("\0\0").find((record) => record.split("\0").includes(`branch refs/heads/${branch}`))
+    return match?.split("\0")[0]?.slice("worktree ".length)
+  }
+
+  private async assertOwned(directory: string, branch: string): Promise<void> {
+    if (!branch.startsWith(this.options.branchPrefix) || await sameDirectory(directory, this.options.canonicalDirectory)) {
+      throw new Error("Workspace does not belong to an assigned Taskfeed branch")
+    }
+    const expected = await this.branchDirectory(branch)
+    if (!expected || !(await sameDirectory(expected, directory))) {
+      throw new Error("The assigned worktree no longer has the expected Taskfeed branch")
+    }
+  }
+
+  private async removeOwned(directory: string): Promise<void> {
     if (await sameDirectory(directory, this.options.canonicalDirectory)) {
       throw new Error("Refusing to remove the canonical checkout")
     }
     const inventory = await this.options.worktree.list({ projectID: this.options.projectID })
     const entry = await findSameDirectory(inventory, directory)
     if (!entry) return
-    await this.options.worktree.remove({ projectID: this.options.projectID, directory: entry.directory, force })
+    await this.options.worktree.remove({ projectID: this.options.projectID, directory: entry.directory, force: false })
   }
 }
 
@@ -177,7 +203,10 @@ async function findSameDirectory(
   directory: string,
 ): Promise<{ directory: string } | undefined> {
   for (const entry of inventory) {
-    if (await sameDirectory(entry.directory, directory)) return entry
+    if (await sameDirectory(entry.directory, directory).catch((error: NodeJS.ErrnoException) => {
+      if (error.code === "ENOENT") return false
+      throw error
+    })) return entry
   }
   return undefined
 }

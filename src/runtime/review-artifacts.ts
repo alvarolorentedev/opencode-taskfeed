@@ -50,5 +50,9 @@ export async function currentArtifact(job: Job, gate: Gate, backend: ReadyBacken
   if (!job.workspace || pull.headRef !== job.workspace.branch) {
     throw new DecisionError("artifact_changed", "The reviewed GitHub pull request no longer matches the assigned worktree branch.")
   }
-  return { kind: "commit", localHeadSHA: local.headSHA, pull }
+  const artifact = { kind: "commit" as const, localHeadSHA: local.headSHA, pull }
+  if (pull.number !== gate.pullRequestNumber || pull.url !== gate.pullRequestURL || !reviewedCommitMatches(gate, artifact)) {
+    throw new DecisionError("artifact_changed", `Draft PR #${pull.number} or its reviewed commit changed (${pull.state}${pull.draft ? ", draft" : ""}). Restore the draft and retry publication to request a fresh review.`)
+  }
+  return artifact
 }

@@ -1,0 +1,116 @@
+import type { OpenCodePluginContext } from "../executors/native/bridge.js"
+import type { JobView, TaskfeedSnapshot } from "../core/types.js"
+import { SERVER_STATUS_COMMAND } from "../commands.js"
+import { redact } from "../util/redact.js"
+import { Refusal } from "./job-controls.js"
+import type { TaskfeedService } from "./service.js"
+
+const commands = {
+  [SERVER_STATUS_COMMAND]: "Show Taskfeed project status or the status of an issue",
+  "taskfeed-on": "Enable Taskfeed automation",
+  "taskfeed-off": "Disable Taskfeed automation",
+  "taskfeed-pause": "Pause Taskfeed scheduling",
+  "taskfeed-resume": "Resume Taskfeed scheduling",
+  "taskfeed-refresh": "Refresh the Taskfeed queue",
+  "taskfeed-resume-job": "Resume a Taskfeed job by GitHub issue number",
+  "taskfeed-recover": "Reconcile a Taskfeed job by GitHub issue number",
+  "taskfeed-retry": "Retry a Taskfeed job by GitHub issue number",
+  "taskfeed-cancel": "Cancel a Taskfeed job by GitHub issue number",
+  "taskfeed-enqueue": "Enqueue an authorized GitHub issue by number",
+} as const
+
+type Name = keyof typeof commands
+const jobActions = {
+  "taskfeed-resume-job": "resume_job",
+  "taskfeed-recover": "recover",
+  "taskfeed-retry": "retry",
+  "taskfeed-cancel": "cancel",
+} as const
+
+function jobStatus(job: JobView): string {
+  return [
+    `#${job.task.issueNumber} ${job.status} (attempt ${job.attempts})`,
+    job.blocker?.message,
+    job.blocker?.action,
+    job.queueReason,
+    job.pullRequestURL,
+  ].filter(Boolean).join(" · ")
+}
+
+function projectStatus(snapshot: TaskfeedSnapshot): string {
+  const scheduler = snapshot.scheduler
+  return [
+    `Taskfeed ${snapshot.plugin.version} · ${snapshot.config.repository ?? snapshot.project.canonical}`,
+    `Automation ${scheduler.enabled ? "enabled" : "disabled"}${scheduler.paused ? ", paused" : ""} · Scheduler ${scheduler.leader ? "owner" : "standby"}`,
+    `Capacity ${scheduler.running}/${scheduler.concurrency} · Global ${scheduler.globalUsed}/${scheduler.globalLimit}`,
+    snapshot.config.error ?? scheduler.lastError,
+    ...snapshot.warnings.slice(-5),
+    ...snapshot.jobs.slice(0, 20).map(jobStatus),
+    ...(snapshot.jobs.length > 20 ? [`Showing 20 of ${snapshot.jobs.length} jobs. Use /taskfeed-status <issue-number> for a specific job.`] : []),
+  ].filter(Boolean).join("\n")
+}
+
+async function execute(service: TaskfeedService, name: Name, text: string): Promise<string> {
+  const argument = text.trim()
+  const needsIssue = name === "taskfeed-enqueue" || Object.hasOwn(jobActions, name)
+  const issue = /^[1-9]\d*$/u.test(argument) ? Number(argument) : undefined
+  if (needsIssue || (name === SERVER_STATUS_COMMAND && argument)) {
+    if (!issue || !Number.isSafeInteger(issue)) return `Usage /${name} <issue-number>`
+    const snapshot = await service.snapshotStrict()
+    if (!snapshot.config.repository) return snapshot.config.error ?? "Taskfeed has no configured repository"
+    const jobs = snapshot.jobs.filter((job) => job.task.repository === snapshot.config.repository && job.task.issueNumber === issue)
+    if (jobs.length > 1) return `Taskfeed refused. Issue #${issue} matches multiple jobs.`
+    const job = jobs[0]
+    if (name === "taskfeed-enqueue") {
+      if (job && job.status !== "cancelled") return `Taskfeed kept the existing job. ${jobStatus(job)}`
+      await service.requireCommandOwner()
+      const updated = await service.reEnqueue(issue)
+      const admitted = updated.jobs.find((item) => item.task.repository === snapshot.config.repository && item.task.issueNumber === issue)
+      return admitted ? `Taskfeed enqueued. ${jobStatus(admitted)}` : "Taskfeed failed to confirm admission"
+    }
+    if (!job) return `Taskfeed has no job for #${issue} in ${snapshot.config.repository}`
+    if (name === SERVER_STATUS_COMMAND) return jobStatus(job)
+    await service.requireCommandOwner()
+    const action = jobActions[name as keyof typeof jobActions]
+    const operation = await service.requestControl({ action, jobID: job.jobID, requestedBy: "server-command" })
+    const after = operation.snapshot.jobs.find((item) => item.jobID === job.jobID)
+    return [`Taskfeed ${operation.outcome === "pending" ? "queued" : operation.outcome}. ${operation.message ?? "Request queued"}`, after ? jobStatus(after) : undefined].filter(Boolean).join("\n")
+  }
+  if (argument) return `Usage /${name}`
+  if (name === SERVER_STATUS_COMMAND) return projectStatus(await service.snapshotStrict())
+  await service.requireCommandOwner()
+  if (name === "taskfeed-refresh") {
+    const snapshot = await service.refreshNow()
+    if (!snapshot.scheduler.enabled || snapshot.scheduler.paused) return "Taskfeed refreshed local state. Discovery is disabled or paused."
+    if (!snapshot.scheduler.ready || snapshot.scheduler.lastError || snapshot.scheduler.lastPollAt === null) {
+      return `Taskfeed refresh failed. ${snapshot.scheduler.lastError ?? snapshot.config.error ?? "Scheduler is not ready"}`
+    }
+    return `Taskfeed refreshed. ${projectStatus(snapshot)}`
+  }
+  const enabled = name === "taskfeed-on"
+  const paused = name === "taskfeed-pause"
+  const automation = enabled || name === "taskfeed-off"
+  const snapshot = automation ? await service.setEnabled(enabled) : await service.setPaused(paused)
+  const applied = automation ? snapshot.scheduler.enabled === enabled : snapshot.scheduler.paused === paused
+  return `Taskfeed ${applied ? "updated" : "could not confirm the requested setting"}. ${projectStatus(snapshot)}`
+}
+
+export async function registerServerCommands(ctx: OpenCodePluginContext, service: TaskfeedService): Promise<void> {
+  await ctx.command.transform((editor) => {
+    for (const [name, description] of Object.entries(commands)) {
+      editor.add({
+        name,
+        description,
+        execute: async ({ prompt, sessionID, delivery }) => {
+          let result: string
+          try {
+            result = await execute(service, name as Name, prompt.text ?? "")
+          } catch (error) {
+            result = `Taskfeed ${error instanceof Refusal ? "refused" : "failed"}. ${error instanceof Error ? error.message : String(error)}`
+          }
+          await ctx.session.synthetic({ sessionID, text: redact(result), description, delivery, resume: false })
+        },
+      })
+    }
+  })
+}

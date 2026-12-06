@@ -15,6 +15,7 @@ import { resolveSessionTarget } from "../../src/client/session-target.js"
 const exec = promisify(execFile)
 const enabled = process.env.RUN_REAL_OPENCODE === "1"
 const taskfeedPlugin = path.resolve(import.meta.dirname, "../..")
+const packedTaskfeed = process.env.TASKFEED_PACKED_SOURCE ?? taskfeedPlugin
 const flowgraphPlugin = process.env.FLOWGRAPH_PLUGIN ?? path.resolve(taskfeedPlugin, "../opencode-flowgraph")
 const roots: string[] = []
 const children: ChildProcess[] = []
@@ -60,16 +61,21 @@ async function waitFor<T>(fn: () => Promise<T | undefined>, timeoutMs: number, l
 }
 
 function opencodeBin(): string {
-  return process.env.OPENCODE_BIN ?? "/home/linuxbrew/.linuxbrew/bin/opencode"
+  return process.env.OPENCODE_BIN ?? "opencode"
 }
 
 const fakeGh = `#!/usr/bin/env python3
 import json, os, re, sys, subprocess
 from datetime import datetime, timezone
 args = sys.argv[1:]
-root = os.environ["FAKE_GH_ROOT"]
+project = os.path.realpath(os.getcwd())
+project_fixture = os.path.join(os.path.dirname(project), "fake")
+if os.path.isfile(os.path.join(project_fixture, "base-sha")):
+    root = project_fixture
+else:
+    root = os.environ["FAKE_GH_ROOT"]
+    project = os.path.realpath(os.environ.get("FAKE_PROJECT", ""))
 base_sha = open(os.path.join(root, "base-sha")).read().strip()
-project = os.path.realpath(os.environ.get("FAKE_PROJECT", ""))
 def worktree_head(branch=None):
     if project:
         if branch:
@@ -102,9 +108,15 @@ def issue_numbers():
             if number not in numbers:
                 numbers.append(number)
     return numbers
+def label_file(number):
+    return os.path.join(root, "labels-%d.json" % number)
+def labels(number):
+    stored = label_file(number)
+    return json.load(open(stored)) if os.path.exists(stored) else ["agent-ready"]
 def issue_summary(number):
-    return {"number": number, "title": "Taskfeed fixture" if number == 1 else "Taskfeed fixture %d" % number, "html_url": "https://github.com/owner/repo/issues/%d" % number, "updated_at": now, "labels": [{"name": "agent-ready"}]}
+    return {"number": number, "title": "Taskfeed fixture" if number == 1 else "Taskfeed fixture %d" % number, "html_url": "https://github.com/owner/repo/issues/%d" % number, "updated_at": now, "labels": [{"name": name} for name in labels(number)]}
 now = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+stable_time = datetime.fromtimestamp(os.stat(os.path.join(root, "base-sha")).st_mtime, timezone.utc).isoformat().replace("+00:00", "Z")
 def out(v):
     print(json.dumps(v) if not isinstance(v, str) else v); sys.exit(0)
 if args[:1] == ["auth"]:
@@ -112,18 +124,28 @@ if args[:1] == ["auth"]:
 if args[:1] == ["label"]:
     if "list" in args: out([{"name":"agent-ready"},{"name":"agent-running"},{"name":"agent-review"},{"name":"agent-blocked"},{"name":"agent-completed"}])
     out("")
-if args[:1] == ["issue"] and args[1:2] == ["edit"]: out("")
+if args[:1] == ["issue"] and args[1:2] == ["edit"]:
+    number = int(args[2])
+    if number in issue_numbers():
+        current = set(labels(number))
+        for index, value in enumerate(args):
+            if value == "--add-label": current.add(args[index+1])
+            if value == "--remove-label": current.discard(args[index+1])
+        json.dump(sorted(current), open(label_file(number), "w"))
+    out("")
 if args[:1] == ["repo"]: out({"nameWithOwner":"owner/repo","defaultBranchRef":{"name":"main"}})
 if args[:1] != ["api"]: print("unhandled "+repr(args), file=sys.stderr); sys.exit(1)
 ep = next((a for a in args if a.startswith("repos/")), "")
 method = args[args.index("--method")+1] if "--method" in args else "GET"
+if "user" in args: out({"login":"taskfeed"})
 if ep == "repos/owner/repo":
     out({"full_name":"owner/repo","default_branch":"main","permissions":{"push":True,"admin":True}})
 if ep.startswith("repos/owner/repo/issues?"):
-    out([issue_summary(number) for number in issue_numbers()])
+    out([issue_summary(number) for number in issue_numbers() if "agent-ready" in labels(number)])
 m = re.match(r"repos/owner/repo/issues/(\\d+)/timeline", ep)
 if m:
-    events = [{"event":"labeled","actor":{"login":"alice"},"label":{"name":"agent-ready"},"created_at":now}]
+    number = int(m.group(1))
+    events = [{"id":number,"event":"labeled","actor":{"login":"alice"},"label":{"name":"agent-ready"},"created_at":stable_time}]
     events.append({"event":"cross-referenced","source":{"issue":{"number":9,"html_url":"https://github.com/owner/repo/pull/9","state":"open","pull_request":{}}}})
     out(events)
 if ep.startswith("repos/owner/repo/pulls/9"):
@@ -152,12 +174,12 @@ if ep.startswith("repos/owner/repo/issues/comments/"):
     published = json.load(open(comments_store)) if os.path.exists(comments_store) else []
     for comment in published:
         if str(comment["id"]) == cid:
-            out(comment)
+            out(dict(comment, issue_url="https://api.github.com/repos/owner/repo/issues/1"))
     stored = os.path.join(root, "approval.json")
     if os.path.exists(stored):
         comment = json.load(open(stored))
         if str(comment["id"]) == cid:
-            out(comment)
+            out(dict(comment, issue_url="https://api.github.com/repos/owner/repo/issues/1"))
     out({})
 m = re.match(r"repos/owner/repo/issues/(\\d+)/comments", ep)
 if m:
@@ -198,7 +220,7 @@ if m:
     number = int(m.group(1))
     if number not in issue_numbers():
         print("unhandled "+ep, file=sys.stderr); sys.exit(1)
-    out({"number":number,"title":issue_summary(number)["title"],"html_url":"https://github.com/owner/repo/issues/%d" % number,"body":"Implement this in an isolated worktree.","updated_at":now,"labels":[{"name":"agent-ready"}]})
+    out({"number":number,"title":issue_summary(number)["title"],"html_url":"https://github.com/owner/repo/issues/%d" % number,"body":"Implement this in an isolated worktree.","updated_at":now,"labels":issue_summary(number)["labels"]})
 print("unhandled "+ep, file=sys.stderr); sys.exit(1)
 `
 
@@ -314,7 +336,7 @@ async function copyPlugin(root: string, source: string, name: string): Promise<s
   const destination = path.join(root, "plugins", name)
   await mkdir(destination, { recursive: true })
   await copyTrackedPluginFiles(source, destination)
-  await symlink(path.join(source, "node_modules"), path.join(destination, "node_modules"), "dir")
+  await symlink(path.join(source === packedTaskfeed ? taskfeedPlugin : source, "node_modules"), path.join(destination, "node_modules"), "dir")
   return destination
 }
 
@@ -348,7 +370,7 @@ async function readySnapshot(
   return await waitFor(async () => {
     try {
       const snapshot = await server.rpc("taskfeed", "getSnapshot", {}, project)
-      return snapshot?.scheduler?.leader ? snapshot : undefined
+      return snapshot?.scheduler?.leader && snapshot.config?.status === "valid" ? snapshot : undefined
     } catch {
       return undefined
     }
@@ -431,7 +453,7 @@ function mockModelServer() {
       let lastUser = -1
       for (let index = 0; index < messages.length; index++) if (messages[index]?.role === "user") lastUser = index
       const hasToolResult = messages.slice(lastUser + 1).some((message) => message.role === "tool")
-      const rework = commands.length > 0 || /changes requested|requested changes|changes_requested/iu.test(JSON.stringify(messages))
+      const rework = commands.length > 0 || /changes requested|requested changes|changes_requested|Continue work in this existing Taskfeed worktree/iu.test(JSON.stringify(messages))
       const flowgraph = JSON.stringify(messages).includes("Workflow node:")
       const id = `chatcmpl-${calls}`
       const created = Math.floor(Date.now() / 1000)
@@ -632,7 +654,7 @@ ${
 }
 `,
   )
-  const taskfeedCopy = await copyPlugin(root, taskfeedPlugin, "taskfeed")
+  const taskfeedCopy = await copyPlugin(root, packedTaskfeed, "taskfeed")
   const flowgraphCopy = input.workflow ? await copyPlugin(root, flowgraphPlugin, "flowgraph") : undefined
   const plugins = [...(flowgraphCopy ? [flowgraphCopy] : []), taskfeedCopy]
   const config: Record<string, unknown> = {
@@ -1358,8 +1380,93 @@ describe.skipIf(!enabled)("real OpenCode runtime", () => {
     }
   }, 900_000)
 
-  it("registers a distinct server status command instead of shadowing the TUI command", async () => {
-    const repo = await makeRepo({ execution: "agent", publication: false })
+  it("upgrades v0.5.0 and remotely resumes a native agent in its original dirty worktree", async () => {
+    const modelServer = mockModelServer()
+    const model = await modelServer.start(await freePort())
+    model.slow(true)
+    const repo = await makeRepo({ execution: "agent", publication: true, modelBaseUrl: model.url })
+    const installed = path.join(repo.root, "plugins", "taskfeed")
+    const releaseSource = path.join(repo.root, "released")
+    await exec("git", ["-C", taskfeedPlugin, "worktree", "add", "--detach", releaseSource, "v0.5.0"])
+    const start = async () => startServer({
+      root: repo.root, project: repo.project, xdg: repo.xdg, fakeRoot: repo.fake.fakeRoot, port: await freePort(),
+    })
+    let server: ServerHandle | undefined
+    try {
+      await replacePluginSource(installed, releaseSource)
+      server = await start()
+      await readySnapshot(server, repo.project, 45_000)
+      const original = await waitFor(async () => {
+        const snapshot = await server!.rpc("taskfeed", "getSnapshot", {}, repo.project)
+        const job = snapshot.jobs[0]
+        return job?.status === "running" && job.sessionID && model.calls() > 0 ? job : undefined
+      }, 60_000, "released Taskfeed native execution")
+      const worktree = original.workspaceDirectory as string
+      await writeFile(path.join(worktree, "already-committed.txt"), "preserve this commit\n")
+      await git(worktree, "add", "already-committed.txt")
+      await git(worktree, "commit", "-qm", "preserved work before interruption")
+      const originalCommit = await git(worktree, "rev-parse", "HEAD")
+      await writeFile(path.join(worktree, "taskfeed-result.txt"), "unfinished changes from the first attempt\n")
+      const admin = await server.session(repo.project)
+      await server.rpc("taskfeed", "setPaused", { paused: true }, repo.project)
+      await server.client().session.interrupt({ sessionID: original.sessionID, resume: false })
+      await waitFor(async () => {
+        const native = await server!.client().session.get({ sessionID: original.sessionID })
+        return native.outcome === "interrupted" ? true : undefined
+      }, 20_000, "confirmed OpenCode interruption")
+      await server.crash()
+      await server.close()
+
+      await replacePluginSource(installed, packedTaskfeed)
+      model.reset()
+      model.slow(false)
+      server = await start()
+      await readySnapshot(server, repo.project, 60_000)
+      const snapshot = await server.rpc("taskfeed", "getSnapshot", {}, repo.project)
+      expect(snapshot.jobs[0]).toMatchObject({ jobID: original.jobID, workspaceDirectory: worktree, branch: original.branch })
+      expect(snapshot.scheduler.paused).toBe(true)
+      await server.client().session.command({ sessionID: admin.id, name: "taskfeed-resume-job", text: "1" })
+      const queued = await waitFor(async () => {
+        const state = await server!.rpc("taskfeed", "getSnapshot", {}, repo.project)
+        if (state.jobs[0]?.status === "queued") return state
+        throw new Error(JSON.stringify({ job: state.jobs[0], controls: state.controls }))
+      }, 15_000, "remote resume queued after upgrade")
+      expect(queued.jobs[0]).toMatchObject({ jobID: original.jobID, status: "queued", attempts: 1 })
+      expect(await readFile(path.join(worktree, "taskfeed-result.txt"), "utf8")).toContain("unfinished changes")
+      expect(await git(worktree, "rev-parse", "HEAD")).toBe(originalCommit)
+      await server.client().session.command({ sessionID: admin.id, name: "taskfeed-resume", text: "" })
+      const reviewing = await waitFor(async () => {
+        const current = await server!.rpc("taskfeed", "getSnapshot", {}, repo.project)
+        return current.jobs[0]?.status === "awaiting_approval" ? current.jobs[0] : undefined
+      }, 60_000, "review after dirty worktree recovery")
+      expect(reviewing).toMatchObject({ jobID: original.jobID, workspaceDirectory: worktree, branch: original.branch, attempts: 2 })
+      expect(reviewing.sessionID).not.toBe(original.sessionID)
+      await git(worktree, "merge-base", "--is-ancestor", originalCommit, "HEAD")
+      expect(await readFile(path.join(worktree, "taskfeed-result.txt"), "utf8")).toContain("unfinished changes")
+      expect(await git(worktree, "status", "--porcelain")).toBe("")
+
+      await server.crash()
+      await server.close()
+      server = await start()
+      await readySnapshot(server, repo.project, 60_000)
+      const persisted = await server.rpc("taskfeed", "getSnapshot", {}, repo.project)
+      expect(persisted.jobs[0]?.gate?.id).toBe(reviewing.gate.id)
+      await writeApproval(repo.fake.fakeRoot, `/taskfeed approve ${reviewing.gate.id} ${reviewing.gate.revision}`)
+      await waitFor(async () => {
+        const current = await server!.rpc("taskfeed", "getSnapshot", {}, repo.project)
+        return current.jobs[0]?.status === "completed" ? true : undefined
+      }, 45_000, "approval after restart")
+    } finally {
+      await server?.close()
+      await modelServer.close()
+      await exec("git", ["-C", taskfeedPlugin, "worktree", "remove", releaseSource]).catch(() => undefined)
+    }
+  }, 300_000)
+
+  it("discovers and invokes native agent Taskfeed commands through the real session command API", async () => {
+    const model = mockModelServer()
+    const observed = await model.start(await freePort())
+    const repo = await makeRepo({ execution: "agent", publication: false, modelBaseUrl: observed.url })
     const server = await startServer({
       root: repo.root,
       project: repo.project,
@@ -1368,24 +1475,55 @@ describe.skipIf(!enabled)("real OpenCode runtime", () => {
       port: await freePort(),
     })
     try {
-      await new Promise((resolve) => setTimeout(resolve, 4_000))
-      await server.session(repo.project)
+      const session = await server.session(repo.project)
       const names = await waitFor(async () => {
-        const auth = { authorization: `Basic ${Buffer.from(`opencode:${server.password}`).toString("base64")}` }
-        const response = await fetch(
-          `${server.base}/api/command?${new URLSearchParams({ "location[directory]": repo.project }).toString()}`,
-          { headers: auth },
-        )
-        const body = (await response.json()) as { data?: Array<{ name: string }> }
-        const values = body.data?.map((command) => command.name) ?? []
+        const response = await server.client().command.list({ location: { directory: repo.project } })
+        const values = response.data.map((command) => command.name)
         return values.includes("taskfeed-status") ? values : undefined
-      }, 30_000, "Taskfeed server command")
-      expect(names).toContain("taskfeed-status")
+      }, 30_000, "Taskfeed server commands")
+      expect(names).toEqual(expect.arrayContaining([
+        "taskfeed-status", "taskfeed-on", "taskfeed-off", "taskfeed-pause", "taskfeed-resume", "taskfeed-refresh",
+        "taskfeed-resume-job", "taskfeed-recover", "taskfeed-retry", "taskfeed-cancel", "taskfeed-enqueue",
+      ]))
       expect(names).not.toContain("taskfeed")
+      async function invoke(name: string, text = "") {
+        await server.client().session.command({ sessionID: session.id, name, text })
+      }
+      await invoke("taskfeed-pause")
+      expect((await server.rpc("taskfeed", "getSnapshot", {}, repo.project)).scheduler.paused).toBe(true)
+      await invoke("taskfeed-on")
+      expect((await server.rpc("taskfeed", "getSnapshot", {}, repo.project)).scheduler.enabled).toBe(true)
+      await invoke("taskfeed-enqueue", "1")
+      const snapshot = await server.rpc("taskfeed", "getSnapshot", {}, repo.project)
+      expect(snapshot.jobs).toEqual([expect.objectContaining({ status: "queued" })])
+      await invoke("taskfeed-status", "1")
+      await invoke("taskfeed-recover", "1")
+      await invoke("taskfeed-retry", "1")
+      await invoke("taskfeed-cancel", "1")
+      expect((await server.rpc("taskfeed", "getSnapshot", {}, repo.project)).jobs[0]?.status).toBe("cancelled")
+      await invoke("taskfeed-off")
+      await invoke("taskfeed-resume")
+      await invoke("taskfeed-refresh")
+      const final = await server.rpc("taskfeed", "getSnapshot", {}, repo.project)
+      expect(final.scheduler).toMatchObject({ enabled: false, paused: false })
+      expect(final.controls).toEqual(expect.arrayContaining([
+        expect.objectContaining({ action: "recover", status: "refused" }),
+        expect.objectContaining({ action: "retry", status: "refused" }),
+        expect.objectContaining({ action: "cancel", status: "succeeded" }),
+      ]))
+      const messages = await waitFor(async () => {
+        const response = await server.client().message.list({ sessionID: session.id })
+        const inbox = await server.client().session.inbox.list({ sessionID: session.id })
+        const text = JSON.stringify({ response, inbox })
+        return /cannot be recovered|Taskfeed refused/u.test(text) ? text : undefined
+      }, 10_000, "synthetic Taskfeed command response")
+      expect(messages).not.toMatch(/"type":"user"/u)
+      expect(observed.calls()).toBe(0)
     } finally {
       await server.close()
+      await model.close()
     }
-  }, 60_000)
+  }, 90_000)
 
   it("exposes a real Flowgraph plan summary as a GitHub content-review artifact", async () => {
     const modelPort = await freePort()
@@ -1405,12 +1543,13 @@ describe.skipIf(!enabled)("real OpenCode runtime", () => {
       const waiting = await waitFor(async () => {
         const snapshot = await server.rpc("taskfeed", "getSnapshot", {}, repo.project)
         const job = snapshot.jobs[0]
-        return job?.status === "awaiting_approval" && job.gate?.artifact?.type === "content" ? { snapshot, job } : undefined
+        return job?.status === "awaiting_approval" && job.gate?.artifact?.type === "content" &&
+          job.gate.artifact.commentID && job.gate.commentID ? { snapshot, job } : undefined
       }, 90_000, "Flowgraph plan content review gate")
       expect(waiting.job.gate?.kind).toBe("workflow_human")
       expect(waiting.job.gate?.pullRequestURL).toBeUndefined()
       expect(waiting.job.gate?.reviewType).toBe("content")
-      expect(waiting.job.gate?.artifact).toMatchObject({ type: "content", commentID: 501 })
+      expect(waiting.job.gate?.artifact).toMatchObject({ type: "content", commentID: expect.any(Number) })
       const comments = JSON.parse(await readFile(path.join(repo.fake.fakeRoot, "comments.json"), "utf8")) as Array<{ id: number; body: string }>
       expect(comments.find((comment) => comment.id === waiting.job.gate?.artifact?.commentID)?.body).toContain("Mock workflow node completed")
       const session = await fetch(`${server.base}/api/session/${waiting.job.sessionID}`, {

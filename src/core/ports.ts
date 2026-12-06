@@ -112,6 +112,7 @@ export interface Executor {
     attempt: number
     requestID?: string
     objective?: string
+    verifyAdmission?: () => Promise<void>
   }): Promise<ExecutionStart>
   /** Native execution creates a session first, then admits its prompt. */
   submit?(input: {
@@ -122,6 +123,7 @@ export interface Executor {
     prompt: string
     requestID: string
     attempt: number
+    verifyAdmission?: () => Promise<void>
   }): Promise<{ promptMessageID?: string }>
   inspect(input: ExecutionInspectionInput & { promptMessageID?: string }): Promise<ExecutionObservation>
   respond(input: {
@@ -134,6 +136,7 @@ export interface Executor {
     decision: { kind: "approved" | "changes_requested" | "outcome"; outcome?: string; feedback: string }
     requestID: string
     attempt: number
+    verifyAdmission?: () => Promise<void>
   }): Promise<ExecutionStart>
   cancel(input: ExecutionInspectionInput): Promise<{ confirmed: boolean; observation?: ExecutionObservation }>
   recover?(input: {

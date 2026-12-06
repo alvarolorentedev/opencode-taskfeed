@@ -35,6 +35,7 @@ class FixtureRunner implements CommandRunner {
   async run(command: string, args: readonly string[], _options?: CommandOptions): Promise<CommandResult> {
     this.calls.push([command, ...args])
     const endpoint = args.find((arg) => arg.startsWith("repos/")) ?? ""
+    if (args.includes("user")) return result(command, args, { login: "taskfeed" })
     if (args.includes("auth")) return result(command, args, "authenticated")
     if (args.includes("label") && args.includes("list")) return result(command, args, [{ name: "agent-ready" }, { name: "agent-review" }])
     if (args.includes("label") && args.includes("create")) return result(command, args, "")

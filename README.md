@@ -31,6 +31,10 @@ flowchart LR
 
 *With publication enabled. The final merge is yours.*
 
+## Remote recovery
+
+In GitHub, reapply `agent-ready` from an authorized account or post `/taskfeed status`, `/taskfeed resume`, `/taskfeed recover`, `/taskfeed retry` or `/taskfeed cancel` on an admitted issue. In an OpenCode session at the canonical checkout, use `/taskfeed-status` or `/taskfeed-resume-job <issue-number>`. Recovery preserves the existing branch and worktree. See the [complete command list and recovery behavior](docs/operations.md#recover-resume-and-retry).
+
 ## Why Taskfeed?
 
 - **Backlog-driven agentic coding.** Explicitly authorize issues with a label and let Taskfeed schedule them.

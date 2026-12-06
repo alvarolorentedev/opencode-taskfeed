@@ -34,7 +34,7 @@ describe("job state machine", () => {
   it("allows only explicit transitions", () => {
     expect(canTransition("queued", "starting")).toBe(true)
     expect(canTransition("completed", "starting")).toBe(false)
-    expect(canTransition("cancelled", "queued")).toBe(false)
+    expect(canTransition("cancelled", "queued")).toBe(true)
     const job = newJob()
     expect(transition(job, "starting", "start", 2).status).toBe("starting")
     expect(() => transition(job, "completed", "bad", 2)).toThrow(InvalidTransition)

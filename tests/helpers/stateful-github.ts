@@ -86,6 +86,7 @@ export class StatefulGitHub implements CommandRunner {
 
   async run(command: string, args: readonly string[], options?: CommandOptions): Promise<CommandResult> {
     if (command !== "gh") return result("", 1)
+    if (args[0] === "api" && args.includes("user")) return result({ login: "taskfeed" })
     if (args[0] === "auth") return result("authenticated")
     if (args[0] === "label") {
       if (args.includes("list")) {
@@ -148,7 +149,7 @@ export class StatefulGitHub implements CommandRunner {
           updated_at: new Date().toISOString(),
         }
         this.comments.push(comment)
-        return result(comment)
+        return result({ ...comment, issue_url: `https://api.github.com/repos/owner/repo/issues/${this.issue.number}` })
       }
       return result(this.comments)
     }
@@ -161,7 +162,7 @@ export class StatefulGitHub implements CommandRunner {
         comment.body = body.body
         comment.updated_at = new Date(Date.now() + 1_000).toISOString()
       }
-      return result(comment)
+      return result({ ...comment, issue_url: `https://api.github.com/repos/owner/repo/issues/${this.issue.number}` })
     }
     if (endpoint.startsWith("repos/owner/repo/pulls?")) return result(this.pulls.filter((pull) => pull.state === "open"))
     if (endpoint === "repos/owner/repo/pulls" && method === "POST") {

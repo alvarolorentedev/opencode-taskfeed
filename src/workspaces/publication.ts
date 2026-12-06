@@ -19,6 +19,7 @@ export interface GitHubPublisherOptions {
   readonly generatedArtifacts?: readonly string[]
   readonly maxFileBytes?: number
   readonly enabled: boolean
+  readonly isLeader?: () => Promise<boolean>
 }
 
 interface PullRequest {
@@ -108,14 +109,22 @@ export class GitHubPublisher implements Publisher {
       }
       const candidate = input.headSHA
       const baseline = await this.remoteBaseline(input, candidate, baseBranch)
-      const existing = await this.existingPullRequest(input, candidate, baseBranch)
-      const scanBaseline = input.scanFromBase ? await this.remoteSHA(baseBranch) : baseline
+      await this.existingPullRequest(input, candidate, baseBranch)
+      // After a lost push response or external pre-push, the remote branch can
+      // already equal the candidate. A zero-length scan cannot validate it.
+      const scanBaseline = input.scanFromBase || baseline === candidate
+        ? await this.trustedScanBase(input, candidate, baseBranch)
+        : input.existingPullRequest?.headSHA === baseline
+          ? baseline
+          : await this.trustedScanBase(input, candidate, baseBranch)
       if (!scanBaseline || !(await this.isAncestor(scanBaseline, candidate))) {
         throw new Error("Candidate commit is not a fast-forward of the trusted remote base")
       }
       const guard = await this.scanOutgoing(input, scanBaseline, candidate)
       if (guard) return { status: "local_only", branch: input.branch, error: guard }
 
+      const existing = await this.existingPullRequest(input, candidate, baseBranch)
+      await this.requireLeader()
       await this.push(input, candidate)
       const remoteSHA = await this.remoteSHA(input.branch)
       if (remoteSHA !== candidate) {
@@ -127,6 +136,7 @@ export class GitHubPublisher implements Publisher {
         }
       }
 
+      await this.requireLeader()
       const pullRequest = await this.ensurePullRequest(input, candidate, baseBranch, existing)
       return {
         status: "published",
@@ -148,6 +158,10 @@ export class GitHubPublisher implements Publisher {
         error: redact(error instanceof Error ? error.message : String(error)),
       }
     }
+  }
+
+  private async requireLeader(): Promise<void> {
+    if (this.options.isLeader && !(await this.options.isLeader())) throw new Error("The Taskfeed publication lease expired")
   }
 
   private async run(
@@ -221,6 +235,14 @@ export class GitHubPublisher implements Publisher {
     return baseSHA
   }
 
+  private async trustedScanBase(input: PublicationInput, candidate: string, baseBranch: string): Promise<string> {
+    const remoteBase = await this.remoteSHA(baseBranch)
+    if (!remoteBase) throw new Error("The trusted remote base is unavailable")
+    if (await this.isAncestor(remoteBase, candidate)) return remoteBase
+    if (await this.isAncestor(input.baseSHA, remoteBase) && await this.isAncestor(input.baseSHA, candidate)) return input.baseSHA
+    throw new Error("The candidate no longer descends from the trusted workspace base")
+  }
+
   private async scanOutgoing(input: PublicationInput, baseline: string, candidate: string): Promise<string | undefined> {
     const commits = await this.run(this.options.canonicalDirectory, [
       "rev-list",
@@ -284,7 +306,7 @@ export class GitHubPublisher implements Publisher {
       }
       const changed = await this.changedFiles(commit)
       for (const file of changed) {
-        const paths = file.status === "D" ? [] : [file.path, ...(file.oldPath ? [file.oldPath] : [])]
+        const paths = [file.path, ...(file.oldPath ? [file.oldPath] : [])]
         if (paths.some((filePath) => protectedPatterns.some((pattern) => pattern.test(filePath)))) {
           return `Publication blocked: protected path changed in commit ${commit} (${paths.join(", ")})`
         }
@@ -436,10 +458,19 @@ export class GitHubPublisher implements Publisher {
     existing: PullRequest | undefined,
   ): Promise<PullRequest> {
     if (existing) {
-      const found = await this.pullRequestDetail(input, existing.number)
+      let found = await this.pullRequestDetail(input, existing.number)
+      for (let attempt = 0; found.head.sha !== headSHA && attempt < 4; attempt++) {
+        this.assertReusablePull(input, found, baseBranch)
+        if (found.number !== existing.number || found.html_url !== existing.html_url || found.head.sha !== existing.head.sha) {
+          throw new Error("The draft pull request changed after the validated push")
+        }
+        await new Promise((resolve) => setTimeout(resolve, 500))
+        found = await this.pullRequestDetail(input, existing.number)
+      }
       this.assertReusablePull(input, found, baseBranch)
-      if (found.head.sha !== headSHA) throw new Error("Updated pull request head does not match the validated commit")
+      if (found.head.sha !== headSHA) throw new Error("GitHub pull request head is temporarily behind the validated commit")
       if (!input.preserveExistingPullRequestBody) {
+        await this.requireLeader()
         await this.updatePullRequestBody(found.number, this.body(input, found.number))
       }
       return found
@@ -454,7 +485,7 @@ export class GitHubPublisher implements Publisher {
         draft: true,
       },
     })
-    if (created.draft !== true) throw new Error("GitHub did not create the Taskfeed pull request as a draft")
+    this.assertReusablePull(input, created, baseBranch)
     if (created.head.sha !== headSHA) throw new Error("Created pull request head does not match the validated commit")
     return created
   }
@@ -484,11 +515,11 @@ export class GitHubPublisher implements Publisher {
       "",
       "## Summary",
       "",
-      input.summary.trim() || "The execution completed without a textual summary.",
+      redact(input.summary.trim() || "The execution completed without a textual summary."),
       "",
       "## Evidence",
       "",
-      evidence || "- No evidence supplied.",
+      redact(evidence || "- No evidence supplied."),
       "",
       "Taskfeed does not merge or deploy this pull request. Merge remains a human decision.",
       `<!-- taskfeed:publication:${input.jobID} -->`,

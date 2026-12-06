@@ -53,7 +53,8 @@ class FakeExecutor implements ExecutorPort {
   async validate() {}
   async start() {
     this.starts++
-    return { sessionID: "ses_real_github" }
+    this.state = { state: "running" }
+    return { sessionID: `ses_real_github_${this.starts}` }
   }
   async submit() {
     this.submits++
@@ -67,8 +68,8 @@ class FakeExecutor implements ExecutorPort {
     await writeFile(path.join(this.worktree, "rework.txt"), "real GitHub rework\n")
     await git(this.worktree, "add", "rework.txt")
     await git(this.worktree, "commit", "-qm", "real GitHub rework")
-    this.state = { state: "completed", sessionID: "ses_real_github", summary: "Rework committed", evidence: [] }
-    return { sessionID: "ses_real_github", promptMessageID: "msg_rework" }
+    this.state = { state: "completed", sessionID: `ses_real_github_${this.starts}`, summary: "Rework committed", evidence: [] }
+    return { sessionID: `ses_real_github_${this.starts}`, promptMessageID: "msg_rework" }
   }
   async cancel() {
     return { confirmed: true }
@@ -94,6 +95,7 @@ describe.skipIf(!enabled)("real GitHub disposable repository", () => {
     const worktree = path.join(root, "worktree")
     const actor = await gh("api", "user", "--jq", ".login")
     const branch = `taskfeed/real-github-${Date.now()}`
+    const trigger = branch.replace("/", "-")
     let issueNumber: number | undefined
     let pullNumber: number | undefined
     let createdLabel = false
@@ -101,14 +103,11 @@ describe.skipIf(!enabled)("real GitHub disposable repository", () => {
       await git(root, "clone", "--depth", "1", `https://github.com/${repository}.git`, clone)
       await git(clone, "config", "user.name", "Taskfeed Real GitHub Test")
       await git(clone, "config", "user.email", "taskfeed-test@example.invalid")
-      const labels = JSON.parse(await gh("label", "list", "--repo", repository!, "--json", "name")) as Array<{ name: string }>
-      if (!labels.some((label) => label.name === "agent-ready")) {
-        await gh("label", "create", "agent-ready", "--repo", repository!, "--color", "0e8a16")
-        createdLabel = true
-      }
+      await gh("label", "create", trigger, "--repo", repository!, "--color", "0e8a16")
+      createdLabel = true
       const issueURL = await gh("issue", "create", "--repo", repository!, "--title", "Taskfeed disposable integration test", "--body", "Exercise Taskfeed without touching production resources.")
       issueNumber = Number(issueURL.split("/").at(-1))
-      await gh("issue", "edit", String(issueNumber), "--repo", repository!, "--add-label", "agent-ready")
+      await gh("issue", "edit", String(issueNumber), "--repo", repository!, "--add-label", trigger)
       const baseSHA = await git(clone, "rev-parse", "HEAD")
       await git(clone, "worktree", "add", "-q", "-b", branch, worktree, "HEAD")
       await writeFile(path.join(worktree, "implementation.txt"), "real GitHub implementation\n")
@@ -127,7 +126,7 @@ describe.skipIf(!enabled)("real GitHub disposable repository", () => {
       const executor = new FakeExecutor(worktree)
       const config = TaskfeedConfigSchema.parse({
         version: 1,
-        source: { type: "github", repository, labels: ["agent-ready"] },
+        source: { type: "github", repository, labels: [trigger] },
         execution: { type: "agent", name: "build" },
         scheduler: { enabled: true, poll_interval_seconds: 5, concurrency: 1 },
         approvals: { authorized_users: [actor], enqueue_users: [actor] },
@@ -155,12 +154,22 @@ describe.skipIf(!enabled)("real GitHub disposable repository", () => {
         generatedArtifacts: config.publication.generated_artifacts,
         maxFileBytes: config.publication.max_file_bytes,
       })
+      let failPublication = true
       const backend: ReadyBackends = {
         config: loaded,
         source,
         executors: { agent: executor, workflow: executor } as never,
         workspace: new FakeWorkspace(workspace),
-        publisher,
+        publisher: {
+          enabled: true,
+          async publish(input) {
+            if (failPublication) {
+              failPublication = false
+              return { status: "failed", error: "Injected interruption before GitHub publication" }
+            }
+            return publisher.publish(input)
+          },
+        },
         defaultBranch: "main",
       }
       const provider: BackendsProvider = {
@@ -168,7 +177,7 @@ describe.skipIf(!enabled)("real GitHub disposable repository", () => {
           return { kind: "ready", configState: loaded, backends: backend }
         },
       }
-      const engine = new TaskfeedEngine({
+      const engineOptions: ConstructorParameters<typeof TaskfeedEngine>[0] = {
         projectID: "real-github-project",
         canonicalDirectory: clone,
         projectKey: "real-github-project",
@@ -178,13 +187,54 @@ describe.skipIf(!enabled)("real GitHub disposable repository", () => {
         provider,
         logger: new MemoryLogger(),
         decisionPollMs: 0,
-      })
+      }
+      let engine = new TaskfeedEngine(engineOptions)
+      for (let attempt = 0; attempt < 6 && executor.starts === 0; attempt++) {
+        await engine.refresh()
+        await engine.tick()
+        if (executor.starts === 0) await new Promise((resolve) => setTimeout(resolve, 1_000))
+      }
+      const admitted = await engine.snapshot()
+      expect(executor.starts, JSON.stringify({ scheduler: admitted.scheduler, config: admitted.config, warnings: admitted.warnings, jobs: admitted.jobs })).toBe(1)
+      const original = admitted.jobs[0]!
+      const before = await git(worktree, "rev-parse", "HEAD")
+      const pendingFile = path.join(worktree, "interrupted.txt")
+      await writeFile(pendingFile, "preserved work from attempt one\n")
+      engine = new TaskfeedEngine(engineOptions)
+      executor.state = { state: "failed", sessionID: original.sessionID!, summary: "Interrupted with saved changes" }
       await engine.tick()
-      expect(executor.starts).toBe(1)
-      executor.state = { state: "completed", sessionID: "ses_real_github", summary: "Implementation committed", evidence: [] }
+      expect((await engine.snapshot()).jobs[0]?.status).toBe("failed")
+      await gh("issue", "edit", String(issueNumber), "--repo", repository!, "--add-label", trigger)
+      for (let attempt = 0; attempt < 12 && executor.starts === 1; attempt++) {
+        await engine.refresh()
+        await engine.tick()
+        if (executor.starts === 1) await new Promise((resolve) => setTimeout(resolve, 1_000))
+      }
+      const reconsidered = await engine.snapshot()
+      expect(executor.starts, JSON.stringify({ controls: reconsidered.controls, warnings: reconsidered.warnings, jobs: reconsidered.jobs })).toBe(2)
+      const retried = (await engine.snapshot()).jobs[0]!
+      expect(retried).toMatchObject({ jobID: original.jobID, workspaceDirectory: worktree, branch, attempts: 2 })
+      expect(await readFile(pendingFile, "utf8")).toContain("preserved work from attempt one")
+      expect(await git(worktree, "rev-parse", "HEAD")).toBe(before)
+      await git(worktree, "add", "interrupted.txt")
+      await git(worktree, "commit", "-qm", "finish interrupted implementation")
+      executor.state = { state: "completed", sessionID: retried.sessionID!, summary: "Implementation committed", evidence: [] }
       await engine.tick()
-      const waiting = (await engine.snapshot()).jobs[0]!
-      expect(waiting.status).toBe("awaiting_approval")
+      expect((await engine.snapshot()).jobs[0]?.blocker?.code).toBe("publication_failed")
+      const command = async (body: string) => await gh(
+        "api", `repos/${repository}/issues/${issueNumber}/comments`, "--method", "POST", "-f", `body=${body}`,
+      )
+      await command("/taskfeed retry")
+      engine = new TaskfeedEngine(engineOptions)
+      let afterRetry = await engine.snapshot()
+      for (let attempt = 0; attempt < 10 && afterRetry.jobs[0]?.status !== "awaiting_approval"; attempt++) {
+        await engine.tick()
+        afterRetry = await engine.snapshot()
+        if (afterRetry.jobs[0]?.status !== "awaiting_approval") await new Promise((resolve) => setTimeout(resolve, 750))
+      }
+      expect(executor.starts).toBe(2)
+      const waiting = afterRetry.jobs[0]!
+      expect(waiting.status, JSON.stringify({ job: waiting, controls: afterRetry.controls, warnings: afterRetry.warnings })).toBe("awaiting_approval")
       pullNumber = waiting.gate?.pullRequestNumber
       expect(pullNumber).toBeDefined()
       const draft = JSON.parse(await gh("pr", "view", String(pullNumber), "--repo", repository!, "--json", "isDraft,headRefOid")) as { isDraft: boolean; headRefOid: string }
@@ -210,13 +260,15 @@ describe.skipIf(!enabled)("real GitHub disposable repository", () => {
       await gh("api", `repos/${repository}/issues/${issueNumber}/comments`, "--method", "POST", "-f", `body=${changes}`)
       await engine.tick()
       expect(executor.responses).toBe(1)
+      await engine.tick()
       const reworked = (await engine.snapshot()).jobs[0]!
       expect(reworked.status).toBe("awaiting_approval")
       expect(reworked.sessionID).toBe(waiting.sessionID)
       expect(reworked.commitSHA).not.toBe(waiting.commitSHA)
 
       const approval = approvalCommand(reworked.gate!.id, reworked.gate!.revision)
-      await gh("api", `repos/${repository}/issues/${issueNumber}/comments`, "--method", "POST", "-f", `body=${approval}`)
+      await command(approval)
+      engine = new TaskfeedEngine(engineOptions)
       await engine.tick()
       expect((await engine.snapshot()).jobs[0]?.status).toBe("completed")
 
@@ -224,9 +276,18 @@ describe.skipIf(!enabled)("real GitHub disposable repository", () => {
       await git(worktree, "add", "after-approval.txt")
       await git(worktree, "commit", "-qm", "post approval change")
       await git(worktree, "push", "origin", `HEAD:refs/heads/${branch}`)
-      const current = await source.getPullRequest(repository!, reworked.gate!.pullRequestNumber!)
-      expect(current?.headSHA).not.toBe(reworked.gate!.remoteHeadSHA)
+      const pushed = await git(worktree, "rev-parse", "HEAD")
+      let current = await source.getPullRequest(repository!, reworked.gate!.pullRequestNumber!)
+      for (let attempt = 0; attempt < 10 && current?.headSHA !== pushed; attempt++) {
+        await new Promise((resolve) => setTimeout(resolve, 750))
+        current = await source.getPullRequest(repository!, reworked.gate!.pullRequestNumber!)
+      }
+      expect(current?.headSHA).toBe(pushed)
       expect(await readFile(path.join(worktree, "rework.txt"), "utf8")).toContain("real GitHub rework")
+      expect(await readFile(pendingFile, "utf8")).toContain("preserved work from attempt one")
+      const receipts = await source.readDecisions({ task: { repository: repository!, issueNumber } })
+      expect(receipts.filter((comment) => comment.body.includes("Taskfeed retry succeeded"))).toHaveLength(1)
+      console.info(`Verified disposable issue #${issueNumber}, draft PR #${pullNumber}, two attempts, restart, publication retry and external review.`)
     } finally {
       if (!pullNumber) {
         const open = JSON.parse(await gh("pr", "list", "--repo", repository!, "--head", branch, "--state", "open", "--json", "number").catch(() => "[]")) as Array<{ number: number }>
@@ -235,7 +296,7 @@ describe.skipIf(!enabled)("real GitHub disposable repository", () => {
       if (pullNumber) await gh("api", `repos/${repository}/pulls/${pullNumber}`, "--method", "PATCH", "-f", "state=closed").catch(() => undefined)
       await git(clone, "push", "origin", "--delete", branch).catch(() => undefined)
       if (issueNumber) await gh("issue", "close", String(issueNumber), "--repo", repository!).catch(() => undefined)
-      if (createdLabel) await gh("label", "delete", "agent-ready", "--repo", repository!, "--yes").catch(() => undefined)
+      if (createdLabel) await gh("label", "delete", trigger, "--repo", repository!, "--yes").catch(() => undefined)
       await git(clone, "worktree", "remove", "--force", worktree).catch(() => undefined)
       await rm(root, { recursive: true, force: true })
     }

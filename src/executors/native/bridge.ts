@@ -415,10 +415,11 @@ export class OpenCodeNativeBridge implements NativeBridge {
         }
       }
       const next = result.cursor?.next
-      if (!next) break
+      if (!next) return matches
+      if (next === cursor) throw new Error("OpenCode session listing repeated a pagination cursor")
       cursor = next
     }
-    return matches
+    throw new Error("OpenCode session listing is incomplete; absence cannot prove inactivity")
   }
 
   recordIdle(sessionID: string, background: readonly string[]): void {

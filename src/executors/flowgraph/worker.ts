@@ -1,3 +1,4 @@
+import { isRpcError } from "@opencode/client/promise"
 import path from "node:path"
 import { z } from "zod"
 import type { Logger } from "../../util/logger.js"
@@ -23,6 +24,7 @@ export const WorkerRequestSchema = z
     method: z.enum([
       "capabilities",
       "listWorkflows",
+      "listRuns",
       "startRun",
       "getRun",
       "getRunStep",
@@ -53,6 +55,7 @@ export const WorkerResponseSchema = z
       .enum(["expired", "cancelled", "obsolete_generation", "untrusted_context", "claim_lost", "job_mismatch", "capacity_missing", "failed"])
       .optional(),
     admission: z.enum(["rejected", "uncertain", "admitted"]).optional(),
+    providerNotFound: z.literal(true).optional(),
     completedAt: z.number().int().nonnegative(),
   })
   .strict()
@@ -63,6 +66,7 @@ type Method = WorkerRequest["method"]
 const METHODS: readonly Method[] = [
   "capabilities",
   "listWorkflows",
+  "listRuns",
   "startRun",
   "getRun",
   "getRunStep",
@@ -243,7 +247,7 @@ export class FlowgraphWorker {
           return
         }
       }
-      const rejected = await this.preconditions(key, claimed, claim, admitted)
+      const rejected = await this.preconditions(key, claimed, claim)
       if (rejected) {
         await this.respond(key, claimed, SIDE_EFFECTS.has(claimed.method)
           ? { ...rejected, admission: admitted ? "uncertain" : "rejected" }
@@ -257,6 +261,13 @@ export class FlowgraphWorker {
           generation: claimed.generation,
           fingerprint: requestFingerprint(claimed),
         } as never)
+      }
+      const beforeEffect = await this.preconditions(key, claimed, claim)
+      if (beforeEffect) {
+        await this.respond(key, claimed, SIDE_EFFECTS.has(claimed.method)
+          ? { ...beforeEffect, admission: admitted ? "uncertain" : "rejected" }
+          : beforeEffect)
+        return
       }
       heartbeat = setInterval(() => void claim.heartbeat(), 5_000)
       heartbeat.unref?.()
@@ -272,18 +283,15 @@ export class FlowgraphWorker {
     key: string,
     request: WorkerRequest,
     claim: Awaited<ReturnType<FlowgraphWorker["claim"]>>,
-    admitted: boolean,
   ): Promise<WorkerResponse | undefined> {
     const current = WorkerRequestSchema.safeParse(await this.options.kv.get(key))
-    if (!current.success || current.data.id !== request.id) {
+    if (!current.success || current.data.id !== request.id || requestFingerprint(current.data) !== requestFingerprint(request)) {
       return this.failure(request, "job_mismatch", "Flowgraph request disappeared or changed before admission")
     }
     const latest = current.data
-    if (!admitted) {
-      if (this.now() > latest.expiresAt) return this.failure(request, "expired", "Flowgraph worker request expired")
-      if ((await this.options.kv.get(workerCancelKey(this.options.projectKey, this.options.directory, request.id))) !== undefined) {
-        return this.failure(request, "cancelled", "Flowgraph worker request was cancelled")
-      }
+    if (this.now() > latest.expiresAt) return this.failure(request, "expired", "Flowgraph worker request expired")
+    if ((await this.options.kv.get(workerCancelKey(this.options.projectKey, this.options.directory, request.id))) !== undefined) {
+      return this.failure(request, "cancelled", "Flowgraph worker request was cancelled")
     }
     if (!(await claim?.isHeld())) return this.failure(request, "claim_lost", "Flowgraph worker claim was lost before admission")
     const generation = await this.options.kv.get(schedulerGenerationKey(this.options.projectKey))
@@ -404,7 +412,8 @@ export class FlowgraphWorker {
         version: 1,
         id: request.id,
         ok: false,
-        error: error instanceof Error ? error.message : String(error),
+        error: error instanceof Error || isRpcError(error) ? error.message : String(error),
+        ...(isRpcError(error) && error.type === "not_found" ? { providerNotFound: true as const } : {}),
         errorCode: "failed",
         ...(SIDE_EFFECTS.has(request.method) ? { admission: "uncertain" as const } : {}),
         completedAt: this.now(),
@@ -507,7 +516,7 @@ export class WorkerFlowgraphClient {
           if (!response.data.ok) {
             const message = response.data.error ?? `Flowgraph ${method} failed`
             if (response.data.admission === "rejected") throw new PreAdmissionError(message)
-            throw new Error(message)
+            throw Object.assign(new Error(message), { code: response.data.providerNotFound ? "not_found" : response.data.errorCode })
           }
           return response.data.output
         }
@@ -540,6 +549,9 @@ export class WorkerFlowgraphClient {
   }
   async listWorkflows(input?: unknown, options?: { location?: { directory?: string } }): Promise<unknown> {
     return await this.call("listWorkflows", input, options?.location?.directory)
+  }
+  async listRuns(input: unknown, options?: { location?: { directory?: string } }): Promise<unknown> {
+    return await this.call("listRuns", input, options?.location?.directory)
   }
   async startRun(input: unknown, options?: { location?: { directory?: string } }): Promise<unknown> {
     return await this.call("startRun", input, options?.location?.directory)

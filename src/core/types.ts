@@ -225,6 +225,7 @@ export const JobSchema = z.object({
   taskKey: z.string().min(1),
   task: JobTaskSchema,
   admission: AdmissionAuthorizationSchema.optional(),
+  originalRequirements: z.object({ bodyHash: z.string(), body: z.string().max(8_000) }).optional(),
   status: JobStatusSchema,
   revision: z.number().int().nonnegative(),
   attempts: z.number().int().nonnegative(),
@@ -233,6 +234,15 @@ export const JobSchema = z.object({
   execution: ExecutionModeSchema,
   workspace: WorkspaceSchema.nullable(),
   executionRef: ExecutionRefSchema.nullable(),
+  launch: z.enum(["preparing", "admitting"]).optional(),
+  completion: z.object({
+    summary: z.string(),
+    evidence: z.array(z.object({ kind: z.enum(["file", "command", "url", "note", "commit"]), value: z.string() })),
+    headSHA: z.string().optional(),
+    retryAt: z.number().int().nonnegative().optional(),
+    failures: z.number().int().nonnegative().optional(),
+  }).optional(),
+  recovery: z.object({ reason: z.string(), summary: z.string().optional() }).optional(),
   executionHistory: z.array(ExecutionRefSchema).default([]),
   extraAttemptsUsed: z.number().int().nonnegative().default(0),
   gate: GateSchema.nullable(),
@@ -278,11 +288,21 @@ export const ControlRequestSchema = z.object({
     "cleanup_workspace",
     "pause_workflow",
     "resume_workflow",
+    "resume_job",
+    "status",
+    "reconsider",
+    "invalid",
   ]),
   jobID: z.string().optional(),
   authorizeExtraAttempt: z.boolean().optional(),
   at: z.number().int().nonnegative(),
   requestedBy: z.string(),
+  remote: z.discriminatedUnion("kind", [
+    z.object({ kind: z.literal("comment"), id: z.number().int().positive(), digest: z.string() }),
+    z.object({ kind: z.literal("label"), digest: z.string() }),
+  ]).optional(),
+  startedRevision: z.number().int().nonnegative().optional(),
+  reported: z.boolean().optional(),
   status: ControlOutcomeSchema.default("pending"),
   message: z.string().optional(),
   updatedAt: z.number().int().nonnegative().optional(),
@@ -535,6 +555,8 @@ export interface ExecutionObservation {
   readonly summary?: string
   readonly evidence?: readonly ExecutionEvidence[]
   readonly error?: { code: string; message: string; action?: string }
+  readonly promptObserved?: boolean
+  readonly resumable?: boolean
   readonly pendingPermission?: { requestID: string; action: string; resources: readonly string[] }
   readonly usage?: {
     input?: number

@@ -24,6 +24,7 @@ export interface ServerBackendsOptions {
   readonly projectKey: string
   readonly canonicalDirectory: string
   readonly kv: KVPort
+  readonly schedulerOwnsLocation?: () => Promise<boolean>
   readonly schedulerGeneration?: () => string | undefined
 }
 
@@ -85,6 +86,7 @@ export class ServerBackendsProvider implements BackendsProvider {
     })
     const publisher = new GitHubPublisher({
       enabled: config.publication.enabled,
+      isLeader: this.options.schedulerOwnsLocation,
       runner: this.options.runner,
       client,
       logger: this.options.logger,

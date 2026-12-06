@@ -7,7 +7,7 @@ function bounded(value: string, limit = MAX_ISSUE_BYTES): string {
   return `${Buffer.from(value).subarray(0, limit).toString("utf8")}\n\n[content truncated by Taskfeed]`
 }
 
-export function buildNativePrompt(task: IssueTask, input: { feedback?: string; attempt: number }): string {
+export function buildNativePrompt(task: IssueTask, input: { feedback?: string; attempt: number; recovery?: string }): string {
   const comments = task.comments
     .map(
       (comment) =>
@@ -18,7 +18,7 @@ export function buildNativePrompt(task: IssueTask, input: { feedback?: string; a
     .map((pull) => `${pull.url} (${pull.state})`)
     .join("\n")
   return [
-    "You are executing a Taskfeed GitHub work item in an isolated OpenCode worktree.",
+    "You are executing a Taskfeed GitHub work item in the assigned OpenCode Git worktree.",
     "",
     "Trusted Taskfeed rules:",
     "- Work only in the current worktree. Do not modify the canonical checkout or Taskfeed configuration.",
@@ -34,6 +34,7 @@ export function buildNativePrompt(task: IssueTask, input: { feedback?: string; a
     `Issue: #${task.number} ${task.title}`,
     `Issue URL: ${task.url}`,
     ...(pullRequests ? ["Linked pull requests:", pullRequests] : []),
+    ...(input.recovery ? ["", input.recovery] : []),
     ...(input.feedback
       ? [
           "",

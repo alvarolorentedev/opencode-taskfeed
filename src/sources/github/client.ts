@@ -75,7 +75,7 @@ function classify(error: unknown): GitHubError {
   if (/auth|login|credential|token/iu.test(message) && !/rate limit/iu.test(message)) {
     return new GitHubError(`GitHub authentication failed: ${message}`, "auth", false)
   }
-  if (/rate limit|secondary rate|429|403/iu.test(message)) {
+  if (/rate limit|secondary rate|429/iu.test(message)) {
     return new GitHubError(`GitHub request was rate limited: ${message}`, "rate_limit", true)
   }
   if (/not found|404/iu.test(message)) return new GitHubError(message, "not_found", false)
@@ -88,7 +88,7 @@ function classify(error: unknown): GitHubError {
 
 export function repositoryPath(repository: string): string {
   const [owner, name] = repository.split("/")
-  if (!owner || !name) throw new Error("invalid GitHub repository")
+  if (!owner || !name || !/^[a-z0-9][a-z0-9-]*\/[a-z0-9_.-]+$/iu.test(repository)) throw new Error("invalid GitHub repository")
   return `repos/${encodeURIComponent(owner)}/${encodeURIComponent(name)}`
 }
 

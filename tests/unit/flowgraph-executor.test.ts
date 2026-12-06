@@ -344,6 +344,6 @@ describe("Flowgraph trusted execution context", () => {
     })
     expect(observation.state).toBe("blocked")
     expect(observation.error?.code).toBe("trusted_context_changed")
-    expect(fake.calls).toContain("cancelRun")
+    expect(fake.calls).not.toContain("cancelRun")
   })
 })

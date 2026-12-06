@@ -6,7 +6,7 @@
 - Only the canonical checkout attempts scheduler ownership.
 - Multiple sessions, clients or worktrees therefore converge on one owner.
 - Worktree locations run an observer and, when Flowgraph is present, a location RPC worker.
-- Nothing runs when automation is disabled, but durable job state remains.
+- With automation disabled, Taskfeed reconciles existing executions and accepts authorized controls. Automatic discovery and dispatch are disabled.
 - When the native TUI or Desktop client connects or reconnects, it enumerates OpenCode's registered projects and activates each configured, explicitly enabled canonical checkout. Disabled projects activate only when durable executions or controls need reconciliation. Location failures are isolated so one missing or inaccessible checkout does not stop other projects.
 - This restore uses `location.get`; it does not create sessions, invoke a model or require `/taskfeed`. Closing the visualization does not stop the scheduler. OpenCode idle eviction still unloads a location; unattended headless use must set `experimental.location_idle_timeout: false`.
 
@@ -63,11 +63,40 @@ On restart Taskfeed observes rather than replays:
 - Queued Flowgraph worker requests expire and are cancellable. Immediately before admission the worker rechecks the live lease, generation, claim, job/run identity and capacity. A worker restart does not revive an expired or cancelled request.
 - Dirty worktrees are preserved and block publication/cleanup.
 
-A blocked job exposes the `g` recovery action in the TUI. Recovery re-inspects the exact native session and releases retained capacity only when the provider proves the session is inactive: no active run, pending inbox prompt, background operation or unresolved permission. The old execution reference is retained in job history. A failed recovery keeps both the reference and the blocker.
+### Recover, resume and retry
 
-When the recorded native session was deleted, `g` cannot prove inactivity and the job stays blocked. The TUI exposes a separate `o` orphan recovery action for this case. Taskfeed re-confirms that the provider reports the exact session as not found, searches sessions for the exact job, attempt and worktree, and refuses the action if any discoverable execution may still be active. Connectivity and inspection errors are not treated as confirmation. The confirmation dialog states that the developer accepts responsibility for the remaining uncertainty. After confirmation, Taskfeed releases only this job's token+generation-fenced capacity slot, archives the old execution reference, and marks the job failed with blocker `manual_orphan_recovery`. The workspace, branch, commits, admission authorization and attempt history are preserved; pressing `t` retries the same issue. Orphan recovery is never performed automatically.
+- **Recover** checks the existing execution and reconciles its current state. Confirmed inactive references go into job history. Recovery preserves the assigned branch and worktree and does not spend an implementation attempt.
+- **Resume** uses the existing Flowgraph run when it is safely paused. For a terminal or interrupted attempt, it queues the configured execution in the same worktree after inactivity is proven. The next execution gets the issue, recovery reason and previous summary when available.
+- **Retry** can queue a new implementation attempt after a confirmed stop. If execution completed with a recorded candidate commit, retry uses that commit for publication and external review without starting the provider again.
+- **Dirty completion** blocks publication. Resume or retry allows the configured execution to inspect, validate and finish the work. Taskfeed never resets or stashes the worktree and leaves commit decisions to the configured native agent or workflow. If its instructions or permissions prevent the work, use the execution's reported reason to resolve the conflict.
 
-Retry never resets the attempt counter. When `limits.max_attempts` is exhausted, the TUI explicitly offers one additional authorized attempt; that authorization is recorded and cannot be reused. Further attempts require increasing `limits.max_attempts`. A retried job keeps its admitted GitHub authorization even though the trigger label was already consumed.
+For an admitted native prompt whose recorded session is confirmed deleted, Taskfeed checks for an exact job, attempt and worktree match. It adopts a positively identified replacement session, or archives the deleted reference if a complete provider inventory has no potentially active match. A deleted legacy session without proof of prompt admission still needs the TUI's explicit orphan recovery confirmation. A temporarily inaccessible provider, a live permission request, and unproven admissions retain capacity.
+
+Flowgraph recovery uses its public location-scoped API. New runs carry a Taskfeed identity in the objective for recovery after a lost response. If Flowgraph cannot identify a run or prove native execution has stopped, capacity remains reserved. Use the original run in Flowgraph to resolve the blocker, then recover the Taskfeed job.
+
+Interrupted attempts with a remaining budget get a scheduled retry after backoff while scheduling is enabled. Temporary publication failures retry the saved candidate after bounded backoff. Explicit retry preserves the attempt counter. At the limit the TUI can authorize one extra attempt. GitHub and server commands respect the configured limit.
+
+### GitHub controls
+
+Reapply the configured ready labels from an account in `approvals.enqueue_users` to reconsider an existing job. Taskfeed admits new issues, keeps existing queued, running, review and completed jobs, and attempts safe recovery of failed, blocked or cancelled jobs. A fresh event produces one durable result. When no action can proceed, read the posted reason and next action.
+
+Post one of these commands on the issue associated with an existing job:
+
+| Comment | Operation |
+|---|---|
+| `/taskfeed status` | Report the job, attempt, blocker and draft PR when available |
+| `/taskfeed resume` | Continue existing work |
+| `/taskfeed recover` | Reconcile the preceding execution |
+| `/taskfeed retry` | Retry execution or publication according to the saved outcome |
+| `/taskfeed cancel` | Request cancellation and report whether it is confirmed |
+
+The commands use the enqueue allowlist. Taskfeed re-fetches the exact original unedited issue comment before acting, records its outcome, and reports it on the issue. Submit a new comment for a new request. Commands older than seven days expire. Review decisions continue to use the independent approver allowlist, gate ID and revision.
+
+### OpenCode server commands
+
+Run these in a session at the canonical checkout. They use OpenCode's authenticated, location-scoped server command catalog and deliver synthetic responses without model prompts. Project controls are `/taskfeed-status`, `/taskfeed-on`, `/taskfeed-off`, `/taskfeed-pause`, `/taskfeed-resume` and `/taskfeed-refresh`. For one issue, append its number to `/taskfeed-status`, `/taskfeed-resume-job`, `/taskfeed-recover`, `/taskfeed-retry`, `/taskfeed-cancel` or `/taskfeed-enqueue`. Enqueue still requires a current authorized ready label. A queued retry waits for scheduling and execution capacity. The interactive dashboard remains at `/taskfeed`.
+
+A closed, merged, non-draft or changed review artifact invalidates the current gate. Restore the original draft and valid commit if external review should continue, then retry publication to get a new gate.
 
 ## Job removal
 
@@ -101,7 +130,7 @@ Reset removes only the current project's Taskfeed keys and releases only that pr
 | `permission_pending` | Resolve the native permission in the session; Taskfeed resumes observation. |
 | `publication_disabled` | Enable publication and retry; or accept local-only. |
 | `publication_failed` | Fix remote/auth/scan failure and use retry to publish the existing completed session. |
-| `dirty_worktree` | Review/commit manually; retry publication. |
+| `dirty_worktree` | Resume the configured execution in the existing worktree. Check its reported commit or permission blocker. |
 | `remote_artifact_missing` (Flowgraph human gate) | Publish a draft PR on the assigned Taskfeed branch for commit-based workflow review, or expose a typed content artifact for plan review. Taskfeed rechecks. |
 | `remote_sha_mismatch` | Update the PR or rerun explicitly. |
 | `decision_stale` | Wait for a fresh gate and decide the new revision. |
@@ -110,7 +139,7 @@ Reset removes only the current project's Taskfeed keys and releases only that pr
 | `decision_precheck_failed` | No provider side effect occurred. Taskfeed rechecks the persisted decision/artifact before forwarding. |
 | `decision_forward_ambiguous` | The provider may have admitted the decision. Capacity is retained; inspect the provider and do not replay automatically. |
 | `workflow_rework_ambiguous` | Taskfeed retries the same persisted Flowgraph request ID and objective. Capacity remains reserved until admission is confirmed or rejected; the previous completed run is not used to resolve the replacement. |
-| `execution_ambiguous` / `provider_error` | Inspect the native session/run; press `g` to recover once Taskfeed proves inactivity, or cancel. If the native session was deleted, press `o` and accept the documented uncertainty. |
+| `execution_ambiguous` / `provider_error` | Restore provider access, then use recover or cancel. If a legacy native session was deleted and admission cannot be proven, use the explicit TUI orphan recovery confirmation. |
 | `recovered_inactive` | Capacity was released and the stale execution reference was archived. Retry to start a new attempt. |
 | `manual_orphan_recovery` | The developer confirmed a deleted native session and accepted the remaining uncertainty. Capacity was released; workspace, branch, commits, admission evidence and attempt history were preserved. Retry to start a new attempt. |
 | `workspace_isolation_failed` | The run was cancelled; inspect Flowgraph and fix location/plugin configuration. |

@@ -1,3 +1,4 @@
+import { isRpcError } from "@opencode/client/promise"
 import type { RpcClient } from "@opencode/client/promise"
 import type { NativeBridge } from "../native/bridge.js"
 import { PreAdmissionError, type ExecutionInspectionInput, type Executor } from "../../core/ports.js"
@@ -18,8 +19,8 @@ import { workflowObjective } from "./objective.js"
 export type FlowgraphClient = RpcClient<FlowgraphRpcDefinition>
 
 export class FlowgraphUnavailableError extends Error {
-  constructor(message: string) {
-    super(message)
+  constructor(message: string, cause?: string) {
+    super(message, { cause })
     this.name = "FlowgraphUnavailableError"
   }
 }
@@ -54,6 +55,10 @@ function errorText(error: unknown): string {
     return error.message
   }
   return String(error)
+}
+
+function recoveryIdentity(input: { jobID: string; workspace: Workspace; attempt: number }): string {
+  return `Taskfeed execution ${stableHash(JSON.stringify([input.jobID, input.workspace.directory, input.attempt]), 40)}\n`
 }
 
 function runInactive(detail: FlowgraphRunDetail): boolean {
@@ -172,7 +177,9 @@ export class FlowgraphExecutor implements Executor {
       started = await this.client.startRun(
         {
           workflowID: input.execution.name,
-          objective: input.objective ?? workflowObjective(input.task),
+          objective: input.requestID
+            ? input.objective ?? workflowObjective(input.task)
+            : recoveryIdentity(input) + (input.objective ?? workflowObjective(input.task)),
           requestID,
         },
         callOptions(input.workspace.directory),
@@ -214,6 +221,22 @@ export class FlowgraphExecutor implements Executor {
     }
   }
 
+  async recover(input: { jobID: string; workspace: Workspace; attempt: number }) {
+    const directory = input.workspace.directory
+    // An evicted location must be mounted before a worker can read its public RPC.
+    await this.sessions.ensureLocation(directory)
+    const result = await this.client.listRuns({ limit: 200 }, callOptions(directory))
+    const runs = result.runs.filter((run) => run.objective.startsWith(recoveryIdentity(input)))
+    if (runs.length > 1) throw new Error("Multiple Flowgraph runs match the Taskfeed job and attempt")
+    const run = runs[0]
+    if (!run) return undefined
+    const detail = await this.detail(run.runID, directory)
+    if (await this.verifySessions(detail.run, directory) !== "verified") {
+      throw new Error("The matching Flowgraph run has no verified sessions in the assigned worktree")
+    }
+    return { runID: run.runID, runRevision: detail.run.revision, rootSessionID: detail.run.runSessionID ?? undefined }
+  }
+
   async inspect(input: ExecutionInspectionInput & { workspaceDirectory?: string }): Promise<ExecutionObservation> {
     if (!input.runID) {
       return { state: "blocked", error: { code: "run_missing", message: "Flowgraph run reference is missing" } }
@@ -226,13 +249,9 @@ export class FlowgraphExecutor implements Executor {
       }
     }
     try {
-      await this.assertTrustedContext(input.workspaceDirectory)
+      await this.sessions.ensureLocation(input.workspaceDirectory)
+      await this.assertTrustedContext(input.workspaceDirectory, this.verificationTimeoutMs)
     } catch (error) {
-      const revision = await this.client
-        .getRun({ runID: input.runID }, callOptions(input.workspaceDirectory))
-        .then((detail) => detail.run.revision)
-        .catch(() => 0)
-      await this.cancelRun(input.runID, revision, input.jobID, input.workspaceDirectory).catch(() => undefined)
       return {
         state: "blocked",
         runID: input.runID,
@@ -251,7 +270,7 @@ export class FlowgraphExecutor implements Executor {
         state: "blocked",
         runID: input.runID,
         error: {
-          code: "flowgraph_unavailable",
+          code: error instanceof FlowgraphUnavailableError && error.cause === "not_found" ? "run_missing" : "flowgraph_unavailable",
           message: errorText(error),
           action: "Restore the Flowgraph plugin or cancel the run.",
         },
@@ -259,18 +278,17 @@ export class FlowgraphExecutor implements Executor {
     }
     const verification = await this.verifySessions(detail.run, input.workspaceDirectory)
     if (verification === "mismatch") {
-      await this.cancelRun(input.runID, detail.run.revision, input.jobID, input.workspaceDirectory).catch(() => undefined)
       return {
         state: "blocked",
         runID: input.runID,
         runRevision: detail.run.revision,
         error: {
           code: "workspace_isolation_failed",
-          message: "A Flowgraph session is outside the Taskfeed worktree; the run was cancelled",
+          message: "A Flowgraph session is outside the Taskfeed worktree; verify and cancel it in Flowgraph",
         },
       }
     }
-    if (verification !== "verified") {
+    if (verification !== "verified" && !runInactive(detail)) {
       return {
         state: "blocked",
         runID: input.runID,
@@ -307,7 +325,7 @@ export class FlowgraphExecutor implements Executor {
         },
       }
     }
-    if (run.status === "paused") return { state: "paused", runID: run.runID, runRevision: run.revision, usage }
+    if (run.status === "paused") return { state: "paused", runID: run.runID, runRevision: run.revision, usage, resumable: detail.resumable }
     if (run.status === "completed" || run.status === "failed" || run.status === "cancelled") {
       if (!runInactive(detail)) {
         return {
@@ -394,6 +412,7 @@ export class FlowgraphExecutor implements Executor {
         runID: run.runID,
         runRevision: run.revision,
         usage,
+        resumable: detail.resumable === true && !detail.readOnly,
         error: {
           code: blocker?.type ?? "flowgraph_blocked",
           message: blocker?.message ?? "Flowgraph run is blocked",
@@ -493,6 +512,8 @@ export class FlowgraphExecutor implements Executor {
     } catch (error) {
       throw new FlowgraphUnavailableError(
         `Flowgraph run ${runID} is unavailable: ${errorText(error)}`,
+        (isRpcError(error) && error.type === "not_found") ||
+          (typeof error === "object" && error !== null && "code" in error && error.code === "not_found") ? "not_found" : undefined,
       )
     }
   }

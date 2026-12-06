@@ -1,4 +1,5 @@
 import type { Logger } from "../../util/logger.js"
+import { redact } from "../../util/redact.js"
 import { stableHash } from "../../util/ids.js"
 import type {
   AdmissionAuthorization,
@@ -41,6 +42,8 @@ interface GhComment {
   readonly id: number
   readonly user?: { readonly login?: string }
   readonly body?: string | null
+  readonly issue_url?: string
+  readonly html_url?: string
   readonly created_at: string
   readonly updated_at: string
 }
@@ -93,6 +96,7 @@ function authorizeReady(input: {
     const label = event.label?.name
     if (!label || !input.triggerLabels.includes(label)) continue
     if (event.event === "labeled") {
+      active.delete(label)
       if (typeof event.actor?.login === "string" && typeof event.created_at === "string") {
         active.set(label, {
           actor: event.actor.login,
@@ -153,6 +157,7 @@ export class GitHubSource implements WorkSource {
   private readonly client: GitHubClient
   private readonly logger: Logger
   private readonly maxPages: number
+  private publisherLogin?: string
 
   constructor(options: GitHubSourceOptions) {
     this.client = options.client
@@ -163,6 +168,7 @@ export class GitHubSource implements WorkSource {
 
   async validate(): Promise<SourceValidation> {
     await this.client.raw(["auth", "status"])
+    await this.commentPublisher()
     const repo = await this.client.api<{
       full_name: string
       default_branch: string
@@ -231,7 +237,14 @@ export class GitHubSource implements WorkSource {
       for (const issue of batch) {
         if (issue.pull_request) continue
         const labels = issue.labels.map((label) => (typeof label === "string" ? label : label.name))
-        const timeline = await this.timeline(issue.number)
+        let timeline: TimelineEvent[]
+        try {
+          timeline = await this.timeline(issue.number)
+        } catch (error) {
+          if (error instanceof GitHubError && (error.code === "rate_limit" || error.code === "auth")) throw error
+          skipped.push({ number: issue.number, reason: error instanceof Error ? error.message : String(error) })
+          continue
+        }
         const authorization = authorizeReady({
           timeline,
           currentLabels: labels,
@@ -343,6 +356,7 @@ export class GitHubSource implements WorkSource {
     if (repository !== this.repository) throw new Error("comment repository does not match the configured source")
     try {
       const comment = await this.client.api<GhComment>(`${repositoryPath(repository)}/issues/comments/${commentID}`)
+      if (comment.id !== commentID || comment.issue_url?.toLowerCase() !== `https://api.github.com/${issuePath(repository, issueNumber)}`.toLowerCase()) return undefined
       return {
         id: comment.id,
         author: comment.user?.login ?? "unknown",
@@ -376,15 +390,21 @@ export class GitHubSource implements WorkSource {
     body: string
     commentID?: number
   }): Promise<PublishedComment> {
-    const body = `${input.body.trim()}\n\n${input.marker}`
-    let commentID = input.commentID
-    if (commentID === undefined) {
-      const comments = await this.comments(input.issueNumber)
-      commentID = comments.find((comment) => (comment.body ?? "").includes(input.marker))?.id
+    if (input.repository !== this.repository) throw new Error("comment repository does not match the configured source")
+    const safeBody = redact(input.body.trim())
+    if (input.marker.startsWith("<!-- taskfeed:artifact:") && safeBody !== input.body.trim()) {
+      throw new Error("Review content appears to contain credentials. Remove them before requesting external review.")
     }
-    if (commentID !== undefined) {
+    const body = `${safeBody}\n\n${input.marker}`
+    const login = await this.commentPublisher()
+    const comments = await this.comments(input.issueNumber)
+    const previous = comments.find((comment) =>
+      comment.user?.login?.toLowerCase() === login && comment.body?.trimEnd().endsWith(input.marker),
+    )
+    if (previous) {
+      if (previous.body === body) return { commentID: previous.id, url: previous.html_url }
       const result = await this.client.api<{ id: number; html_url?: string }>(
-        `${repositoryPath(input.repository)}/issues/comments/${commentID}`,
+        `${repositoryPath(input.repository)}/issues/comments/${previous.id}`,
         { method: "PATCH", body: { body } },
       )
       return { commentID: result.id, ...(result.html_url === undefined ? {} : { url: result.html_url }) }
@@ -428,6 +448,14 @@ export class GitHubSource implements WorkSource {
     }
   }
 
+  private async commentPublisher(): Promise<string> {
+    if (this.publisherLogin) return this.publisherLogin
+    const user = await this.client.api<{ login: string }>("user")
+    if (typeof user?.login !== "string" || !user.login) throw new Error("Could not verify the authenticated GitHub account")
+    this.publisherLogin = user.login.toLowerCase()
+    return this.publisherLogin
+  }
+
   private async timeline(issueNumber: number): Promise<TimelineEvent[]> {
     const events: TimelineEvent[] = []
     for (let page = 1; page <= 10; page++) {
@@ -435,9 +463,9 @@ export class GitHubSource implements WorkSource {
         `${issuePath(this.repository, issueNumber)}/timeline?per_page=100&page=${page}`,
       )
       events.push(...batch)
-      if (batch.length < 100) break
+      if (batch.length < 100) return events
     }
-    return events
+    throw new Error(`The timeline for issue #${issueNumber} exceeded the authorization history limit`)
   }
 
   private async comments(issueNumber: number): Promise<GhComment[]> {

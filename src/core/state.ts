@@ -4,14 +4,14 @@ import { JobSchema, type ExecutionMode, type Job, type JobStatus, type JobView, 
 const ALLOWED: Readonly<Record<JobStatus, readonly JobStatus[]>> = {
   discovered: ["queued", "blocked", "cancelled"],
   queued: ["starting", "blocked", "cancelled"],
-  starting: ["running", "awaiting_approval", "paused", "blocked", "failed", "cancelled"],
+  starting: ["queued", "completed", "running", "awaiting_approval", "paused", "blocked", "failed", "cancelled"],
   running: ["awaiting_approval", "paused", "blocked", "failed", "completed", "cancelled"],
-  awaiting_approval: ["running", "blocked", "failed", "completed", "cancelled"],
+  awaiting_approval: ["paused", "running", "blocked", "failed", "completed", "cancelled"],
   paused: ["running", "queued", "blocked", "failed", "completed", "cancelled"],
   blocked: ["starting", "queued", "running", "awaiting_approval", "failed", "cancelled", "completed"],
   completed: [],
-  failed: ["starting", "queued", "blocked", "cancelled"],
-  cancelled: [],
+  failed: ["awaiting_approval", "completed", "starting", "queued", "blocked", "cancelled"],
+  cancelled: ["queued"],
 }
 
 export class InvalidTransition extends Error {
@@ -88,6 +88,7 @@ export function createJob(input: {
       enqueuedAt: input.issue.enqueuedAt,
       updatedAt: input.issue.updatedAt,
     },
+    originalRequirements: { bodyHash: input.issue.bodyHash, body: input.issue.body.slice(0, 8_000) },
     status: "queued",
     revision: 1,
     attempts: 0,

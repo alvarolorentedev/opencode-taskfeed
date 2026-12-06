@@ -59,6 +59,7 @@ export class NativeExecutor implements Executor {
     idempotencyKey: string
     execution: ExecutionMode
     attempt: number
+    verifyAdmission?: () => Promise<void>
   }): Promise<{ sessionID: string }> {
     const trusted = this.trusted
     try {
@@ -76,6 +77,7 @@ export class NativeExecutor implements Executor {
       if (this.trust && trusted) {
         await this.waitForTrustedContext(input.workspace.directory, trusted)
       }
+      await input.verifyAdmission?.()
     } catch (error) {
       throw new PreAdmissionError(errorText(error), { cause: error })
     }
@@ -101,10 +103,12 @@ export class NativeExecutor implements Executor {
     prompt: string
     requestID: string
     attempt: number
+    verifyAdmission?: () => Promise<void>
   }): Promise<{ promptMessageID?: string }> {
     if (!input.prompt.trim()) throw new Error("native execution prompt is empty")
     if (!input.sessionID) throw new Error("native session reference is missing")
     if (!input.requestID) throw new Error("native execution request ID is missing")
+    await input.verifyAdmission?.()
     const admitted = await this.bridge.prompt({
       sessionID: input.sessionID,
       text: input.prompt,
@@ -145,12 +149,22 @@ export class NativeExecutor implements Executor {
         error: { code: "session_missing", message: "Native session no longer exists" },
       }
     }
+    if (input.workspaceDirectory && session.location.directory !== input.workspaceDirectory) {
+      return { state: "blocked", error: { code: "workspace_isolation_failed", message: "Native session is outside the assigned worktree" } }
+    }
+    const metadata = session.metadata?.taskfeed as { jobID?: string } | undefined
+    if (metadata?.jobID && metadata.jobID !== input.jobID) {
+      return { state: "blocked", error: { code: "workspace_isolation_failed", message: "Native session belongs to a different Taskfeed job" } }
+    }
+    const allMessages = input.promptMessageID ? await this.bridge.messages(session.id) : undefined
+    const promptObserved = allMessages?.some((message) => message.id === input.promptMessageID)
+    const ref = { sessionID: session.id, ...(promptObserved === undefined ? {} : { promptObserved }) }
     const permissions = await this.bridge.permissions(input.sessionID)
     if (permissions.length > 0) {
       const first = permissions[0]!
       return {
         state: "blocked",
-        sessionID: session.id,
+        ...ref,
         pendingPermission: {
           requestID: first.id,
           action: first.action,
@@ -163,29 +177,31 @@ export class NativeExecutor implements Executor {
       }
     }
     if (session.time.idle === undefined) {
-      return { state: "running", sessionID: session.id }
+      return { state: "running", ...ref }
     }
     if (session.time.busy !== undefined && session.time.busy > session.time.idle) {
-      return { state: "running", sessionID: session.id }
+      return { state: "running", ...ref }
     }
     const background = this.bridge.idleBackground(session.id)
     if (background && background.length > 0) {
-      return { state: "running", sessionID: session.id }
+      return { state: "running", ...ref }
     }
-    const allMessages = await this.bridge.messages(session.id)
-    if (!input.promptMessageID && this.hasAdmittedTaskfeedPrompt(allMessages, input.jobID)) {
-      return { state: "running", sessionID: session.id }
+    const messagesInSession = allMessages ?? await this.bridge.messages(session.id)
+    if (!input.promptMessageID && this.hasAdmittedTaskfeedPrompt(messagesInSession, input.jobID)) {
+      return { state: "running", ...ref }
     }
-    if (this.hasPendingInput(allMessages)) {
-      return { state: "running", sessionID: session.id }
+    if (this.hasPendingInput(messagesInSession) &&
+        !(promptObserved && (session.outcome === "interrupted" || session.outcome === "failed") && messagesInSession.at(-1)?.id === input.promptMessageID)) {
+      return { state: "running", ...ref }
     }
     const promptIndex = input.promptMessageID
-      ? allMessages.findIndex((message) => message.id === input.promptMessageID)
+      ? messagesInSession.findIndex((message) => message.id === input.promptMessageID)
       : -1
-    if (input.promptMessageID && promptIndex < 0) return { state: "running", sessionID: session.id }
-    const messages = promptIndex >= 0 ? allMessages.slice(promptIndex + 1) : allMessages
-    if (input.promptMessageID && !messages.some((message) => message.type === "assistant" || message.type === "idle")) {
-      return { state: "running", sessionID: session.id }
+    if (input.promptMessageID && promptIndex < 0) return { state: "running", ...ref }
+    const messages = promptIndex >= 0 ? messagesInSession.slice(promptIndex + 1) : messagesInSession
+    if (input.promptMessageID && session.outcome === "succeeded" &&
+        !messages.some((message) => message.type === "assistant" || message.type === "idle")) {
+      return { state: "running", ...ref }
     }
     const text = this.summary(messages)
     const evidence = this.evidence(messages)
@@ -199,19 +215,19 @@ export class NativeExecutor implements Executor {
     if (session.outcome === "succeeded") {
       return {
         state: "completed",
-        sessionID: session.id,
+        ...ref,
         summary: text,
         evidence,
         usage,
       }
     }
     if (session.outcome === "interrupted") {
-      return { state: "interrupted", sessionID: session.id, summary: text, evidence, usage }
+      return { state: "interrupted", ...ref, summary: text, evidence, usage }
     }
     if (session.outcome === "failed") {
       return {
         state: "failed",
-        sessionID: session.id,
+        ...ref,
         summary: text,
         evidence,
         usage,
@@ -223,7 +239,7 @@ export class NativeExecutor implements Executor {
     }
     return {
       state: "blocked",
-      sessionID: session.id,
+      ...ref,
       summary: text,
       evidence,
       usage,
@@ -244,6 +260,7 @@ export class NativeExecutor implements Executor {
     decision: { kind: "approved" | "changes_requested" | "outcome"; outcome?: string; feedback: string }
     requestID: string
     attempt: number
+    verifyAdmission?: () => Promise<void>
   }): Promise<{ sessionID: string; promptMessageID?: string }> {
     if (!input.sessionID) throw new Error("native continuation requires an existing session")
     if (input.decision.kind === "approved") {
@@ -252,6 +269,11 @@ export class NativeExecutor implements Executor {
     const feedback = input.decision.feedback.trim()
     if (!feedback) throw new Error("native changes request requires feedback")
     const prompt = buildNativePrompt(input.task, { feedback, attempt: input.attempt })
+    if (this.trust) {
+      if (!this.trusted) throw new Error("Native rework requires the trusted canonical execution context")
+      await this.waitForTrustedContext(input.workspaceDirectory, this.trusted)
+    }
+    await input.verifyAdmission?.()
     const admitted = await this.bridge.prompt({
       sessionID: input.sessionID,
       text: prompt,
@@ -342,7 +364,7 @@ export class NativeExecutor implements Executor {
     jobID: string,
     attempt: number,
   ): NativeMessage | undefined {
-    return messages.find((message) => {
+    return [...messages].reverse().find((message) => {
       const metadata = message.metadata?.taskfeed
       return (
         metadata !== null &&

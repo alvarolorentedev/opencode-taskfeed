@@ -226,7 +226,7 @@ export class ProjectStore {
   async removeControlsForJob(jobID: string): Promise<void> {
     return await this.withLock(async () => {
       for (const control of await this.controls()) {
-        if (control.jobID === jobID) await this.kv.remove(this.controlKey(control.id))
+        if (control.jobID === jobID && !control.remote) await this.kv.remove(this.controlKey(control.id))
       }
     })
   }
@@ -237,8 +237,13 @@ export class ProjectStore {
 
   async create(job: Job): Promise<Job> {
     return await this.withLock(async () => {
-      const existing = await this.findByTaskKey(job.taskKey)
-      if (existing) return existing
+      const indexed = await this.findByTaskKey(job.taskKey)
+      if (indexed) return indexed
+      const existing = (await this.list()).find((item) => item.taskKey === job.taskKey)
+      if (existing) {
+        await this.kv.set(this.indexKey(job.taskKey), existing.jobID as never)
+        return existing
+      }
       await this.saveUnlocked(job)
       return job
     })
@@ -278,6 +283,8 @@ export class ProjectStore {
   async enqueueControl(request: ControlRequestInput): Promise<ControlRequest> {
     return await this.withLock(async () => {
       const parsed = ControlRequestSchema.parse(request)
+      const existing = await this.control(parsed.id)
+      if (existing) return existing
       await this.kv.set(this.controlKey(parsed.id), parsed as never)
       return parsed
     })
@@ -294,7 +301,8 @@ export class ProjectStore {
   }
 
   async control(id: string): Promise<ControlRequest | undefined> {
-    return (await this.controls()).find((control) => control.id === id)
+    const value = await this.kv.get(this.controlKey(id))
+    return value === undefined ? undefined : ControlRequestSchema.parse(value)
   }
 
   /** Records the terminal outcome of a control request without deleting it. */
@@ -313,6 +321,13 @@ export class ProjectStore {
     })
   }
 
+  async updateControl(id: string, patch: Pick<Partial<ControlRequest>, "startedRevision" | "reported">): Promise<void> {
+    await this.withLock(async () => {
+      const current = await this.control(id)
+      if (current) await this.kv.set(this.controlKey(id), ControlRequestSchema.parse({ ...current, ...patch }) as never)
+    })
+  }
+
   async removeControl(id: string): Promise<void> {
     await this.kv.remove(this.controlKey(id))
   }
@@ -321,7 +336,8 @@ export class ProjectStore {
   async pruneControls(before: number): Promise<void> {
     return await this.withLock(async () => {
       for (const control of await this.controls()) {
-        if (control.status === "pending") continue
+        if (control.status === "pending" || (control.remote && !control.reported)) continue
+        if (control.remote && control.at >= this.now() - 7 * 86_400_000) continue
         if ((control.updatedAt ?? control.at) >= before) continue
         await this.kv.remove(this.controlKey(control.id))
       }

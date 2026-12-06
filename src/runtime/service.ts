@@ -9,6 +9,7 @@ import { ProjectStore, projectKeyFor } from "../storage/jobs.js"
 import { FileLease, FileMutex, projectLockPath } from "../storage/locks.js"
 import { NodeCommandRunner } from "../util/process.js"
 import { TaskfeedEngine } from "./engine.js"
+import { Refusal } from "./job-controls.js"
 import { ServerBackendsProvider } from "./server-backends.js"
 import { PLUGIN_NAME, PLUGIN_VERSION } from "../version.js"
 import { FlowgraphRpc } from "../executors/flowgraph/rpc.js"
@@ -98,6 +99,7 @@ export class TaskfeedService {
       canonicalDirectory: canonical,
       kv,
       schedulerGeneration: () => lease.token,
+      schedulerOwnsLocation: () => lease.isLeader(),
     })
     const canLead = await isCanonicalDirectory(options.ctx.location.directory, canonical)
     const engine = new TaskfeedEngine({
@@ -195,9 +197,9 @@ export class TaskfeedService {
     // activation and RPC registration are never blocked by GitHub work.
     this.initialTimer = setTimeout(() => {
       this.initialTimer = undefined
-      void this.tick()
+      this.backgroundTick()
     }, 2_000)
-    this.timer = setInterval(() => void this.tick(), 1_000)
+    this.timer = setInterval(() => this.backgroundTick(), 1_000)
     this.timer.unref?.()
     this.logger.info("Taskfeed scheduler started", {
       plugin: PLUGIN_NAME,
@@ -263,6 +265,18 @@ export class TaskfeedService {
     return await this.engine.snapshot()
   }
 
+  async requireCommandOwner(): Promise<void> {
+    if (!this.canLead) throw new Refusal("Run this command from the canonical checkout.")
+    if (!(await this.lease.isLeader())) throw new Refusal("The canonical scheduler does not currently own the lease.")
+  }
+
+  async refreshNow(): Promise<TaskfeedSnapshot> {
+    await this.requireCommandOwner()
+    await this.engine.refreshNow()
+    await this.emitIfChanged()
+    return await this.engine.snapshotStrict()
+  }
+
   async requestControl(input: {
     action:
       | "dispatch"
@@ -273,11 +287,13 @@ export class TaskfeedService {
       | "cleanup_workspace"
       | "pause_workflow"
       | "resume_workflow"
+      | "resume_job"
+    requestedBy?: string
     jobID: string
     authorizeExtraAttempt?: boolean
   }): Promise<TaskfeedOperation> {
     this.requireCanLead(`request ${input.action}`)
-    const request = await this.engine.requestControl({ ...input, requestedBy: "tui" })
+    const request = await this.engine.requestControl({ ...input, requestedBy: input.requestedBy ?? "tui" })
     await this.tick()
     // The scheduler is the only writer of the outcome; a still-pending request
     // means it has not been executed yet, which is reported as such.
@@ -349,6 +365,22 @@ export class TaskfeedService {
     }
   }
 
+  private backgroundTick(): void {
+    void this.keepLeadership().then(() => this.tick()).catch((error) => {
+      this.logger.warn("Taskfeed scheduler update failed", { error: error instanceof Error ? error.message : String(error) })
+    })
+  }
+
+  private async keepLeadership(): Promise<void> {
+    if (this.closed || !this.canLead || Date.now() - this.lastHeartbeat < 5_000) return
+    this.lastHeartbeat = Date.now()
+    const generation = this.lease.token
+    if (generation && !(await this.lease.heartbeat())) {
+      await this.store.clearSchedulerGeneration(generation).catch(() => undefined)
+      this.logger.warn("Taskfeed scheduler ownership was lost")
+    }
+  }
+
   private async tick(): Promise<void> {
     if (this.closed || !this.canLead) return
     if (this.tickPromise) return await this.tickPromise
@@ -367,15 +399,6 @@ export class TaskfeedService {
         await this.attemptLeadership()
       }
       return
-    }
-    if (now - this.lastHeartbeat >= 5_000) {
-      this.lastHeartbeat = now
-      const generation = this.lease.token
-      if (!(await this.lease.heartbeat())) {
-        if (generation) await this.store.clearSchedulerGeneration(generation).catch(() => undefined)
-        this.logger.warn("Taskfeed scheduler ownership was lost")
-        return
-      }
     }
     await this.engine.tick()
     await this.emitIfChanged()
