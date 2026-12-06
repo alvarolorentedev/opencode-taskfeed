@@ -121,7 +121,20 @@ describe.skipIf(!enabled)("real GitHub disposable repository", () => {
         createdAt: Date.now(),
       }
       const runner = new NodeCommandRunner()
-      const client = new GitHubClient({ runner, cwd: clone })
+      let rejectedReviewNotice = false
+      const client = new GitHubClient({
+        cwd: clone,
+        runner: {
+          async run(command, args, options) {
+            if (!rejectedReviewNotice && command === "gh" && args.includes("POST") &&
+                options?.stdin?.includes("<!-- taskfeed:gate:")) {
+              rejectedReviewNotice = true
+              return { command, args, exitCode: 1, stdout: "", stderr: "gh: HTTP 502" }
+            }
+            return await runner.run(command, args, options)
+          },
+        },
+      })
       const source = new GitHubSource({ client, repository: repository!, logger: new MemoryLogger() })
       const executor = new FakeExecutor(worktree)
       const config = TaskfeedConfigSchema.parse({
@@ -238,8 +251,20 @@ describe.skipIf(!enabled)("real GitHub disposable repository", () => {
         if (afterRetry.jobs[0]?.status !== "awaiting_approval") await new Promise((resolve) => setTimeout(resolve, 750))
       }
       expect(executor.starts).toBe(2)
+      const pendingReview = afterRetry.jobs[0]!
+      expect(pendingReview.status, JSON.stringify({ job: pendingReview, controls: afterRetry.controls, warnings: afterRetry.warnings })).toBe("awaiting_approval")
+      expect(rejectedReviewNotice).toBe(true)
+      expect(pendingReview.gate?.noticeFailure).toMatchObject({ attempts: 1, retryAt: expect.any(Number) })
+      // Give the scheduled notice retry time to mature while the PR and gate stay saved.
+      for (let attempt = 0; attempt < 12 && !afterRetry.jobs[0]?.gate?.commentID; attempt++) {
+        await new Promise((resolve) => setTimeout(resolve, 750))
+        await engine.tick()
+        afterRetry = await engine.snapshot()
+      }
       const waiting = afterRetry.jobs[0]!
-      expect(waiting.status, JSON.stringify({ job: waiting, controls: afterRetry.controls, warnings: afterRetry.warnings })).toBe("awaiting_approval")
+      expect(waiting.gate).toMatchObject({
+        id: pendingReview.gate!.id, revision: pendingReview.gate!.revision, commentID: expect.any(Number),
+      })
       pullNumber = waiting.gate?.pullRequestNumber
       expect(pullNumber).toBeDefined()
       const pull = JSON.parse(await gh("pr", "view", String(pullNumber), "--repo", repository!, "--json", "isDraft,headRefOid")) as { isDraft: boolean; headRefOid: string }

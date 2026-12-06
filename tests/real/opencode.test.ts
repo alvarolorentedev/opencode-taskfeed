@@ -363,6 +363,21 @@ async function setPlugins(project: string, plugins: readonly string[]): Promise<
   await writeFile(file, JSON.stringify({ ...config, plugin: plugins }, null, 2))
 }
 
+async function advanceCanonicalPolicy(project: string): Promise<void> {
+  const file = path.join(project, "opencode.jsonc")
+  const config = JSON.parse(await readFile(file, "utf8"))
+  await writeFile(file, JSON.stringify({
+    ...config,
+    agents: {
+      ...config.agents,
+      "new-maintainer-agent": { description: "A new canonical agent for later tasks", mode: "primary" },
+    },
+  }, null, 2))
+  await git(project, "add", "opencode.jsonc")
+  await git(project, "commit", "-qm", "advance canonical execution policy")
+  await git(project, "push", "-q", "origin", "main")
+}
+
 async function readySnapshot(
   server: ServerHandle,
   project: string,
@@ -1692,13 +1707,7 @@ describe.skipIf(!enabled)("real OpenCode runtime", () => {
         return scheduler.globalUsed === 4 && jobs.length === 4 && jobs.every((job: any) => job.status === "running" && job.runID)
           ? jobs : undefined
       }, 70_000, "four concurrently admitted Flowgraph jobs")
-      const config = path.join(repo.project, "opencode.jsonc")
-      await writeFile(config, `${await readFile(config, "utf8")}
-// Maintainer changed canonical config after admission.
-`)
-      await git(repo.project, "add", "opencode.jsonc")
-      await git(repo.project, "commit", "-qm", "advance canonical execution config")
-      await git(repo.project, "push", "-q", "origin", "main")
+      await advanceCanonicalPolicy(repo.project)
       model.delay(0)
 
       const completed = await waitFor(async () => {
@@ -1869,13 +1878,7 @@ nodes:
       const observer = await server.rpc("taskfeed", "getSnapshot", {}, worktree)
       expect(observer.scheduler.leader).toBe(false)
       await server.close()
-      const config = path.join(repo.project, "opencode.jsonc")
-      await writeFile(config, `${await readFile(config, "utf8")}
-// Canonical policy changed during review.
-`)
-      await git(repo.project, "add", "opencode.jsonc")
-      await git(repo.project, "commit", "-qm", "change canonical config during review")
-      await git(repo.project, "push", "-q", "origin", "main")
+      await advanceCanonicalPolicy(repo.project)
       server = await start()
       await server.session(repo.project)
       await readySnapshot(server, repo.project, 45_000)
