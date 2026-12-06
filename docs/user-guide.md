@@ -290,7 +290,7 @@ Both native interfaces control Taskfeed through the typed RPC. A worktree interf
 
 The scheduler is server-side and does not require the TUI to be open.
 
-`scheduler.poll_interval_seconds` is the maximum normal GitHub discovery interval; Taskfeed adapts it to 15s (open review gate), 30s (queued/active work), 60s (recent activity within five minutes), or the configured interval when idle, clamped to a 5s minimum. Failures keep exponential backoff.
+`scheduler.poll_interval_seconds` is the maximum normal GitHub discovery interval; Taskfeed adapts it to 15s (open review gate), 30s (queued/starting/running work), 60s (five minutes after genuine activity such as admission, a job state transition, or an accepted review decision), or the configured interval when idle, clamped to a 5s minimum. Paused work is not treated as active; genuine transitions into completed, failed, blocked or cancelled states count once. Empty polls, unchanged states and routine timestamp updates do not keep polling fast. Failures keep exponential backoff, and approval comments are read at most once per awaiting job per tick.
 
 1. Set a durable location lifetime in project/global OpenCode config:
 

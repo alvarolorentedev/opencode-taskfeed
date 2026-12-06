@@ -77,7 +77,7 @@ Only the canonical owner polls and dispatches. Each tick:
 2. loads trusted configuration and prepares the GitHub/execution adapters;
 3. processes queued TUI controls;
 4. reconciles capacity and active jobs;
-5. polls GitHub at the configured interval;
+5. polls GitHub on the adaptive interval (15 seconds for an open review gate, 30 seconds for queued/starting/running work, 60 seconds for five minutes after genuine activity, otherwise the configured maximum, clamped to a 5-second minimum);
 6. dispatches queued jobs while respecting project/global capacity;
 7. synchronizes labels and pending external decisions.
 

@@ -38,6 +38,17 @@ Only the canonical checkout can acquire the lease or run a tick. Worktree observ
 
 Supported boundary: one local OpenCode server/user on one machine. Cross-host exactly-once execution is not supported. Local state is source of truth for execution ownership; GitHub is source of truth for requirements and decisions.
 
+## Adaptive discovery polling
+
+GitHub discovery adapts `scheduler.poll_interval_seconds` (the configured maximum) deterministically:
+
+- 15 seconds while an external review gate is open awaiting approval.
+- 30 seconds while work is queued, starting or running. Paused work is not treated as active.
+- 60 seconds for five minutes after genuine activity (admission, a job state transition, or an accepted review decision).
+- the configured maximum when idle.
+
+Intervals are clamped to a 5-second minimum and never exceed the configured maximum. Empty polls, unchanged job states, routine timestamp updates, terminal jobs and indefinitely paused work do not keep polling fast. Genuine transitions into completed, failed, blocked or cancelled states count once as activity. Each tick reads approval decisions at most once per awaiting job, even if the tick takes longer than the approval throttle; remote-control comment reads use a separate purpose tag and count against their own throttle. Discovery failures retain exponential backoff and are not bypassed by activity changes; a successful discovery resets backoff. Manual refresh resets the discovery deadline. The one-second reconciliation tick is unchanged. Pausing or disabling automation stops automatic discovery and dispatch.
+
 ## Global capacity
 
 Capacity slots are file-backed and shared across projects in the local server boundary. Every adoption, heartbeat, ambiguous mark and release is serialized by a capacity mutex and fenced by token+generation, so a former owner cannot overwrite a newer adoption. A slot is created before workspace/session admission and released only after confirmed completion, confirmed cancellation or proven rejection before admission. Timeouts, missing sessions/runs, failed cancellation and lost provider responses retain the slot in `ambiguous` state. Adopting an existing slot requires explicit recovery and increments its generation.
