@@ -2,6 +2,7 @@
   "$schema": "https://opencode.ai/config.json",
   "plugins": [
     // The local pin resolves the same verified package at every worktree location.
+    // Global capacity is 4; mirror config changes into active worktrees.
     {
       "package": "{file:~/.config/taskfeed/runtime-plugin}",
       "options": { "globalConcurrency": 4 },
