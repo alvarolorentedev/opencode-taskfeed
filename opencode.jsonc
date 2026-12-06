@@ -2,7 +2,10 @@
   "$schema": "https://opencode.ai/config.json",
   "plugins": [
     // The local pin resolves the same verified package at every worktree location.
-    "{file:~/.config/taskfeed/runtime-plugin}",
+    {
+      "package": "{file:~/.config/taskfeed/runtime-plugin}",
+      "options": { "globalConcurrency": 4 },
+    },
     "@alvarolorentedev/opencode-flowgraph@1.2.0"
   ],
   "commands": {
