@@ -5,7 +5,7 @@ import { afterEach, describe, expect, it } from "vitest"
 import { TaskfeedConfigSchema } from "../../src/config/schema.js"
 import type { LoadedConfig } from "../../src/config/load.js"
 import { approvalCommand, changesCommand } from "../../src/core/approval.js"
-import { PreAdmissionError } from "../../src/core/ports.js"
+import { PreAdmissionError, WorkspacePreparationError } from "../../src/core/ports.js"
 import type {
   CapacityPort,
   DecisionReadPurpose,
@@ -28,6 +28,7 @@ import type {
   PublishedComment,
   PublicationResult,
   Workspace,
+  WorkspacePlan,
 } from "../../src/core/types.js"
 import { JobSchema } from "../../src/core/types.js"
 import { createJob } from "../../src/core/state.js"
@@ -274,11 +275,33 @@ class FakeExecutor implements Executor {
 class FakeWorkspace implements WorkspaceProvider {
   cleaned = 0
   stateValue = { exists: true, clean: true, headSHA: "abc123", dirtyFiles: [] as string[] }
-  async prepare(input: { jobID: string; issueNumber: number }): Promise<Workspace> {
+  baseBranch = "main"
+  prepareError?: Error
+  prepareInputs: Array<{ baseBranch?: string; plan?: WorkspacePlan; onPlan?: unknown }> = []
+  async prepare(input: {
+    jobID: string
+    issueNumber: number
+    title: string
+    baseBranch?: string
+    plan?: WorkspacePlan
+    onPlan?: (plan: WorkspacePlan) => Promise<void>
+  }): Promise<Workspace> {
+    this.prepareInputs.push(input)
+    if (this.prepareError) throw this.prepareError
+    const branch = `taskfeed/issue-${input.issueNumber}-abcdef12`
+    const plan: WorkspacePlan = input.plan ?? {
+      branch,
+      name: `taskfeed-${input.issueNumber}-fake`,
+      baseBranch: input.baseBranch ?? this.baseBranch,
+      baseSHA: "a".repeat(40),
+      plannedAt: 1,
+    }
+    if (!input.plan && input.onPlan) await input.onPlan(plan)
     return {
       directory: `/tmp/taskfeed-fake-${input.jobID}`,
-      branch: `taskfeed/issue-${input.issueNumber}-abcdef12`,
-      baseSHA: "base123",
+      branch: plan.branch,
+      baseBranch: plan.baseBranch,
+      baseSHA: plan.baseSHA,
       strategy: "fake",
       createdAt: 1,
     }
@@ -353,22 +376,34 @@ function priorityJob(config: LoadedConfig, task: IssueTask, jobID: string, now: 
   })
 }
 
-function loaded(execution: "agent" | "workflow", publication: boolean, schedulerEnabled = true, concurrency = 1, pollIntervalSeconds = 5): LoadedConfig {
+function loaded(
+  execution: "agent" | "workflow",
+  publication: boolean,
+  schedulerEnabled = true,
+  concurrency = 1,
+  pollIntervalSeconds = 5,
+  bases: { workspace?: string; publication?: string } = {},
+): LoadedConfig {
   const config = TaskfeedConfigSchema.parse({
     version: 1,
     source: { type: "github", repository: "owner/repo", labels: ["agent-ready"] },
     execution: { type: execution, name: execution === "agent" ? "build" : "development" },
     scheduler: { enabled: schedulerEnabled, poll_interval_seconds: pollIntervalSeconds, concurrency },
-    workspace: { isolation: "worktree" },
+    workspace: { isolation: "worktree", ...(bases.workspace ? { base_branch: bases.workspace } : {}) },
     limits: { max_attempts: 2, max_feedback_iterations: 2, execution_timeout_seconds: 3600, retry_backoff_seconds: 1 },
     approvals: { authorized_users: ["alice"], enqueue_users: ["alice"] },
-    publication: { enabled: publication, remote: "origin", branch_prefix: "taskfeed/" },
+    publication: {
+      enabled: publication,
+      remote: "origin",
+      branch_prefix: "taskfeed/",
+      ...(bases.publication ? { base_branch: bases.publication } : {}),
+    },
   })
   return {
     status: "valid",
     path: "/tmp/.taskfeed.yaml",
     canonicalDirectory: "/tmp/taskfeed-canonical",
-    contentHash: `hash-${execution}-${publication}`,
+    contentHash: `hash-${execution}-${publication}-${bases.workspace ?? ""}-${bases.publication ?? ""}`,
     repository: "owner/repo",
     config,
     enqueueUsers: ["alice"],
@@ -393,19 +428,19 @@ async function setup(input: {
   publisher?: FakePublisher
   leader?: { value: boolean }
   canLead?: boolean
+  bases?: { workspace?: string; publication?: string }
 }) {
   const source = input.source ?? new FakeSource(issue())
   const executor = input.executor ?? new FakeExecutor(input.execution)
   const workspace = input.workspace ?? new FakeWorkspace()
   const publisher = input.publisher ?? new FakePublisher(input.publication ?? true)
-  const config = loaded(input.execution, input.publication ?? true, input.schedulerEnabled ?? true, input.concurrency ?? 1, input.pollIntervalSeconds ?? 5)
+  const config = loaded(input.execution, input.publication ?? true, input.schedulerEnabled ?? true, input.concurrency ?? 1, input.pollIntervalSeconds ?? 5, input.bases)
   const backend: ReadyBackends = {
     config,
     source,
     executors: { agent: executor, workflow: executor } as never,
     workspace,
     publisher,
-    defaultBranch: "main",
   }
   const backends: BackendsProvider = {
     async get() {
@@ -537,6 +572,140 @@ describe("scheduler and approval flows", () => {
     expect(scheduler.lastPollAt).toBe(now)
     expect(scheduler.lastSuccessfulPollAt).toBe(now)
     expect(scheduler.lastError).toBeNull()
+  })
+
+  it("passes workspace.base_branch before publication.base_branch and persists the resolved workspace", async () => {
+    const workspace = new FakeWorkspace()
+    const first = await setup({ execution: "agent", workspace, bases: { workspace: "develop", publication: "release" } })
+    await first.engine.tick()
+    expect(workspace.prepareInputs[0]?.baseBranch).toBe("develop")
+    expect((await first.store.list())[0]).toMatchObject({
+      attempts: 1,
+      workspacePlan: undefined,
+      workspace: { baseBranch: "develop", baseSHA: "a".repeat(40) },
+    })
+
+    const secondWorkspace = new FakeWorkspace()
+    const second = await setup({ execution: "agent", workspace: secondWorkspace, bases: { publication: "release" } })
+    await second.engine.tick()
+    expect(secondWorkspace.prepareInputs[0]?.baseBranch).toBe("release")
+    expect((await second.store.list())[0]).toMatchObject({
+      workspace: { baseBranch: "release", baseSHA: "a".repeat(40) },
+    })
+  })
+
+  it("does not consume an attempt for a transient workspace preparation failure and retries with backoff", async () => {
+    let now = 100_000
+    const workspace = new FakeWorkspace()
+    workspace.prepareError = new WorkspacePreparationError("fetch_failed", "network unavailable", true)
+    const base = await setup({ execution: "agent", workspace, publication: false, now: () => now })
+
+    await base.engine.tick()
+    let job = (await base.store.list())[0]!
+    expect(job).toMatchObject({
+      status: "failed", attempts: 0, preparationFailures: 1, capacity: null,
+      blocker: { code: "workspace_fetch_failed" },
+    })
+    expect(job.retryAt).toBe(now + 1_000)
+    expect(base.executor.starts).toBe(0)
+    expect((await base.capacity.snapshot()).used).toBe(0)
+
+    workspace.prepareError = undefined
+    now += 1_001
+    await base.engine.tick()
+    job = (await base.store.list())[0]!
+    expect(job).toMatchObject({ status: "running", attempts: 1, preparationFailures: undefined })
+    expect(base.executor.starts).toBe(1)
+  })
+
+  it("blocks capped transient preparation failures and resets the counter only on explicit retry", async () => {
+    let now = 100_000
+    const workspace = new FakeWorkspace()
+    workspace.prepareError = new WorkspacePreparationError("fetch_failed", "network unavailable", true)
+    const base = await setup({ execution: "agent", workspace, publication: false, now: () => now })
+
+    for (let attempt = 1; attempt <= 4; attempt++) {
+      await base.engine.tick()
+      now += 10_000
+    }
+    const blocked = (await base.store.list())[0]!
+    expect(blocked).toMatchObject({
+      status: "blocked", attempts: 0, preparationFailures: 4, capacity: null,
+      blocker: { code: "workspace_preparation_failed" },
+    })
+    expect(blocked.retryAt).toBeUndefined()
+    expect(base.executor.starts).toBe(0)
+    expect((await base.capacity.snapshot()).used).toBe(0)
+
+    await base.engine.retry(blocked.jobID)
+    expect(await base.store.get(blocked.jobID)).toMatchObject({
+      status: "queued", preparationFailures: undefined, attempts: 0,
+    })
+  })
+
+  it("blocks a permanent workspace preparation failure without stale execution", async () => {
+    const workspace = new FakeWorkspace()
+    workspace.prepareError = new WorkspacePreparationError("remote_unavailable", "configured remote is missing", false)
+    const base = await setup({ execution: "agent", workspace, publication: false })
+
+    await base.engine.tick()
+    const job = (await base.store.list())[0]!
+    expect(job).toMatchObject({
+      status: "blocked", attempts: 0, preparationFailures: 1, capacity: null, retryAt: undefined,
+      blocker: { code: "workspace_preparation_failed", message: "configured remote is missing" },
+    })
+    expect(base.executor.starts).toBe(0)
+    expect((await base.capacity.snapshot()).used).toBe(0)
+  })
+
+  it("reuses the persisted workspace plan after a restart while preparing without spending an attempt", async () => {
+    const now = 100_000
+    const workspace = new FakeWorkspace()
+    const base = await setup({ execution: "agent", workspace, publication: false, now: () => now })
+    await base.engine.tick()
+    const running = (await base.store.list())[0]!
+    await base.capacity.release({
+      projectKey: "project",
+      jobID: running.jobID,
+      token: running.capacity!.token,
+      generation: running.capacity!.generation,
+    })
+    const plan: WorkspacePlan = {
+      branch: running.workspace!.branch,
+      name: "taskfeed-12-fake",
+      baseBranch: "main",
+      baseSHA: "b".repeat(40),
+      remote: "origin",
+      plannedAt: 1,
+    }
+    await base.store.mutate(running.jobID, (job) => ({
+      ...job,
+      status: "starting",
+      launch: "preparing",
+      attempts: 0,
+      workspace: null,
+      workspacePlan: plan,
+      executionRef: null,
+      capacity: null,
+      updatedAt: now,
+    }))
+
+    const restarted = await setup({
+      execution: "agent",
+      workspace,
+      publication: false,
+      store: base.store,
+      capacity: base.capacity,
+      executor: base.executor,
+      now: () => now,
+    })
+    await restarted.engine.tick()
+    const recovered = (await base.store.get(running.jobID))!
+    expect(recovered).toMatchObject({
+      status: "running", attempts: 1, workspacePlan: undefined,
+      workspace: { branch: plan.branch, baseBranch: plan.baseBranch, baseSHA: plan.baseSHA },
+    })
+    expect(workspace.prepareInputs.at(-1)?.plan?.baseSHA).toBe(plan.baseSHA)
   })
 
   it("Scenario A/C: native execution publishes a remote artifact, waits for approval, and reworks the same session", async () => {

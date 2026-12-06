@@ -84,6 +84,7 @@ export class ServerBackendsProvider implements BackendsProvider {
       canonicalDirectory: this.options.canonicalDirectory,
       branchPrefix: config.publication.branch_prefix,
       remote: config.publication.remote,
+      localOnly: config.workspace.local_only,
     })
     const publisher = new GitHubPublisher({
       enabled: config.publication.enabled,
@@ -142,7 +143,6 @@ export class ServerBackendsProvider implements BackendsProvider {
       executors,
       workspace,
       publisher,
-      defaultBranch: config.workspace.base_branch ?? config.publication.base_branch ?? "main",
     }
   }
 }

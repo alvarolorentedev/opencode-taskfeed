@@ -20,7 +20,7 @@ Taskfeed is not another coding harness, agent platform, model provider, SDLC eng
 1. Discovers open GitHub issues carrying the configured ready label.
 2. Verifies that the ready label was applied by a configured enqueue user.
 3. Claims the issue with Taskfeed status labels.
-4. Creates an isolated Git worktree and a deterministic Taskfeed branch.
+4. Creates an isolated Git worktree and a deterministic Taskfeed branch from the latest fetched configured remote base commit. Only an explicit `workspace.local_only: true` uses the canonical checkout's current branch without fetching.
 5. Starts the configured existing native OpenCode agent in that worktree. Flowgraph workflows are an experimental opt-in.
 6. Tracks the native session (or experimental Flowgraph run), permission blockers, timeouts and recovery.
 7. For either execution backend, requires committed changes and a clean worktree when publication is enabled.

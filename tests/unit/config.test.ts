@@ -155,6 +155,7 @@ describe("configuration", () => {
     expect(parsed.publication.enabled).toBe(false)
     expect(parsed.limits.max_attempts).toBe(2)
     expect(parsed.workspace.isolation).toBe("worktree")
+    expect(parsed.workspace.local_only).toBe(false)
   })
 
   it("rejects unknown execution modes and keys", () => {
@@ -183,6 +184,22 @@ describe("configuration", () => {
         approvals: { authorized_users: [], enqueue_users: ["alice"] },
       }),
     ).toThrow(/authorized approval user/)
+  })
+
+  it("parses an explicit local-only workspace only without publication", () => {
+    const local = TaskfeedConfigSchema.parse({
+      ...base,
+      workspace: { isolation: "worktree", local_only: true },
+    })
+    expect(local.workspace.local_only).toBe(true)
+
+    expect(() =>
+      TaskfeedConfigSchema.parse({
+        ...base,
+        workspace: { isolation: "worktree", local_only: true },
+        publication: { enabled: true },
+      }),
+    ).toThrow(/local_only/)
   })
 
   it("rejects trigger/status label collisions", () => {
