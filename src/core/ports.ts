@@ -33,6 +33,10 @@ export interface ReadyListing {
   readonly skipped: readonly { number: number; reason: string }[]
 }
 
+/** Why a job's issue comments are being read, so adapters and tests can tell
+ *  approval decisions apart from remote-control commands. */
+export type DecisionReadPurpose = "approval" | "control"
+
 export interface WorkSource {
   readonly repository: string
   validate(signal?: AbortSignal): Promise<SourceValidation>
@@ -45,7 +49,11 @@ export interface WorkSource {
   ): Promise<AdmissionAuthorization>
   loadContext(summary: IssueSummary, signal?: AbortSignal): Promise<IssueContext>
   getIssueState(task: { repository: string; issueNumber: number; issueURL: string }): Promise<"open" | "closed" | "missing">
-  readDecisions(job: { task: { repository: string; issueNumber: number } }, signal?: AbortSignal): Promise<readonly DecisionComment[]>
+  readDecisions(
+    job: { task: { repository: string; issueNumber: number } },
+    purpose?: DecisionReadPurpose,
+    signal?: AbortSignal,
+  ): Promise<readonly DecisionComment[]>
   getComment(repository: string, issueNumber: number, commentID: number, signal?: AbortSignal): Promise<DecisionComment | undefined>
   applyLabels(
     input: { repository: string; issueNumber: number; add: readonly string[]; remove: readonly string[] },

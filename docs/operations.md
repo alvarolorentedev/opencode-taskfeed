@@ -47,9 +47,7 @@ GitHub discovery adapts `scheduler.poll_interval_seconds` (the configured maximu
 - 60 seconds for five minutes after genuine activity (admission, a job state transition, or an accepted review decision).
 - the configured maximum when idle.
 
-Intervals are clamped to a 5-second minimum and never exceed the configured maximum. Empty polls, unchanged job states, routine timestamp updates, terminal jobs and indefinitely paused work do not keep polling fast. Genuine transitions into completed, failed or blocked states count once as activity.
-
-Discovery failures retain exponential backoff and are not bypassed by activity changes; a successful discovery resets backoff. Approval comments keep their separate throttle. Manual refresh resets the discovery deadline. The one-second reconciliation tick is unchanged. Pausing or disabling automation stops automatic discovery and dispatch.
+Intervals are clamped to a 5-second minimum and never exceed the configured maximum. Empty polls, unchanged job states, routine timestamp updates, terminal jobs and indefinitely paused work do not keep polling fast. Genuine transitions into completed, failed, blocked or cancelled states count once as activity. Each tick reads approval decisions at most once per awaiting job, even if the tick takes longer than the approval throttle; remote-control comment reads use a separate purpose tag and count against their own throttle. Discovery failures retain exponential backoff and are not bypassed by activity changes; a successful discovery resets backoff. Manual refresh resets the discovery deadline. The one-second reconciliation tick is unchanged. Pausing or disabling automation stops automatic discovery and dispatch.
 
 ## Global capacity
 

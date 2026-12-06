@@ -8,6 +8,7 @@ import { approvalCommand, changesCommand } from "../../src/core/approval.js"
 import { PreAdmissionError } from "../../src/core/ports.js"
 import type {
   CapacityPort,
+  DecisionReadPurpose,
   Executor,
   ExecutionStart,
   OrphanRecoveryEvidence,
@@ -59,6 +60,9 @@ class FakeSource implements WorkSource {
   loadContextError?: Error
   listReadyError?: Error
   listReadyCalls = 0
+  approvalReads = 0
+  controlReads = 0
+  onApprovalRead?: () => void
   issueState: "open" | "closed" | "missing" = "open"
   private nextComment = 100
   constructor(issue: IssueTask) {
@@ -130,7 +134,13 @@ class FakeSource implements WorkSource {
       draft: true,
     }
   }
-  async readDecisions() {
+  async readDecisions(_job: { task: { repository: string; issueNumber: number } }, purpose?: DecisionReadPurpose) {
+    if (purpose === "control") {
+      this.controlReads++
+    } else {
+      this.approvalReads++
+      this.onApprovalRead?.()
+    }
     return this.decisions
   }
   async applyLabels(input: { add: readonly string[]; remove: readonly string[] }) {
@@ -370,6 +380,36 @@ async function setup(input: {
     decisionPollMs: input.decisionPollMs ?? 0,
   })
   return { engine, source, executor, workspace, publisher, store, kv, capacity, leaderState, config }
+}
+
+async function injectJob(
+  store: ProjectStore,
+  config: LoadedConfig,
+  input: { issueNumber?: number; patch?: Partial<Job> } = {},
+): Promise<Job> {
+  const task = { ...issue(), number: input.issueNumber ?? 12 }
+  const job = createJob({
+    projectKey: "project",
+    issue: task,
+    execution: config.config.execution,
+    idempotencyKey: `github:owner/repo#${task.number}`,
+    statusLabels: config.config.source.status_labels,
+    now: 100_000,
+    jobID: `tf_injected_${task.number}`,
+  })
+  const injected = JobSchema.parse({ ...job, ...input.patch })
+  await store.create(injected)
+  return injected
+}
+
+function fakeWorkspace(): Workspace {
+  return {
+    directory: "/tmp/taskfeed-fake-injected",
+    branch: "taskfeed/issue-12-abcdef12",
+    baseSHA: "base123",
+    strategy: "fake",
+    createdAt: 100_000,
+  }
 }
 
 describe("scheduler and approval flows", () => {
@@ -2521,205 +2561,501 @@ describe("scheduler and approval flows", () => {
   })
 })
 describe("adaptive GitHub polling", () => {
-  it("idles at the configured maximum interval", async () => {
+  it("idles at exactly the configured maximum interval", async () => {
     let now = 100_000
     const source = new FakeSource(issue())
     source.issues = []
     const { engine, source: src } = await setup({ execution: "agent", source, now: () => now, pollIntervalSeconds: 300 })
     await engine.tick()
     expect(src.listReadyCalls).toBe(1)
-    now += 100_000
+    now = 399_999
     await engine.tick()
     expect(src.listReadyCalls).toBe(1)
-    now += 200_000
+    now = 400_000
     await engine.tick()
     expect(src.listReadyCalls).toBe(2)
   })
 
-  it("shorter configured maximum is respected", async () => {
+  it("caps active discovery at a shorter configured maximum", async () => {
     let now = 100_000
     const source = new FakeSource(issue())
     const { engine, source: src } = await setup({ execution: "agent", source, now: () => now, pollIntervalSeconds: 10 })
     await engine.tick()
     expect(src.listReadyCalls).toBe(1)
-    now += 5_000
+    now = 109_999
     await engine.tick()
     expect(src.listReadyCalls).toBe(1)
-    now += 5_000
+    now = 110_000
     await engine.tick()
     expect(src.listReadyCalls).toBe(2)
   })
 
-  it("shortens an idle deadline when work becomes active", async () => {
-    let now = 100_000
-    const source = new FakeSource(issue())
-    source.issues = []
-    const base = await setup({ execution: "agent", source, now: () => now, pollIntervalSeconds: 300 })
-    await base.engine.tick()
-    expect(source.listReadyCalls).toBe(1)
-    const task = issue()
-    await base.store.create(
-      createJob({
-        projectKey: "project",
-        issue: task,
-        execution: { type: "agent", name: "build" },
-        idempotencyKey: `github:owner/repo#${task.number}`,
-        statusLabels: base.config.config.source.status_labels,
-        now,
-        jobID: "tf_injected",
-      }),
-    )
-    now += 1_000
-    await base.engine.tick()
-    expect(source.listReadyCalls).toBe(1)
-    now += 31_000
-    await base.engine.tick()
-    expect(source.listReadyCalls).toBe(2)
-  })
-
-  it("uses 30 seconds while work is running", async () => {
+  it("polls queued or running work at exactly 30 seconds", async () => {
     let now = 100_000
     const source = new FakeSource(issue())
     const { engine, source: src } = await setup({ execution: "agent", source, now: () => now, pollIntervalSeconds: 300 })
     await engine.tick()
     expect(src.listReadyCalls).toBe(1)
-    now += 30_000
-    await engine.tick()
-    expect(src.listReadyCalls).toBe(2)
-  })
-
-  it("clamps the active interval to a shorter configured maximum", async () => {
-    let now = 100_000
-    const source = new FakeSource(issue())
-    const { engine, source: src } = await setup({ execution: "agent", source, now: () => now, pollIntervalSeconds: 10 })
+    now = 129_999
     await engine.tick()
     expect(src.listReadyCalls).toBe(1)
-    now += 10_000
+    now = 130_000
     await engine.tick()
     expect(src.listReadyCalls).toBe(2)
   })
 
-  it("uses 15 seconds while an external review gate is open", async () => {
+  it("polls an open review gate at exactly 15 seconds", async () => {
     let now = 100_000
     const source = new FakeSource(issue())
     const { engine, source: src, executor } = await setup({ execution: "agent", source, now: () => now, pollIntervalSeconds: 300 })
     await engine.tick()
     executor.state = { state: "completed", sessionID: executor.sessionID, summary: "done", evidence: [] }
     await engine.tick()
-    const waiting = (await engine.snapshot()).jobs[0]!
-    expect(waiting.status).toBe("awaiting_approval")
-    now += 15_000
+    expect((await engine.snapshot()).jobs[0]?.status).toBe("awaiting_approval")
+    now = 114_999
+    await engine.tick()
+    expect(src.listReadyCalls).toBe(1)
+    now = 115_000
     await engine.tick()
     expect(src.listReadyCalls).toBe(2)
   })
 
-  it("uses 60 seconds for recent activity after a failure", async () => {
+  it("caps review discovery at a shorter configured maximum", async () => {
+    let now = 100_000
+    const source = new FakeSource(issue())
+    const { engine, source: src, executor } = await setup({ execution: "agent", source, now: () => now, pollIntervalSeconds: 10 })
+    await engine.tick()
+    executor.state = { state: "completed", sessionID: executor.sessionID, summary: "done", evidence: [] }
+    await engine.tick()
+    expect((await engine.snapshot()).jobs[0]?.status).toBe("awaiting_approval")
+    now = 109_999
+    await engine.tick()
+    expect(src.listReadyCalls).toBe(1)
+    now = 110_000
+    await engine.tick()
+    expect(src.listReadyCalls).toBe(2)
+  })
+
+  it("shortens an idle deadline when queued work appears", async () => {
+    let now = 100_000
+    const source = new FakeSource(issue())
+    source.issues = []
+    const base = await setup({ execution: "agent", source, now: () => now, pollIntervalSeconds: 300 })
+    await base.engine.tick()
+    expect(source.listReadyCalls).toBe(1)
+    await injectJob(base.store, base.config, { patch: { status: "queued" } })
+    now = 101_000
+    await base.engine.tick()
+    expect(source.listReadyCalls).toBe(1)
+    now = 130_999
+    await base.engine.tick()
+    expect(source.listReadyCalls).toBe(1)
+    now = 131_000
+    await base.engine.tick()
+    expect(source.listReadyCalls).toBe(2)
+  })
+
+  it("counts a transition into blocked while idle as 60-second activity", async () => {
+    let now = 100_000
+    const source = new FakeSource(issue())
+    source.issues = []
+    const { engine, source: src, store, config } = await setup({ execution: "agent", source, now: () => now, pollIntervalSeconds: 300 })
+    await engine.tick()
+    expect(src.listReadyCalls).toBe(1)
+    await injectJob(store, config, { patch: { status: "running" } })
+    now = 110_000
+    await engine.tick()
+    expect((await engine.snapshot()).jobs[0]?.status).toBe("blocked")
+    now = 169_999
+    await engine.tick()
+    expect(src.listReadyCalls).toBe(1)
+    now = 170_000
+    await engine.tick()
+    expect(src.listReadyCalls).toBe(2)
+  })
+
+  it("counts a transition into completed while idle as 60-second activity", async () => {
+    let now = 100_000
+    const source = new FakeSource(issue())
+    source.issues = []
+    const { engine, source: src, store, config } = await setup({
+      execution: "workflow",
+      publication: false,
+      source,
+      now: () => now,
+      pollIntervalSeconds: 300,
+    })
+    await engine.tick()
+    expect(src.listReadyCalls).toBe(1)
+    await injectJob(store, config, {
+      patch: { status: "running", completion: { summary: "done", evidence: [] } },
+    })
+    now = 110_000
+    await engine.tick()
+    expect((await engine.snapshot()).jobs[0]?.status).toBe("completed")
+    now = 169_999
+    await engine.tick()
+    expect(src.listReadyCalls).toBe(1)
+    now = 170_000
+    await engine.tick()
+    expect(src.listReadyCalls).toBe(2)
+  })
+
+  it("counts a transition into cancelled while idle as 60-second activity", async () => {
+    let now = 100_000
+    const source = new FakeSource(issue())
+    source.issues = []
+    const { engine, source: src, store, config } = await setup({ execution: "agent", source, now: () => now, pollIntervalSeconds: 300 })
+    await engine.tick()
+    expect(src.listReadyCalls).toBe(1)
+    await injectJob(store, config, { patch: { status: "queued" } })
+    source.issueState = "closed"
+    now = 110_000
+    await engine.tick()
+    expect((await engine.snapshot()).jobs[0]?.status).toBe("cancelled")
+    now = 169_999
+    await engine.tick()
+    expect(src.listReadyCalls).toBe(1)
+    now = 170_000
+    await engine.tick()
+    expect(src.listReadyCalls).toBe(2)
+  })
+
+  it("counts a transition into provider-paused while idle as 60-second activity", async () => {
+    let now = 100_000
+    const source = new FakeSource(issue())
+    source.issues = []
+    const { engine, source: src, store, config, executor } = await setup({ execution: "agent", source, now: () => now, pollIntervalSeconds: 300 })
+    await engine.tick()
+    expect(src.listReadyCalls).toBe(1)
+    executor.state = { state: "paused", sessionID: executor.sessionID }
+    await injectJob(store, config, {
+      patch: {
+        status: "running",
+        workspace: fakeWorkspace(),
+        executionRef: { mode: "agent", sessionID: "sess_1", promptMessageID: "msg_1", startedAt: 100_000 },
+      },
+    })
+    now = 110_000
+    await engine.tick()
+    expect((await engine.snapshot()).jobs[0]?.status).toBe("paused")
+    now = 169_999
+    await engine.tick()
+    expect(src.listReadyCalls).toBe(1)
+    now = 170_000
+    await engine.tick()
+    expect(src.listReadyCalls).toBe(2)
+  })
+
+  it("counts a transition into failed while idle as 60-second activity", async () => {
     const executor = new FakeExecutor("agent")
     executor.startError = new PreAdmissionError("invalid agent configuration")
     let now = 100_000
     const source = new FakeSource(issue())
-    const { engine, source: src } = await setup({ execution: "agent", source, executor, now: () => now, pollIntervalSeconds: 300 })
+    source.issues = []
+    const { engine, source: src, store, config } = await setup({ execution: "agent", source, executor, now: () => now, pollIntervalSeconds: 300 })
     await engine.tick()
     expect(src.listReadyCalls).toBe(1)
-    now += 30_000
+    await injectJob(store, config, { patch: { status: "queued" } })
+    now = 110_000
+    await engine.tick()
+    expect((await engine.snapshot()).jobs[0]?.status).toBe("failed")
+    now = 139_999
+    await engine.tick()
+    expect(src.listReadyCalls).toBe(1)
+    now = 140_000
     await engine.tick()
     expect(src.listReadyCalls).toBe(2)
-    now += 60_000
+    // The failed transition keeps activity alive, so the next deadline is 60s.
+    now = 199_999
+    await engine.tick()
+    expect(src.listReadyCalls).toBe(2)
+    now = 200_000
     await engine.tick()
     expect(src.listReadyCalls).toBe(3)
   })
 
-  it("expires recent activity at exactly 300000 ms (60s -> idle)", async () => {
-    const executor = new FakeExecutor("agent")
-    executor.startError = new PreAdmissionError("invalid agent configuration")
+  it("never treats indefinitely paused work as active", async () => {
     let now = 100_000
     const source = new FakeSource(issue())
-    const { engine, source: src } = await setup({ execution: "agent", source, executor, now: () => now, pollIntervalSeconds: 300 })
+    source.issues = []
+    const { engine, source: src, store, config } = await setup({ execution: "agent", source, now: () => now, pollIntervalSeconds: 300 })
+    await injectJob(store, config, { patch: { status: "paused" } })
     await engine.tick()
-    now = 100_000 + 299_999
-    await engine.refresh()
+    expect(src.listReadyCalls).toBe(1)
+    now = 399_999
     await engine.tick()
-    const calls60 = src.listReadyCalls
-    now += 60_000
+    expect(src.listReadyCalls).toBe(1)
+    now = 400_000
     await engine.tick()
-    expect(src.listReadyCalls).toBe(calls60 + 1)
-    const callsIdle = src.listReadyCalls
-    now += 60_000
+    expect(src.listReadyCalls).toBe(2)
+    now = 699_999
     await engine.tick()
-    expect(src.listReadyCalls).toBe(callsIdle)
-    now += 240_000
+    expect(src.listReadyCalls).toBe(2)
+    now = 700_000
     await engine.tick()
-    expect(src.listReadyCalls).toBe(callsIdle + 1)
+    expect(src.listReadyCalls).toBe(3)
   })
 
-  it("does not keep polling fast for blocked jobs after expiry", async () => {
-    const executor = new FakeExecutor("agent")
-    executor.startError = new Error("response lost after admission")
+  it("does not keep polling fast for unchanged terminal jobs or timestamp updates", async () => {
     let now = 100_000
     const source = new FakeSource(issue())
-    const { engine, source: src } = await setup({ execution: "agent", source, executor, now: () => now, pollIntervalSeconds: 300 })
+    source.issues = []
+    const { engine, source: src, store, config } = await setup({ execution: "agent", source, now: () => now, pollIntervalSeconds: 300 })
+    const job = await injectJob(store, config, { patch: { status: "completed" } })
+    await engine.tick()
+    expect(src.listReadyCalls).toBe(1)
+    for (const at of [160_000, 220_000, 280_000, 340_000]) {
+      now = at
+      await store.mutate(job.jobID, (current) => ({
+        ...current,
+        updatedAt: at,
+        task: { ...current.task, updatedAt: new Date(at).toISOString() },
+      }))
+      await engine.tick()
+      expect(src.listReadyCalls).toBe(1)
+    }
+    now = 399_999
+    await engine.tick()
+    expect(src.listReadyCalls).toBe(1)
+    now = 400_000
+    await engine.tick()
+    expect(src.listReadyCalls).toBe(2)
+  })
+
+  it("returns to the idle interval five minutes after activity without a forced refresh", async () => {
+    let now = 100_000
+    const source = new FakeSource(issue())
+    source.issues = []
+    const { engine, source: src, store, config } = await setup({ execution: "agent", source, now: () => now, pollIntervalSeconds: 300 })
+    await engine.tick()
+    expect(src.listReadyCalls).toBe(1)
+    const job = await injectJob(store, config, { patch: { status: "running" } })
+    now = 110_000
     await engine.tick()
     expect((await engine.snapshot()).jobs[0]?.status).toBe("blocked")
-    executor.recover = async () => undefined
-    executor.inspect = async () => ({ state: "blocked", sessionID: executor.sessionID, error: { code: "session_missing", message: "gone" } })
-    now = 400_000
-    await engine.refresh()
+    expect(src.listReadyCalls).toBe(1)
+
+    for (const at of [170_000, 230_000, 290_000, 350_000]) {
+      now = at
+      await engine.tick()
+    }
+    expect(src.listReadyCalls).toBe(5)
+
+    now = 410_000
+    await store.mutate(job.jobID, (current) => ({
+      ...current,
+      updatedAt: now,
+      task: { ...current.task, updatedAt: new Date(now).toISOString() },
+    }))
     await engine.tick()
-    const calls = src.listReadyCalls
-    now += 60_000
+    expect(src.listReadyCalls).toBe(6)
+
+    now = 709_999
+    await store.mutate(job.jobID, (current) => ({
+      ...current,
+      updatedAt: now,
+      task: { ...current.task, updatedAt: new Date(now).toISOString() },
+    }))
     await engine.tick()
-    expect(src.listReadyCalls).toBe(calls)
+    expect(src.listReadyCalls).toBe(6)
+
+    now = 710_000
+    await engine.tick()
+    expect(src.listReadyCalls).toBe(7)
+
+    // A timestamp-only observation must not have restarted a 60s window.
+    now = 769_999
+    await engine.tick()
+    expect(src.listReadyCalls).toBe(7)
+    now = 1_009_999
+    await engine.tick()
+    expect(src.listReadyCalls).toBe(7)
+    now = 1_010_000
+    await engine.tick()
+    expect(src.listReadyCalls).toBe(8)
   })
 
-  it("preserves exponential backoff and recovers after success", async () => {
+  it("keeps the exact failure deadline when activity occurs during backoff", async () => {
     let now = 100_000
     const source = new FakeSource(issue())
     source.issues = []
     source.listReadyError = new Error("GitHub unavailable")
-    const { engine, source: src } = await setup({ execution: "agent", source, now: () => now, pollIntervalSeconds: 300 })
-    await engine.tick()
-    expect(src.listReadyCalls).toBe(1)
-    source.listReadyError = undefined
-    now += 300_000
+    const { engine, source: src, store, config } = await setup({ execution: "agent", source, now: () => now, pollIntervalSeconds: 300 })
     await engine.tick()
     expect(src.listReadyCalls).toBe(1)
     expect((await engine.snapshot()).scheduler.lastError).toContain("GitHub poll failed")
-    now += 300_000
+
+    await injectJob(store, config, { patch: { status: "running" } })
+    now = 110_000
+    await engine.tick()
+    expect((await engine.snapshot()).jobs[0]?.status).toBe("blocked")
+    expect(src.listReadyCalls).toBe(1)
+
+    now = 699_999
+    await engine.tick()
+    expect(src.listReadyCalls).toBe(1)
+
+    now = 700_000
     await engine.tick()
     expect(src.listReadyCalls).toBe(2)
+    expect((await engine.snapshot()).scheduler.lastError).toContain("GitHub poll failed")
+
+    // Recovery restores the adaptive (active) interval, not the failure delay.
+    source.listReadyError = undefined
+    await injectJob(store, config, { issueNumber: 13, patch: { status: "queued" } })
+    now = 1_899_999
+    await engine.tick()
+    expect(src.listReadyCalls).toBe(2)
+    now = 1_900_000
+    await engine.tick()
+    expect(src.listReadyCalls).toBe(3)
     expect((await engine.snapshot()).scheduler.lastError).toBeNull()
+    now = 1_929_999
+    await engine.tick()
+    expect(src.listReadyCalls).toBe(3)
+    now = 1_930_000
+    await engine.tick()
+    expect(src.listReadyCalls).toBe(4)
   })
 
-  it("does not discover or dispatch while disabled or paused", async () => {
-    const base = await setup({ execution: "agent", capacityLimit: 1, pollIntervalSeconds: 300 })
-    const blocker = await base.capacity.acquire({ projectKey: "other-project", jobID: "other-job" })
-    expect(blocker).toBeDefined()
-    await base.engine.tick()
-    expect(base.source.listReadyCalls).toBe(1)
+  it("does not discover or dispatch while disabled and resumes after enabling", async () => {
+    const source = new FakeSource(issue())
+    const base = await setup({ execution: "agent", source, pollIntervalSeconds: 300, capacityLimit: 1 })
+    await injectJob(base.store, base.config, { patch: { status: "queued" } })
     await base.engine.setEnabled(false)
-    await base.capacity.release({ projectKey: "other-project", jobID: "other-job", token: blocker!.token, generation: blocker!.generation })
     await base.engine.tick()
-    expect(base.source.listReadyCalls).toBe(1)
-    await base.engine.setPaused(true)
+    expect(base.source.listReadyCalls).toBe(0)
+    expect(base.executor.starts).toBe(0)
+    expect((await base.engine.snapshot()).jobs[0]?.status).toBe("queued")
+
     await base.engine.setEnabled(true)
     await base.engine.tick()
     expect(base.source.listReadyCalls).toBe(1)
+    expect(base.executor.starts).toBe(1)
+    expect((await base.engine.snapshot()).jobs[0]?.status).toBe("running")
   })
 
-  it("approval polling remains responsive and is not duplicated", async () => {
+  it("does not discover or dispatch while paused and resumes after unpausing", async () => {
+    const source = new FakeSource(issue())
+    const base = await setup({ execution: "agent", source, pollIntervalSeconds: 300, capacityLimit: 1 })
+    await injectJob(base.store, base.config, { patch: { status: "queued" } })
+    await base.engine.setPaused(true)
+    await base.engine.tick()
+    expect(base.source.listReadyCalls).toBe(0)
+    expect(base.executor.starts).toBe(0)
+    expect((await base.engine.snapshot()).jobs[0]?.status).toBe("queued")
+
+    await base.engine.setPaused(false)
+    await base.engine.tick()
+    expect(base.source.listReadyCalls).toBe(1)
+    expect(base.executor.starts).toBe(1)
+    expect((await base.engine.snapshot()).jobs[0]?.status).toBe("running")
+  })
+})
+
+describe("approval polling", () => {
+  it("reads approval decisions only at the configured throttle and once per tick", async () => {
     let now = 100_000
     const source = new FakeSource(issue())
-    const { engine, source: src, executor } = await setup({ execution: "agent", source, now: () => now, pollIntervalSeconds: 300, decisionPollMs: 0 })
+    const { engine, source: src, executor } = await setup({
+      execution: "agent",
+      source,
+      now: () => now,
+      pollIntervalSeconds: 300,
+      decisionPollMs: 10_000,
+    })
     await engine.tick()
     executor.state = { state: "completed", sessionID: executor.sessionID, summary: "done", evidence: [] }
     await engine.tick()
-    const waiting = (await engine.snapshot()).jobs[0]!
-    expect(waiting.status).toBe("awaiting_approval")
-    const before = src.listReadyCalls
-    source.decisions = []
+    expect((await engine.snapshot()).jobs[0]?.status).toBe("awaiting_approval")
+    const approvalReads = src.approvalReads
+    const controlReads = src.controlReads
+    const discoveries = src.listReadyCalls
+    expect(approvalReads).toBe(1)
+
+    now = 109_999
     await engine.tick()
+    expect(src.approvalReads).toBe(approvalReads)
+    expect(src.controlReads).toBe(controlReads)
+    expect(src.listReadyCalls).toBe(discoveries)
+
+    now = 110_000
     await engine.tick()
-    expect(src.listReadyCalls).toBeGreaterThanOrEqual(before)
+    expect(src.approvalReads).toBe(approvalReads + 1)
+    expect(src.controlReads).toBe(controlReads + 1)
+    expect(src.listReadyCalls).toBe(discoveries)
+  })
+
+  it("does not repeat an approval read when a slow tick outlives the throttle", async () => {
+    let now = 100_000
+    const source = new FakeSource(issue())
+    const { engine, source: src, executor } = await setup({
+      execution: "agent",
+      source,
+      now: () => now,
+      pollIntervalSeconds: 300,
+      decisionPollMs: 10_000,
+    })
+    await engine.tick()
+    executor.state = { state: "completed", sessionID: executor.sessionID, summary: "done", evidence: [] }
+    await engine.tick()
+    expect((await engine.snapshot()).jobs[0]?.status).toBe("awaiting_approval")
+    const before = src.approvalReads
+    source.onApprovalRead = () => {
+      now += 10_000
+    }
+    now += 10_000
+    await engine.tick()
+    expect(src.approvalReads).toBe(before + 1)
+  })
+
+  it("reads approval decisions once per tick with a zero throttle", async () => {
+    let now = 100_000
+    const source = new FakeSource(issue())
+    const { engine, source: src, executor } = await setup({
+      execution: "agent",
+      source,
+      now: () => now,
+      pollIntervalSeconds: 300,
+      decisionPollMs: 0,
+    })
+    await engine.tick()
+    executor.state = { state: "completed", sessionID: executor.sessionID, summary: "done", evidence: [] }
+    await engine.tick()
+    expect((await engine.snapshot()).jobs[0]?.status).toBe("awaiting_approval")
+    const before = src.approvalReads
+    await engine.tick()
+    expect(src.approvalReads).toBe(before + 1)
+  })
+
+  it("keeps approval polling while paused without discovery or dispatch", async () => {
+    let now = 100_000
+    const source = new FakeSource(issue())
+    const { engine, source: src, executor } = await setup({
+      execution: "agent",
+      source,
+      now: () => now,
+      pollIntervalSeconds: 300,
+      decisionPollMs: 10_000,
+    })
+    await engine.tick()
+    executor.state = { state: "completed", sessionID: executor.sessionID, summary: "done", evidence: [] }
+    await engine.tick()
+    expect((await engine.snapshot()).jobs[0]?.status).toBe("awaiting_approval")
+    const approvalReads = src.approvalReads
+    const discoveries = src.listReadyCalls
+    const starts = executor.starts
+
+    await engine.setPaused(true)
+    now = 105_000
+    await engine.tick()
+    expect(src.approvalReads).toBe(approvalReads)
+    now = 110_000
+    await engine.tick()
+    expect(src.approvalReads).toBe(approvalReads + 1)
+    expect(src.listReadyCalls).toBe(discoveries)
+    expect(executor.starts).toBe(starts)
   })
 })
 
@@ -2743,6 +3079,18 @@ describe("adaptive polling extras", () => {
     const { engine, source: src } = await setup({ execution: "workflow", source, now: () => now, pollIntervalSeconds: 300 })
     await engine.tick()
     expect(src.listReadyCalls).toBe(1)
+    now += 30_000
+    await engine.tick()
+    expect(src.listReadyCalls).toBe(2)
+  })
+
+  it("supports agent execution backend", async () => {
+    let now = 100_000
+    const source = new FakeSource(issue())
+    const { engine, source: src, executor } = await setup({ execution: "agent", source, now: () => now, pollIntervalSeconds: 300 })
+    await engine.tick()
+    expect(src.listReadyCalls).toBe(1)
+    expect(executor.starts).toBe(1)
     now += 30_000
     await engine.tick()
     expect(src.listReadyCalls).toBe(2)

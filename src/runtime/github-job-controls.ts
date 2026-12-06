@@ -58,7 +58,7 @@ export class GitHubJobControls {
     const now = this.options.now()
     if (now - (this.remotePollAt.get(job.jobID) ?? -Infinity) < this.options.decisionPollMs) return
     this.remotePollAt.set(job.jobID, now)
-    for (const comment of await backend.source.readDecisions(job)) {
+    for (const comment of await backend.source.readDecisions(job, "control")) {
       const first = comment.body.trim().split(/\s+/u)
       if (first[0] !== "/taskfeed" || ["approve", "request-changes", "outcome"].includes(first[1] ?? "")) continue
       const at = Date.parse(comment.createdAt)

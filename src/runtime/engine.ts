@@ -126,6 +126,7 @@ export class TaskfeedEngine {
   private warnings: string[] = []
   private readonly githubControls: GitHubJobControls
   private readonly decisionPollAt = new Map<string, number>()
+  private readonly approvalReadsThisTick = new Set<string>()
   private readonly externalPollAt = new Map<string, number>()
   private readonly decisionPollMs: number
   private preparedHash: string | undefined
@@ -152,8 +153,10 @@ export class TaskfeedEngine {
     })
   }
 
-  /** Status transitions that should extend the recent-activity window.
-   *  Terminal and indefinitely blocked outcomes do not keep polling fast. */
+  /** Status-only comparison. Every genuine state transition extends the
+   *  recent-activity window exactly once; unchanged states and timestamp
+   *  updates never do. Terminal, blocked and paused statuses still never
+   *  count as active work. */
   private hasMeaningfulTransition(
     previous: readonly { jobID: string; status: JobStatus }[],
     current: readonly { jobID: string; status: JobStatus }[],
@@ -162,11 +165,7 @@ export class TaskfeedEngine {
     for (const job of current) {
       const previousStatus = previousMap.get(job.jobID)
       if (previousStatus === undefined) return true
-      // Genuine state changes are activity, including terminal and blocked
-      // outcomes. Cancellation is an explicit control, not discovery activity.
-      if (previousStatus !== job.status && job.status !== "cancelled") {
-        return true
-      }
+      if (previousStatus !== job.status) return true
     }
     return false
   }
@@ -214,6 +213,7 @@ export class TaskfeedEngine {
   }
 
   private async runTick(): Promise<void> {
+    this.approvalReadsThisTick.clear()
     try {
       this.leaderActive = await this.options.leader.isLeader()
       if (!this.leaderActive) return
@@ -3537,10 +3537,14 @@ export class TaskfeedEngine {
     if (!(await this.options.leader.isLeader())) return
     const gate = job.gate
     if (!gate || gate.status !== "open" || gate.commentID === undefined) return
+    // Reconcile and the final loop both poll open gates. One approval read per
+    // job per tick keeps a slow tick from reading the same decisions twice.
+    if (this.approvalReadsThisTick.has(job.jobID)) return
     const now = this.now()
     const last = this.decisionPollAt.get(job.jobID) ?? 0
     if (now - last < this.decisionPollMs) return
     this.decisionPollAt.set(job.jobID, now)
+    this.approvalReadsThisTick.add(job.jobID)
     let artifact: ArtifactState
     try {
       artifact = await currentArtifact(job, gate, backend)
@@ -3554,7 +3558,7 @@ export class TaskfeedEngine {
     }
     let comments: readonly DecisionComment[]
     try {
-      comments = await backend.source.readDecisions(job)
+      comments = await backend.source.readDecisions(job, "approval")
     } catch (error) {
       this.addWarning(`Could not read approval comments: ${errorMessage(error)}`)
       return
