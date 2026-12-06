@@ -60,6 +60,10 @@ class FakeSource implements WorkSource {
   listReadyError?: Error
   listReadyCalls = 0
   issueState: "open" | "closed" | "missing" = "open"
+  issueStateCalls = 0
+  issueStateError?: Error
+  upserts = 0
+  upsertError?: Error
   private nextComment = 100
   constructor(issue: IssueTask) {
     this.issues = [issue]
@@ -108,6 +112,8 @@ class FakeSource implements WorkSource {
     return { ...issue, linkedPullRequests: this.links }
   }
   async getIssueState() {
+    this.issueStateCalls++
+    if (this.issueStateError) throw this.issueStateError
     return this.issueState
   }
   async getComment(_repository: string, _issueNumber: number, commentID: number) {
@@ -140,6 +146,8 @@ class FakeSource implements WorkSource {
     for (const label of input.add) if (!issue.labels.includes(label)) issue.labels.push(label)
   }
   async upsertComment(input: { marker: string; body: string }): Promise<PublishedComment> {
+    this.upserts++
+    if (this.upsertError) throw this.upsertError
     const existing = this.comments.find((comment) => comment.marker === input.marker)
     if (existing) {
       existing.body = input.body
@@ -2517,4 +2525,475 @@ describe("scheduler and approval flows", () => {
     expect((await engine.snapshot()).jobs[0]?.status).toBe("awaiting_approval")
     expect(executor.responds).toHaveLength(0)
   })
+
+  it("reconciles a closed queued issue before dispatch and publishes one durable result", async () => {
+    const base = await setup({ execution: "agent", capacityLimit: 1 })
+    const blocker = await base.capacity.acquire({ projectKey: "other", jobID: "other-job" })
+    await base.engine.tick()
+    await base.engine.tick()
+    const queued = (await base.store.list())[0]!
+    expect(queued.status).toBe("queued")
+    expect(base.executor.starts).toBe(0)
+
+    base.source.issueState = "closed"
+    await base.capacity.release(blocker!)
+    await base.engine.tick()
+    const cancelled = (await base.store.get(queued.jobID))!
+    expect(cancelled.status).toBe("cancelled")
+    expect(cancelled.externalOutcome).toMatchObject({ kind: "closed" })
+    expect(cancelled.capacity).toBeNull()
+    expect(cancelled.workspace).toBeNull()
+    expect(base.executor.starts).toBe(0)
+    expect(base.source.issues[0]!.labels).not.toContain("agent-ready")
+
+    await base.engine.tick()
+    const results = base.source.comments.filter(({ marker }) => marker.includes(":result:"))
+    expect(results).toHaveLength(1)
+    expect(results[0]!.body).toContain("closed")
+
+    const restarted = await setup({
+      execution: "agent", source: base.source, store: base.store, capacity: base.capacity,
+      executor: base.executor, workspace: base.workspace, publisher: base.publisher,
+    })
+    await restarted.engine.tick()
+    expect(base.source.comments.filter(({ marker }) => marker.includes(":result:"))).toHaveLength(1)
+    expect((await base.store.get(queued.jobID))?.resultCommentID).toBe(results[0]!.id)
+  })
+
+  it("reconciles a closed issue during review, stales the gate and removes review labels", async () => {
+    let now = Date.now()
+    const base = await setup({ execution: "agent", publication: true, now: () => now })
+    await base.engine.tick()
+    base.executor.state = { state: "completed", sessionID: base.executor.sessionID, summary: "done", evidence: [] }
+    await base.engine.tick()
+    const job = (await base.store.list())[0]!
+    expect(job.status).toBe("awaiting_approval")
+    expect(job.labels.applied).toContain("agent-review")
+
+    base.source.issueState = "closed"
+    now += 31_000
+    await base.engine.tick()
+    const closed = (await base.store.get(job.jobID))!
+    expect(closed.status).toBe("cancelled")
+    expect(closed.externalOutcome).toMatchObject({ kind: "closed" })
+    expect(closed.gate?.status).toBe("stale")
+    expect(closed.capacity).toBeNull()
+    expect(base.executor.responds).toHaveLength(0)
+    expect(base.source.issues[0]!.labels).not.toContain("agent-review")
+    expect(base.source.issues[0]!.labels).not.toContain("agent-running")
+
+    await base.engine.tick()
+    const results = base.source.comments.filter(({ marker }) => marker.includes(":result:"))
+    expect(results).toHaveLength(1)
+    expect(results[0]!.body).toContain("closed")
+    expect((await base.store.get(job.jobID))?.resultCommentID).toBe(results[0]!.id)
+  })
+
+  it("reconciles a missing issue locally without comment or label attempts and survives restart", async () => {
+    const base = await setup({ execution: "agent", publication: true })
+    await base.engine.tick()
+    const job = (await base.store.list())[0]!
+    expect(job.status).toBe("running")
+    expect(job.workspace).toBeDefined()
+    const labels = base.source.labels.length
+    const upserts = base.source.upserts
+
+    base.source.issueState = "missing"
+    await base.engine.tick()
+    const missing = (await base.store.get(job.jobID))!
+    expect(missing.status).toBe("cancelled")
+    expect(missing.externalOutcome).toMatchObject({ kind: "missing" })
+    expect(missing.capacity).toBeNull()
+    expect(missing.workspace).toEqual(job.workspace)
+    expect(base.source.labels.length).toBe(labels)
+    expect(base.source.upserts).toBe(upserts)
+    expect(base.source.comments.filter(({ marker }) => marker.includes(":result:"))).toHaveLength(0)
+
+    const restarted = await setup({
+      execution: "agent", source: base.source, store: base.store, capacity: base.capacity,
+      executor: base.executor, workspace: base.workspace, publisher: base.publisher,
+    })
+    await restarted.engine.tick()
+    await restarted.engine.tick()
+    expect(base.source.upserts).toBe(upserts)
+    expect((await base.engine.snapshot()).jobs[0]?.externalOutcome).toMatchObject({ kind: "missing" })
+  })
+
+  it("records a missing outcome while admission is uncertain and keeps capacity ambiguous", async () => {
+    const base = await setup({ execution: "agent", capacityLimit: 1 })
+    const task = issue()
+    await base.store.create(createJob({
+      projectKey: "project",
+      issue: task,
+      execution: { type: "agent", name: "build" },
+      idempotencyKey: `github:${task.repository}#${task.number}`,
+      statusLabels: base.config.config.source.status_labels,
+      now: Date.now(),
+      jobID: "tf_admission_missing",
+    }))
+    const slot = (await base.capacity.acquire({ projectKey: "project", jobID: "tf_admission_missing" }))!
+    await base.store.mutate("tf_admission_missing", (job) => ({
+      ...job,
+      status: "starting",
+      attempts: 1,
+      launch: "admitting",
+      startedAt: Date.now(),
+      capacity: { token: slot.token, generation: slot.generation, state: slot.state },
+    }))
+    base.source.issueState = "missing"
+    await base.engine.tick()
+
+    const blocked = (await base.store.get("tf_admission_missing"))!
+    expect(blocked.status).toBe("blocked")
+    expect(blocked.blocker?.code).toBe("external_outcome_admission_unconfirmed")
+    expect(blocked.externalOutcome).toMatchObject({ kind: "missing" })
+    expect(blocked.capacity?.state).toBe("ambiguous")
+    expect((await base.capacity.snapshot()).ambiguous).toBe(1)
+    expect((await base.engine.snapshot()).jobs[0]?.externalOutcome).toMatchObject({ kind: "missing" })
+    expect(base.source.upserts).toBe(0)
+    expect(base.source.labels).toHaveLength(0)
+
+    const calls = base.source.issueStateCalls
+    await base.engine.tick()
+    expect(base.source.issueStateCalls).toBe(calls)
+    expect(base.source.upserts).toBe(0)
+    expect((await base.store.get("tf_admission_missing"))?.externalOutcome).toMatchObject({ kind: "missing" })
+  })
+
+  it("records a closed outcome when cancellation cannot be proven without an execution reference", async () => {
+    const base = await setup({ execution: "agent", capacityLimit: 1 })
+    const task = issue()
+    await base.store.create(createJob({
+      projectKey: "project",
+      issue: task,
+      execution: { type: "agent", name: "build" },
+      idempotencyKey: `github:${task.repository}#${task.number}`,
+      statusLabels: base.config.config.source.status_labels,
+      now: Date.now(),
+      jobID: "tf_unproven",
+    }))
+    const slot = (await base.capacity.acquire({ projectKey: "project", jobID: "tf_unproven" }))!
+    await base.store.mutate("tf_unproven", (job) => ({
+      ...job,
+      status: "blocked",
+      capacity: { token: slot.token, generation: slot.generation, state: slot.state },
+      blocker: {
+        code: "execution_ambiguous",
+        message: "Taskfeed cannot prove whether the previous execution was admitted",
+        at: Date.now(),
+        action: "Inspect the workspace and native sessions, then explicitly retry or cancel.",
+      },
+    }))
+    base.source.issueState = "closed"
+    await base.engine.tick()
+
+    const blocked = (await base.store.get("tf_unproven"))!
+    expect(blocked.status).toBe("blocked")
+    expect(blocked.blocker?.code).toBe("cancel_unproven")
+    expect(blocked.externalOutcome).toMatchObject({ kind: "closed" })
+    expect(blocked.capacity?.state).toBe("ambiguous")
+    expect((await base.capacity.snapshot()).ambiguous).toBe(1)
+    expect(base.source.comments.filter(({ marker }) => marker.includes(":blocker:"))).toHaveLength(1)
+  })
+
+  it("prefers a missing issue outcome over an associated merged PR", async () => {
+    let now = Date.now()
+    const base = await setup({ execution: "agent", publication: true, now: () => now })
+    await base.engine.tick()
+    base.executor.state = { state: "completed", sessionID: base.executor.sessionID, summary: "done", evidence: [] }
+    await base.engine.tick()
+    const job = (await base.store.list())[0]!
+    expect(job.status).toBe("awaiting_approval")
+    const upserts = base.source.upserts
+    base.source.links = [{
+      number: 4, url: job.gate!.pullRequestURL!, state: "merged",
+      headSHA: job.gate!.remoteHeadSHA, headRef: job.workspace!.branch,
+    }]
+    base.source.issueState = "missing"
+    now += 31_000
+    await base.engine.tick()
+
+    const missing = (await base.store.get(job.jobID))!
+    expect(missing.status).toBe("cancelled")
+    expect(missing.externalOutcome).toMatchObject({ kind: "missing" })
+    expect(missing.externalOutcome?.kind).not.toBe("merged")
+    expect(base.publisher.publishes).toBe(1)
+    expect(base.source.upserts).toBe(upserts)
+    await base.engine.tick()
+    expect(base.source.comments.filter(({ marker }) => marker.includes(":result:"))).toHaveLength(0)
+    expect(base.source.upserts).toBe(upserts)
+  })
+
+  it("converts a failed external result publication into a missing outcome and stops retrying", async () => {
+    let now = Date.now()
+    const base = await setup({ execution: "agent", publication: true, now: () => now })
+    await base.engine.tick()
+    base.executor.state = { state: "completed", sessionID: base.executor.sessionID, summary: "done", evidence: [] }
+    await base.engine.tick()
+    const job = (await base.store.list())[0]!
+    expect(job.status).toBe("awaiting_approval")
+    base.source.issueState = "closed"
+    now += 31_000
+    await base.engine.tick()
+    expect((await base.store.get(job.jobID))?.externalOutcome).toMatchObject({ kind: "closed" })
+
+    base.source.issueState = "missing"
+    base.source.upsertError = new Error("Not Found")
+    const attempts = base.source.upserts
+    await base.engine.tick()
+    const missing = (await base.store.get(job.jobID))!
+    expect(missing.externalOutcome).toMatchObject({ kind: "missing" })
+    expect(missing.externalOutcome?.message).toContain("closed")
+    expect(missing.resultCommentID).toBeUndefined()
+    expect(base.source.upserts).toBe(attempts + 1)
+    expect(base.source.comments.filter(({ marker }) => marker.includes(":result:"))).toHaveLength(0)
+
+    await base.engine.tick()
+    expect(base.source.upserts).toBe(attempts + 1)
+    expect((await base.store.get(job.jobID))?.externalOutcome).toMatchObject({ kind: "missing" })
+  })
+
+  it("stops retrying a completed job's result comment once its issue is confirmed missing", async () => {
+    const base = await setup({ execution: "agent", publication: true })
+    await base.engine.tick()
+    base.executor.state = { state: "completed", sessionID: base.executor.sessionID, summary: "done", evidence: [] }
+    await base.engine.tick()
+    const job = (await base.store.list())[0]!
+    expect(job.status).toBe("awaiting_approval")
+
+    base.source.upsertError = new Error("GitHub unavailable")
+    base.source.decisions = [{
+      id: 82,
+      author: "alice",
+      body: approvalCommand(job.gate!.id, job.gate!.revision),
+      createdAt: decisionTime,
+      updatedAt: decisionTime,
+    }]
+    await base.engine.tick()
+    const completed = (await base.store.get(job.jobID))!
+    expect(completed.status).toBe("completed")
+    expect(completed.externalOutcome).toBeUndefined()
+    expect(completed.resultCommentID).toBeUndefined()
+
+    base.source.issueState = "missing"
+    base.source.upsertError = new Error("Not Found")
+    const attempts = base.source.upserts
+    await base.engine.tick()
+    const missing = (await base.store.get(job.jobID))!
+    expect(missing.externalOutcome).toMatchObject({ kind: "missing" })
+    expect(base.source.upserts).toBe(attempts + 1)
+
+    await base.engine.tick()
+    expect(base.source.upserts).toBe(attempts + 1)
+    expect((await base.store.get(job.jobID))?.externalOutcome).toMatchObject({ kind: "missing" })
+  })
+
+  it("keeps capacity until an external merge during rework is confirmed, then completes once", async () => {
+    let now = Date.now()
+    const base = await setup({ execution: "workflow", publication: true, now: () => now })
+    await base.engine.tick()
+    const original = (await base.store.list())[0]!
+    base.executor.state = { state: "completed", runID: original.executionRef?.runID, runRevision: 3, summary: "First implementation", evidence: [] }
+    await base.engine.tick()
+    const pending = (await base.store.list())[0]!
+    expect(pending.status).toBe("awaiting_approval")
+    const gate = pending.gate!
+    base.source.decisions = [{
+      id: 71,
+      author: "alice",
+      body: `${changesCommand(gate.id, gate.revision).split("\n")[0]}\n\nAdd the missing timeout test.`,
+      createdAt: decisionTime,
+      updatedAt: decisionTime,
+    }]
+    await base.engine.tick()
+    const rework = (await base.store.list())[0]!
+    expect(rework.status).toBe("running")
+    expect(base.executor.starts).toBe(2)
+
+    base.source.links = [{
+      number: 4, url: gate.pullRequestURL!, state: "merged",
+      headSHA: gate.remoteHeadSHA, headRef: rework.workspace!.branch,
+    }]
+    base.executor.cancelConfirmed = false
+    base.executor.state = { state: "running", runID: rework.executionRef!.runID, runRevision: 1 }
+    now += 31_000
+    await base.engine.tick()
+
+    const blocked = (await base.store.get(original.jobID))!
+    expect(blocked.status).toBe("blocked")
+    expect(blocked.blocker?.code).toBe("cancel_unconfirmed")
+    expect(blocked.externalOutcome).toMatchObject({ kind: "merged" })
+    expect(blocked.capacity?.state).toBe("ambiguous")
+    expect((await base.capacity.snapshot()).ambiguous).toBe(1)
+    expect(base.executor.starts).toBe(2)
+    expect(base.publisher.publishes).toBe(1)
+    expect(blocked.workspace).toEqual(rework.workspace)
+    expect(base.source.comments.filter(({ marker }) => marker.includes(":result:"))).toHaveLength(0)
+
+    base.executor.cancelConfirmed = true
+    base.executor.state = { state: "cancelled", runID: rework.executionRef!.runID, runRevision: 1 }
+    now += 61_000
+    await base.engine.tick()
+    const completed = (await base.store.get(original.jobID))!
+    expect(completed.status).toBe("completed")
+    expect(completed.externalOutcome).toMatchObject({ kind: "merged" })
+    expect(completed.capacity).toBeNull()
+    expect((await base.capacity.snapshot()).ambiguous).toBe(0)
+    expect(completed.gate?.status).toBe("stale")
+    expect(base.publisher.publishes).toBe(1)
+    expect(base.executor.starts).toBe(2)
+    expect(base.source.issues[0]!.labels).not.toContain("agent-running")
+
+    await base.engine.tick()
+    const results = base.source.comments.filter(({ marker }) => marker.includes(":result:"))
+    expect(results).toHaveLength(1)
+    expect(results[0]!.body).toContain("merged externally")
+    expect((await base.store.get(original.jobID))?.resultCommentID).toBe(results[0]!.id)
+  })
+
+  it("records an external merge after a confirmed pre-admission rework rejection without cancelling the prior run", async () => {
+    let now = Date.now()
+    const base = await setup({ execution: "workflow", publication: true, now: () => now })
+    await base.engine.tick()
+    base.executor.state = { state: "completed", runID: "run_1", summary: "Done", evidence: [] }
+    await base.engine.tick()
+    const waiting = (await base.store.list())[0]!
+    expect(waiting.status).toBe("awaiting_approval")
+    base.source.decisions = [{
+      id: 72,
+      author: "alice",
+      body: `${changesCommand(waiting.gate!.id, waiting.gate!.revision).split("\n")[0]}\n\nPlease revise this result.`,
+      createdAt: decisionTime,
+      updatedAt: decisionTime,
+    }]
+    base.executor.startError = new PreAdmissionError("worker rejected before admission")
+    await base.engine.tick()
+    const rejected = (await base.store.list())[0]!
+    expect(rejected.status).toBe("awaiting_approval")
+    expect(rejected.capacity).toBeNull()
+    expect(rejected.pendingDecision?.admission).toBeUndefined()
+
+    base.source.links = [{
+      number: 4, url: rejected.gate!.pullRequestURL!, state: "merged",
+      headSHA: rejected.gate!.remoteHeadSHA, headRef: rejected.workspace!.branch,
+    }]
+    now += 31_000
+    await base.engine.tick()
+    const merged = (await base.store.list())[0]!
+    expect(merged.status).toBe("completed")
+    expect(merged.externalOutcome).toMatchObject({ kind: "merged" })
+    expect(merged.gate?.status).toBe("stale")
+    expect(base.executor.cancels).toBe(0)
+    expect(base.publisher.publishes).toBe(1)
+  })
+
+  it("invalidates the review gate when the PR head SHA changes", async () => {
+    let now = Date.now()
+    const base = await setup({ execution: "agent", publication: true, now: () => now })
+    await base.engine.tick()
+    base.executor.state = { state: "completed", sessionID: base.executor.sessionID, summary: "Committed changes", evidence: [] }
+    await base.engine.tick()
+    const job = (await base.store.list())[0]!
+    expect(job.status).toBe("awaiting_approval")
+    base.source.links = [{ number: 4, url: job.gate!.pullRequestURL!, state: "open", headSHA: "different-sha", draft: true }]
+    now += 31_000
+    await base.engine.tick()
+    const after = (await base.store.get(job.jobID))!
+    expect(after.status).toBe("blocked")
+    expect(after.blocker?.code).toBe("review_artifact_changed")
+    expect(after.gate?.status).toBe("stale")
+    expect(after.completion?.headSHA).toBe("abc123")
+    expect(base.publisher.publishes).toBe(1)
+    expect(base.source.comments.filter(({ marker }) => marker.includes(":result:"))).toHaveLength(0)
+  })
+
+  it("keeps state unchanged and retries at the normal cadence after transient GitHub failures", async () => {
+    let now = Date.now()
+    const base = await setup({ execution: "agent", now: () => now })
+    await base.engine.tick()
+    const before = (await base.store.list())[0]!
+    expect(before.status).toBe("running")
+    base.source.issueStateError = new Error("GitHub unavailable")
+    now += 31_000
+    const calls = base.source.issueStateCalls
+    await base.engine.tick()
+    const after = (await base.store.get(before.jobID))!
+    expect(after.status).toBe("running")
+    expect(after.externalOutcome).toBeUndefined()
+    expect(after.capacity).toEqual(before.capacity)
+    expect(after.executionRef?.sessionID).toBe(before.executionRef?.sessionID)
+    expect(after.executionRef?.runID).toBe(before.executionRef?.runID)
+    expect(base.source.issueStateCalls).toBe(calls + 1)
+
+    await base.engine.tick()
+    expect(base.source.issueStateCalls).toBe(calls + 1)
+    now += 31_000
+    await base.engine.tick()
+    expect(base.source.issueStateCalls).toBe(calls + 2)
+  })
+
+  it("keeps an awaiting-approval gate open when the linked PR lookup fails transiently", async () => {
+    let now = Date.now()
+    const base = await setup({ execution: "agent", publication: true, now: () => now })
+    await base.engine.tick()
+    base.executor.state = { state: "completed", sessionID: base.executor.sessionID, summary: "done", evidence: [] }
+    await base.engine.tick()
+    const job = (await base.store.list())[0]!
+    expect(job.status).toBe("awaiting_approval")
+
+    base.source.getPullRequest = async () => { throw new Error("GitHub unavailable") }
+    now += 31_000
+    await base.engine.tick()
+    const waiting = (await base.store.get(job.jobID))!
+    expect(waiting.status).toBe("awaiting_approval")
+    expect(waiting.gate?.status).toBe("open")
+    expect(waiting.blocker).toBeNull()
+    expect(base.source.comments.filter(({ marker }) => marker.includes(":result:"))).toHaveLength(0)
+    expect(base.executor.responds).toHaveLength(0)
+  })
+
+  it("does not rerun a closed job on reopen and reuses its result comment on explicit retry", async () => {
+    let now = Date.now()
+    const base = await setup({ execution: "agent", publication: true, now: () => now })
+    await base.engine.tick()
+    const job = (await base.store.list())[0]!
+    expect(job.status).toBe("running")
+    base.source.issueState = "closed"
+    await base.engine.tick()
+    expect((await base.store.get(job.jobID))?.status).toBe("cancelled")
+    expect(base.source.issues[0]!.labels).not.toContain("agent-running")
+
+    await base.engine.tick()
+    let results = base.source.comments.filter(({ marker }) => marker.includes(":result:"))
+    expect(results).toHaveLength(1)
+    const commentID = results[0]!.id
+
+    base.source.issueState = "open"
+    await base.engine.tick()
+    expect((await base.store.get(job.jobID))?.status).toBe("cancelled")
+    expect(base.executor.starts).toBe(1)
+
+    await base.engine.retry(job.jobID)
+    const retried = (await base.store.get(job.jobID))!
+    expect(retried.status).toBe("queued")
+    expect(retried.externalOutcome).toBeUndefined()
+    expect(retried.resultCommentID).toBeUndefined()
+
+    now += 31_000
+    await base.engine.tick()
+    expect((await base.store.get(job.jobID))?.status).toBe("running")
+    expect(base.executor.starts).toBe(2)
+
+    base.source.issueState = "closed"
+    now += 31_000
+    await base.engine.tick()
+    expect((await base.store.get(job.jobID))?.status).toBe("cancelled")
+    await base.engine.tick()
+    results = base.source.comments.filter(({ marker }) => marker.includes(":result:"))
+    expect(results).toHaveLength(1)
+    expect(results[0]!.id).toBe(commentID)
+    expect(results[0]!.body).toContain("closed")
+    expect((await base.store.get(job.jobID))?.resultCommentID).toBe(commentID)
+  })
+
 })

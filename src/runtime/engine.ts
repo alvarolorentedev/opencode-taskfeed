@@ -253,7 +253,7 @@ export class TaskfeedEngine {
           }
           if (isTerminal(job.status)) {
             await this.releaseCapacity(job)
-            if ((job.status === "completed" || job.externalOutcome?.kind === "closed") && job.resultCommentID === undefined) {
+            if ((job.status === "completed" || (job.externalOutcome !== undefined && job.externalOutcome.kind !== "missing")) && job.resultCommentID === undefined) {
               await this.publishResult(job, loaded.backends, job.externalOutcome?.message ?? job.gate?.summary ?? job.completion?.summary ?? "Execution completed", job.gate?.evidence ?? job.completion?.evidence ?? [])
             }
             return
@@ -608,6 +608,7 @@ export class TaskfeedEngine {
     // completed historical reference. Close the gate without asking Flowgraph
     // to cancel that old run or treating its state as evidence about rework.
     if (
+      external === undefined &&
       job.status === "awaiting_approval" &&
       job.execution.type === "workflow" &&
       job.gate?.kind === "native_review" &&
@@ -640,6 +641,7 @@ export class TaskfeedEngine {
       await this.markAmbiguous(job)
       await this.options.store.mutate(job.jobID, (current) =>
         transition(current, "blocked", "Cancellation cannot be proven without an execution reference", this.now(), {
+          ...(external ? { externalOutcome: external } : {}),
           capacity: current.capacity,
           blocker: {
             code: "cancel_unproven",
@@ -733,8 +735,10 @@ export class TaskfeedEngine {
               action:
                 "Inspect the native session, then use recovery, orphan recovery or deletion. Capacity remains reserved.",
             }
-            if (current.status === "blocked") return { ...current, blocker, capacity: current.capacity, updatedAt: this.now() }
+            const outcomePatch = external ? { externalOutcome: external } : {}
+            if (current.status === "blocked") return { ...current, ...outcomePatch, blocker, capacity: current.capacity, updatedAt: this.now() }
             return transition(current, "blocked", blocker.message, this.now(), {
+              ...outcomePatch,
               blocker,
               capacity: current.capacity,
             })
@@ -751,8 +755,10 @@ export class TaskfeedEngine {
           at: this.now(),
           action: "Wait for Taskfeed to reconcile the request, or inspect the native session. Capacity remains reserved.",
         }
-        if (current.status === "blocked") return { ...current, blocker, capacity: current.capacity, updatedAt: this.now() }
+        const outcomePatch = external ? { externalOutcome: external } : {}
+        if (current.status === "blocked") return { ...current, ...outcomePatch, blocker, capacity: current.capacity, updatedAt: this.now() }
         return transition(current, "blocked", blocker.message, this.now(), {
+          ...outcomePatch,
           blocker,
           capacity: current.capacity,
         })
@@ -762,6 +768,7 @@ export class TaskfeedEngine {
     if (!(await this.releaseCapacity(job))) {
       await this.options.store.mutate(job.jobID, (current) =>
         transition(current, "blocked", "Cancellation could not release capacity", this.now(), {
+          ...(external ? { externalOutcome: external } : {}),
           blocker: {
             code: "cancel_release_unconfirmed",
             message: "Taskfeed could not confirm release of the retained capacity slot",
@@ -884,7 +891,7 @@ export class TaskfeedEngine {
           summary: current.completion?.summary ?? current.recovery?.summary,
         } : undefined,
         externalOutcome: undefined,
-        ...(current.externalOutcome?.kind === "closed" ? { resultCommentID: undefined } : {}),
+        ...(current.externalOutcome !== undefined ? { resultCommentID: undefined } : {}),
         ...(overLimit ? { extraAttemptsUsed: current.extraAttemptsUsed + 1 } : {}),
       }),
     )
@@ -2199,14 +2206,19 @@ export class TaskfeedEngine {
     })).catch(() => undefined)
   }
 
-  private async blockAmbiguous(job: Job, blocker: { code: string; message: string; action?: string }): Promise<void> {
+  private async blockAmbiguous(
+    job: Job,
+    blocker: { code: string; message: string; action?: string },
+    patch: Partial<Job> = {},
+  ): Promise<void> {
     if (!(await this.options.leader.isLeader())) return
     await this.markAmbiguous(job)
     await this.options.store.mutate(job.jobID, (current) => {
       if (current.status === "blocked") {
-        return { ...current, blocker: { ...blocker, at: this.now() }, lastError: blocker.message, updatedAt: this.now() }
+        return { ...current, ...patch, blocker: { ...blocker, at: this.now() }, lastError: blocker.message, updatedAt: this.now() }
       }
       return transition(current, "blocked", blocker.message, this.now(), {
+        ...patch,
         blocker: { ...blocker, at: this.now() },
         lastError: blocker.message,
       })
@@ -2591,6 +2603,8 @@ export class TaskfeedEngine {
 
   private async syncLabels(job: Job | undefined, backend: ReadyBackends): Promise<void> {
     if (!job) return
+    // Do not touch labels on a confirmed missing/deleted issue.
+    if (job.externalOutcome?.kind === "missing") return
     let ready = job.labels.ready
     if (job.status !== "queued" && job.status !== "discovered" &&
       ready.some((label) => backend.config.config.source.labels.includes(label)) && job.admission) {
@@ -4166,8 +4180,17 @@ export class TaskfeedEngine {
   }
 
   private async reconcileExternalState(job: Job, backend: ReadyBackends): Promise<boolean> {
-    const gate = job.gate
     const issue = await backend.source.getIssueState(job.task)
+    // A missing issue has no durable GitHub target. Settle locally before any
+    // pull-request lookup so a deleted issue is never reported as merged.
+    if (issue === "missing") {
+      await this.settleExternalOutcome(job, backend, {
+        kind: "missing",
+        message: `GitHub issue #${job.task.issueNumber} is missing or deleted. Worktree changes and execution history were retained.`,
+      })
+      return true
+    }
+    const gate = job.gate
     if (gate?.pullRequestNumber && gate.remoteHeadSHA && job.workspace) {
       const pull = await backend.source.getPullRequest(job.task.repository, gate.pullRequestNumber)
       const associated = pull?.number === gate.pullRequestNumber && pull.url === gate.pullRequestURL &&
@@ -4213,13 +4236,14 @@ export class TaskfeedEngine {
         code: "external_outcome_admission_unconfirmed",
         message: outcome.message,
         action: "Inspect the original provider request and verify its admission before releasing capacity.",
-      })
+      }, { externalOutcome: outcome })
       return
     }
     await this.cancel(job.jobID, outcome)
   }
 
   private async publishBlocker(job: Job, backend: ReadyBackends): Promise<void> {
+    if (job.externalOutcome?.kind === "missing") return
     if (job.status !== "blocked" && job.status !== "failed" && !job.blocker) return
     const body = redact(blockerComment(job))
     const hash = stableHash(body, 64)
@@ -4240,6 +4264,9 @@ export class TaskfeedEngine {
     evidence: readonly ExecutionEvidence[],
   ): Promise<void> {
     if (job.resultCommentID !== undefined) return
+    // A confirmed missing/deleted issue has no durable GitHub target for a result
+    // comment. Keep the local external outcome and status instead of retrying.
+    if (job.externalOutcome?.kind === "missing") return
     try {
       const published = await backend.source.upsertComment({
         repository: job.task.repository,
@@ -4254,6 +4281,26 @@ export class TaskfeedEngine {
       }))
     } catch (error) {
       this.addWarning(`Could not publish result for #${job.task.issueNumber}: ${errorMessage(error)}`)
+      // Only a definitive not-found suppresses the result comment; transient,
+      // auth or rate-limit failures keep retrying at the normal terminal cadence.
+      let state: "open" | "closed" | "missing"
+      try {
+        state = await backend.source.getIssueState(job.task)
+      } catch (checkError) {
+        this.addWarning(`Could not verify issue #${job.task.issueNumber} after result publication failed: ${errorMessage(checkError)}`)
+        return
+      }
+      if (state !== "missing") return
+      await this.options.store.mutate(job.jobID, (current) => current.externalOutcome?.kind === "missing"
+        ? current
+        : {
+            ...current,
+            externalOutcome: {
+              kind: "missing",
+              message: current.externalOutcome?.message ?? `GitHub issue #${job.task.issueNumber} is missing or deleted. Worktree changes and execution history were retained.`,
+            },
+            updatedAt: this.now(),
+          })
     }
   }
 }
