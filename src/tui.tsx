@@ -629,7 +629,7 @@ function TaskfeedPage(props: { data?: Record<string, unknown> }) {
                   <Show when={item().pullRequestURL}>
                     {(url) => {
                       const href = safeGitHubUrl(url())
-                      return <text fg={context.theme.text.muted}>Draft PR: {href ? <a href={href}>{href}</a> : terminalText(url())}</text>
+                      return <text fg={context.theme.text.muted}>Pull request: {href ? <a href={href}>{href}</a> : terminalText(url())}</text>
                     }}
                   </Show>
                   <text fg={context.theme.text.muted}>

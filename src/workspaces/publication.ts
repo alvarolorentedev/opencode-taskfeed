@@ -14,6 +14,8 @@ export interface GitHubPublisherOptions {
   readonly canonicalDirectory: string
   readonly baseBranch?: string
   readonly remote: string
+  /** Controls draft status only when Taskfeed creates a pull request. */
+  readonly draftPullRequest: boolean
   readonly branchPrefix: string
   readonly protectedPaths: readonly string[]
   readonly generatedArtifacts?: readonly string[]
@@ -39,9 +41,10 @@ interface ChangedFile {
 }
 
 const SHA = /^[0-9a-f]{40}$/u
+const pem = (label: string) => new RegExp(`-----${"BEGIN"} ${label}-----`, "u")
 const SECRET_CONTENT = [
-  /-----BEGIN (?:RSA |DSA |EC |OPENSSH |PGP )?PRIVATE KEY-----/u,
-  /-----BEGIN CERTIFICATE-----/u,
+  pem("(?:RSA |DSA |EC |OPENSSH |PGP )?PRIVATE KEY"),
+  pem("CERTIFICATE"),
   /PuTTY-User-Key-File-\d+:/u,
   /\bgh[pousr]_[A-Za-z0-9_]{20,}\b/u,
   /\bgithub_pat_[A-Za-z0-9_]{20,}\b/u,
@@ -368,7 +371,7 @@ export class GitHubPublisher implements Publisher {
   ): Promise<PullRequest | undefined> {
     const pulls = await this.openPullRequests(input)
     if (pulls.length === 0) {
-      if (input.existingPullRequest) throw new Error("Previously reviewed draft pull request is no longer open on the assigned branch")
+      if (input.existingPullRequest) throw new Error("Previously reviewed pull request is no longer open on the assigned branch")
       return undefined
     }
     if (pulls.length > 1) throw new Error("Multiple open pull requests use the Taskfeed branch")
@@ -394,11 +397,6 @@ export class GitHubPublisher implements Publisher {
   private assertReusablePull(input: PublicationInput, pull: PullRequest, baseBranch: string): void {
     if (pull.state !== undefined && pull.state !== "open") {
       throw new Error(`Existing pull request #${pull.number} is not open; Taskfeed will not modify its branch`)
-    }
-    if (pull.draft !== true) {
-      throw new Error(
-        `Existing pull request #${pull.number} is not a draft. Mark it as a draft or close it before Taskfeed can publish a review artifact.`,
-      )
     }
     if (pull.head.ref !== input.branch || pull.base.ref !== baseBranch) {
       throw new Error(`Existing pull request #${pull.number} does not target the expected Taskfeed branch and base`)
@@ -461,7 +459,7 @@ export class GitHubPublisher implements Publisher {
       for (let attempt = 0; found.head.sha !== headSHA && attempt < 4; attempt++) {
         this.assertReusablePull(input, found, baseBranch)
         if (found.number !== existing.number || found.html_url !== existing.html_url || found.head.sha !== existing.head.sha) {
-          throw new Error("The draft pull request changed after the validated push")
+          throw new Error("The pull request changed after the validated push")
         }
         await new Promise((resolve) => setTimeout(resolve, 500))
         found = await this.pullRequestDetail(input, existing.number)
@@ -481,7 +479,7 @@ export class GitHubPublisher implements Publisher {
         head: input.branch,
         base: baseBranch,
         body: this.body(input),
-        draft: true,
+        draft: this.options.draftPullRequest,
       },
     })
     this.assertReusablePull(input, created, baseBranch)
@@ -505,7 +503,7 @@ export class GitHubPublisher implements Publisher {
       .map((item) => `- **${item.kind}**: ${item.value}`)
       .join("\n")
     return [
-      `Taskfeed draft review for #${input.issueNumber}`,
+      `Taskfeed review for #${input.issueNumber}`,
       "",
       `- Issue: ${input.issueURL}`,
       `- Branch: \`${input.branch}\``,

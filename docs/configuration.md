@@ -48,7 +48,7 @@ publication:
   provider: github
   remote: origin
   # base_branch: main
-  draft_pull_request: true
+  draft_pull_request: false   # true opens a draft PR instead
   branch_prefix: taskfeed/
 ```
 
@@ -72,10 +72,10 @@ publication:
 | `limits.retry_backoff_seconds` | `30` | Retry backoff. |
 | `approvals.authorized_users` | `[]` | Required for native approval; a GitHub account allowlist. |
 | `approvals.enqueue_users` | authorized users | Who may apply the ready label. |
-| `publication.enabled` | `false` | Explicit opt-in for push/draft PR. |
+| `publication.enabled` | `false` | Explicit opt-in for push/pull request. |
 | `publication.remote` | `origin` | Git remote. |
 | `publication.base_branch` | repository default | PR base. |
-| `publication.draft_pull_request` | `true` | Must be `true`; draft enforcement cannot be disabled. |
+| `publication.draft_pull_request` | `false` | Create the pull request as a draft. Applies only to initial creation; existing PRs are never converted. |
 | `publication.branch_prefix` | `taskfeed/` | Taskfeed-owned branches only. |
 | `publication.protected_paths` | safe defaults | Nested secret/credential paths block publication when changed. |
 | `publication.generated_artifacts` | safe defaults | Generated paths that block publication. |
@@ -111,13 +111,13 @@ Awaiting-approval jobs do not consume execution capacity. Pending native permiss
 
 At least one `enqueue_users` entry is required. It defaults to `authorized_users`. An issue ready label is accepted only when the latest active application of every configured ready label was made by an allowed account. Label removal withdraws authorization; removal and reapplication are evaluated from the current issue labels and timeline immediately before a durable job is created. The actor, label event IDs and timestamps are stored with the job. After admission, Taskfeed consumes the label and reloads context without requiring it again. A label alone is never authorization.
 
-`authorized_users` is the allowlist for approval commands and must be non-empty for native agent execution. Approval requires an unedited comment that matches the gate ID/revision. Commit-based review additionally requires a live draft PR whose head SHA, the gate's reviewed SHA and the current worktree HEAD all agree. Content-based review binds to an immutable published content digest and needs no PR. The artifact and original comment are rechecked immediately before forwarding. GitHub cannot distinguish two users sharing one authenticated identity; delegation is explicit.
+`authorized_users` is the allowlist for approval commands and must be non-empty for native agent execution. Approval requires an unedited comment that matches the gate ID/revision. Commit-based review additionally requires a live open PR whose head SHA, the gate's reviewed SHA and the current worktree HEAD all agree. Content-based review binds to an immutable published content digest and needs no PR. The artifact and original comment are rechecked immediately before forwarding. GitHub cannot distinguish two users sharing one authenticated identity; delegation is explicit.
 
 ## Publication
 
-Publication is disabled by default. Enabling it authorizes Taskfeed to push a Taskfeed-owned branch and create/reuse a draft PR. It never force-pushes, merges, deploys or writes a non-Taskfeed branch.
+Publication is disabled by default. Enabling it authorizes Taskfeed to push a Taskfeed-owned branch and create/reuse a pull request. It never force-pushes, merges, deploys or writes a non-Taskfeed branch.
 
-The worktree must be clean. The agent must commit. Publication always creates a draft PR; `draft_pull_request` is accepted only as `true`, and existing PRs must still be open drafts. Publication establishes the remote baseline, verifies fast-forward ancestry, scans every outgoing commit and newly reachable object (including intermediate file versions and commit messages), and pushes only the exact validated SHA. Failure blocks external review.
+The worktree must be clean. The agent must commit. Publication creates a regular pull request by default when `draft_pull_request` is omitted or `false`; set it to `true` to create a draft. The setting affects initial creation only: an existing open PR is reused in its current draft state and is never promoted or demoted. Publication establishes the remote baseline, verifies fast-forward ancestry, scans every outgoing commit and newly reachable object (including intermediate file versions and commit messages), and pushes only the exact validated SHA. Failure blocks external review.
 
 ```yaml
 publication:
@@ -157,6 +157,6 @@ OpenCode does not provide a native per-repository Taskfeed defaults mechanism. R
 
 ## Rejecting configuration
 
-Missing, non-regular or oversized files, symlinks, invalid YAML, unknown keys, invalid labels, unavailable agents/workflows, incomplete authorization and `draft_pull_request: false` are surfaced in the TUI and stop new work. They never cause a silent fallback.
+Missing, non-regular or oversized files, symlinks, invalid YAML, unknown keys, invalid labels, unavailable agents/workflows and incomplete authorization are surfaced in the TUI and stop new work. They never cause a silent fallback.
 
-Flowgraph execution additionally requires the effective worktree agent/plugin context to match the canonical snapshot. Taskfeed compares that context but leaves agent resolution and execution to Flowgraph and OpenCode. The native-agent executor may apply the canonical agent transform in its own worktree. Existing installations that changed `draft_pull_request` to `false` must remove the key or set it to `true`.
+Flowgraph execution additionally requires the effective worktree agent/plugin context to match the canonical snapshot. Taskfeed compares that context but leaves agent resolution and execution to Flowgraph and OpenCode. The native-agent executor may apply the canonical agent transform in its own worktree. An upgraded installation keeps its explicit `draft_pull_request` value; omitted settings now mean regular pull requests.

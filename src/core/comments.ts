@@ -84,7 +84,7 @@ export function gateComment(input: {
           `- Content digest: \`${gate.artifact.contentHash}\``,
         ]
       : gate.pullRequestURL
-        ? [`- Draft pull request: ${gate.pullRequestURL}`]
+        ? [`- Pull request: ${gate.pullRequestURL}`]
         : ["- Remote review artifact: **unavailable**"]),
     ...(gate.remoteHeadSHA
       ? [`- Reviewed commit: \`${gate.remoteHeadSHA}\``]

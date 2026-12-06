@@ -101,16 +101,16 @@ Native execution uses a deterministic OpenCode message ID for each job/attempt p
 
 Native success requires a clean committed worktree; Taskfeed never creates a snapshot commit and never bypasses hooks. Publication resolves an immutable candidate SHA and establishes the trusted baseline from the remote branch, or the remote base branch when the Taskfeed branch does not yet exist. It verifies fast-forward ancestry, enumerates every outgoing commit and newly reachable object, scans intermediate file versions and commit messages, and fails closed on truncated or unsupported output. Only the validated SHA is pushed; symbolic `HEAD` is never pushed.
 
-Before any push, an existing PR must be open, a draft, and target the expected repository branch/base. Draft status is mandatory and cannot be disabled by configuration. Review approval binds to the remote SHA and re-verifies the live PR and worktree immediately before acceptance and forwarding.
+Before any push, an existing PR must be open and target the expected repository branch/base. Draft status is an initial-creation option (`publication.draft_pull_request`, default `false`); existing PRs keep their current state and Taskfeed never promotes, demotes or merges them. Review approval binds to the remote SHA and re-verifies the live PR and worktree immediately before acceptance and forwarding; a draft-state change alone does not invalidate the gate.
 
-Successful Flowgraph runs use the same Taskfeed publication, final review gate and approval finalizer as native execution. Existing workflow-created draft PRs are reused only on the assigned Taskfeed branch; final review rework starts the configured workflow with the persisted original requirements and feedback. Flowgraph-owned human gates still route inside Flowgraph and do not consume Taskfeed's final review feedback allowance.
+Successful Flowgraph runs use the same Taskfeed publication, final review gate and approval finalizer as native execution. Existing workflow-created PRs are reused only on the assigned Taskfeed branch; final review rework starts the configured workflow with the persisted original requirements and feedback. Flowgraph-owned human gates still route inside Flowgraph and do not consume Taskfeed's final review feedback allowance.
 
 ## Review artifacts
 
 Taskfeed supports two typed external review artifacts:
 
 - **Content artifact:** immutable text plus a canonical digest, published as a GitHub issue comment. Approval is bound to the gate, revision, run and exact published content digest. It requires no branch or PR.
-- **Commit artifact:** repository, draft PR number/URL and exact reviewed commit SHA, with the existing live local/remote SHA checks.
+- **Commit artifact:** repository, PR number/URL and exact reviewed commit SHA, with the existing live local/remote SHA checks.
 
 Flowgraph's current public `human_input` blocker does not expose a typed content artifact. Taskfeed therefore fails closed for plan-style gates until Flowgraph exposes the generic artifact contract; it does not infer stage or content from node names or prose. The minimal upstream extension is an optional `artifact` field on the human blocker using the same `{ type: "content", content, contentHash }` / `{ type: "commit", repository, pullRequestNumber, url, headSHA }` shape. Taskfeed's RPC schema already accepts and maps that field.
 

@@ -2020,7 +2020,7 @@ describe("scheduler and approval flows", () => {
     expect(base.source.comments.some((comment) => comment.body.includes("reconsider"))).toBe(false)
   })
 
-  it("invalidates a PR converted out of draft before a decision arrives", async () => {
+  it("keeps a review gate valid when only the pull request draft state changes", async () => {
     const { engine, store, executor, source } = await setup({ execution: "agent" })
     await engine.tick()
     executor.state = { state: "completed" }
@@ -2031,9 +2031,19 @@ describe("scheduler and approval flows", () => {
       headSHA: "abc123", headRef: waiting.workspace!.branch, draft: false,
     }]
     await engine.tick()
-    expect(await store.get(waiting.jobID)).toMatchObject({
-      status: "blocked", gate: { status: "stale" }, blocker: { code: "review_artifact_changed" },
+    const reviewed = (await store.list())[0]!
+    expect(reviewed).toMatchObject({
+      status: "awaiting_approval", gate: { status: "open" }, blocker: null,
     })
+    source.decisions = [{
+      id: 75,
+      author: "alice",
+      body: approvalCommand(reviewed.gate!.id, reviewed.gate!.revision),
+      createdAt: decisionTime,
+      updatedAt: decisionTime,
+    }]
+    await engine.tick()
+    expect((await store.list())[0]?.status).toBe("completed")
   })
 
   it("preserves publication-disabled Flowgraph completion without creating a PR", async () => {
@@ -2117,7 +2127,7 @@ describe("scheduler and approval flows", () => {
     expect(executor.startInputs.at(-1)?.objective).toBe(objective)
   })
 
-  it("opens a fresh commit review when the linked draft PR moves on the assigned branch", async () => {
+  it("opens a fresh commit review when the linked pull request moves on the assigned branch", async () => {
     const { engine, source, executor, workspace } = await setup({ execution: "workflow" })
     source.links = [
       { number: 7, url: "https://github.com/owner/repo/pull/7", state: "open", headSHA: "abc123", draft: true },
@@ -2471,7 +2481,7 @@ describe("scheduler and approval flows", () => {
     expect((await engine.snapshot()).jobs[0]?.blocker?.code).toBe("review_artifact_changed")
   })
 
-  it("refuses a Flowgraph review artifact that is not a draft", async () => {
+  it("opens a Flowgraph review gate for a regular pull request", async () => {
     const { engine, source, executor } = await setup({ execution: "workflow" })
     source.links = [
       { number: 7, url: "https://github.com/owner/repo/pull/7", state: "open", headSHA: "abc123", draft: false },
@@ -2492,9 +2502,14 @@ describe("scheduler and approval flows", () => {
     }
     await engine.tick()
     const job = (await engine.snapshot()).jobs[0]!
-    expect(job.status).toBe("blocked")
-    expect(job.blocker?.code).toBe("remote_artifact_not_draft")
-    expect(job.gate).toBeNull()
+    expect(job.status).toBe("awaiting_approval")
+    expect(job.blocker).toBeNull()
+    expect(job.gate).toMatchObject({
+      status: "open",
+      pullRequestNumber: 7,
+      remoteHeadSHA: "abc123",
+      artifact: { type: "commit", headSHA: "abc123" },
+    })
   })
 
   it("rechecks the remote SHA immediately before forwarding a persisted decision", async () => {

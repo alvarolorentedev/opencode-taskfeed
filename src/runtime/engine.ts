@@ -3262,35 +3262,6 @@ export class TaskfeedEngine {
       })
       return
     }
-    if (pull && pull.draft !== true) {
-      if (!(await this.releaseCapacity(job))) {
-        await this.blockReleaseUnconfirmed(job, "The linked GitHub pull request is not a draft")
-        return
-      }
-      await this.options.store.mutate(job.jobID, (current) => {
-        const patch = {
-          capacity: null,
-          publication: {
-            status: "local_only" as const,
-            branch: job.workspace?.branch,
-            pullRequestNumber: pull.number,
-            pullRequestURL: pull.url,
-            ...(pull.headSHA === undefined ? {} : { headSHA: pull.headSHA }),
-            error: "The linked pull request is not a draft",
-          },
-          blocker: {
-            code: "remote_artifact_not_draft",
-            message: "The linked GitHub pull request is not a draft",
-            at: this.now(),
-            action: "Mark the pull request as a draft or configure the workflow to create draft review artifacts.",
-          },
-          lastError: "Linked pull request is not a draft",
-        }
-        if (current.status === "blocked") return { ...current, ...patch, updatedAt: this.now() }
-        return transition(current, "blocked", "Linked pull request is not a draft", this.now(), patch)
-      })
-      return
-    }
     if (!state.exists || !headSHA || !state.clean || !pull || !pull.headSHA || pull.headRef !== job.workspace.branch) {
       const code = !state.exists || !headSHA
         ? "workspace_missing"
@@ -4319,11 +4290,12 @@ export class TaskfeedEngine {
         })
         return true
       }
-      if (issue.state === "open" && !job.pendingDecision?.admission && (job.status === "awaiting_approval" || job.completion) &&
-          (!associated || pull.state !== "open" || !pull.draft ||
+      if (issue.state === "open" && !job.pendingDecision?.admission &&
+          (job.status === "awaiting_approval" || job.completion) &&
+          (!associated || pull.state !== "open" ||
             (job.status === "awaiting_approval" && gate.status === "open" && pull.headSHA !== gate.remoteHeadSHA))) {
         const reason = associated
-          ? `PR #${pull.number} is ${pull.state}${pull.draft ? " (draft)" : ""} at ${pull.headSHA}; the saved review requires the open draft at ${gate.remoteHeadSHA}.`
+          ? `PR #${pull.number} is ${pull.state} at ${pull.headSHA}; the saved review requires the open pull request at ${gate.remoteHeadSHA}.`
           : `Could not verify the associated PR #${gate.pullRequestNumber} and worktree branch.`
         if (job.blocker?.code !== "review_artifact_changed" || job.blocker.message !== reason) {
           await this.invalidateReviewGate(job, gate, reason, backend)

@@ -2,7 +2,7 @@
 
 **Turn your GitHub backlog into AI coding agent work.**
 
-Label an issue. Let your existing OpenCode agents do the work. Review the draft PR.
+Label an issue. Let your existing OpenCode agents do the work. Review the pull request.
 
 Taskfeed is an open-source, native [OpenCode](https://opencode.ai/) plugin that turns authorized GitHub issues into scheduled agent jobs — without another coding platform, hosted runner or backlog.
 
@@ -23,7 +23,7 @@ Taskfeed connects the two. Keep requirements, feedback and approvals in GitHub; 
 flowchart LR
     A["GitHub issue<br/>agent-ready"] --> B["Taskfeed<br/>queue + worktree"]
     B --> C["OpenCode agent<br/>or Flowgraph workflow"]
-    C --> D["Draft PR"]
+    C --> D["Pull request"]
     D --> E{"External review"}
     E -->|Changes requested| C
     E -->|Approved| F["Done"]
@@ -41,7 +41,7 @@ In GitHub, reapply `agent-ready` from an authorized account or post `/taskfeed s
 - **Dependency-aware queues.** Queue work in advance with a `Depends on: #12` declaration; dependent jobs wait without consuming capacity until their prerequisites are verifiably complete.
 - **Your agents, your rules.** Run an existing OpenCode agent or an optional [Flowgraph](https://github.com/alvarolorentedev/opencode-flowgraph) multi-agent workflow. No prescribed development process.
 - **Parallel work without checkout conflicts.** Dedicated Git worktrees, project and server-wide concurrency limits, and recoverable job state.
-- **Review in GitHub.** Publish draft pull requests, approve an exact commit, or request changes directly on the issue. No automatic merge or deployment.
+- **Review in GitHub.** Publish pull requests, approve an exact commit, or request changes directly on the issue. No automatic merge or deployment.
 - **Native Kanban in OpenCode.** See queued, running, review, needs-attention and completed work in the TUI and Desktop, including an all-projects dashboard.
 
 **No additional model API for orchestration.** Polling, scheduling, publication and approval validation use no model tokens. Agent execution uses your configured OpenCode provider and its normal usage limits.
@@ -93,12 +93,12 @@ approvals:
 publication:
   enabled: false
   remote: origin
-  draft_pull_request: true
+  draft_pull_request: false
 ~~~
 
 Replace the GitHub login and choose an existing agent. Commit project-local configuration and agent definitions so they are available in worktrees. Your agent must commit the scoped changes and leave a clean worktree before publication; Taskfeed does not commit arbitrary dirty files.
 
-After verifying the repository, agent and authorized identities, set `publication.enabled: true` to opt into draft PRs.
+After verifying the repository, agent and authorized identities, set `publication.enabled: true` to opt into publication. Taskfeed creates a regular pull request by default; set `publication.draft_pull_request: true` to open drafts instead. Explicit `true` and `false` values are preserved, and existing pull requests keep their current draft state.
 
 ### 3. Start your first task
 
@@ -106,7 +106,7 @@ Open OpenCode in the canonical checkout, run `/taskfeed` (or open the Taskfeed v
 
 Create a small GitHub issue with an objective and acceptance criteria. Apply `agent-ready` from an authorized account. Taskfeed takes it from there.
 
-Review the draft PR, then copy the exact approval or request-changes command from the originating issue. Approve while the PR is still an open draft; merge separately after the Taskfeed job completes.
+Review the pull request, then copy the exact approval or request-changes command from the originating issue. Approve while the pull request is still open; merge separately after the Taskfeed job completes.
 
 ## Use multi-agent workflows with Flowgraph
 
@@ -137,7 +137,7 @@ Flowgraph integration is experimental. Native agent execution does not require F
 
 ## See it in action
 
-The [Taskfeed playground](https://github.com/alvarolorentedev/taskfeed-playground) is a real test repository. Follow [issue #7](https://github.com/alvarolorentedev/taskfeed-playground/issues/7) and [PR #8](https://github.com/alvarolorentedev/taskfeed-playground/pull/8) to see a developer/reviewer workflow, draft publication, requested changes, a revised commit and final approval.
+The [Taskfeed playground](https://github.com/alvarolorentedev/taskfeed-playground) is a real test repository. Follow [issue #7](https://github.com/alvarolorentedev/taskfeed-playground/issues/7) and [PR #8](https://github.com/alvarolorentedev/taskfeed-playground/pull/8) to see a developer/reviewer workflow, publication, requested changes, a revised commit and final approval.
 
 Use your own disposable repository for a first run.
 
@@ -147,7 +147,7 @@ Independent tools for the AI-assisted development lifecycle. Use one or combine 
 
 | Project | What it does |
 | --- | --- |
-| **Taskfeed** | Turn your backlog into agent jobs and reviewed draft PRs. |
+| **Taskfeed** | Turn your backlog into agent jobs and reviewed pull requests. |
 | **[Flowgraph](https://github.com/alvarolorentedev/opencode-flowgraph)** | Define repeatable multi-agent workflows, review loops, parallel execution and human gates. |
 | **[OpenCode Mobile](https://github.com/alvarolorentedev/opencode-mobile)** | Start and follow OpenCode sessions from Android and iOS. [Get the app](https://getopencode.app/). |
 | **[CloudLink](https://opencodecloud.link/)** | Share a local app with clients through an HTTPS preview link, without deploying, and execute the engineering workflow directly from their feedback. Optional subscription service. |

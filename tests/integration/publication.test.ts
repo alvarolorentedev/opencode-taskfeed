@@ -4,6 +4,8 @@ import os from "node:os"
 import path from "node:path"
 import { promisify } from "node:util"
 import { afterEach, describe, expect, it } from "vitest"
+
+const pem = (label: string) => ["-----", "BEGIN ", label, "-----"].join("")
 import { GitHubPublisher } from "../../src/workspaces/publication.js"
 import { NodeCommandRunner, type CommandRunner } from "../../src/util/process.js"
 import { MemoryLogger } from "../helpers/memory.js"
@@ -20,6 +22,7 @@ async function git(cwd: string, ...args: string[]): Promise<string> {
 
 class FakeGitHubClient {
   readonly pulls: Array<{ number: number; html_url: string; state: string; draft: boolean; head: { ref: string; sha: string }; base: { ref: string }; body?: string }> = []
+  readonly creates: Array<Record<string, unknown>> = []
   async api(endpoint: string, options?: { method?: string; body?: Record<string, unknown> }) {
     if (endpoint.includes("/pulls?state=open")) return this.pulls
     if (endpoint.match(/\/pulls\/\d+$/) && (!options?.method || options.method === "GET")) return this.pulls[0]
@@ -29,6 +32,7 @@ class FakeGitHubClient {
     }
     if (endpoint.endsWith("/pulls") && options?.method === "POST") {
       const body = options.body as Record<string, unknown>
+      this.creates.push(body)
       const pull = {
         number: 1,
         html_url: "https://github.com/owner/repo/pull/1",
@@ -46,7 +50,7 @@ class FakeGitHubClient {
   }
 }
 
-async function fixture() {
+async function fixture(options: { draftPullRequest?: boolean } = {}) {
   const root = await mkdtemp(path.join(os.tmpdir(), "taskfeed-publish-"))
   dirs.push(root)
   const remote = path.join(root, "remote.git")
@@ -87,6 +91,7 @@ async function fixture() {
     repository: "owner/repo",
     canonicalDirectory: repo,
     remote: "origin",
+    draftPullRequest: options.draftPullRequest ?? false,
     branchPrefix: "taskfeed/",
     protectedPaths: [".taskfeed.yaml", ".taskfeed/config.yaml", ".env", "**/.env", "*.key", "**/*.key"],
     generatedArtifacts: ["**/dist/**"],
@@ -117,8 +122,8 @@ describe("GitHub publication", () => {
     expect(outcome).toMatchObject({ status: "published", headSHA })
   })
 
-  it("pushes the Taskfeed branch, creates a draft PR and returns the exact remote SHA", async () => {
-    const { workspace, headSHA, publisher, repo } = await fixture()
+  it("creates a regular pull request by default with the expected GitHub arguments", async () => {
+    const { workspace, headSHA, publisher, client, repo } = await fixture()
     const result = await publisher.publish({
       jobID: "job-1",
       repository: "owner/repo",
@@ -135,7 +140,37 @@ describe("GitHub publication", () => {
     expect(result.status).toBe("published")
     expect(result.headSHA).toBe(headSHA)
     expect(result.pullRequestURL).toContain("/pull/1")
+    expect(client.creates).toHaveLength(1)
+    expect(client.creates[0]).toMatchObject({
+      title: "[Taskfeed] #1 Feature",
+      head: workspace.branch,
+      base: "main",
+      draft: false,
+    })
+    expect(client.creates[0]?.body).toContain("Taskfeed review for #1")
+    expect(client.creates[0]?.body).not.toContain("draft")
+    expect(client.pulls[0]?.draft).toBe(false)
     expect(await git(repo, "ls-remote", "--heads", "origin", workspace.branch)).toContain(headSHA)
+  })
+
+  it("creates a draft pull request only when explicitly configured", async () => {
+    const { workspace, headSHA, publisher, client } = await fixture({ draftPullRequest: true })
+    const result = await publisher.publish({
+      jobID: "job-draft",
+      repository: "owner/repo",
+      issueNumber: 1,
+      issueURL: "https://github.com/owner/repo/issues/1",
+      title: "Draft feature",
+      branch: workspace.branch,
+      baseSHA: workspace.baseSHA,
+      headSHA,
+      workspace,
+      summary: "Implemented the feature.",
+      evidence: [],
+    })
+    expect(result.status).toBe("published")
+    expect(client.creates[0]?.draft).toBe(true)
+    expect(client.pulls[0]?.draft).toBe(true)
   })
 
   it("blocks nested protected files, binary secrets, generated artifacts, renamed secrets and oversized files", async () => {
@@ -165,7 +200,7 @@ describe("GitHub publication", () => {
 
     await git(tree, "reset", "--hard", headSHA)
     await mkdir(path.join(tree, "assets"), { recursive: true })
-    await writeFile(path.join(tree, "assets", "blob.bin"), Buffer.from("\0-----BEGIN PRIVATE KEY-----\nMIIE\n\0"))
+    await writeFile(path.join(tree, "assets", "blob.bin"), Buffer.from("\0" + pem("PRIVATE KEY") + "\nMIIE\n\0"))
     await git(tree, "add", ".")
     await git(tree, "commit", "-qm", "binary secret")
     const binary = await publish(await git(tree, "rev-parse", "HEAD"))
@@ -225,7 +260,7 @@ describe("GitHub publication", () => {
         summary: "history",
         evidence: [],
       })
-    await writeFile(path.join(tree, "intermediate.key"), "-----BEGIN PRIVATE KEY-----\nMIIE\n")
+    await writeFile(path.join(tree, "intermediate.key"), pem("PRIVATE KEY") + "\nMIIE\n")
     await git(tree, "add", ".")
     await git(tree, "commit", "-qm", "unsafe intermediate")
     await git(tree, "rm", "-q", "intermediate.key")
@@ -298,6 +333,7 @@ describe("GitHub publication", () => {
       repository: "owner/repo",
       canonicalDirectory: repo,
       remote: "origin",
+      draftPullRequest: false,
       branchPrefix: "taskfeed/",
       protectedPaths: [".env", "**/.env"],
       generatedArtifacts: [],
@@ -337,6 +373,7 @@ describe("GitHub publication", () => {
       repository: "owner/repo",
       canonicalDirectory: repo,
       remote: "origin",
+      draftPullRequest: false,
       branchPrefix: "taskfeed/",
       protectedPaths: [".env", "**/.env"],
       generatedArtifacts: [],
@@ -358,10 +395,54 @@ describe("GitHub publication", () => {
     expect(result.error).toMatch(/truncated/i)
   })
 
-  it("refuses an existing pull request that is no longer a draft before changing the remote branch", async () => {
+  it.each([false, true])(
+    "reuses the same pull request after an external draft-state change (created draft: %s)",
+    async (createdDraft) => {
+      const { workspace, headSHA, publisher, client, tree } = await fixture({ draftPullRequest: createdDraft })
+      const input = {
+        jobID: "job-reuse-state",
+        repository: "owner/repo",
+        issueNumber: 1,
+        issueURL: "https://github.com/owner/repo/issues/1",
+        title: "Feature",
+        branch: workspace.branch,
+        baseSHA: workspace.baseSHA,
+        headSHA,
+        workspace,
+        summary: "created",
+        evidence: [],
+      }
+      expect((await publisher.publish(input)).status).toBe("published")
+      expect(client.pulls[0]!.draft).toBe(createdDraft)
+
+      client.pulls[0]!.draft = !createdDraft
+      await writeFile(path.join(tree, "next.txt"), "next\n")
+      await git(tree, "add", ".")
+      await git(tree, "commit", "-qm", "next")
+      const next = await git(tree, "rev-parse", "HEAD")
+      client.pulls[0]!.head.sha = next
+      const reused = await publisher.publish({
+        ...input,
+        headSHA: next,
+        summary: "reworked",
+        existingPullRequest: {
+          number: 1,
+          url: "https://github.com/owner/repo/pull/1",
+          headSHA,
+        },
+      })
+      expect(reused.status).toBe("published")
+      expect(reused.pullRequestNumber).toBe(1)
+      expect(client.pulls).toHaveLength(1)
+      expect(client.creates).toHaveLength(1)
+      expect(client.pulls[0]!.draft).toBe(!createdDraft)
+    },
+  )
+
+  it("refuses closed, retargeted and mismatched pull requests before changing the remote branch", async () => {
     const { workspace, headSHA, publisher, client, tree, repo } = await fixture()
     const input = {
-      jobID: "job-draft",
+      jobID: "job-identity",
       repository: "owner/repo",
       issueNumber: 1,
       issueURL: "https://github.com/owner/repo/issues/1",
@@ -370,23 +451,36 @@ describe("GitHub publication", () => {
       baseSHA: workspace.baseSHA,
       headSHA,
       workspace,
-      summary: "draft",
+      summary: "created",
       evidence: [],
     }
     expect((await publisher.publish(input)).status).toBe("published")
-    client.pulls[0]!.draft = false
     await writeFile(path.join(tree, "next.txt"), "next\n")
     await git(tree, "add", ".")
     await git(tree, "commit", "-qm", "next")
     const next = await git(tree, "rev-parse", "HEAD")
-    const reused = await publisher.publish({ ...input, headSHA: next })
-    expect(reused.status).toBe("failed")
-    expect(reused.error).toMatch(/not a draft/i)
+    client.pulls[0]!.head.sha = next
+    const reviewed = { number: 1, url: "https://github.com/owner/repo/pull/1", headSHA }
+
+    client.pulls[0]!.state = "closed"
+    const closed = await publisher.publish({ ...input, headSHA: next, existingPullRequest: reviewed })
+    expect(closed).toMatchObject({ status: "failed", error: expect.stringMatching(/not open/i) })
+
+    client.pulls[0]!.state = "open"
+    client.pulls[0]!.base.ref = "develop"
+    const retargeted = await publisher.publish({ ...input, headSHA: next })
+    expect(retargeted).toMatchObject({ status: "failed", error: expect.stringMatching(/target the expected/i) })
+
+    client.pulls[0]!.base.ref = "main"
+    client.pulls[0]!.number = 2
+    const mismatched = await publisher.publish({ ...input, headSHA: next, existingPullRequest: reviewed })
+    expect(mismatched).toMatchObject({ status: "failed", error: expect.stringMatching(/previously reviewed/i) })
+
     expect(await git(repo, "ls-remote", "--heads", "origin", workspace.branch)).toContain(headSHA)
     expect(await git(repo, "ls-remote", "--heads", "origin", workspace.branch)).not.toContain(next)
   })
 
-  it("reuses the exact draft when GitHub created it but Taskfeed lost the response", async () => {
+  it("reuses the exact pull request when GitHub created it but Taskfeed lost the response", async () => {
     const { workspace, headSHA, publisher, client, repo } = await fixture()
     const original = client.api.bind(client)
     let createCalls = 0
@@ -408,6 +502,7 @@ describe("GitHub publication", () => {
     expect(await publisher.publish(input)).toMatchObject({ status: "published", pullRequestNumber: 1, headSHA })
     expect(createCalls).toBe(1)
     expect(client.pulls).toHaveLength(1)
+    expect(client.pulls[0]?.draft).toBe(false)
   })
 
   it("scans outgoing history even when the candidate already exists on the remote branch", async () => {
@@ -426,7 +521,7 @@ describe("GitHub publication", () => {
     expect(client.pulls).toHaveLength(0)
   })
 
-  it("reuses the existing draft PR and refuses protected paths", async () => {
+  it("reuses the same pull request on rework and refuses protected paths", async () => {
     const { workspace, headSHA, publisher, tree } = await fixture()
     const first = await publisher.publish({
       jobID: "job-2",

@@ -89,7 +89,7 @@ class FakeWorkspace implements WorkspaceProvider {
 }
 
 describe.skipIf(!enabled)("real GitHub disposable repository", () => {
-  it("runs intake, draft publication, rework, approval and cleanup", async () => {
+  it("runs intake, publication, rework, approval and cleanup", async () => {
     const root = await mkdtemp(path.join(os.tmpdir(), "taskfeed-real-github-"))
     const clone = path.join(root, "repo")
     const worktree = path.join(root, "worktree")
@@ -149,6 +149,7 @@ describe.skipIf(!enabled)("real GitHub disposable repository", () => {
         repository: repository!,
         canonicalDirectory: clone,
         remote: "origin",
+        draftPullRequest: config.publication.draft_pull_request,
         branchPrefix: "taskfeed/",
         protectedPaths: config.publication.protected_paths,
         generatedArtifacts: config.publication.generated_artifacts,
@@ -237,9 +238,9 @@ describe.skipIf(!enabled)("real GitHub disposable repository", () => {
       expect(waiting.status, JSON.stringify({ job: waiting, controls: afterRetry.controls, warnings: afterRetry.warnings })).toBe("awaiting_approval")
       pullNumber = waiting.gate?.pullRequestNumber
       expect(pullNumber).toBeDefined()
-      const draft = JSON.parse(await gh("pr", "view", String(pullNumber), "--repo", repository!, "--json", "isDraft,headRefOid")) as { isDraft: boolean; headRefOid: string }
-      expect(draft.isDraft).toBe(true)
-      expect(draft.headRefOid).toBe(waiting.commitSHA)
+      const pull = JSON.parse(await gh("pr", "view", String(pullNumber), "--repo", repository!, "--json", "isDraft,headRefOid")) as { isDraft: boolean; headRefOid: string }
+      expect(pull.isDraft).toBe(false)
+      expect(pull.headRefOid).toBe(waiting.commitSHA)
 
       const reused = await publisher.publish({
         jobID: waiting.jobID,
@@ -251,7 +252,7 @@ describe.skipIf(!enabled)("real GitHub disposable repository", () => {
         baseSHA,
         headSHA: waiting.commitSHA!,
         workspace,
-        summary: "Reused draft",
+        summary: "Reused pull request",
         evidence: [],
       })
       expect(reused.pullRequestNumber).toBe(pullNumber)
@@ -287,7 +288,7 @@ describe.skipIf(!enabled)("real GitHub disposable repository", () => {
       expect(await readFile(pendingFile, "utf8")).toContain("preserved work from attempt one")
       const receipts = await source.readDecisions({ task: { repository: repository!, issueNumber } })
       expect(receipts.filter((comment) => comment.body.includes("Taskfeed retry succeeded"))).toHaveLength(1)
-      console.info(`Verified disposable issue #${issueNumber}, draft PR #${pullNumber}, two attempts, restart, publication retry and external review.`)
+      console.info(`Verified disposable issue #${issueNumber}, PR #${pullNumber}, two attempts, restart, publication retry and external review.`)
     } finally {
       if (!pullNumber) {
         const open = JSON.parse(await gh("pr", "list", "--repo", repository!, "--head", branch, "--state", "open", "--json", "number").catch(() => "[]")) as Array<{ number: number }>

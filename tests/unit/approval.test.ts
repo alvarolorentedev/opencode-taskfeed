@@ -222,10 +222,32 @@ describe("approval commands", () => {
       validateDecision({ ...base, currentPullRequest: { ...pull, state: "closed" } }),
     ).toThrow(/no longer open/)
     expect(() =>
-      validateDecision({ ...base, currentPullRequest: { ...pull, draft: false } }),
-    ).toThrow(/not a draft/)
+      validateDecision({ ...base, currentPullRequest: { ...pull, state: "merged" } }),
+    ).toThrow(/no longer open/)
+    expect(() =>
+      validateDecision({ ...base, currentPullRequest: { ...pull, number: 2 } }),
+    ).toThrow(/no longer points/)
+    expect(() =>
+      validateDecision({ ...base, currentPullRequest: { ...pull, url: "https://github.com/owner/repo/pull/2" } }),
+    ).toThrow(/no longer points/)
     expect(() => validateDecision({ ...base, currentHeadSHA: "different" })).toThrow(/worktree HEAD/)
     expect(() => validateDecision({ ...base, currentPullRequest: undefined })).toThrow(/could not verify/)
+  })
+
+  it("accepts the same reviewed commit whether the pull request is a draft or regular", () => {
+    const { job: current, gate } = awaiting()
+    for (const draft of [true, false]) {
+      expect(
+        validateDecision({
+          job: current,
+          gate,
+          comment: comment(approvalCommand(gate.id, gate.revision)),
+          authorizedUsers: ["alice"],
+          currentHeadSHA: "abc123",
+          currentPullRequest: { ...pull, draft },
+        }).decision.kind,
+      ).toBe("approved")
+    }
   })
 
   it("rejects duplicate decision comments", () => {
