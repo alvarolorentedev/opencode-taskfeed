@@ -162,7 +162,9 @@ export class TaskfeedEngine {
     for (const job of current) {
       const previousStatus = previousMap.get(job.jobID)
       if (previousStatus === undefined) return true
-      if (previousStatus !== job.status && !isTerminal(job.status) && job.status !== "blocked") {
+      // Genuine state changes are activity, including terminal and blocked
+      // outcomes. Cancellation is an explicit control, not discovery activity.
+      if (previousStatus !== job.status && job.status !== "cancelled") {
         return true
       }
     }
@@ -174,7 +176,7 @@ export class TaskfeedEngine {
     let desired: number
     if (jobs.some((job) => job.status === "awaiting_approval" && job.gate?.status === "open")) {
       desired = 15_000
-    } else if (jobs.some((job) => ["queued", "starting", "running", "paused"].includes(job.status))) {
+    } else if (jobs.some((job) => ["queued", "starting", "running"].includes(job.status))) {
       desired = 30_000
     } else if (this.lastMeaningfulActivityAt !== null && now - this.lastMeaningfulActivityAt < 300_000) {
       desired = 60_000
@@ -304,8 +306,11 @@ export class TaskfeedEngine {
       }
       if (enabled && !settings.paused && this.prepared) {
         if (this.pollFailures === 0 && this.nextPollAt > 0) {
-          const candidate = now + this.computePollIntervalMs(now, jobs, config.scheduler.poll_interval_seconds)
-          if (candidate < this.nextPollAt) this.nextPollAt = candidate
+          const intervalMs = this.computePollIntervalMs(now, jobs, config.scheduler.poll_interval_seconds)
+          const candidate = now + intervalMs
+          if (candidate < this.nextPollAt) {
+            this.nextPollAt = candidate
+          }
         }
         const beforePollStates = jobs.map((job) => ({ jobID: job.jobID, status: job.status }))
         if (now >= this.nextPollAt) await this.poll(loaded.backends, jobs)
@@ -2358,7 +2363,8 @@ export class TaskfeedEngine {
       this.pollError = null
       if (admittedAny) this.lastMeaningfulActivityAt = now
       const postJobs = await this.options.store.list()
-      this.nextPollAt = now + this.computePollIntervalMs(now, postJobs, backend.config.config.scheduler.poll_interval_seconds)
+      const interval = this.computePollIntervalMs(now, postJobs, backend.config.config.scheduler.poll_interval_seconds)
+      this.nextPollAt = now + interval
     } catch (error) {
       this.pollFailures = Math.min(this.pollFailures + 1, 4)
       const delaySeconds = Math.min(
