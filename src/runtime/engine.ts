@@ -253,7 +253,7 @@ export class TaskfeedEngine {
           }
           if (isTerminal(job.status)) {
             await this.releaseCapacity(job)
-            if ((job.status === "completed" || job.externalOutcome?.kind === "closed") && job.resultCommentID === undefined) {
+            if ((job.status === "completed" || job.externalOutcome !== undefined) && job.resultCommentID === undefined) {
               await this.publishResult(job, loaded.backends, job.externalOutcome?.message ?? job.gate?.summary ?? job.completion?.summary ?? "Execution completed", job.gate?.evidence ?? job.completion?.evidence ?? [])
             }
             return
@@ -884,7 +884,7 @@ export class TaskfeedEngine {
           summary: current.completion?.summary ?? current.recovery?.summary,
         } : undefined,
         externalOutcome: undefined,
-        ...(current.externalOutcome?.kind === "closed" ? { resultCommentID: undefined } : {}),
+        ...(current.externalOutcome !== undefined ? { resultCommentID: undefined } : {}),
         ...(overLimit ? { extraAttemptsUsed: current.extraAttemptsUsed + 1 } : {}),
       }),
     )
