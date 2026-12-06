@@ -1,7 +1,8 @@
 {
   "$schema": "https://opencode.ai/config.json",
   "plugins": [
-    "./",
+    // The installed Taskfeed runtime is shared by the canonical checkout and its worktrees.
+    "{file:~/.config/taskfeed/runtime-plugin}",
     "@alvarolorentedev/opencode-flowgraph"
   ],
   "commands": {
