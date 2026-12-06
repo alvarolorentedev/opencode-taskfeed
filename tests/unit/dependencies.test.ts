@@ -24,6 +24,7 @@ class FakeDependencySource implements DependencySource {
   readonly pulls = new Map<number, PullRequestInfo>()
   readonly issueErrors = new Map<number, Error>()
   readonly linkErrors = new Map<number, Error>()
+  linkedReads = 0
   async getDependencyIssue(repository: string, issueNumber: number): Promise<DependencyIssueSnapshot> {
     const error = this.issueErrors.get(issueNumber)
     if (error) throw error
@@ -32,6 +33,7 @@ class FakeDependencySource implements DependencySource {
     return { ...value, repository, number: issueNumber }
   }
   async listLinkedPullRequests(_repository: string, issueNumber: number): Promise<readonly LinkedPullRequest[]> {
+    this.linkedReads += 1
     const error = this.linkErrors.get(issueNumber)
     if (error) throw error
     return this.links.get(issueNumber) ?? []
@@ -41,11 +43,28 @@ class FakeDependencySource implements DependencySource {
   }
 }
 
-function job(status: DependencyLocalJob["status"], pull?: { gate?: number; publication?: number }): DependencyLocalJob {
+type PullRecord = number | { number: number; url?: string }
+
+function recordedPull(value: PullRecord | undefined) {
+  if (value === undefined) return null
+  const number = typeof value === "number" ? value : value.number
+  const url = typeof value === "number" ? undefined : value.url
+  return { pullRequestNumber: number, ...(url === undefined ? {} : { pullRequestURL: url }) }
+}
+
+function pull(
+  number: number,
+  state: PullRequestInfo["state"],
+  url = `https://github.com/owner/repo/pull/${number}`,
+): PullRequestInfo {
+  return { number, url, state, headSHA: "c".repeat(40), draft: false }
+}
+
+function job(status: DependencyLocalJob["status"], pull?: { gate?: PullRecord; publication?: PullRecord }): DependencyLocalJob {
   return {
     status,
-    gate: pull?.gate === undefined ? null : ({ pullRequestNumber: pull.gate } as DependencyLocalJob["gate"]),
-    publication: pull?.publication === undefined ? null : ({ pullRequestNumber: pull.publication } as DependencyLocalJob["publication"]),
+    gate: recordedPull(pull?.gate) as DependencyLocalJob["gate"],
+    publication: recordedPull(pull?.publication) as DependencyLocalJob["publication"],
   }
 }
 
@@ -181,6 +200,67 @@ describe("dependency evaluation", () => {
       findJob: async () => job("completed", { gate: 30 }),
     })
     expect(satisfied.blockers).toEqual([])
+  })
+
+  it("waits for an unmerged recorded implementation even when a timeline link is merged", async () => {
+    const source = new FakeDependencySource()
+    source.issues.set(14, snapshot(14, "closed", { reason: "completed" }))
+    source.links.set(14, [
+      { number: 9, url: "https://github.com/owner/repo/pull/9", state: "merged" },
+      { number: 30, url: "https://github.com/owner/repo/pull/30", state: "open" },
+    ])
+    source.pulls.set(30, pull(30, "open"))
+    const state = await evaluate({
+      source,
+      body: "Depends on: #14",
+      findJob: async () => job("completed", { gate: { number: 30, url: "https://github.com/owner/repo/pull/30" } }),
+    })
+    expect(state.blockers).toHaveLength(1)
+    expect(state.blockers[0]?.issueNumber).toBe(14)
+    expect(state.blockers[0]?.reason).toContain("recorded implementation pull request #30 is not merged")
+    expect(source.linkedReads).toBe(0)
+  })
+
+  it("prefers a merged recorded implementation over unmerged timeline links", async () => {
+    const source = new FakeDependencySource()
+    source.issues.set(14, snapshot(14, "closed", { reason: "completed" }))
+    source.links.set(14, [{ number: 9, url: "https://github.com/owner/repo/pull/9", state: "open" }])
+    source.pulls.set(30, pull(30, "merged"))
+    const state = await evaluate({
+      source,
+      body: "Depends on: #14",
+      findJob: async () => job("completed", { gate: { number: 30, url: "https://github.com/owner/repo/pull/30" } }),
+    })
+    expect(state.blockers).toEqual([])
+    expect(source.linkedReads).toBe(0)
+  })
+
+  it("never satisfies a recorded pull request whose refreshed identity differs", async () => {
+    const source = new FakeDependencySource()
+    source.issues.set(14, snapshot(14, "closed", { reason: "completed" }))
+    const recorded = { number: 30, url: "https://github.com/owner/repo/pull/30" }
+    const evaluateRecorded = async () =>
+      await evaluate({
+        source,
+        body: "Depends on: #14",
+        findJob: async () => job("completed", { gate: recorded }),
+      })
+    const reason = (blockers: Awaited<ReturnType<typeof evaluate>>["blockers"]) => blockers[0]?.reason ?? ""
+
+    source.pulls.set(30, pull(31, "merged"))
+    expect(reason((await evaluateRecorded()).blockers)).toContain("no longer matches the recorded repository, number or URL")
+
+    source.pulls.set(30, pull(30, "merged", "https://github.com/other/repo/pull/30"))
+    expect(reason((await evaluateRecorded()).blockers)).toContain("no longer matches the recorded repository, number or URL")
+
+    source.pulls.set(30, pull(30, "merged"))
+    const mismatchedURL = await evaluate({
+      source,
+      body: "Depends on: #14",
+      findJob: async () =>
+        job("completed", { gate: { number: 30, url: "https://github.com/owner/repo/pull/31" } }),
+    })
+    expect(reason(mismatchedURL.blockers)).toContain("no longer matches the recorded repository, number or URL")
   })
 
   it("allows an explicitly closed non-code prerequisite only without unfinished local work", async () => {

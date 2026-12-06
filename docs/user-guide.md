@@ -161,18 +161,20 @@ Depends on: #12, #14
 - Self-dependencies and cycles among reachable open declarations are reported. Traversal is bounded and stays within the configured repository.
 - Issues without a declaration are scheduled exactly as before.
 
-Taskfeed refreshes dependency evidence at most every 30 seconds per queued job, and immediately on explicit refresh or manual dispatch. A temporary GitHub failure keeps the job waiting; it never counts as completion. A prerequisite satisfies a dependency only when it is closed and one of these completion rules holds:
+Taskfeed refreshes dependency evidence at most every 30 seconds per queued job. The `/taskfeed-refresh` server command forces an immediate re-read; the TUI `/taskfeed refresh` only asks the scheduler to poll sooner. A temporary GitHub failure keeps the job waiting; it never counts as completion. A prerequisite satisfies a dependency only when it is closed and one of these completion rules holds. "Closed successfully" means closed as completed or legacy closed without a state reason:
 
 | Prerequisite state | Satisfies? |
 |---|---|
 | Open, reopened, missing or inaccessible | No |
 | Closed as not planned or duplicate | No |
 | Closed with an unrecognized, reopened or otherwise unresolved state reason | No |
-| Closed as completed (or legacy closed without a reason) with a live, same-repository associated pull request that is merged | Yes |
-| Closed as completed (or legacy closed without a reason), no associated pull request, and no non-completed Taskfeed job for that issue | Yes: explicitly closed non-code or manual completion |
-| Associated pull requests exist but none is live-merged | No |
+| Closed successfully with a pull request recorded by its own Taskfeed gate or publication that is freshly verified as merged in this repository with matching number and URL | Yes, even when its Taskfeed job is not completed |
+| Closed successfully with recorded Taskfeed pull requests, none freshly verified merged, including any that is missing, unverifiable, not merged, or no longer matches the recorded repository, number or URL | No |
+| Closed successfully with no recorded Taskfeed pull request and a live, same-repository timeline cross-reference that is merged | Yes |
+| Closed successfully with no recorded Taskfeed pull request, timeline cross-references exist but none is merged | No |
+| Closed successfully with no recorded Taskfeed pull request, no timeline cross-references, and no non-completed Taskfeed job for that issue | Yes: explicitly closed non-code or manual completion |
 
-Associated pull requests are the prerequisite's live timeline cross-references plus any pull request recorded by that issue's own Taskfeed gate or publication. A label, including `agent-completed`, or a Taskfeed job status alone never proves a merge. A closed issue with a merged pull request still satisfies even when its Taskfeed job is not completed; a closed issue whose pull request is not merged never does.
+A pull request recorded by the prerequisite's own Taskfeed gate or publication is authoritative. Taskfeed re-fetches it and requires the same repository, number and any recorded URL; a merged timeline cross-reference cannot override it, because an incidental merged link does not prove the recorded implementation was integrated. Only when no Taskfeed pull request is recorded does Taskfeed fall back to live same-repository timeline cross-references. Foreign links are ignored. A label, including `agent-completed`, or a Taskfeed job status alone never proves a merge. A closed issue with a verified merged recorded pull request still satisfies even when its Taskfeed job is not completed; a closed issue whose recorded pull request is not merged never does.
 
 While waiting:
 

@@ -41,8 +41,70 @@ function blocker(issueNumber: number | null, reason: string): DependencyBlocker 
   return { issueNumber, reason: reason.slice(0, MAX_REASON_LENGTH) }
 }
 
+function normalizePullURL(url: string): string {
+  return url.trim().replace(/\/+$/u, "").toLowerCase()
+}
+
 function sameRepositoryPull(url: string, repository: string, number: number): boolean {
-  return url.toLowerCase() === `https://github.com/${repository.toLowerCase()}/pull/${number}`
+  return normalizePullURL(url) === normalizePullURL(`https://github.com/${repository}/pull/${number}`)
+}
+
+interface RecordedPull {
+  readonly number: number
+  readonly urls: readonly string[]
+}
+
+/** Gate and publication pointers recorded by a prerequisite's own Taskfeed job. */
+function recordedPulls(local: DependencyLocalJob | undefined): RecordedPull[] {
+  const byNumber = new Map<number, Set<string>>()
+  const add = (number: number | undefined, url: string | undefined) => {
+    if (number === undefined) return
+    const urls = byNumber.get(number) ?? new Set<string>()
+    if (url !== undefined) urls.add(url)
+    byNumber.set(number, urls)
+  }
+  add(local?.gate?.pullRequestNumber, local?.gate?.pullRequestURL)
+  add(local?.publication?.pullRequestNumber, local?.publication?.pullRequestURL)
+  return [...byNumber.entries()]
+    .sort(([left], [right]) => left - right)
+    .map(([number, urls]) => ({ number, urls: [...urls] }))
+}
+
+type RecordedPullCheck =
+  | { readonly number: number; readonly merged: true }
+  | { readonly number: number; readonly merged: false; readonly reason: string }
+
+/**
+ * A recorded implementation pull request is authoritative: only a fresh,
+ * identity-matching, merged pull request can represent integration.
+ */
+async function verifyRecordedPull(
+  repository: string,
+  recorded: RecordedPull,
+  source: DependencySource,
+  signal: AbortSignal | undefined,
+): Promise<RecordedPullCheck> {
+  try {
+    const fresh = await source.getPullRequest(repository, recorded.number, signal)
+    if (!fresh) return { number: recorded.number, merged: false, reason: "could not be found" }
+    if (
+      fresh.number !== recorded.number ||
+      !sameRepositoryPull(fresh.url, repository, recorded.number) ||
+      (recorded.urls.length > 0 &&
+        !recorded.urls.some((url) => normalizePullURL(url) === normalizePullURL(fresh.url)))
+    ) {
+      return {
+        number: recorded.number,
+        merged: false,
+        reason: "no longer matches the recorded repository, number or URL",
+      }
+    }
+    return fresh.state === "merged"
+      ? { number: recorded.number, merged: true }
+      : { number: recorded.number, merged: false, reason: "is not merged" }
+  } catch (error) {
+    return { number: recorded.number, merged: false, reason: `could not be verified: ${errorMessage(error)}` }
+  }
 }
 
 /**
@@ -146,9 +208,36 @@ export async function evaluateDependencies(input: DependencyEvaluationInput): Pr
       blockers.push(blocker(reference, `local Taskfeed state could not be read: ${errorMessage(error)}`))
       continue
     }
-    const recorded = new Set<number>()
-    if (local?.gate?.pullRequestNumber !== undefined) recorded.add(local.gate.pullRequestNumber)
-    if (local?.publication?.pullRequestNumber !== undefined) recorded.add(local.publication.pullRequestNumber)
+    const recorded = recordedPulls(local)
+    if (recorded.length > 0) {
+      // A recorded Taskfeed artifact is authoritative; timeline links cannot
+      // stand in for an unmerged or unverifiable recorded implementation.
+      const checks: Extract<RecordedPullCheck, { merged: false }>[] = []
+      let satisfied = false
+      for (const pull of recorded) {
+        const check = await verifyRecordedPull(repository, pull, source, signal)
+        if (check.merged) {
+          satisfied = true
+          break
+        }
+        checks.push(check)
+      }
+      if (satisfied) continue
+      const allUnmerged = checks.every((check) => check.reason === "is not merged")
+      blockers.push(
+        blocker(
+          reference,
+          allUnmerged
+            ? `is closed but its recorded implementation ${
+                checks.length === 1 ? "pull request" : "pull requests"
+              } ${checks.map((check) => `#${check.number}`).join(", ")} ${checks.length === 1 ? "is" : "are"} not merged`
+            : `is closed but its recorded implementation ${
+                checks.length === 1 ? "pull request" : "pull requests"
+              } ${checks.map((check) => `#${check.number} ${check.reason}`).join("; ")}`,
+        ),
+      )
+      continue
+    }
 
     let links: readonly LinkedPullRequest[]
     try {
@@ -157,43 +246,23 @@ export async function evaluateDependencies(input: DependencyEvaluationInput): Pr
       blockers.push(blocker(reference, `is closed but its associated pull requests could not be verified: ${errorMessage(error)}`))
       continue
     }
-    const live = new Map<number, LinkedPullRequest>()
-    const merged = new Set<number>()
+    const associated = new Set<number>()
+    let merged = false
     for (const link of links) {
       if (!Number.isSafeInteger(link.number) || link.number <= 0) continue
       if (!sameRepositoryPull(link.url, repository, link.number)) continue
-      live.set(link.number, link)
-      if (link.state === "merged") merged.add(link.number)
+      associated.add(link.number)
+      if (link.state === "merged") merged = true
     }
-    let verificationError: string | undefined
-    for (const number of recorded) {
-      if (merged.has(number)) continue
-      try {
-        const pull = await source.getPullRequest(repository, number, signal)
-        if (!pull) {
-          verificationError = `pull request #${number} could not be found`
-          break
-        }
-        live.set(number, pull)
-        if (pull.state === "merged") merged.add(number)
-      } catch (error) {
-        verificationError = `pull request #${number} could not be verified: ${errorMessage(error)}`
-        break
-      }
-    }
-    if (verificationError) {
-      blockers.push(blocker(reference, verificationError))
-      continue
-    }
-    if (merged.size > 0) continue
-    const associated = [...new Set([...live.keys(), ...recorded])].sort((left, right) => left - right)
-    if (associated.length > 0) {
+    if (merged) continue
+    if (associated.size > 0) {
       blockers.push(
         blocker(
           reference,
-          `is closed but ${associated.length === 1 ? "pull request" : "pull requests"} ${associated
+          `is closed but ${associated.size === 1 ? "pull request" : "pull requests"} ${[...associated]
+            .sort((left, right) => left - right)
             .map((number) => `#${number}`)
-            .join(", ")} ${associated.length === 1 ? "is" : "are"} not merged`,
+            .join(", ")} ${associated.size === 1 ? "is" : "are"} not merged`,
         ),
       )
       continue
