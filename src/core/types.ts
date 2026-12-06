@@ -21,6 +21,9 @@ export const JobStatusSchema = z.enum([
 ])
 export type JobStatus = z.infer<typeof JobStatusSchema>
 
+export const JobPrioritySchema = z.enum(["high", "normal", "low"])
+export type JobPriority = z.infer<typeof JobPrioritySchema>
+
 export const ExecutionModeSchema = z.object({
   type: z.enum(["agent", "workflow"]),
   name: z.string().min(1),
@@ -198,6 +201,24 @@ export const BlockerSchema = z.object({
 })
 export type Blocker = z.infer<typeof BlockerSchema>
 
+export const DependencyBlockerSchema = z.object({
+  /** The prerequisite issue, or null when the declaration itself is invalid. */
+  issueNumber: z.number().int().positive().nullable(),
+  reason: z.string().min(1).max(500),
+})
+export type DependencyBlocker = z.infer<typeof DependencyBlockerSchema>
+
+/**
+ * Fresh dependency evidence for queued work. Waiting is a normal queue state:
+ * it never blocks the job, consumes capacity or increments attempts.
+ */
+export const DependencyStateSchema = z.object({
+  declared: z.array(z.number().int().positive()),
+  checkedAt: z.number().int().nonnegative(),
+  blockers: z.array(DependencyBlockerSchema),
+})
+export type DependencyState = z.infer<typeof DependencyStateSchema>
+
 const ExternalOutcomeSchema = z.object({
   kind: z.enum(["merged", "closed", "missing"]),
   message: z.string().min(1),
@@ -233,6 +254,7 @@ export const JobSchema = z.object({
   admission: AdmissionAuthorizationSchema.optional(),
   originalRequirements: z.object({ bodyHash: z.string(), body: z.string().max(8_000) }).optional(),
   status: JobStatusSchema,
+  priority: JobPrioritySchema.default("normal"),
   revision: z.number().int().nonnegative(),
   attempts: z.number().int().nonnegative(),
   feedbackIterations: z.number().int().nonnegative(),
@@ -266,6 +288,7 @@ export const JobSchema = z.object({
   startedAt: z.number().int().nonnegative().optional(),
   completedAt: z.number().int().nonnegative().optional(),
   retryAt: z.number().int().nonnegative().optional(),
+  dependencies: DependencyStateSchema.optional(),
   lastError: z.string().optional(),
   resultCommentID: z.number().int().positive().optional(),
   blockerCommentHash: z.string().optional(),
@@ -345,6 +368,7 @@ export const JobViewSchema = z.object({
   jobID: z.string(),
   task: JobTaskSchema,
   status: JobStatusSchema,
+  priority: JobPrioritySchema.default("normal"),
   revision: z.number().int().nonnegative(),
   attempts: z.number().int().nonnegative(),
   feedbackIterations: z.number().int().nonnegative(),
@@ -510,6 +534,11 @@ export interface IssueSummary {
   readonly title: string
   readonly url: string
   readonly updatedAt: string
+  readonly labels: readonly string[]
+}
+
+export interface IssueState {
+  readonly state: "open" | "closed" | "missing"
   readonly labels: readonly string[]
 }
 

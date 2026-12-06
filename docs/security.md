@@ -72,6 +72,7 @@ Issue content is delimited and labeled untrusted, but prompt boundaries are not 
 - no automatic permission approval;
 - canonical-only policy provenance;
 - explicit enqueue/approval allowlists;
+- dependency declarations parsed as fixed-format data: they can only reference same-repository issues, never grant authorization, enqueue work or direct an agent;
 - isolated worktrees and session restrictions;
 - no automatic merge/deploy.
 

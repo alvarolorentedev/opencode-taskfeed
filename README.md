@@ -38,6 +38,7 @@ In GitHub, reapply `agent-ready` from an authorized account or post `/taskfeed s
 ## Why Taskfeed?
 
 - **Backlog-driven agentic coding.** Explicitly authorize issues with a label and let Taskfeed schedule them.
+- **Dependency-aware queues.** Queue work in advance with a `Depends on: #12` declaration; dependent jobs wait without consuming capacity until their prerequisites are verifiably complete.
 - **Your agents, your rules.** Run an existing OpenCode agent or an optional [Flowgraph](https://github.com/alvarolorentedev/opencode-flowgraph) multi-agent workflow. No prescribed development process.
 - **Parallel work without checkout conflicts.** Dedicated Git worktrees, project and server-wide concurrency limits, and recoverable job state.
 - **Review in GitHub.** Publish pull requests, approve an exact commit, or request changes directly on the issue. No automatic merge or deployment.

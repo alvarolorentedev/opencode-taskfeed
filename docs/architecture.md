@@ -23,14 +23,14 @@ Taskfeed and Flowgraph are sibling OpenCode plugins. Neither requires the other.
 
 ```text
 src/
-  core/              portable contracts, state machine, approval parser, comments
+  core/              portable contracts, state machine, dependency parser, approval parser, comments
   config/            strict YAML schema, repository discovery
   storage/           native KV job store, leases, global capacity
   sources/github/    gh CLI adapter
   executors/native/  existing OpenCode agent execution
   executors/flowgraph/ Flowgraph RPC adapter + worktree location worker
   workspaces/        OpenCode worktrees, Git branches, publication
-  runtime/           plugin lifecycle, scheduler, job reconciliation, RPC actions
+  runtime/           plugin lifecycle, scheduler, dependency eligibility, job reconciliation, RPC actions
   tui.tsx            native OpenCode TUI page
   rpc.ts             shared typed RPC contract
   index.ts           server plugin entry
@@ -63,7 +63,7 @@ discovered → queued → starting → running → awaiting_approval → complet
                            └─ cancelled
 ```
 
-Jobs store stable task identity, admission authorization evidence, idempotency key, execution provider, attempts, workspace/branch, native session or Flowgraph run identity, gate identity and revision, reviewed artifact, capacity token+generation and recovery errors. Native storage is the durable source of truth for execution ownership. GitHub is the source of truth for requirements and external decisions.
+Jobs store stable task identity, admission authorization evidence, idempotency key, execution provider, attempts, workspace/branch, native session or Flowgraph run identity, gate identity and revision, reviewed artifact, capacity token+generation, recovery errors and optional dependency evidence. Native storage is the durable source of truth for execution ownership. GitHub is the source of truth for requirements and external decisions.
 
 Discovery, admission and context loading are separate contracts. `listReady` discovers candidates. `authorizeAdmission` re-reads the open issue, current labels and active timeline immediately before the durable admission boundary and returns actor/label-event evidence. `loadContext` reloads an already admitted issue without requiring the consumed ready label. Label consumption therefore cannot revoke the job's own authorization. Queued work is withdrawn when eligibility disappears; admitted work keeps its provenance and is blocked if its issue closes or context identity changes. Legacy jobs created before admission evidence was persisted are treated as previously admitted from their durable task fields; new jobs always store the full evidence.
 
@@ -77,11 +77,13 @@ Only the canonical owner polls and dispatches. Each tick:
 2. loads trusted configuration and prepares the GitHub/execution adapters;
 3. processes queued TUI controls;
 4. reconciles capacity and active jobs;
-5. polls GitHub at the configured interval;
-6. dispatches queued jobs while respecting project/global capacity;
+5. polls GitHub on the adaptive interval (15 seconds for an open review gate, 30 seconds for queued/starting/running work, 60 seconds for five minutes after genuine activity, otherwise the configured maximum, clamped to a 5-second minimum);
+6. refreshes dependency evidence for queued jobs and dispatches them while respecting project/global capacity;
 7. synchronizes labels and pending external decisions.
 
 Only the canonical checkout can acquire the scheduler lease or execute a tick. Worktree observers reject enable/disable, pause, refresh, dispatch, cancel, retry, cleanup and workflow-control requests with an actionable error; they never execute those controls locally. The public engine and service entry points enforce this independently of startup.
+
+Dependency eligibility is a small deterministic check inside this scheduler, not a second workflow engine. A queued issue's `Depends on:` declaration is parsed as data; same-repository snapshots and live pull-request state are refreshed at most every 30 seconds per job, and the decision is persisted with the job before dispatch. Waiting jobs receive no capacity and no attempt increment, and their queue reason names the blocking issues. Coverage is limited to reachable same-repository declarations with bounded traversal; no cross-project graph, URL traversal, automatic closure or merge is involved.
 
 A stale owner re-checks the lease before dispatch, before prompt submission, before forwarding decisions and before publication. If it loses ownership, it stops dispatching; a new owner observes existing sessions/runs and does not start replacements. Lease acquisition is atomic; stale takeover/release are serialized by a `proper-lockfile` guard, and heartbeat uses an open descriptor. Taskfeed's token+generation remain the ownership authority. Capacity slots use token+generation fencing under a serialized mutex. `proper-lockfile` judges guard staleness by mtime, so a process paused past the guard threshold can lose the guard; scheduler and capacity generations still fence it from mutating shared state. These are local single-machine guarantees, not cross-host exactly-once execution.
 

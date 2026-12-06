@@ -8,6 +8,8 @@ import { approvalCommand, changesCommand } from "../../src/core/approval.js"
 import { PreAdmissionError } from "../../src/core/ports.js"
 import type {
   CapacityPort,
+  DecisionReadPurpose,
+  DependencyIssueSnapshot,
   Executor,
   ExecutionStart,
   OrphanRecoveryEvidence,
@@ -59,7 +61,18 @@ class FakeSource implements WorkSource {
   loadContextError?: Error
   listReadyError?: Error
   listReadyCalls = 0
+  approvalReads = 0
+  controlReads = 0
+  onApprovalRead?: () => void
   issueState: "open" | "closed" | "missing" = "open"
+  dependencyIssues = new Map<number, Pick<DependencyIssueSnapshot, "state" | "stateReason" | "body">>()
+  dependencyLinks = new Map<number, LinkedPullRequest[]>()
+  dependencyErrors = new Map<number, Error>()
+  dependencyCalls: number[] = []
+  issueStateCalls = 0
+  issueStateError?: Error
+  upserts = 0
+  upsertError?: Error
   private nextComment = 100
   constructor(issue: IssueTask) {
     this.issues = [issue]
@@ -107,8 +120,30 @@ class FakeSource implements WorkSource {
     if (!issue) throw new Error("missing issue")
     return { ...issue, linkedPullRequests: this.links }
   }
-  async getIssueState() {
-    return this.issueState
+  async getIssueState(task: { repository: string; issueNumber: number }) {
+    this.issueStateCalls++
+    if (this.issueStateError) throw this.issueStateError
+    const issue = this.issues.find((item) => item.number === task.issueNumber)
+    if (this.issueState === "missing") return { state: "missing" as const, labels: [] }
+    if (!issue) return { state: this.issueState, labels: [] }
+    return { state: this.issueState, labels: issue.labels }
+  }
+  async getDependencyIssue(repository: string, issueNumber: number): Promise<DependencyIssueSnapshot> {
+    this.dependencyCalls.push(issueNumber)
+    const error = this.dependencyErrors.get(issueNumber)
+    if (error) throw error
+    const override = this.dependencyIssues.get(issueNumber)
+    const known = this.issues.find((item) => item.number === issueNumber)
+    if (!override && !known) {
+      return { repository, number: issueNumber, state: this.issueState, stateReason: null, body: "" }
+    }
+    return {
+      repository,
+      number: issueNumber,
+      state: override?.state ?? (this.issueState === "missing" ? "open" : this.issueState),
+      stateReason: override?.stateReason ?? null,
+      body: override?.body ?? known?.body ?? "",
+    }
   }
   async getComment(_repository: string, _issueNumber: number, commentID: number) {
     const published = this.comments.find((comment) => comment.id === commentID)
@@ -118,7 +153,7 @@ class FakeSource implements WorkSource {
     return this.decisions.find((comment) => comment.id === commentID)
   }
   async getPullRequest(_repository: string, pullRequestNumber: number) {
-    const link = this.links.find((item) => item.number === pullRequestNumber)
+    const link = this.links.find((item) => item.number === pullRequestNumber) ?? [...this.dependencyLinks.values()].flat().find((item) => item.number === pullRequestNumber)
     const headRef = link?.headRef ?? `taskfeed/issue-${this.issues[0]?.number ?? 1}-abcdef12`
     if (link?.headSHA) return { ...link, headSHA: link.headSHA, headRef, draft: link.draft ?? true }
     return {
@@ -130,16 +165,25 @@ class FakeSource implements WorkSource {
       draft: true,
     }
   }
-  async readDecisions() {
+  async readDecisions(_job: { task: { repository: string; issueNumber: number } }, purpose?: DecisionReadPurpose) {
+    if (purpose === "control") {
+      this.controlReads++
+    } else {
+      this.approvalReads++
+      this.onApprovalRead?.()
+    }
     return this.decisions
   }
-  async applyLabels(input: { add: readonly string[]; remove: readonly string[] }) {
+  async applyLabels(input: { issueNumber: number; add: readonly string[]; remove: readonly string[] }) {
     this.labels.push({ add: [...input.add], remove: [...input.remove] })
-    const issue = this.issues[0]! as IssueTask & { labels: string[] }
+    const issue = this.issues.find((item) => item.number === input.issueNumber) as (IssueTask & { labels: string[] }) | undefined
+    if (!issue) return
     issue.labels = issue.labels.filter((label: string) => !input.remove.includes(label))
     for (const label of input.add) if (!issue.labels.includes(label)) issue.labels.push(label)
   }
   async upsertComment(input: { marker: string; body: string }): Promise<PublishedComment> {
+    this.upserts++
+    if (this.upsertError) throw this.upsertError
     const existing = this.comments.find((comment) => comment.marker === input.marker)
     if (existing) {
       existing.body = input.body
@@ -149,7 +193,9 @@ class FakeSource implements WorkSource {
     this.comments.push(item)
     return { commentID: item.id, url: `https://github.com/owner/repo/issues/${issue().number}#issuecomment-${item.id}` }
   }
-  async listLinkedPullRequests() {
+  async listLinkedPullRequests(_repository: string, issueNumber: number) {
+    const dependency = this.dependencyLinks.get(issueNumber)
+    if (dependency) return dependency
     const branch = `taskfeed/issue-${this.issues[0]?.number ?? 1}-abcdef12`
     return this.links.map((link) => ({ ...link, headRef: link.headRef ?? branch }))
   }
@@ -158,6 +204,7 @@ class FakeSource implements WorkSource {
 class FakeExecutor implements Executor {
   readonly mode: "agent" | "workflow"
   starts = 0
+  startedJobIDs: string[] = []
   startInputs: Array<{ requestID?: string; objective?: string }> = []
   private readonly requestRuns = new Map<string, string>()
   submits = 0
@@ -175,8 +222,9 @@ class FakeExecutor implements Executor {
     this.mode = mode
   }
   async validate() {}
-  async start(input?: { requestID?: string; objective?: string }) {
+  async start(input?: { jobID?: string; requestID?: string; objective?: string }) {
     this.starts++
+    if (input?.jobID) this.startedJobIDs.push(input.jobID)
     this.startInputs.push(input ?? {})
     if (this.startError instanceof PreAdmissionError) throw this.startError
     if (this.mode === "workflow") {
@@ -282,12 +330,35 @@ function issue(): IssueTask {
   }
 }
 
-function loaded(execution: "agent" | "workflow", publication: boolean, schedulerEnabled = true, concurrency = 1): LoadedConfig {
+function priorityIssue(number: number, labels: string[], enqueuedAt: number): IssueTask {
+  return {
+    ...issue(),
+    number,
+    title: `Task ${number}`,
+    url: `https://github.com/owner/repo/issues/${number}`,
+    labels,
+    enqueuedAt,
+  }
+}
+
+function priorityJob(config: LoadedConfig, task: IssueTask, jobID: string, now: number) {
+  return createJob({
+    projectKey: "project",
+    issue: task,
+    execution: { type: "workflow", name: "development" },
+    idempotencyKey: `github:owner/repo#${task.number}`,
+    statusLabels: config.config.source.status_labels,
+    now,
+    jobID,
+  })
+}
+
+function loaded(execution: "agent" | "workflow", publication: boolean, schedulerEnabled = true, concurrency = 1, pollIntervalSeconds = 5): LoadedConfig {
   const config = TaskfeedConfigSchema.parse({
     version: 1,
     source: { type: "github", repository: "owner/repo", labels: ["agent-ready"] },
     execution: { type: execution, name: execution === "agent" ? "build" : "development" },
-    scheduler: { enabled: schedulerEnabled, poll_interval_seconds: 5, concurrency },
+    scheduler: { enabled: schedulerEnabled, poll_interval_seconds: pollIntervalSeconds, concurrency },
     workspace: { isolation: "worktree" },
     limits: { max_attempts: 2, max_feedback_iterations: 2, execution_timeout_seconds: 3600, retry_backoff_seconds: 1 },
     approvals: { authorized_users: ["alice"], enqueue_users: ["alice"] },
@@ -309,6 +380,8 @@ async function setup(input: {
   publication?: boolean
   schedulerEnabled?: boolean
   concurrency?: number
+  pollIntervalSeconds?: number
+  decisionPollMs?: number
   source?: FakeSource
   executor?: FakeExecutor
   store?: ProjectStore
@@ -325,7 +398,7 @@ async function setup(input: {
   const executor = input.executor ?? new FakeExecutor(input.execution)
   const workspace = input.workspace ?? new FakeWorkspace()
   const publisher = input.publisher ?? new FakePublisher(input.publication ?? true)
-  const config = loaded(input.execution, input.publication ?? true, input.schedulerEnabled ?? true, input.concurrency ?? 1)
+  const config = loaded(input.execution, input.publication ?? true, input.schedulerEnabled ?? true, input.concurrency ?? 1, input.pollIntervalSeconds ?? 5)
   const backend: ReadyBackends = {
     config,
     source,
@@ -365,9 +438,39 @@ async function setup(input: {
     logger: new MemoryLogger(),
     canLead: input.canLead ?? true,
     now: input.now ?? (() => Date.now()),
-    decisionPollMs: 0,
+    decisionPollMs: input.decisionPollMs ?? 0,
   })
   return { engine, source, executor, workspace, publisher, store, kv, capacity, leaderState, config }
+}
+
+async function injectJob(
+  store: ProjectStore,
+  config: LoadedConfig,
+  input: { issueNumber?: number; patch?: Partial<Job> } = {},
+): Promise<Job> {
+  const task = { ...issue(), number: input.issueNumber ?? 12 }
+  const job = createJob({
+    projectKey: "project",
+    issue: task,
+    execution: config.config.execution,
+    idempotencyKey: `github:owner/repo#${task.number}`,
+    statusLabels: config.config.source.status_labels,
+    now: 100_000,
+    jobID: `tf_injected_${task.number}`,
+  })
+  const injected = JobSchema.parse({ ...job, ...input.patch })
+  await store.create(injected)
+  return injected
+}
+
+function fakeWorkspace(): Workspace {
+  return {
+    directory: "/tmp/taskfeed-fake-injected",
+    branch: "taskfeed/issue-12-abcdef12",
+    baseSHA: "base123",
+    strategy: "fake",
+    createdAt: 100_000,
+  }
 }
 
 describe("scheduler and approval flows", () => {
@@ -589,7 +692,7 @@ describe("scheduler and approval flows", () => {
     const base = await setup({ execution: "agent", publication: true })
     await base.engine.tick()
     const original = (await base.store.list())[0]!
-    const { executionHistory: _history, extraAttemptsUsed: _extra, ...legacy } = original
+    const { executionHistory: _history, extraAttemptsUsed: _extra, priority: _priority, ...legacy } = original
     await base.store.replace(
       JobSchema.parse({
         ...legacy,
@@ -648,7 +751,7 @@ describe("scheduler and approval flows", () => {
     const base = await setup({ execution: "agent", publication: true })
     await base.engine.tick()
     const original = (await base.store.list())[0]!
-    const { executionHistory: _history, extraAttemptsUsed: _extra, ...legacy } = original
+    const { executionHistory: _history, extraAttemptsUsed: _extra, priority: _priority, ...legacy } = original
     const deletedSessionID = "sess_deleted"
     if (!original.capacity || !original.executionRef || !original.workspace || !original.admission) {
       throw new Error("expected a durable alpha.1 execution")
@@ -1886,6 +1989,37 @@ describe("scheduler and approval flows", () => {
     expect((await base.store.get(job.jobID))?.workspace).toEqual(job.workspace)
   })
 
+  it("does not reconsider a completed job from a fresh ready label", async () => {
+    let now = Date.now()
+    const base = await setup({ execution: "agent", now: () => now })
+    await base.engine.tick()
+    const job = (await base.store.list())[0]!
+    base.executor.state = { state: "completed", sessionID: base.executor.sessionID, summary: "Implemented", evidence: [] }
+    await base.engine.tick()
+    const waiting = (await base.store.get(job.jobID))!
+    const at = new Date(now + 5_000).toISOString()
+    base.source.decisions = [{
+      id: 702,
+      author: "alice",
+      body: approvalCommand(waiting.gate!.id, waiting.gate!.revision),
+      createdAt: at,
+      updatedAt: at,
+    }]
+    now += 5_000
+    await base.engine.tick()
+    expect((await base.store.get(job.jobID))?.status).toBe("completed")
+
+    base.source.decisions = []
+    now += 5_001
+    base.source.issues[0] = { ...base.source.issues[0]!, labels: ["agent-ready", "unrelated"], enqueuedAt: now }
+    await base.engine.tick()
+
+    expect((await base.store.get(job.jobID))?.status).toBe("completed")
+    expect(base.source.issues[0]?.labels).toContain("agent-ready")
+    expect(await base.store.controls()).toHaveLength(0)
+    expect(base.source.comments.some((comment) => comment.body.includes("reconsider"))).toBe(false)
+  })
+
   it("keeps a review gate valid when only the pull request draft state changes", async () => {
     const { engine, store, executor, source } = await setup({ execution: "agent" })
     await engine.tick()
@@ -2531,5 +2665,1528 @@ describe("scheduler and approval flows", () => {
     await engine.tick()
     expect((await engine.snapshot()).jobs[0]?.status).toBe("awaiting_approval")
     expect(executor.responds).toHaveLength(0)
+  })
+
+  it("reconciles a closed queued issue before dispatch and publishes one durable result", async () => {
+    const base = await setup({ execution: "agent", capacityLimit: 1 })
+    const blocker = await base.capacity.acquire({ projectKey: "other", jobID: "other-job" })
+    await base.engine.tick()
+    await base.engine.tick()
+    const queued = (await base.store.list())[0]!
+    expect(queued.status).toBe("queued")
+    expect(base.executor.starts).toBe(0)
+
+    base.source.issueState = "closed"
+    await base.capacity.release(blocker!)
+    await base.engine.tick()
+    const cancelled = (await base.store.get(queued.jobID))!
+    expect(cancelled.status).toBe("cancelled")
+    expect(cancelled.externalOutcome).toMatchObject({ kind: "closed" })
+    expect(cancelled.capacity).toBeNull()
+    expect(cancelled.workspace).toBeNull()
+    expect(base.executor.starts).toBe(0)
+    expect(base.source.issues[0]!.labels).not.toContain("agent-ready")
+
+    await base.engine.tick()
+    const results = base.source.comments.filter(({ marker }) => marker.includes(":result:"))
+    expect(results).toHaveLength(1)
+    expect(results[0]!.body).toContain("closed")
+
+    const restarted = await setup({
+      execution: "agent", source: base.source, store: base.store, capacity: base.capacity,
+      executor: base.executor, workspace: base.workspace, publisher: base.publisher,
+    })
+    await restarted.engine.tick()
+    expect(base.source.comments.filter(({ marker }) => marker.includes(":result:"))).toHaveLength(1)
+    expect((await base.store.get(queued.jobID))?.resultCommentID).toBe(results[0]!.id)
+  })
+
+  it("reconciles a closed issue during review, stales the gate and removes review labels", async () => {
+    let now = Date.now()
+    const base = await setup({ execution: "agent", publication: true, now: () => now })
+    await base.engine.tick()
+    base.executor.state = { state: "completed", sessionID: base.executor.sessionID, summary: "done", evidence: [] }
+    await base.engine.tick()
+    const job = (await base.store.list())[0]!
+    expect(job.status).toBe("awaiting_approval")
+    expect(job.labels.applied).toContain("agent-review")
+
+    base.source.issueState = "closed"
+    now += 31_000
+    await base.engine.tick()
+    const closed = (await base.store.get(job.jobID))!
+    expect(closed.status).toBe("cancelled")
+    expect(closed.externalOutcome).toMatchObject({ kind: "closed" })
+    expect(closed.gate?.status).toBe("stale")
+    expect(closed.capacity).toBeNull()
+    expect(base.executor.responds).toHaveLength(0)
+    expect(base.source.issues[0]!.labels).not.toContain("agent-review")
+    expect(base.source.issues[0]!.labels).not.toContain("agent-running")
+
+    await base.engine.tick()
+    const results = base.source.comments.filter(({ marker }) => marker.includes(":result:"))
+    expect(results).toHaveLength(1)
+    expect(results[0]!.body).toContain("closed")
+    expect((await base.store.get(job.jobID))?.resultCommentID).toBe(results[0]!.id)
+  })
+
+  it("reconciles a missing issue locally without comment or label attempts and survives restart", async () => {
+    const base = await setup({ execution: "agent", publication: true })
+    await base.engine.tick()
+    const job = (await base.store.list())[0]!
+    expect(job.status).toBe("running")
+    expect(job.workspace).toBeDefined()
+    const labels = base.source.labels.length
+    const upserts = base.source.upserts
+
+    base.source.issueState = "missing"
+    await base.engine.tick()
+    const missing = (await base.store.get(job.jobID))!
+    expect(missing.status).toBe("cancelled")
+    expect(missing.externalOutcome).toMatchObject({ kind: "missing" })
+    expect(missing.capacity).toBeNull()
+    expect(missing.workspace).toEqual(job.workspace)
+    expect(base.source.labels.length).toBe(labels)
+    expect(base.source.upserts).toBe(upserts)
+    expect(base.source.comments.filter(({ marker }) => marker.includes(":result:"))).toHaveLength(0)
+
+    const restarted = await setup({
+      execution: "agent", source: base.source, store: base.store, capacity: base.capacity,
+      executor: base.executor, workspace: base.workspace, publisher: base.publisher,
+    })
+    await restarted.engine.tick()
+    await restarted.engine.tick()
+    expect(base.source.upserts).toBe(upserts)
+    expect((await base.engine.snapshot()).jobs[0]?.externalOutcome).toMatchObject({ kind: "missing" })
+  })
+
+  it("records a missing outcome while admission is uncertain and keeps capacity ambiguous", async () => {
+    const base = await setup({ execution: "agent", capacityLimit: 1 })
+    const task = issue()
+    await base.store.create(createJob({
+      projectKey: "project",
+      issue: task,
+      execution: { type: "agent", name: "build" },
+      idempotencyKey: `github:${task.repository}#${task.number}`,
+      statusLabels: base.config.config.source.status_labels,
+      now: Date.now(),
+      jobID: "tf_admission_missing",
+    }))
+    const slot = (await base.capacity.acquire({ projectKey: "project", jobID: "tf_admission_missing" }))!
+    await base.store.mutate("tf_admission_missing", (job) => ({
+      ...job,
+      status: "starting",
+      attempts: 1,
+      launch: "admitting",
+      startedAt: Date.now(),
+      capacity: { token: slot.token, generation: slot.generation, state: slot.state },
+    }))
+    base.source.issueState = "missing"
+    await base.engine.tick()
+
+    const blocked = (await base.store.get("tf_admission_missing"))!
+    expect(blocked.status).toBe("blocked")
+    expect(blocked.blocker?.code).toBe("external_outcome_admission_unconfirmed")
+    expect(blocked.externalOutcome).toMatchObject({ kind: "missing" })
+    expect(blocked.capacity?.state).toBe("ambiguous")
+    expect((await base.capacity.snapshot()).ambiguous).toBe(1)
+    expect((await base.engine.snapshot()).jobs[0]?.externalOutcome).toMatchObject({ kind: "missing" })
+    expect(base.source.upserts).toBe(0)
+    expect(base.source.labels).toHaveLength(0)
+
+    const calls = base.source.issueStateCalls
+    await base.engine.tick()
+    expect(base.source.issueStateCalls).toBe(calls)
+    expect(base.source.upserts).toBe(0)
+    expect((await base.store.get("tf_admission_missing"))?.externalOutcome).toMatchObject({ kind: "missing" })
+  })
+
+  it("records a closed outcome when cancellation cannot be proven without an execution reference", async () => {
+    const base = await setup({ execution: "agent", capacityLimit: 1 })
+    const task = issue()
+    await base.store.create(createJob({
+      projectKey: "project",
+      issue: task,
+      execution: { type: "agent", name: "build" },
+      idempotencyKey: `github:${task.repository}#${task.number}`,
+      statusLabels: base.config.config.source.status_labels,
+      now: Date.now(),
+      jobID: "tf_unproven",
+    }))
+    const slot = (await base.capacity.acquire({ projectKey: "project", jobID: "tf_unproven" }))!
+    await base.store.mutate("tf_unproven", (job) => ({
+      ...job,
+      status: "blocked",
+      capacity: { token: slot.token, generation: slot.generation, state: slot.state },
+      blocker: {
+        code: "execution_ambiguous",
+        message: "Taskfeed cannot prove whether the previous execution was admitted",
+        at: Date.now(),
+        action: "Inspect the workspace and native sessions, then explicitly retry or cancel.",
+      },
+    }))
+    base.source.issueState = "closed"
+    await base.engine.tick()
+
+    const blocked = (await base.store.get("tf_unproven"))!
+    expect(blocked.status).toBe("blocked")
+    expect(blocked.blocker?.code).toBe("cancel_unproven")
+    expect(blocked.externalOutcome).toMatchObject({ kind: "closed" })
+    expect(blocked.capacity?.state).toBe("ambiguous")
+    expect((await base.capacity.snapshot()).ambiguous).toBe(1)
+    expect(base.source.comments.filter(({ marker }) => marker.includes(":blocker:"))).toHaveLength(1)
+  })
+
+  it("prefers a missing issue outcome over an associated merged PR", async () => {
+    let now = Date.now()
+    const base = await setup({ execution: "agent", publication: true, now: () => now })
+    await base.engine.tick()
+    base.executor.state = { state: "completed", sessionID: base.executor.sessionID, summary: "done", evidence: [] }
+    await base.engine.tick()
+    const job = (await base.store.list())[0]!
+    expect(job.status).toBe("awaiting_approval")
+    const upserts = base.source.upserts
+    base.source.links = [{
+      number: 4, url: job.gate!.pullRequestURL!, state: "merged",
+      headSHA: job.gate!.remoteHeadSHA, headRef: job.workspace!.branch,
+    }]
+    base.source.issueState = "missing"
+    now += 31_000
+    await base.engine.tick()
+
+    const missing = (await base.store.get(job.jobID))!
+    expect(missing.status).toBe("cancelled")
+    expect(missing.externalOutcome).toMatchObject({ kind: "missing" })
+    expect(missing.externalOutcome?.kind).not.toBe("merged")
+    expect(base.publisher.publishes).toBe(1)
+    expect(base.source.upserts).toBe(upserts)
+    await base.engine.tick()
+    expect(base.source.comments.filter(({ marker }) => marker.includes(":result:"))).toHaveLength(0)
+    expect(base.source.upserts).toBe(upserts)
+  })
+
+  it("converts a failed external result publication into a missing outcome and stops retrying", async () => {
+    let now = Date.now()
+    const base = await setup({ execution: "agent", publication: true, now: () => now })
+    await base.engine.tick()
+    base.executor.state = { state: "completed", sessionID: base.executor.sessionID, summary: "done", evidence: [] }
+    await base.engine.tick()
+    const job = (await base.store.list())[0]!
+    expect(job.status).toBe("awaiting_approval")
+    base.source.issueState = "closed"
+    now += 31_000
+    await base.engine.tick()
+    expect((await base.store.get(job.jobID))?.externalOutcome).toMatchObject({ kind: "closed" })
+
+    base.source.issueState = "missing"
+    base.source.upsertError = new Error("Not Found")
+    const attempts = base.source.upserts
+    await base.engine.tick()
+    const missing = (await base.store.get(job.jobID))!
+    expect(missing.externalOutcome).toMatchObject({ kind: "missing" })
+    expect(missing.externalOutcome?.message).toContain("closed")
+    expect(missing.resultCommentID).toBeUndefined()
+    expect(base.source.upserts).toBe(attempts + 1)
+    expect(base.source.comments.filter(({ marker }) => marker.includes(":result:"))).toHaveLength(0)
+
+    await base.engine.tick()
+    expect(base.source.upserts).toBe(attempts + 1)
+    expect((await base.store.get(job.jobID))?.externalOutcome).toMatchObject({ kind: "missing" })
+  })
+
+  it("stops retrying a completed job's result comment once its issue is confirmed missing", async () => {
+    const base = await setup({ execution: "agent", publication: true })
+    await base.engine.tick()
+    base.executor.state = { state: "completed", sessionID: base.executor.sessionID, summary: "done", evidence: [] }
+    await base.engine.tick()
+    const job = (await base.store.list())[0]!
+    expect(job.status).toBe("awaiting_approval")
+
+    base.source.upsertError = new Error("GitHub unavailable")
+    base.source.decisions = [{
+      id: 82,
+      author: "alice",
+      body: approvalCommand(job.gate!.id, job.gate!.revision),
+      createdAt: decisionTime,
+      updatedAt: decisionTime,
+    }]
+    await base.engine.tick()
+    const completed = (await base.store.get(job.jobID))!
+    expect(completed.status).toBe("completed")
+    expect(completed.externalOutcome).toBeUndefined()
+    expect(completed.resultCommentID).toBeUndefined()
+
+    base.source.issueState = "missing"
+    base.source.upsertError = new Error("Not Found")
+    const attempts = base.source.upserts
+    await base.engine.tick()
+    const missing = (await base.store.get(job.jobID))!
+    expect(missing.externalOutcome).toMatchObject({ kind: "missing" })
+    expect(base.source.upserts).toBe(attempts + 1)
+
+    await base.engine.tick()
+    expect(base.source.upserts).toBe(attempts + 1)
+    expect((await base.store.get(job.jobID))?.externalOutcome).toMatchObject({ kind: "missing" })
+  })
+
+  it("keeps capacity until an external merge during rework is confirmed, then completes once", async () => {
+    let now = Date.now()
+    const base = await setup({ execution: "workflow", publication: true, now: () => now })
+    await base.engine.tick()
+    const original = (await base.store.list())[0]!
+    base.executor.state = { state: "completed", runID: original.executionRef?.runID, runRevision: 3, summary: "First implementation", evidence: [] }
+    await base.engine.tick()
+    const pending = (await base.store.list())[0]!
+    expect(pending.status).toBe("awaiting_approval")
+    const gate = pending.gate!
+    base.source.decisions = [{
+      id: 71,
+      author: "alice",
+      body: `${changesCommand(gate.id, gate.revision).split("\n")[0]}\n\nAdd the missing timeout test.`,
+      createdAt: decisionTime,
+      updatedAt: decisionTime,
+    }]
+    await base.engine.tick()
+    const rework = (await base.store.list())[0]!
+    expect(rework.status).toBe("running")
+    expect(base.executor.starts).toBe(2)
+
+    base.source.links = [{
+      number: 4, url: gate.pullRequestURL!, state: "merged",
+      headSHA: gate.remoteHeadSHA, headRef: rework.workspace!.branch,
+    }]
+    base.executor.cancelConfirmed = false
+    base.executor.state = { state: "running", runID: rework.executionRef!.runID, runRevision: 1 }
+    now += 31_000
+    await base.engine.tick()
+
+    const blocked = (await base.store.get(original.jobID))!
+    expect(blocked.status).toBe("blocked")
+    expect(blocked.blocker?.code).toBe("cancel_unconfirmed")
+    expect(blocked.externalOutcome).toMatchObject({ kind: "merged" })
+    expect(blocked.capacity?.state).toBe("ambiguous")
+    expect((await base.capacity.snapshot()).ambiguous).toBe(1)
+    expect(base.executor.starts).toBe(2)
+    expect(base.publisher.publishes).toBe(1)
+    expect(blocked.workspace).toEqual(rework.workspace)
+    expect(base.source.comments.filter(({ marker }) => marker.includes(":result:"))).toHaveLength(0)
+
+    base.executor.cancelConfirmed = true
+    base.executor.state = { state: "cancelled", runID: rework.executionRef!.runID, runRevision: 1 }
+    now += 61_000
+    await base.engine.tick()
+    const completed = (await base.store.get(original.jobID))!
+    expect(completed.status).toBe("completed")
+    expect(completed.externalOutcome).toMatchObject({ kind: "merged" })
+    expect(completed.capacity).toBeNull()
+    expect((await base.capacity.snapshot()).ambiguous).toBe(0)
+    expect(completed.gate?.status).toBe("stale")
+    expect(base.publisher.publishes).toBe(1)
+    expect(base.executor.starts).toBe(2)
+    expect(base.source.issues[0]!.labels).not.toContain("agent-running")
+
+    await base.engine.tick()
+    const results = base.source.comments.filter(({ marker }) => marker.includes(":result:"))
+    expect(results).toHaveLength(1)
+    expect(results[0]!.body).toContain("merged externally")
+    expect((await base.store.get(original.jobID))?.resultCommentID).toBe(results[0]!.id)
+  })
+
+  it("records an external merge after a confirmed pre-admission rework rejection without cancelling the prior run", async () => {
+    let now = Date.now()
+    const base = await setup({ execution: "workflow", publication: true, now: () => now })
+    await base.engine.tick()
+    base.executor.state = { state: "completed", runID: "run_1", summary: "Done", evidence: [] }
+    await base.engine.tick()
+    const waiting = (await base.store.list())[0]!
+    expect(waiting.status).toBe("awaiting_approval")
+    base.source.decisions = [{
+      id: 72,
+      author: "alice",
+      body: `${changesCommand(waiting.gate!.id, waiting.gate!.revision).split("\n")[0]}\n\nPlease revise this result.`,
+      createdAt: decisionTime,
+      updatedAt: decisionTime,
+    }]
+    base.executor.startError = new PreAdmissionError("worker rejected before admission")
+    await base.engine.tick()
+    const rejected = (await base.store.list())[0]!
+    expect(rejected.status).toBe("awaiting_approval")
+    expect(rejected.capacity).toBeNull()
+    expect(rejected.pendingDecision?.admission).toBeUndefined()
+
+    base.source.links = [{
+      number: 4, url: rejected.gate!.pullRequestURL!, state: "merged",
+      headSHA: rejected.gate!.remoteHeadSHA, headRef: rejected.workspace!.branch,
+    }]
+    now += 31_000
+    await base.engine.tick()
+    const merged = (await base.store.list())[0]!
+    expect(merged.status).toBe("completed")
+    expect(merged.externalOutcome).toMatchObject({ kind: "merged" })
+    expect(merged.gate?.status).toBe("stale")
+    expect(base.executor.cancels).toBe(0)
+    expect(base.publisher.publishes).toBe(1)
+  })
+
+  it("invalidates the review gate when the PR head SHA changes", async () => {
+    let now = Date.now()
+    const base = await setup({ execution: "agent", publication: true, now: () => now })
+    await base.engine.tick()
+    base.executor.state = { state: "completed", sessionID: base.executor.sessionID, summary: "Committed changes", evidence: [] }
+    await base.engine.tick()
+    const job = (await base.store.list())[0]!
+    expect(job.status).toBe("awaiting_approval")
+    base.source.links = [{ number: 4, url: job.gate!.pullRequestURL!, state: "open", headSHA: "different-sha", draft: true }]
+    now += 31_000
+    await base.engine.tick()
+    const after = (await base.store.get(job.jobID))!
+    expect(after.status).toBe("blocked")
+    expect(after.blocker?.code).toBe("review_artifact_changed")
+    expect(after.gate?.status).toBe("stale")
+    expect(after.completion?.headSHA).toBe("abc123")
+    expect(base.publisher.publishes).toBe(1)
+    expect(base.source.comments.filter(({ marker }) => marker.includes(":result:"))).toHaveLength(0)
+  })
+
+  it("keeps state unchanged and retries at the normal cadence after transient GitHub failures", async () => {
+    let now = Date.now()
+    const base = await setup({ execution: "agent", now: () => now })
+    await base.engine.tick()
+    const before = (await base.store.list())[0]!
+    expect(before.status).toBe("running")
+    base.source.issueStateError = new Error("GitHub unavailable")
+    now += 31_000
+    const calls = base.source.issueStateCalls
+    await base.engine.tick()
+    const after = (await base.store.get(before.jobID))!
+    expect(after.status).toBe("running")
+    expect(after.externalOutcome).toBeUndefined()
+    expect(after.capacity).toEqual(before.capacity)
+    expect(after.executionRef?.sessionID).toBe(before.executionRef?.sessionID)
+    expect(after.executionRef?.runID).toBe(before.executionRef?.runID)
+    expect(base.source.issueStateCalls).toBe(calls + 1)
+
+    await base.engine.tick()
+    expect(base.source.issueStateCalls).toBe(calls + 1)
+    now += 31_000
+    await base.engine.tick()
+    expect(base.source.issueStateCalls).toBe(calls + 2)
+  })
+
+  it("keeps an awaiting-approval gate open when the linked PR lookup fails transiently", async () => {
+    let now = Date.now()
+    const base = await setup({ execution: "agent", publication: true, now: () => now })
+    await base.engine.tick()
+    base.executor.state = { state: "completed", sessionID: base.executor.sessionID, summary: "done", evidence: [] }
+    await base.engine.tick()
+    const job = (await base.store.list())[0]!
+    expect(job.status).toBe("awaiting_approval")
+
+    base.source.getPullRequest = async () => { throw new Error("GitHub unavailable") }
+    now += 31_000
+    await base.engine.tick()
+    const waiting = (await base.store.get(job.jobID))!
+    expect(waiting.status).toBe("awaiting_approval")
+    expect(waiting.gate?.status).toBe("open")
+    expect(waiting.blocker).toBeNull()
+    expect(base.source.comments.filter(({ marker }) => marker.includes(":result:"))).toHaveLength(0)
+    expect(base.executor.responds).toHaveLength(0)
+  })
+
+  it("does not rerun a closed job on reopen and reuses its result comment on explicit retry", async () => {
+    let now = Date.now()
+    const base = await setup({ execution: "agent", publication: true, now: () => now })
+    await base.engine.tick()
+    const job = (await base.store.list())[0]!
+    expect(job.status).toBe("running")
+    base.source.issueState = "closed"
+    await base.engine.tick()
+    expect((await base.store.get(job.jobID))?.status).toBe("cancelled")
+    expect(base.source.issues[0]!.labels).not.toContain("agent-running")
+
+    await base.engine.tick()
+    let results = base.source.comments.filter(({ marker }) => marker.includes(":result:"))
+    expect(results).toHaveLength(1)
+    const commentID = results[0]!.id
+
+    base.source.issueState = "open"
+    await base.engine.tick()
+    expect((await base.store.get(job.jobID))?.status).toBe("cancelled")
+    expect(base.executor.starts).toBe(1)
+
+    await base.engine.retry(job.jobID)
+    const retried = (await base.store.get(job.jobID))!
+    expect(retried.status).toBe("queued")
+    expect(retried.externalOutcome).toBeUndefined()
+    expect(retried.resultCommentID).toBeUndefined()
+
+    now += 31_000
+    await base.engine.tick()
+    expect((await base.store.get(job.jobID))?.status).toBe("running")
+    expect(base.executor.starts).toBe(2)
+
+    base.source.issueState = "closed"
+    now += 31_000
+    await base.engine.tick()
+    expect((await base.store.get(job.jobID))?.status).toBe("cancelled")
+    await base.engine.tick()
+    results = base.source.comments.filter(({ marker }) => marker.includes(":result:"))
+    expect(results).toHaveLength(1)
+    expect(results[0]!.id).toBe(commentID)
+    expect(results[0]!.body).toContain("closed")
+    expect((await base.store.get(job.jobID))?.resultCommentID).toBe(commentID)
+  })
+
+})
+describe("adaptive GitHub polling", () => {
+  it("idles at exactly the configured maximum interval", async () => {
+    let now = 100_000
+    const source = new FakeSource(issue())
+    source.issues = []
+    const { engine, source: src } = await setup({ execution: "agent", source, now: () => now, pollIntervalSeconds: 300 })
+    await engine.tick()
+    expect(src.listReadyCalls).toBe(1)
+    now = 399_999
+    await engine.tick()
+    expect(src.listReadyCalls).toBe(1)
+    now = 400_000
+    await engine.tick()
+    expect(src.listReadyCalls).toBe(2)
+  })
+
+  it("caps active discovery at a shorter configured maximum", async () => {
+    let now = 100_000
+    const source = new FakeSource(issue())
+    const { engine, source: src } = await setup({ execution: "agent", source, now: () => now, pollIntervalSeconds: 10 })
+    await engine.tick()
+    expect(src.listReadyCalls).toBe(1)
+    now = 109_999
+    await engine.tick()
+    expect(src.listReadyCalls).toBe(1)
+    now = 110_000
+    await engine.tick()
+    expect(src.listReadyCalls).toBe(2)
+  })
+
+  it("polls queued or running work at exactly 30 seconds", async () => {
+    let now = 100_000
+    const source = new FakeSource(issue())
+    const { engine, source: src } = await setup({ execution: "agent", source, now: () => now, pollIntervalSeconds: 300 })
+    await engine.tick()
+    expect(src.listReadyCalls).toBe(1)
+    now = 129_999
+    await engine.tick()
+    expect(src.listReadyCalls).toBe(1)
+    now = 130_000
+    await engine.tick()
+    expect(src.listReadyCalls).toBe(2)
+  })
+
+  it("polls an open review gate at exactly 15 seconds", async () => {
+    let now = 100_000
+    const source = new FakeSource(issue())
+    const { engine, source: src, executor } = await setup({ execution: "agent", source, now: () => now, pollIntervalSeconds: 300 })
+    await engine.tick()
+    executor.state = { state: "completed", sessionID: executor.sessionID, summary: "done", evidence: [] }
+    await engine.tick()
+    expect((await engine.snapshot()).jobs[0]?.status).toBe("awaiting_approval")
+    now = 114_999
+    await engine.tick()
+    expect(src.listReadyCalls).toBe(1)
+    now = 115_000
+    await engine.tick()
+    expect(src.listReadyCalls).toBe(2)
+  })
+
+  it("caps review discovery at a shorter configured maximum", async () => {
+    let now = 100_000
+    const source = new FakeSource(issue())
+    const { engine, source: src, executor } = await setup({ execution: "agent", source, now: () => now, pollIntervalSeconds: 10 })
+    await engine.tick()
+    executor.state = { state: "completed", sessionID: executor.sessionID, summary: "done", evidence: [] }
+    await engine.tick()
+    expect((await engine.snapshot()).jobs[0]?.status).toBe("awaiting_approval")
+    now = 109_999
+    await engine.tick()
+    expect(src.listReadyCalls).toBe(1)
+    now = 110_000
+    await engine.tick()
+    expect(src.listReadyCalls).toBe(2)
+  })
+
+  it("shortens an idle deadline when queued work appears", async () => {
+    let now = 100_000
+    const source = new FakeSource(issue())
+    source.issues = []
+    const base = await setup({ execution: "agent", source, now: () => now, pollIntervalSeconds: 300 })
+    await base.engine.tick()
+    expect(source.listReadyCalls).toBe(1)
+    await injectJob(base.store, base.config, { patch: { status: "queued" } })
+    now = 101_000
+    await base.engine.tick()
+    expect(source.listReadyCalls).toBe(1)
+    now = 130_999
+    await base.engine.tick()
+    expect(source.listReadyCalls).toBe(1)
+    now = 131_000
+    await base.engine.tick()
+    expect(source.listReadyCalls).toBe(2)
+  })
+
+  it("counts a transition into blocked while idle as 60-second activity", async () => {
+    let now = 100_000
+    const source = new FakeSource(issue())
+    source.issues = []
+    const { engine, source: src, store, config } = await setup({ execution: "agent", source, now: () => now, pollIntervalSeconds: 300 })
+    await engine.tick()
+    expect(src.listReadyCalls).toBe(1)
+    await injectJob(store, config, { patch: { status: "running" } })
+    now = 110_000
+    await engine.tick()
+    expect((await engine.snapshot()).jobs[0]?.status).toBe("blocked")
+    now = 169_999
+    await engine.tick()
+    expect(src.listReadyCalls).toBe(1)
+    now = 170_000
+    await engine.tick()
+    expect(src.listReadyCalls).toBe(2)
+  })
+
+  it("counts a transition into completed while idle as 60-second activity", async () => {
+    let now = 100_000
+    const source = new FakeSource(issue())
+    source.issues = []
+    const { engine, source: src, store, config } = await setup({
+      execution: "workflow",
+      publication: false,
+      source,
+      now: () => now,
+      pollIntervalSeconds: 300,
+    })
+    await engine.tick()
+    expect(src.listReadyCalls).toBe(1)
+    await injectJob(store, config, {
+      patch: { status: "running", completion: { summary: "done", evidence: [] } },
+    })
+    now = 110_000
+    await engine.tick()
+    expect((await engine.snapshot()).jobs[0]?.status).toBe("completed")
+    now = 169_999
+    await engine.tick()
+    expect(src.listReadyCalls).toBe(1)
+    now = 170_000
+    await engine.tick()
+    expect(src.listReadyCalls).toBe(2)
+  })
+
+  it("counts a transition into cancelled while idle as 60-second activity", async () => {
+    let now = 100_000
+    const source = new FakeSource(issue())
+    source.issues = []
+    const { engine, source: src, store, config } = await setup({ execution: "agent", source, now: () => now, pollIntervalSeconds: 300 })
+    await engine.tick()
+    expect(src.listReadyCalls).toBe(1)
+    await injectJob(store, config, { patch: { status: "queued" } })
+    source.issueState = "closed"
+    now = 110_000
+    await engine.tick()
+    expect((await engine.snapshot()).jobs[0]?.status).toBe("cancelled")
+    now = 169_999
+    await engine.tick()
+    expect(src.listReadyCalls).toBe(1)
+    now = 170_000
+    await engine.tick()
+    expect(src.listReadyCalls).toBe(2)
+  })
+
+  it("counts a transition into provider-paused while idle as 60-second activity", async () => {
+    let now = 100_000
+    const source = new FakeSource(issue())
+    source.issues = []
+    const { engine, source: src, store, config, executor } = await setup({ execution: "agent", source, now: () => now, pollIntervalSeconds: 300 })
+    await engine.tick()
+    expect(src.listReadyCalls).toBe(1)
+    executor.state = { state: "paused", sessionID: executor.sessionID }
+    await injectJob(store, config, {
+      patch: {
+        status: "running",
+        workspace: fakeWorkspace(),
+        executionRef: { mode: "agent", sessionID: "sess_1", promptMessageID: "msg_1", startedAt: 100_000 },
+      },
+    })
+    now = 110_000
+    await engine.tick()
+    expect((await engine.snapshot()).jobs[0]?.status).toBe("paused")
+    now = 169_999
+    await engine.tick()
+    expect(src.listReadyCalls).toBe(1)
+    now = 170_000
+    await engine.tick()
+    expect(src.listReadyCalls).toBe(2)
+  })
+
+  it("counts a transition into failed while idle as 60-second activity", async () => {
+    const executor = new FakeExecutor("agent")
+    executor.startError = new PreAdmissionError("invalid agent configuration")
+    let now = 100_000
+    const source = new FakeSource(issue())
+    source.issues = []
+    const { engine, source: src, store, config } = await setup({ execution: "agent", source, executor, now: () => now, pollIntervalSeconds: 300 })
+    await engine.tick()
+    expect(src.listReadyCalls).toBe(1)
+    await injectJob(store, config, { patch: { status: "queued" } })
+    now = 110_000
+    await engine.tick()
+    expect((await engine.snapshot()).jobs[0]?.status).toBe("failed")
+    now = 139_999
+    await engine.tick()
+    expect(src.listReadyCalls).toBe(1)
+    now = 140_000
+    await engine.tick()
+    expect(src.listReadyCalls).toBe(2)
+    // The failed transition keeps activity alive, so the next deadline is 60s.
+    now = 199_999
+    await engine.tick()
+    expect(src.listReadyCalls).toBe(2)
+    now = 200_000
+    await engine.tick()
+    expect(src.listReadyCalls).toBe(3)
+  })
+
+  it("never treats indefinitely paused work as active", async () => {
+    let now = 100_000
+    const source = new FakeSource(issue())
+    source.issues = []
+    const { engine, source: src, store, config } = await setup({ execution: "agent", source, now: () => now, pollIntervalSeconds: 300 })
+    await injectJob(store, config, { patch: { status: "paused" } })
+    await engine.tick()
+    expect(src.listReadyCalls).toBe(1)
+    now = 399_999
+    await engine.tick()
+    expect(src.listReadyCalls).toBe(1)
+    now = 400_000
+    await engine.tick()
+    expect(src.listReadyCalls).toBe(2)
+    now = 699_999
+    await engine.tick()
+    expect(src.listReadyCalls).toBe(2)
+    now = 700_000
+    await engine.tick()
+    expect(src.listReadyCalls).toBe(3)
+  })
+
+  it("does not keep polling fast for unchanged terminal jobs or timestamp updates", async () => {
+    let now = 100_000
+    const source = new FakeSource(issue())
+    source.issues = []
+    const { engine, source: src, store, config } = await setup({ execution: "agent", source, now: () => now, pollIntervalSeconds: 300 })
+    const job = await injectJob(store, config, { patch: { status: "completed" } })
+    await engine.tick()
+    expect(src.listReadyCalls).toBe(1)
+    for (const at of [160_000, 220_000, 280_000, 340_000]) {
+      now = at
+      await store.mutate(job.jobID, (current) => ({
+        ...current,
+        updatedAt: at,
+        task: { ...current.task, updatedAt: new Date(at).toISOString() },
+      }))
+      await engine.tick()
+      expect(src.listReadyCalls).toBe(1)
+    }
+    now = 399_999
+    await engine.tick()
+    expect(src.listReadyCalls).toBe(1)
+    now = 400_000
+    await engine.tick()
+    expect(src.listReadyCalls).toBe(2)
+  })
+
+  it("returns to the idle interval five minutes after activity without a forced refresh", async () => {
+    let now = 100_000
+    const source = new FakeSource(issue())
+    source.issues = []
+    const { engine, source: src, store, config } = await setup({ execution: "agent", source, now: () => now, pollIntervalSeconds: 300 })
+    await engine.tick()
+    expect(src.listReadyCalls).toBe(1)
+    const job = await injectJob(store, config, { patch: { status: "running" } })
+    now = 110_000
+    await engine.tick()
+    expect((await engine.snapshot()).jobs[0]?.status).toBe("blocked")
+    expect(src.listReadyCalls).toBe(1)
+
+    for (const at of [170_000, 230_000, 290_000, 350_000]) {
+      now = at
+      await engine.tick()
+    }
+    expect(src.listReadyCalls).toBe(5)
+
+    now = 410_000
+    await store.mutate(job.jobID, (current) => ({
+      ...current,
+      updatedAt: now,
+      task: { ...current.task, updatedAt: new Date(now).toISOString() },
+    }))
+    await engine.tick()
+    expect(src.listReadyCalls).toBe(6)
+
+    now = 709_999
+    await store.mutate(job.jobID, (current) => ({
+      ...current,
+      updatedAt: now,
+      task: { ...current.task, updatedAt: new Date(now).toISOString() },
+    }))
+    await engine.tick()
+    expect(src.listReadyCalls).toBe(6)
+
+    now = 710_000
+    await engine.tick()
+    expect(src.listReadyCalls).toBe(7)
+
+    // A timestamp-only observation must not have restarted a 60s window.
+    now = 769_999
+    await engine.tick()
+    expect(src.listReadyCalls).toBe(7)
+    now = 1_009_999
+    await engine.tick()
+    expect(src.listReadyCalls).toBe(7)
+    now = 1_010_000
+    await engine.tick()
+    expect(src.listReadyCalls).toBe(8)
+  })
+
+  it("keeps the exact failure deadline when activity occurs during backoff", async () => {
+    let now = 100_000
+    const source = new FakeSource(issue())
+    source.issues = []
+    source.listReadyError = new Error("GitHub unavailable")
+    const { engine, source: src, store, config } = await setup({ execution: "agent", source, now: () => now, pollIntervalSeconds: 300 })
+    await engine.tick()
+    expect(src.listReadyCalls).toBe(1)
+    expect((await engine.snapshot()).scheduler.lastError).toContain("GitHub poll failed")
+
+    await injectJob(store, config, { patch: { status: "running" } })
+    now = 110_000
+    await engine.tick()
+    expect((await engine.snapshot()).jobs[0]?.status).toBe("blocked")
+    expect(src.listReadyCalls).toBe(1)
+
+    now = 699_999
+    await engine.tick()
+    expect(src.listReadyCalls).toBe(1)
+
+    now = 700_000
+    await engine.tick()
+    expect(src.listReadyCalls).toBe(2)
+    expect((await engine.snapshot()).scheduler.lastError).toContain("GitHub poll failed")
+
+    // Recovery restores the adaptive (active) interval, not the failure delay.
+    source.listReadyError = undefined
+    await injectJob(store, config, { issueNumber: 13, patch: { status: "queued" } })
+    now = 1_899_999
+    await engine.tick()
+    expect(src.listReadyCalls).toBe(2)
+    now = 1_900_000
+    await engine.tick()
+    expect(src.listReadyCalls).toBe(3)
+    expect((await engine.snapshot()).scheduler.lastError).toBeNull()
+    now = 1_929_999
+    await engine.tick()
+    expect(src.listReadyCalls).toBe(3)
+    now = 1_930_000
+    await engine.tick()
+    expect(src.listReadyCalls).toBe(4)
+  })
+
+  it("does not discover or dispatch while disabled and resumes after enabling", async () => {
+    const source = new FakeSource(issue())
+    const base = await setup({ execution: "agent", source, pollIntervalSeconds: 300, capacityLimit: 1 })
+    await injectJob(base.store, base.config, { patch: { status: "queued" } })
+    await base.engine.setEnabled(false)
+    await base.engine.tick()
+    expect(base.source.listReadyCalls).toBe(0)
+    expect(base.executor.starts).toBe(0)
+    expect((await base.engine.snapshot()).jobs[0]?.status).toBe("queued")
+
+    await base.engine.setEnabled(true)
+    await base.engine.tick()
+    expect(base.source.listReadyCalls).toBe(1)
+    expect(base.executor.starts).toBe(1)
+    expect((await base.engine.snapshot()).jobs[0]?.status).toBe("running")
+  })
+
+  it("does not discover or dispatch while paused and resumes after unpausing", async () => {
+    const source = new FakeSource(issue())
+    const base = await setup({ execution: "agent", source, pollIntervalSeconds: 300, capacityLimit: 1 })
+    await injectJob(base.store, base.config, { patch: { status: "queued" } })
+    await base.engine.setPaused(true)
+    await base.engine.tick()
+    expect(base.source.listReadyCalls).toBe(0)
+    expect(base.executor.starts).toBe(0)
+    expect((await base.engine.snapshot()).jobs[0]?.status).toBe("queued")
+
+    await base.engine.setPaused(false)
+    await base.engine.tick()
+    expect(base.source.listReadyCalls).toBe(1)
+    expect(base.executor.starts).toBe(1)
+    expect((await base.engine.snapshot()).jobs[0]?.status).toBe("running")
+  })
+})
+
+describe("approval polling", () => {
+  it("reads approval decisions only at the configured throttle and once per tick", async () => {
+    let now = 100_000
+    const source = new FakeSource(issue())
+    const { engine, source: src, executor } = await setup({
+      execution: "agent",
+      source,
+      now: () => now,
+      pollIntervalSeconds: 300,
+      decisionPollMs: 10_000,
+    })
+    await engine.tick()
+    executor.state = { state: "completed", sessionID: executor.sessionID, summary: "done", evidence: [] }
+    await engine.tick()
+    expect((await engine.snapshot()).jobs[0]?.status).toBe("awaiting_approval")
+    const approvalReads = src.approvalReads
+    const controlReads = src.controlReads
+    const discoveries = src.listReadyCalls
+    expect(approvalReads).toBe(1)
+
+    now = 109_999
+    await engine.tick()
+    expect(src.approvalReads).toBe(approvalReads)
+    expect(src.controlReads).toBe(controlReads)
+    expect(src.listReadyCalls).toBe(discoveries)
+
+    now = 110_000
+    await engine.tick()
+    expect(src.approvalReads).toBe(approvalReads + 1)
+    expect(src.controlReads).toBe(controlReads + 1)
+    expect(src.listReadyCalls).toBe(discoveries)
+  })
+
+  it("does not repeat an approval read when a slow tick outlives the throttle", async () => {
+    let now = 100_000
+    const source = new FakeSource(issue())
+    const { engine, source: src, executor } = await setup({
+      execution: "agent",
+      source,
+      now: () => now,
+      pollIntervalSeconds: 300,
+      decisionPollMs: 10_000,
+    })
+    await engine.tick()
+    executor.state = { state: "completed", sessionID: executor.sessionID, summary: "done", evidence: [] }
+    await engine.tick()
+    expect((await engine.snapshot()).jobs[0]?.status).toBe("awaiting_approval")
+    const before = src.approvalReads
+    source.onApprovalRead = () => {
+      now += 10_000
+    }
+    now += 10_000
+    await engine.tick()
+    expect(src.approvalReads).toBe(before + 1)
+  })
+
+  it("reads approval decisions once per tick with a zero throttle", async () => {
+    let now = 100_000
+    const source = new FakeSource(issue())
+    const { engine, source: src, executor } = await setup({
+      execution: "agent",
+      source,
+      now: () => now,
+      pollIntervalSeconds: 300,
+      decisionPollMs: 0,
+    })
+    await engine.tick()
+    executor.state = { state: "completed", sessionID: executor.sessionID, summary: "done", evidence: [] }
+    await engine.tick()
+    expect((await engine.snapshot()).jobs[0]?.status).toBe("awaiting_approval")
+    const before = src.approvalReads
+    await engine.tick()
+    expect(src.approvalReads).toBe(before + 1)
+  })
+
+  it("keeps approval polling while paused without discovery or dispatch", async () => {
+    let now = 100_000
+    const source = new FakeSource(issue())
+    const { engine, source: src, executor } = await setup({
+      execution: "agent",
+      source,
+      now: () => now,
+      pollIntervalSeconds: 300,
+      decisionPollMs: 10_000,
+    })
+    await engine.tick()
+    executor.state = { state: "completed", sessionID: executor.sessionID, summary: "done", evidence: [] }
+    await engine.tick()
+    expect((await engine.snapshot()).jobs[0]?.status).toBe("awaiting_approval")
+    const approvalReads = src.approvalReads
+    const discoveries = src.listReadyCalls
+    const starts = executor.starts
+
+    await engine.setPaused(true)
+    now = 105_000
+    await engine.tick()
+    expect(src.approvalReads).toBe(approvalReads)
+    now = 110_000
+    await engine.tick()
+    expect(src.approvalReads).toBe(approvalReads + 1)
+    expect(src.listReadyCalls).toBe(discoveries)
+    expect(executor.starts).toBe(starts)
+  })
+})
+
+describe("adaptive polling extras", () => {
+  it("manual refresh resets the discovery deadline", async () => {
+    let now = 100_000
+    const source = new FakeSource(issue())
+    source.issues = []
+    const { engine, source: src } = await setup({ execution: "agent", source, now: () => now, pollIntervalSeconds: 300 })
+    await engine.tick()
+    expect(src.listReadyCalls).toBe(1)
+    now += 100_000
+    await engine.refresh()
+    await engine.tick()
+    expect(src.listReadyCalls).toBe(2)
+  })
+
+  it("supports workflow execution backend", async () => {
+    let now = 100_000
+    const source = new FakeSource(issue())
+    const { engine, source: src } = await setup({ execution: "workflow", source, now: () => now, pollIntervalSeconds: 300 })
+    await engine.tick()
+    expect(src.listReadyCalls).toBe(1)
+    now += 30_000
+    await engine.tick()
+    expect(src.listReadyCalls).toBe(2)
+  })
+
+  it("supports agent execution backend", async () => {
+    let now = 100_000
+    const source = new FakeSource(issue())
+    const { engine, source: src, executor } = await setup({ execution: "agent", source, now: () => now, pollIntervalSeconds: 300 })
+    await engine.tick()
+    expect(src.listReadyCalls).toBe(1)
+    expect(executor.starts).toBe(1)
+    now += 30_000
+    await engine.tick()
+    expect(src.listReadyCalls).toBe(2)
+  })
+})
+
+describe("priority scheduling", () => {
+  it("dispatches high before normal before low, then admission time and task key", async () => {
+    const now = 1_000_000
+    const entries = [
+      { jobID: "tf_low", number: 16, labels: ["priority-low"], createdAt: 100 },
+      { jobID: "tf_normal_late", number: 15, labels: ["priority-normal"], createdAt: 300 },
+      { jobID: "tf_normal_early_b", number: 14, labels: ["priority-normal"], createdAt: 200 },
+      { jobID: "tf_default", number: 13, labels: [], createdAt: 200 },
+      { jobID: "tf_high", number: 12, labels: ["priority-high"], createdAt: 400 },
+    ]
+    const source = new FakeSource(priorityIssue(entries[0]!.number, entries[0]!.labels, entries[0]!.createdAt))
+    for (const entry of entries.slice(1)) {
+      source.issues.push(priorityIssue(entry.number, entry.labels, entry.createdAt))
+    }
+    const base = await setup({
+      execution: "workflow",
+      publication: false,
+      source,
+      concurrency: entries.length,
+      capacityLimit: entries.length,
+      now: () => now,
+    })
+    for (const entry of entries) {
+      const task = source.issues.find((item) => item.number === entry.number)!
+      await base.store.create(
+        createJob({
+          projectKey: "project",
+          issue: task,
+          execution: { type: "workflow", name: "development" },
+          idempotencyKey: `github:owner/repo#${entry.number}`,
+          statusLabels: base.config.config.source.status_labels,
+          now: entry.createdAt,
+          jobID: entry.jobID,
+        }),
+      )
+    }
+    await base.engine.tick()
+    expect(base.executor.startedJobIDs).toEqual([
+      "tf_high",
+      "tf_default",
+      "tf_normal_early_b",
+      "tf_normal_late",
+      "tf_low",
+    ])
+  })
+
+  it("applies a queued priority change on the next poll without changing admission order", async () => {
+    let now = 1_100_000
+    const normal = priorityIssue(20, ["agent-ready", "priority-normal"], now - 10)
+    const changing = priorityIssue(21, ["agent-ready", "priority-low"], now - 5)
+    const source = new FakeSource(normal)
+    source.issues.push(changing)
+    const base = await setup({
+      execution: "workflow",
+      publication: false,
+      source,
+      now: () => now,
+    })
+    const blocker = await base.capacity.acquire({ projectKey: "other", jobID: "other-job" })
+    expect(blocker).toBeDefined()
+    await base.engine.tick()
+    const before = await base.store.list()
+    expect(before).toHaveLength(2)
+    const normalJob = before.find((job) => job.task.issueNumber === 20)!
+    const changingJob = before.find((job) => job.task.issueNumber === 21)!
+    expect(normalJob.priority).toBe("normal")
+    expect(changingJob.priority).toBe("low")
+    expect(normalJob.createdAt).toBe(changingJob.createdAt)
+    expect(base.executor.starts).toBe(0)
+
+    source.issues[1] = { ...source.issues[1]!, labels: ["agent-ready", "priority-high"] }
+    await base.capacity.release(blocker!)
+    now += 5_000
+    await base.engine.tick()
+    const after = await base.store.list()
+    expect(after.find((job) => job.jobID === changingJob.jobID)?.priority).toBe("high")
+    expect(after.find((job) => job.jobID === normalJob.jobID)?.createdAt).toBe(normalJob.createdAt)
+    expect(base.executor.startedJobIDs).toEqual([changingJob.jobID])
+    expect((await base.store.get(normalJob.jobID))?.status).toBe("queued")
+  })
+
+  it("refreshes queued priorities when capacity becomes available before the next poll", async () => {
+    let now = 1_900_000
+    const first = priorityIssue(70, ["agent-ready", "priority-high"], now - 10)
+    const second = priorityIssue(71, ["agent-ready", "priority-normal"], now - 5)
+    const source = new FakeSource(first)
+    source.issues.push(second)
+    const base = await setup({ execution: "workflow", publication: false, source, now: () => now })
+    const blocker = await base.capacity.acquire({ projectKey: "other", jobID: "other-job" })
+    expect(blocker).toBeDefined()
+
+    await base.engine.tick()
+    now += 1_000
+    await base.engine.tick()
+    const before = await base.store.list()
+    expect(before).toHaveLength(2)
+    const priorHigh = before.find((job) => job.task.issueNumber === 70)!
+    const priorNormal = before.find((job) => job.task.issueNumber === 71)!
+    expect(base.executor.starts).toBe(0)
+    expect(base.source.listReadyCalls).toBe(1)
+
+    source.issues[0] = { ...source.issues[0]!, labels: ["agent-ready", "priority-low"] }
+    source.issues[1] = { ...source.issues[1]!, labels: ["agent-ready", "priority-high"] }
+    await base.capacity.release(blocker!)
+    now += 1_000
+    await base.engine.tick()
+
+    expect(base.source.listReadyCalls).toBe(1)
+    expect(base.executor.startedJobIDs).toEqual([priorNormal.jobID])
+    const after = await base.store.list()
+    expect(after).toHaveLength(2)
+    expect(after.find((job) => job.jobID === priorNormal.jobID)).toMatchObject({ status: "running", priority: "high" })
+    expect(after.find((job) => job.jobID === priorHigh.jobID)).toMatchObject({
+      status: "queued",
+      priority: "low",
+      attempts: 0,
+    })
+  })
+
+  it("refreshes queued priorities when a running job releases capacity", async () => {
+    let now = 1_950_000
+    const runningTask = priorityIssue(80, ["agent-ready", "priority-high"], now - 10)
+    const normalTask = priorityIssue(81, ["agent-ready", "priority-normal"], now - 5)
+    const lowTask = priorityIssue(82, ["agent-ready", "priority-low"], now)
+    const source = new FakeSource(runningTask)
+    source.issues.push(normalTask, lowTask)
+    const base = await setup({ execution: "workflow", publication: false, source, now: () => now })
+
+    await base.engine.tick()
+    const first = await base.store.list()
+    const running = first.find((job) => job.task.issueNumber === 80)!
+    const normal = first.find((job) => job.task.issueNumber === 81)!
+    const low = first.find((job) => job.task.issueNumber === 82)!
+    expect(running.status).toBe("running")
+    expect(running.executionRef?.runID).toBeDefined()
+    now += 1_000
+    await base.engine.tick()
+    expect(base.source.listReadyCalls).toBe(1)
+    expect(base.executor.startedJobIDs).toEqual([running.jobID])
+
+    source.issues[1] = { ...source.issues[1]!, labels: ["agent-ready", "priority-low"] }
+    source.issues[2] = { ...source.issues[2]!, labels: ["agent-ready", "priority-high"] }
+    base.executor.state = {
+      state: "completed",
+      runID: running.executionRef?.runID,
+      sessionID: running.executionRef?.sessionID,
+    }
+    now += 1_000
+    await base.engine.tick()
+
+    expect(base.source.listReadyCalls).toBe(1)
+    expect(base.executor.startedJobIDs).toEqual([running.jobID, low.jobID])
+    const after = await base.store.list()
+    expect(after.find((job) => job.jobID === low.jobID)).toMatchObject({ status: "running", priority: "high" })
+    expect(after.find((job) => job.jobID === normal.jobID)).toMatchObject({
+      status: "queued",
+      priority: "low",
+      attempts: 0,
+    })
+  })
+
+  it("uses the highest conflicting priority label and explains the conflict", async () => {
+    const now = 1_200_000
+    const source = new FakeSource(priorityIssue(30, ["agent-ready", "priority-low", "priority-normal", "priority-high"], now))
+    const base = await setup({ execution: "workflow", publication: false, source, now: () => now })
+    await base.engine.tick()
+    const job = (await base.store.list())[0]!
+    expect(job.priority).toBe("high")
+    const conflicts = (await base.engine.snapshot()).warnings.filter((warning) =>
+      warning.includes("conflicting priority labels"),
+    )
+    expect(conflicts).toEqual([
+      "Issue #30 has conflicting priority labels priority-high, priority-normal, priority-low; using high.",
+    ])
+  })
+
+  it("does not admit priority-only or unauthorized ready issues", async () => {
+    const now = 1_300_000
+    const priorityOnly = priorityIssue(31, ["priority-high"], now)
+    const unauthorized = { ...priorityIssue(32, ["agent-ready", "priority-high"], now), enqueuedBy: "mallory" }
+    const source = new FakeSource(priorityOnly)
+    source.issues.push(unauthorized)
+    const base = await setup({ execution: "workflow", publication: false, source, now: () => now })
+    await base.engine.tick()
+    expect(await base.store.list()).toHaveLength(0)
+    expect(base.executor.starts).toBe(0)
+  })
+
+  it("never lets priority bypass disabled or paused automation", async () => {
+    const now = 1_400_000
+    const disabledSource = new FakeSource(priorityIssue(40, ["priority-high"], now))
+    const disabled = await setup({
+      execution: "workflow",
+      publication: false,
+      schedulerEnabled: false,
+      source: disabledSource,
+      now: () => now,
+    })
+    const disabledJob = await disabled.store.create(priorityJob(disabled.config, disabledSource.issues[0]!, "tf_disabled", now))
+    await disabled.engine.tick()
+    expect((await disabled.store.get(disabledJob.jobID))?.status).toBe("queued")
+    expect(disabled.executor.starts).toBe(0)
+
+    const pausedSource = new FakeSource(priorityIssue(41, ["priority-high"], now))
+    const paused = await setup({ execution: "workflow", publication: false, source: pausedSource, now: () => now })
+    const pausedJob = await paused.store.create(priorityJob(paused.config, pausedSource.issues[0]!, "tf_paused", now))
+    await paused.engine.setPaused(true)
+    await paused.engine.tick()
+    expect((await paused.store.get(pausedJob.jobID))?.status).toBe("queued")
+    expect(paused.executor.starts).toBe(0)
+  })
+
+  it("does not dispatch a high-priority job beyond global capacity", async () => {
+    const now = 1_500_000
+    const source = new FakeSource(priorityIssue(42, ["priority-high"], now))
+    const base = await setup({ execution: "workflow", publication: false, source, now: () => now })
+    const blocker = await base.capacity.acquire({ projectKey: "other", jobID: "other-job" })
+    const job = await base.store.create(priorityJob(base.config, source.issues[0]!, "tf_capacity", now))
+    await base.engine.tick()
+    expect((await base.store.get(job.jobID))?.status).toBe("queued")
+    expect(base.executor.starts).toBe(0)
+    await base.capacity.release(blocker!)
+    await base.engine.tick()
+    expect((await base.store.get(job.jobID))?.status).toBe("running")
+    expect(base.executor.starts).toBe(1)
+  })
+
+  it("keeps high-priority work behind retry backoff and a blocked state", async () => {
+    const now = 1_600_000
+    const source = new FakeSource(priorityIssue(43, ["priority-high"], now))
+    source.issues.push(priorityIssue(44, ["priority-high"], now))
+    const base = await setup({ execution: "workflow", publication: false, source, now: () => now })
+    const failed = await base.store.create(priorityJob(base.config, source.issues[0]!, "tf_backoff", now))
+    await base.store.mutate(failed.jobID, (current) => ({
+      ...current,
+      status: "failed",
+      attempts: 1,
+      retryAt: now + 60_000,
+      lastError: "retry later",
+    }))
+    const blocked = await base.store.create(priorityJob(base.config, source.issues[1]!, "tf_blocked", now))
+    await base.store.mutate(blocked.jobID, (current) => ({
+      ...current,
+      status: "blocked",
+      blocker: { code: "dependency_blocked", message: "waiting for an external dependency", at: now },
+    }))
+    await base.engine.tick()
+    expect((await base.store.get(failed.jobID))?.status).toBe("failed")
+    expect((await base.store.get(blocked.jobID))?.status).toBe("blocked")
+    expect(base.executor.starts).toBe(0)
+  })
+
+  it("does not preempt a running lower-priority job when a higher-priority job is queued", async () => {
+    const now = 1_700_000
+    const source = new FakeSource(priorityIssue(50, ["agent-ready", "priority-low"], now))
+    source.issues.push(priorityIssue(51, ["priority-high"], now))
+    const base = await setup({ execution: "workflow", publication: false, source, now: () => now })
+    await base.engine.tick()
+    const running = (await base.store.list())[0]!
+    expect(running.status).toBe("running")
+    expect(running.priority).toBe("low")
+    const high = await base.store.create(priorityJob(base.config, source.issues[1]!, "tf_waiting_high", now))
+    await base.engine.tick()
+    expect((await base.store.get(running.jobID))?.status).toBe("running")
+    expect((await base.store.get(running.jobID))?.attempts).toBe(1)
+    expect((await base.store.get(high.jobID))?.status).toBe("queued")
+    expect(base.executor.starts).toBe(1)
+  })
+
+  it("keeps priority ordering and one job per issue across repeated polls and restart", async () => {
+    let now = 1_800_000
+    const high = priorityIssue(60, ["agent-ready", "priority-high"], now)
+    const low = priorityIssue(61, ["agent-ready", "priority-low"], now)
+    const source = new FakeSource(high)
+    source.issues.push(low)
+    const base = await setup({ execution: "workflow", publication: false, source, now: () => now })
+    const blocker = await base.capacity.acquire({ projectKey: "other", jobID: "other-job" })
+    await base.engine.tick()
+    now += 5_000
+    await base.engine.tick()
+    const before = await base.store.list()
+    expect(before).toHaveLength(2)
+    const highJob = before.find((job) => job.task.issueNumber === 60)!
+    const lowJob = before.find((job) => job.task.issueNumber === 61)!
+    expect(highJob.priority).toBe("high")
+    expect(lowJob.priority).toBe("low")
+    expect(highJob.createdAt).toBe(lowJob.createdAt)
+
+    await base.capacity.release(blocker!)
+    now += 10_000
+    const restarted = await setup({
+      execution: "workflow",
+      publication: false,
+      source,
+      store: base.store,
+      capacity: base.capacity,
+      executor: base.executor,
+      workspace: base.workspace,
+      publisher: base.publisher,
+      now: () => now,
+    })
+    await restarted.engine.tick()
+    expect(base.executor.startedJobIDs).toEqual([highJob.jobID])
+    expect(await base.store.list()).toHaveLength(2)
+    expect((await base.store.get(lowJob.jobID))?.priority).toBe("low")
+  })
+})
+
+
+function issueWith(overrides: Partial<IssueTask>): IssueTask {
+  return {
+    ...issue(),
+    ...overrides,
+    url: overrides.url ?? `https://github.com/owner/repo/issues/${overrides.number ?? 12}`,
+  }
+}
+
+function mergedPull(number: number): LinkedPullRequest {
+  return { number, url: `https://github.com/owner/repo/pull/${number}`, state: "merged" }
+}
+
+describe("task dependencies", () => {
+  it("keeps dependent work queued without capacity, attempts, ready-label loss or per-tick polling", async () => {
+    let now = 100_000
+    const source = new FakeSource(issueWith({ body: "Depends on: #14" }))
+    source.dependencyIssues.set(14, { state: "open", stateReason: null, body: "" })
+    const { engine, executor, store, capacity } = await setup({ execution: "agent", source, now: () => now })
+
+    await engine.tick()
+    let job = (await store.list())[0]!
+    expect(job.status).toBe("queued")
+    expect(job.attempts).toBe(0)
+    expect(job.dependencies?.declared).toEqual([14])
+    expect(job.dependencies?.blockers[0]?.issueNumber).toBe(14)
+    expect(job.admission).toBeDefined()
+    expect(job.labels.ready).toContain("agent-ready")
+    expect(source.issues[0]?.labels).toContain("agent-ready")
+    expect(executor.starts).toBe(0)
+    expect(await capacity.snapshot()).toMatchObject({ used: 0, ambiguous: 0 })
+    const view = (await engine.snapshot()).jobs[0]!
+    expect(view.status).toBe("queued")
+    expect(view.queueReason).toContain("#14")
+    expect(view.queueReason).toContain("still open")
+
+    const calls = source.dependencyCalls.filter((number) => number === 12).length
+    await engine.tick()
+    expect(source.dependencyCalls.filter((number) => number === 12)).toHaveLength(calls)
+    now += 30_000
+    await engine.tick()
+    expect(source.dependencyCalls.filter((number) => number === 12).length).toBeGreaterThan(calls)
+    expect((await store.list())[0]?.attempts).toBe(0)
+    expect((await capacity.snapshot()).used).toBe(0)
+  })
+
+  it("dispatches only after every prerequisite is verifiably complete", async () => {
+    let now = 100_000
+    const source = new FakeSource(issueWith({ body: "Depends on: #14, #15" }))
+    source.dependencyIssues.set(14, { state: "closed", stateReason: "completed", body: "" })
+    source.dependencyIssues.set(15, { state: "open", stateReason: null, body: "" })
+    source.dependencyLinks.set(14, [mergedPull(20)])
+    const { engine, executor, store } = await setup({ execution: "agent", source, now: () => now })
+
+    await engine.tick()
+    expect(executor.starts).toBe(0)
+    expect((await store.list())[0]?.dependencies?.blockers.map((blocker) => blocker.issueNumber)).toEqual([15])
+
+    source.dependencyIssues.set(15, { state: "closed", stateReason: "completed", body: "" })
+    source.dependencyLinks.set(15, [mergedPull(21)])
+    now += 30_000
+    await engine.tick()
+    const dispatched = (await store.list())[0]!
+    expect(dispatched.status).toBe("running")
+    expect(dispatched.attempts).toBe(1)
+    expect(dispatched.dependencies?.blockers).toEqual([])
+    expect(executor.starts).toBe(1)
+  })
+
+  it("lets unrelated eligible work dispatch while another job waits for prerequisites", async () => {
+    const source = new FakeSource(issueWith({ body: "Depends on: #14" }))
+    source.issues.push(issueWith({ number: 13, title: "Independent work", body: "No dependencies." }))
+    source.dependencyIssues.set(14, { state: "open", stateReason: null, body: "" })
+    const { engine, executor, store, capacity } = await setup({ execution: "agent", source })
+
+    await engine.tick()
+    const jobs = await store.list()
+    expect(jobs.find((job) => job.task.issueNumber === 12)?.status).toBe("queued")
+    expect(jobs.find((job) => job.task.issueNumber === 13)?.status).toBe("running")
+    expect(jobs.find((job) => job.task.issueNumber === 12)?.attempts).toBe(0)
+    expect((await capacity.snapshot()).used).toBe(1)
+    expect(executor.starts).toBe(1)
+    const waiting = (await engine.snapshot()).jobs.find((job) => job.task.issueNumber === 12)!
+    expect(waiting.queueReason).toContain("#14")
+    expect(waiting.queueReason).not.toContain("capacity")
+  })
+
+  it("re-evaluates persisted dependencies after a restart and releases waiting work", async () => {
+    let now = 100_000
+    const source = new FakeSource(issueWith({ body: "Depends on: #14" }))
+    source.dependencyIssues.set(14, { state: "open", stateReason: null, body: "" })
+    const first = await setup({ execution: "agent", source, now: () => now })
+    await first.engine.tick()
+    expect((await first.store.list())[0]?.status).toBe("queued")
+    expect(first.executor.starts).toBe(0)
+
+    const restarted = await setup({
+      execution: "agent",
+      source,
+      store: first.store,
+      capacity: first.capacity,
+      now: () => now,
+    })
+    await restarted.engine.tick()
+    expect(restarted.executor.starts).toBe(0)
+
+    source.dependencyIssues.set(14, { state: "closed", stateReason: "completed", body: "" })
+    source.dependencyLinks.set(14, [mergedPull(22)])
+    now += 30_000
+    await restarted.engine.tick()
+    expect(restarted.executor.starts).toBe(1)
+    expect((await restarted.store.list())[0]?.status).toBe("running")
+  })
+
+  it("applies edited or removed declarations while the job is queued", async () => {
+    let now = 100_000
+    const source = new FakeSource(issueWith({ body: "Depends on: #14" }))
+    source.dependencyIssues.set(14, { state: "open", stateReason: null, body: "" })
+    source.dependencyIssues.set(15, { state: "open", stateReason: null, body: "" })
+    const { engine, executor, store } = await setup({ execution: "agent", source, now: () => now })
+    await engine.tick()
+    expect(executor.starts).toBe(0)
+
+    const editable = source.issues[0] as { body: string }
+    editable.body = "Depends on: #15"
+    now += 30_000
+    await engine.tick()
+    const edited = (await store.list())[0]!
+    expect(edited.dependencies?.declared).toEqual([15])
+    expect(edited.dependencies?.blockers[0]?.issueNumber).toBe(15)
+    expect(executor.starts).toBe(0)
+
+    editable.body = "Dependencies were removed."
+    now += 30_000
+    await engine.tick()
+    expect((await store.list())[0]?.status).toBe("running")
+    expect(executor.starts).toBe(1)
+  })
+
+  it("refuses an explicit dispatch with the prerequisite reason and acquires nothing", async () => {
+    const source = new FakeSource(issueWith({ body: "Depends on: #14" }))
+    source.dependencyIssues.set(14, { state: "open", stateReason: null, body: "" })
+    const { engine, store, capacity, executor } = await setup({ execution: "agent", source })
+    await engine.tick()
+    const job = (await store.list())[0]!
+    await expect(engine.dispatch(job.jobID)).rejects.toThrow(/Waiting for dependencies: #14/)
+    expect((await store.list())[0]?.attempts).toBe(0)
+    expect((await capacity.snapshot()).used).toBe(0)
+    expect(executor.starts).toBe(0)
+  })
+
+  it("forces a fresh dependency read on explicit manual refresh", async () => {
+    let now = 100_000
+    const source = new FakeSource(issueWith({ body: "Depends on: #14" }))
+    source.dependencyIssues.set(14, { state: "open", stateReason: null, body: "" })
+    const { engine, executor } = await setup({ execution: "agent", source, now: () => now })
+    await engine.tick()
+    expect(executor.starts).toBe(0)
+
+    source.dependencyIssues.set(14, { state: "closed", stateReason: "completed", body: "" })
+    source.dependencyLinks.set(14, [mergedPull(24)])
+    // Still inside the normal 30-second cache window.
+    await engine.refreshNow()
+    expect(executor.starts).toBe(1)
+  })
+
+  it("fails closed on a transient dependency read and recovers on fresh evidence", async () => {
+    let now = 100_000
+    const source = new FakeSource(issueWith({ body: "Depends on: #14" }))
+    source.dependencyIssues.set(14, { state: "closed", stateReason: "completed", body: "" })
+    source.dependencyLinks.set(14, [mergedPull(23)])
+    source.dependencyErrors.set(14, new Error("GitHub unavailable"))
+    const { engine, executor, store } = await setup({ execution: "agent", source, now: () => now })
+    await engine.tick()
+    const waiting = (await store.list())[0]!
+    expect(waiting.status).toBe("queued")
+    expect(waiting.dependencies?.blockers[0]?.reason).toContain("could not be verified")
+    expect(executor.starts).toBe(0)
+
+    source.dependencyErrors.delete(14)
+    now += 30_000
+    await engine.tick()
+    expect((await store.list())[0]?.status).toBe("running")
+    expect(executor.starts).toBe(1)
+  })
+})
+
+describe("priority and dependency scheduling", () => {
+  it("dispatches an eligible lower-priority job when a higher-priority job is dependency-blocked", async () => {
+    const now = 1_900_000
+    const dep = issueWith({ number: 30, title: "Dep", body: "dep body", labels: [], enqueuedAt: now - 20 })
+    const high = { ...priorityIssue(31, ["agent-ready", "priority-high"], now - 10), body: "Depends on: #30" }
+    const low = priorityIssue(32, ["agent-ready", "priority-low"], now - 5)
+    const source = new FakeSource(dep)
+    source.issues.push(high, low)
+    const base = await setup({ execution: "workflow", publication: false, source, concurrency: 1, capacityLimit: 1, now: () => now })
+    await base.store.create(priorityJob(base.config, high, "tf_high_dep", now - 10))
+    await base.store.create(priorityJob(base.config, low, "tf_low_ok", now - 5))
+
+    await base.engine.tick()
+
+    const jobs = await base.store.list()
+    const started = jobs.find((j) => j.jobID === base.executor.startedJobIDs[0])
+    expect(started?.task.issueNumber).toBe(32)
+    expect(jobs.find((j) => j.task.issueNumber === 31)?.status).toBe("queued")
   })
 })

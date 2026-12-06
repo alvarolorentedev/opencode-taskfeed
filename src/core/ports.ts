@@ -5,6 +5,7 @@ import type {
   ExecutionMode,
   ExecutionObservation,
   Gate,
+  IssueState,
   IssueSummary,
   IssueContext,
   IssueTask,
@@ -33,7 +34,30 @@ export interface ReadyListing {
   readonly skipped: readonly { number: number; reason: string }[]
 }
 
-export interface WorkSource {
+/** Why a job's issue comments are being read, so adapters and tests can tell
+ *  approval decisions apart from remote-control commands. */
+export type DecisionReadPurpose = "approval" | "control"
+
+export type DependencyIssueState = "open" | "closed" | "missing" | "invalid"
+export type DependencyIssueStateReason = "completed" | "not_planned" | "duplicate" | "reopened" | "unknown" | null
+
+/** A fresh, same-repository snapshot used only for dependency eligibility. */
+export interface DependencyIssueSnapshot {
+  readonly repository: string
+  readonly number: number
+  readonly state: DependencyIssueState
+  readonly stateReason: DependencyIssueStateReason
+  readonly body: string
+}
+
+/** The bounded read surface dependency evaluation needs. */
+export interface DependencySource {
+  getDependencyIssue(repository: string, issueNumber: number, signal?: AbortSignal): Promise<DependencyIssueSnapshot>
+  listLinkedPullRequests(repository: string, issueNumber: number, signal?: AbortSignal): Promise<readonly LinkedPullRequest[]>
+  getPullRequest(repository: string, pullRequestNumber: number, signal?: AbortSignal): Promise<PullRequestInfo | undefined>
+}
+
+export interface WorkSource extends DependencySource {
   readonly repository: string
   validate(signal?: AbortSignal): Promise<SourceValidation>
   ensureLabels(labels: readonly string[], signal?: AbortSignal): Promise<void>
@@ -44,8 +68,12 @@ export interface WorkSource {
     signal?: AbortSignal,
   ): Promise<AdmissionAuthorization>
   loadContext(summary: IssueSummary, signal?: AbortSignal): Promise<IssueContext>
-  getIssueState(task: { repository: string; issueNumber: number; issueURL: string }): Promise<"open" | "closed" | "missing">
-  readDecisions(job: { task: { repository: string; issueNumber: number } }, signal?: AbortSignal): Promise<readonly DecisionComment[]>
+  getIssueState(task: { repository: string; issueNumber: number; issueURL: string }): Promise<IssueState>
+  readDecisions(
+    job: { task: { repository: string; issueNumber: number } },
+    purpose?: DecisionReadPurpose,
+    signal?: AbortSignal,
+  ): Promise<readonly DecisionComment[]>
   getComment(repository: string, issueNumber: number, commentID: number, signal?: AbortSignal): Promise<DecisionComment | undefined>
   applyLabels(
     input: { repository: string; issueNumber: number; add: readonly string[]; remove: readonly string[] },
@@ -61,8 +89,6 @@ export interface WorkSource {
       signal?: AbortSignal
     },
   ): Promise<PublishedComment>
-  listLinkedPullRequests(repository: string, issueNumber: number, signal?: AbortSignal): Promise<readonly LinkedPullRequest[]>
-  getPullRequest(repository: string, pullRequestNumber: number, signal?: AbortSignal): Promise<PullRequestInfo | undefined>
 }
 
 export interface WorkspaceState {

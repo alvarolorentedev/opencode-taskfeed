@@ -83,6 +83,8 @@ publication:
 
 Unknown keys and unsupported modes are rejected. Configuration is read only from the canonical checkout; edits made by an agent inside a worktree cannot change scheduler permissions or trusted configuration.
 
+Dispatch priority labels are also fixed: `priority-high`, `priority-normal` (the default when absent) and `priority-low`. They are not part of `.taskfeed.yaml`; Taskfeed does not create or remove them. See the user guide for ordering and conflict behavior.
+
 ## Repository resolution
 
 `repository: auto` looks at Git remotes, preferring `origin`. One unique GitHub remote is required. Multiple/ambiguous remotes are an error; set `repository: owner/repo` explicitly. Credentials embedded in remotes are discarded.
@@ -103,7 +105,7 @@ Awaiting-approval jobs do not consume execution capacity. Pending native permiss
 
 ## Adaptive GitHub polling
 
-`scheduler.poll_interval_seconds` is the maximum normal discovery interval. Taskfeed shortens it deterministically based on current state: 15 seconds while an external review gate is open awaiting approval, 30 seconds while work is queued or actively executing, 60 seconds for five minutes after meaningful activity (admission, job-state transition, or accepted review decision), and the configured interval when idle. Intervals are clamped to a 5-second minimum and never exceed the configured maximum. Empty polls, unchanged observations, routine timestamp updates, and terminal or indefinitely blocked jobs do not keep polling fast. Discovery failures keep exponential backoff and are not bypassed by activity changes; a successful discovery resets backoff. Approval comments keep their separate throttle.
+`scheduler.poll_interval_seconds` is the maximum normal discovery interval. Taskfeed shortens it deterministically based on current state: 15 seconds while an external review gate is open awaiting approval, 30 seconds while work is queued, starting or running (paused work is not treated as active), 60 seconds for five minutes after genuine activity (admission, a job state transition, or an accepted review decision), and the configured interval when idle. Intervals are clamped to a 5-second minimum and never exceed the configured maximum. Empty polls, unchanged job states, routine timestamp updates and indefinitely paused work do not keep polling fast; genuine transitions into completed, failed, blocked or cancelled states count once as activity. Discovery failures keep exponential backoff and are not bypassed by activity changes; a successful discovery resets backoff. Approval comments keep their separate throttle and are read at most once per awaiting job per scheduler tick.
 
 ## Approvals and enqueue authorization
 

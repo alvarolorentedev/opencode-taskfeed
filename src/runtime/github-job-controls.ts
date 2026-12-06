@@ -32,6 +32,7 @@ export class GitHubJobControls {
   }
 
   async queueReadyReconsideration(job: Job, issue: IssueSummary, backend: ReadyBackends): Promise<void> {
+    if (!["failed", "blocked", "cancelled"].includes(job.status)) return
     const admission = await backend.source.authorizeAdmission(issue, this.enqueuePolicy(backend))
     if (admission.repository !== job.task.repository || admission.issueNumber !== job.task.issueNumber || admission.issueURL !== job.task.issueURL) {
       throw new Refusal("The ready event does not match the admitted issue")
@@ -55,10 +56,12 @@ export class GitHubJobControls {
   }
 
   async discoverRemoteComments(job: Job, backend: ReadyBackends): Promise<void> {
+    // A confirmed missing/deleted issue has no comments to discover.
+    if (job.externalOutcome?.kind === "missing") return
     const now = this.options.now()
     if (now - (this.remotePollAt.get(job.jobID) ?? -Infinity) < this.options.decisionPollMs) return
     this.remotePollAt.set(job.jobID, now)
-    for (const comment of await backend.source.readDecisions(job)) {
+    for (const comment of await backend.source.readDecisions(job, "control")) {
       const first = comment.body.trim().split(/\s+/u)
       if (first[0] !== "/taskfeed" || ["approve", "request-changes", "outcome"].includes(first[1] ?? "")) continue
       const at = Date.parse(comment.createdAt)
@@ -82,7 +85,7 @@ export class GitHubJobControls {
       if (!control.remote || !control.jobID || control.reported) continue
       if (!(await this.options.isLeader())) return
       const job = await this.options.store.get(control.jobID)
-      if (!job || job.task.repository !== backend.config.repository || await this.options.store.removalForJob(job.jobID)) continue
+      if (!job || job.task.repository !== backend.config.repository || await this.options.store.removalForJob(job.jobID) || job.externalOutcome?.kind === "missing") continue
       await this.options.isolateJob(job, async () => {
         const remote = control.remote!
         let result = control
