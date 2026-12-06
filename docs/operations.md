@@ -98,7 +98,7 @@ Run these in a session at the canonical checkout. They use OpenCode's authentica
 
 A blocked job publishes a single diagnostic comment per job. Taskfeed updates that comment when the blocker or capacity state changes. The comment and server status commands show the blocker code, reason, retained capacity and the next recovery action.
 
-An external merge of the associated PR at the reviewed SHA records a completed external outcome and invalidates the old gate. Closing or deleting the issue stops outstanding execution through the provider and retains ambiguous capacity until inactivity is confirmed. A closed unmerged, non-draft or changed PR invalidates its gate. Restore the associated open draft if review should continue, then retry publication from the saved candidate.
+An external merge of the associated PR at the reviewed SHA records a completed external outcome and invalidates the old gate. Closing or deleting the issue stops outstanding execution through the provider and retains ambiguous capacity until inactivity is confirmed. A closed unmerged, non-draft or changed PR invalidates its gate. Restore the associated open draft if review should continue, then retry publication from the saved candidate. Taskfeed publishes an actionable result comment for merged, closed, or deleted issues once terminal reconciliation is confirmed.
 
 Taskfeed refreshes the configured remote base before creating a worktree. If an existing Flowgraph worktree has different executable policy, bring its policy into agreement with the canonical checkout before resuming it. A fast-forward to the trusted base is appropriate when it preserves the assigned branch and all local work. Taskfeed checks the policy before activating the location.
 
