@@ -1,4 +1,3 @@
-
 ---
 description: Implements scoped changes with tests and documentation
 mode: primary
