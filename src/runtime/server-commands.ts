@@ -30,7 +30,7 @@ const jobActions = {
 
 function jobStatus(job: JobView): string {
   return [
-    `#${job.task.issueNumber} ${job.status} (attempt ${job.attempts})`,
+    `#${job.task.issueNumber} ${job.status} (attempt ${job.attempts}) · priority ${job.priority}`,
     ...blockerDetails(job, Boolean(job.sessionID || job.runID)),
     job.externalOutcome?.message,
     job.queueReason,

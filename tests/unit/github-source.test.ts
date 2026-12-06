@@ -146,6 +146,19 @@ describe("GitHub source", () => {
     expect(runner.calls.some((call) => call.includes("--add-label") && call.includes("agent-running"))).toBe(true)
   })
 
+  it("returns current issue state with labels for priority refresh", async () => {
+    const runner = new FixtureRunner()
+    runner.issueLabels = ["agent-ready", "priority-high"]
+    const source = new GitHubSource({
+      client: new GitHubClient({ runner, cwd: "/tmp" }),
+      repository: "owner/repo",
+      logger: new MemoryLogger(),
+    })
+    await expect(
+      source.getIssueState({ repository: "owner/repo", issueNumber: 1, issueURL: "https://github.com/owner/repo/issues/1" }),
+    ).resolves.toEqual({ state: "open", labels: ["agent-ready", "priority-high"] })
+  })
+
   it("does not enqueue a ready issue labelled by an unauthorized account", async () => {
     const runner = new FixtureRunner()
     runner.timeline = [

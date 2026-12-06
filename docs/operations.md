@@ -38,6 +38,12 @@ Only the canonical checkout can acquire the lease or run a tick. Worktree observ
 
 Supported boundary: one local OpenCode server/user on one machine. Cross-host exactly-once execution is not supported. Local state is source of truth for execution ownership; GitHub is source of truth for requirements and decisions.
 
+## Dispatch order and priority
+
+Among queued jobs in the configured repository, Taskfeed dispatches highest priority first: `priority-high`, then `priority-normal` (also the default when no priority label is present), then `priority-low`. Within one priority, it preserves durable admission order using the stored job creation time, with the stable task key as the final deterministic tie-break. The sort runs on a copy for each dispatch pass; it never changes admission timestamps, attempts, revisions or event history.
+
+Priority is refreshed from the labels Taskfeed already reads: the bounded ready-issue listing and the issue JSON fetched during external-state reconciliation. A change affects the issue's next eligible dispatch after a successful read; it never preempts, restarts or reorders running work. If GitHub cannot be read, the last persisted priority is retained rather than falling back to normal. Priorities are stored in the job record and survive restarts. When an issue carries several recognized priority labels, the highest wins and a deterministic warning names the issue and labels. Priority labels do not authorize enqueue and do not bypass disabled or paused automation, retry backoff, blockers, project concurrency or global capacity.
+
 ## Global capacity
 
 Capacity slots are file-backed and shared across projects in the local server boundary. Every adoption, heartbeat, ambiguous mark and release is serialized by a capacity mutex and fenced by token+generation, so a former owner cannot overwrite a newer adoption. A slot is created before workspace/session admission and released only after confirmed completion, confirmed cancellation or proven rejection before admission. Timeouts, missing sessions/runs, failed cancellation and lost provider responses retain the slot in `ambiguous` state. Adopting an existing slot requires explicit recovery and increments its generation.

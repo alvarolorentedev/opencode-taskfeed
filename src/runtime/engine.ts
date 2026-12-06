@@ -47,6 +47,7 @@ import { GitHubJobControls } from "./github-job-controls.js"
 import { buildMaintenanceReport, buildResetPreflight } from "./maintenance.js"
 import { currentArtifact, reviewedCommitMatches, type ArtifactState } from "./review-artifacts.js"
 import { createJob, isTerminal, labelPlan, taskKeyFor, toJobView, transition } from "../core/state.js"
+import { compareByPriority, parsePriority, priorityConflictWarning } from "../core/priority.js"
 import { DecisionError, validateDecision, type ParsedCommand } from "../core/approval.js"
 import {
   artifactMarker,
@@ -834,7 +835,7 @@ export class TaskfeedEngine {
       throw new Refusal(`Issue #${job.task.issueNumber} cannot be retried from ${job.status}`)
     }
     if (job.status !== "cancelled" && await this.reconcileExternalState(job, backend)) return
-    if (job.status === "cancelled" && await backend.source.getIssueState(job.task) !== "open") {
+    if (job.status === "cancelled" && (await backend.source.getIssueState(job.task)).state !== "open") {
       throw new Refusal("Reopen the GitHub issue before retrying this job.")
     }
     if (job.status === "blocked" && job.gate?.kind === "workflow_human" && job.gate.status === "open" && !job.pendingDecision) {
@@ -1299,6 +1300,7 @@ export class TaskfeedEngine {
       }),
     )
     await this.options.store.clearRemoved(taskKey)
+    this.warnPriorityConflicts(issueNumber, context.labels)
     this.nextPollAt = 0
   }
 
@@ -1477,6 +1479,22 @@ export class TaskfeedEngine {
 
   private addWarning(message: string): void {
     this.warnings = [...this.warnings.filter((item) => item !== message), message].slice(-20)
+  }
+
+  private warnPriorityConflicts(issueNumber: number, labels: readonly string[]): void {
+    const warning = priorityConflictWarning(issueNumber, parsePriority(labels))
+    if (warning) this.addWarning(warning)
+  }
+
+  /** Priority is metadata: this never bumps revision, events, attempts or admission order. */
+  private async refreshPriority(job: Job, labels: readonly string[]): Promise<void> {
+    if (isTerminal(job.status)) return
+    this.warnPriorityConflicts(job.task.issueNumber, labels)
+    const priority = parsePriority(labels).priority
+    if (priority === job.priority) return
+    await this.options.store.mutate(job.jobID, (current) =>
+      isTerminal(current.status) || current.priority === priority ? current : { ...current, priority },
+    )
   }
 
   private assertSchedulerOwner(action: string): void {
@@ -2311,7 +2329,10 @@ export class TaskfeedEngine {
         }
         const existing = jobs.find((job) => job.taskKey === taskKey)
         if (existing) {
-          await this.isolateJob(existing, () => this.githubControls.queueReadyReconsideration(existing, issue, backend))
+          await this.isolateJob(existing, async () => {
+            await this.refreshPriority(existing, issue.labels)
+            await this.githubControls.queueReadyReconsideration(existing, issue, backend)
+          })
           continue
         }
         const context = await backend.source.loadContext(issue).catch((error) => {
@@ -2349,7 +2370,10 @@ export class TaskfeedEngine {
             jobID: `tf_${this.newID()}`,
           }),
         ).catch((error) => this.addWarning(`Issue #${issue.number} could not be saved: ${errorMessage(error)}`))
-        if (saved) admittedAny = true
+        if (saved) {
+          admittedAny = true
+          this.warnPriorityConflicts(issue.number, issue.labels)
+        }
       }
       // Admission evidence is durable. Consuming the trigger label at dispatch
       // does not withdraw an already admitted queued or retried job.
@@ -2379,9 +2403,11 @@ export class TaskfeedEngine {
   ): Promise<void> {
     const config = backend.config.config
     let active = jobs.filter((job) => job.capacity && !isTerminal(job.status)).length
-    for (const job of jobs) {
+    const candidates = jobs
+      .filter((job) => job.status === "queued" && job.task.repository === backend.config.repository && !pendingRemoval.has(job.jobID))
+      .sort(compareByPriority)
+    for (const job of candidates) {
       if (active >= config.scheduler.concurrency) break
-      if (job.status !== "queued" || job.task.repository !== backend.config.repository || pendingRemoval.has(job.jobID)) continue
       await this.isolateJob(job, async () => {
         await this.dispatchOne(job, backend)
       })
@@ -4168,6 +4194,7 @@ export class TaskfeedEngine {
   private async reconcileExternalState(job: Job, backend: ReadyBackends): Promise<boolean> {
     const gate = job.gate
     const issue = await backend.source.getIssueState(job.task)
+    if (issue.state !== "missing") await this.refreshPriority(job, issue.labels)
     if (gate?.pullRequestNumber && gate.remoteHeadSHA && job.workspace) {
       const pull = await backend.source.getPullRequest(job.task.repository, gate.pullRequestNumber)
       const associated = pull?.number === gate.pullRequestNumber && pull.url === gate.pullRequestURL &&
@@ -4180,8 +4207,7 @@ export class TaskfeedEngine {
         })
         return true
       }
-      if (issue === "open" && !job.pendingDecision?.admission &&
-          (job.status === "awaiting_approval" || job.completion) &&
+      if (issue.state === "open" && !job.pendingDecision?.admission && (job.status === "awaiting_approval" || job.completion) &&
           (!associated || pull.state !== "open" || !pull.draft ||
             (job.status === "awaiting_approval" && gate.status === "open" && pull.headSHA !== gate.remoteHeadSHA))) {
         const reason = associated
@@ -4193,10 +4219,10 @@ export class TaskfeedEngine {
         return true
       }
     }
-    if (issue === "open") return false
+    if (issue.state === "open") return false
     await this.settleExternalOutcome(job, backend, {
-      kind: issue,
-      message: `GitHub issue #${job.task.issueNumber} is ${issue}. Worktree changes and execution history were retained.`,
+      kind: issue.state,
+      message: `GitHub issue #${job.task.issueNumber} is ${issue.state}. Worktree changes and execution history were retained.`,
     })
     return true
   }

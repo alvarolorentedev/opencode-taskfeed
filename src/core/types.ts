@@ -21,6 +21,9 @@ export const JobStatusSchema = z.enum([
 ])
 export type JobStatus = z.infer<typeof JobStatusSchema>
 
+export const JobPrioritySchema = z.enum(["high", "normal", "low"])
+export type JobPriority = z.infer<typeof JobPrioritySchema>
+
 export const ExecutionModeSchema = z.object({
   type: z.enum(["agent", "workflow"]),
   name: z.string().min(1),
@@ -233,6 +236,7 @@ export const JobSchema = z.object({
   admission: AdmissionAuthorizationSchema.optional(),
   originalRequirements: z.object({ bodyHash: z.string(), body: z.string().max(8_000) }).optional(),
   status: JobStatusSchema,
+  priority: JobPrioritySchema.default("normal"),
   revision: z.number().int().nonnegative(),
   attempts: z.number().int().nonnegative(),
   feedbackIterations: z.number().int().nonnegative(),
@@ -345,6 +349,7 @@ export const JobViewSchema = z.object({
   jobID: z.string(),
   task: JobTaskSchema,
   status: JobStatusSchema,
+  priority: JobPrioritySchema.default("normal"),
   revision: z.number().int().nonnegative(),
   attempts: z.number().int().nonnegative(),
   feedbackIterations: z.number().int().nonnegative(),
@@ -510,6 +515,11 @@ export interface IssueSummary {
   readonly title: string
   readonly url: string
   readonly updatedAt: string
+  readonly labels: readonly string[]
+}
+
+export interface IssueState {
+  readonly state: "open" | "closed" | "missing"
   readonly labels: readonly string[]
 }
 
