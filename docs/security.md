@@ -31,7 +31,7 @@ Only `authorized_users` can decide gates. Commands must match the current gate I
 
 Commit-based review requires Taskfeed to fetch the current pull request from GitHub and verify:
 
-1. the PR still exists and is open and a draft;
+1. the PR still exists and is open;
 2. the gate's recorded `commitSHA`, the current worktree HEAD and the current GitHub PR head SHA are identical;
 3. the gate's recorded local and remote SHAs are identical.
 
@@ -50,10 +50,10 @@ GitHub attributes comments to an account. If ChatGPT and the human share the sam
 - Publication is opt-in.
 - Only Taskfeed-owned branches are pushed.
 - Pushes never use force; non-fast-forward failures block publication.
-- Taskfeed-created pull requests are always drafts. `draft_pull_request: false` is rejected by configuration validation. An existing PR is reused only when it is open, a draft and its head SHA matches the reviewed commit; otherwise publication blocks with an actionable error.
+- Taskfeed-created pull requests are regular by default; set `publication.draft_pull_request: true` to create drafts. An existing PR is reused only when it is open and its head SHA matches the reviewed commit; its draft state is never changed. Otherwise publication blocks with an actionable error.
 - Before push, Taskfeed establishes the remote baseline, verifies fast-forward ancestry, enumerates all outgoing commits/newly reachable objects, and scans intermediate file versions, protected/generated paths, symlinks, submodules, sizes, file content and commit messages. Truncated or unsupported scanner output fails closed.
 - The exact validated commit SHA is pushed. Symbolic `HEAD` is never pushed after validation.
-- An existing PR is checked for open/draft/branch/base state before the remote branch is modified.
+- An existing PR is checked for open/branch/base state before the remote branch is modified.
 - The internal scanner is a conservative denylist, not a replacement for a dedicated secret scanner. See [Known limitations](#known-limitations).
 - Approvals never merge or deploy.
 - Taskfeed does not auto-approve native permissions.
@@ -72,6 +72,7 @@ Issue content is delimited and labeled untrusted, but prompt boundaries are not 
 - no automatic permission approval;
 - canonical-only policy provenance;
 - explicit enqueue/approval allowlists;
+- dependency declarations parsed as fixed-format data: they can only reference same-repository issues, never grant authorization, enqueue work or direct an agent;
 - isolated worktrees and session restrictions;
 - no automatic merge/deploy.
 

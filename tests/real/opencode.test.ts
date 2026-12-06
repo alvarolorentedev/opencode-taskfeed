@@ -156,14 +156,14 @@ if ep.startswith("repos/owner/repo/pulls/9"):
         pull["head"]["sha"] = sha
         out(pull)
     sha, ref = worktree_head()
-    out({"number":9,"html_url":"https://github.com/owner/repo/pull/9","state":"open","draft":True,"head":{"ref":ref,"sha":sha},"base":{"ref":"main"}})
+    out({"number":9,"html_url":"https://github.com/owner/repo/pull/9","state":"open","draft":False,"head":{"ref":ref,"sha":sha},"base":{"ref":"main"}})
 if ep.startswith("repos/owner/repo/pulls"):
     store = os.path.join(root, "pulls.json")
     pulls = json.load(open(store)) if os.path.exists(store) else []
     if method == "POST":
         body = json.loads(sys.stdin.read() or "{}")
         branch = body.get("head","")
-        pull = {"number":9,"html_url":"https://github.com/owner/repo/pull/9","state":"open","draft":True,"head":{"ref":branch,"sha":head_sha(branch)},"base":{"ref":body.get("base","main")}}
+        pull = {"number":9,"html_url":"https://github.com/owner/repo/pull/9","state":"open","draft":bool(body.get("draft")),"head":{"ref":branch,"sha":head_sha(branch)},"base":{"ref":body.get("base","main")}}
         pulls = [pull]
         json.dump(pulls, open(store, "w"))
         out(pull)
@@ -174,16 +174,17 @@ if ep.startswith("repos/owner/repo/issues/comments/"):
     published = json.load(open(comments_store)) if os.path.exists(comments_store) else []
     for comment in published:
         if str(comment["id"]) == cid:
-            out(dict(comment, issue_url="https://api.github.com/repos/owner/repo/issues/1"))
+            out(comment)
     stored = os.path.join(root, "approval.json")
     if os.path.exists(stored):
         comment = json.load(open(stored))
         if str(comment["id"]) == cid:
-            out(dict(comment, issue_url="https://api.github.com/repos/owner/repo/issues/1"))
+            out(comment)
     out({})
 m = re.match(r"repos/owner/repo/issues/(\\d+)/comments", ep)
 if m:
     number = int(m.group(1))
+    issue_url = "https://api.github.com/repos/owner/repo/issues/%d" % number
     comments_store = os.path.join(root, "comments.json")
     published = json.load(open(comments_store)) if os.path.exists(comments_store) else []
     if method == "POST":
@@ -191,7 +192,7 @@ if m:
         counter = os.path.join(root, "next-comment-id")
         comment_id = int(open(counter).read()) if os.path.exists(counter) else 500+number
         open(counter, "w").write(str(comment_id + 1))
-        comment = {"id":comment_id,"user":{"login":"taskfeed"},"body":body,"created_at":now,"updated_at":now,"html_url":"https://github.com/owner/repo/issues/%d#issuecomment-%d" % (number, comment_id)}
+        comment = {"id":comment_id,"user":{"login":"taskfeed"},"body":body,"created_at":now,"updated_at":now,"html_url":"https://github.com/owner/repo/issues/%d#issuecomment-%d" % (number, comment_id),"issue_url":issue_url}
         published = [item for item in published if item["id"] != comment["id"]] + [comment]
         json.dump(published, open(comments_store, "w"))
         open(os.path.join(root, "last-comment"), "w").write(body)
@@ -203,17 +204,17 @@ if m:
             if comment["id"] == comment_id: comment["body"] = body; comment["updated_at"] = now
         json.dump(published, open(comments_store, "w"))
         out({"id":comment_id})
-    comments = list(published)
+    comments = [item for item in published if item.get("issue_url") == issue_url]
     approval = os.path.join(root, "approval.txt")
     stored = os.path.join(root, "approval.json")
     if os.path.exists(approval):
         if os.path.exists(stored):
             comment = json.load(open(stored))
         else:
-            comment = {"id":600+number,"user":{"login":"alice"},"body":open(approval).read(),"created_at":now,"updated_at":now}
+            comment = {"id":600+number,"user":{"login":"alice"},"body":open(approval).read(),"created_at":now,"updated_at":now,"issue_url":issue_url}
             json.dump(comment, open(stored, "w"))
-        comments.append(comment)
-    comments.extend(item for item in ([json.load(open(stored))] if os.path.exists(stored) else []) if item["id"] not in [comment["id"] for comment in comments])
+        if comment.get("issue_url") == issue_url: comments.append(comment)
+    comments.extend(item for item in ([json.load(open(stored))] if os.path.exists(stored) else []) if item.get("issue_url") == issue_url and item["id"] not in [comment["id"] for comment in comments])
     out(comments)
 m = re.match(r"repos/owner/repo/issues/(\\d+)(?:\\?.*)?$", ep)
 if m:
@@ -1112,7 +1113,7 @@ describe.skipIf(!enabled)("real OpenCode runtime", () => {
     }
   }, 120_000)
 
-  it("publishes a real draft PR, reworks the same session and approves the exact new commit", async () => {
+  it("publishes a real pull request, reworks the same session and approves the exact new commit", async () => {
     const modelPort = await freePort()
     const modelServer = mockModelServer()
     const model = await modelServer.start(modelPort)
@@ -1191,6 +1192,10 @@ describe.skipIf(!enabled)("real OpenCode runtime", () => {
       executionTimeoutSeconds: 60,
       extraIssues: [2],
     })
+    repo.project = await realpath(repo.project)
+    const legacyConfig = path.join(repo.project, ".taskfeed")
+    await mkdir(legacyConfig)
+    await cp(path.join(repo.project, ".taskfeed.yaml"), path.join(legacyConfig, "config.yaml"))
     const alphaSource = path.join(repo.root, "alpha-source")
     // Start from the released plugin, not the candidate working tree.
     await exec("git", ["-C", taskfeedPlugin, "worktree", "add", "--detach", alphaSource, "v0.1.0-alpha.5"])
@@ -1723,7 +1728,7 @@ nodes:
       const review = await waitFor(async () => {
         const job = await readJob()
         return job?.status === "awaiting_approval" ? job : undefined
-      }, 70_000, "recovered Flowgraph job reached draft PR review")
+      }, 70_000, "recovered Flowgraph job reached pull request review")
       expect(review).toMatchObject({
         jobID: failed.jobID, workspaceDirectory: worktree, branch: failed.branch, attempts: 2,
         pullRequestNumber: 9, capacity: null,
@@ -1740,7 +1745,7 @@ nodes:
     }
   }, 150_000)
 
-  it("runs a real Flowgraph implementation agent and relays an authorized draft-PR approval", async () => {
+  it("runs a real Flowgraph implementation agent and relays an authorized pull-request approval", async () => {
     const modelPort = await freePort()
     const modelServer = mockModelServer()
     const model = await modelServer.start(modelPort)

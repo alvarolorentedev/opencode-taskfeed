@@ -33,8 +33,7 @@ approvals:
     - your-github-login
 
 publication:
-  # Draft PR publication is opt-in.
+  # Pull requests are regular by default; set draft_pull_request: true to open drafts.
   enabled: false
   remote: origin
-  draft_pull_request: true
   branch_prefix: taskfeed/

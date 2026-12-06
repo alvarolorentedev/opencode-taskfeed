@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest"
-import { canTransition, createJob, InvalidTransition, labelPlan, transition } from "../../src/core/state.js"
+import { canTransition, createJob, InvalidTransition, labelPlan, toJobView, transition } from "../../src/core/state.js"
 import { JobSchema, type IssueTask } from "../../src/core/types.js"
 
 const labels = { running: "agent-running", review: "agent-review", blocked: "agent-blocked", completed: "agent-completed" }
@@ -59,10 +59,35 @@ describe("job state machine", () => {
 
   it("parses an alpha.1 job without the new recovery fields", () => {
     const job = newJob()
-    const { executionHistory: _history, extraAttemptsUsed: _extra, ...legacy } = job
+    const { executionHistory: _history, extraAttemptsUsed: _extra, priority: _priority, ...legacy } = job
     const parsed = JobSchema.parse(legacy)
     expect(parsed.executionHistory).toEqual([])
     expect(parsed.extraAttemptsUsed).toBe(0)
+    expect(parsed.priority).toBe("normal")
+  })
+
+  it("stores the effective priority from admission labels", () => {
+    const high = createJob({
+      projectKey: "p",
+      issue: { ...issue, labels: ["agent-ready", "priority-low", "priority-high"] },
+      execution: { type: "agent", name: "build" },
+      idempotencyKey: "key",
+      statusLabels: labels,
+      now: 1,
+      jobID: "job",
+    })
+    expect(high.priority).toBe("high")
+    expect(toJobView(high).priority).toBe("high")
+    const unlabeled = createJob({
+      projectKey: "p",
+      issue,
+      execution: { type: "agent", name: "build" },
+      idempotencyKey: "key",
+      statusLabels: labels,
+      now: 1,
+      jobID: "job",
+    })
+    expect(unlabeled.priority).toBe("normal")
   })
 
   it("plans labels without touching unrelated labels", () => {

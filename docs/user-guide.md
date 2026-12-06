@@ -2,7 +2,7 @@
 
 [Back to the project overview](../README.md)
 
-Taskfeed is an OpenCode V2 plugin. It discovers GitHub issues that an authorized developer has explicitly marked ready, runs them through an existing native OpenCode agent, isolates each execution in a Git worktree, publishes a draft pull request when enabled, and synchronizes decisions and results back to GitHub. Flowgraph workflow execution is available as an experimental opt-in.
+Taskfeed is an OpenCode V2 plugin. It discovers GitHub issues that an authorized developer has explicitly marked ready, runs them through an existing native OpenCode agent, isolates each execution in a Git worktree, publishes a pull request when enabled, and synchronizes decisions and results back to GitHub. Flowgraph workflow execution is available as an experimental opt-in.
 
 Taskfeed is not another coding harness, agent platform, model provider, SDLC engine, or dashboard. It brings your existing agents, models, permissions and workflows to work that already exists in GitHub.
 
@@ -24,7 +24,7 @@ Taskfeed is not another coding harness, agent platform, model provider, SDLC eng
 5. Starts the configured existing native OpenCode agent in that worktree. Flowgraph workflows are an experimental opt-in.
 6. Tracks the native session (or experimental Flowgraph run), permission blockers, timeouts and recovery.
 7. For either execution backend, requires committed changes and a clean worktree when publication is enabled.
-8. When publication is enabled, pushes only the Taskfeed-owned branch and creates or reuses a draft pull request.
+8. When publication is enabled, pushes only the Taskfeed-owned branch and creates or reuses a pull request.
 9. Publishes a review gate with the pull request, exact commit SHA and `/taskfeed` decision commands.
 10. Applies authorized final approval or requests rework. Native rework resumes the existing session; final Flowgraph rework starts the configured workflow again in the same worktree.
 11. Posts the result to GitHub and updates Taskfeed labels.
@@ -130,7 +130,7 @@ approvals:
 publication:
   enabled: false
   remote: origin
-  draft_pull_request: true
+  draft_pull_request: false
   branch_prefix: "taskfeed/"
 ```
 
@@ -145,7 +145,45 @@ gh issue edit <number> --add-label agent-ready
 
 The label alone is not authorization. Taskfeed checks the current issue labels and the latest active label event in the issue timeline, and requires the actor to be in `enqueue_users` (which defaults to `authorized_users`). Removal withdraws authorization; removal and reapplication are revalidated immediately before a durable job is created. The actor, label event IDs and timestamps are persisted with the job. After admission, Taskfeed consumes the label and reloads context without requiring it again.
 
-5. The execution must commit its changes and leave the worktree clean for publication. Taskfeed does not auto-commit dirty files. With publication enabled it pushes the Taskfeed branch, creates/reuses a draft PR, and publishes a review gate. If publication fails, the job is blocked as local-only. With publication disabled, native jobs block as local-only; successful Flowgraph jobs complete without remote publication or a final review gate.
+5. The execution must commit its changes and leave the worktree clean for publication. Taskfeed does not auto-commit dirty files. With publication enabled it pushes the Taskfeed branch, creates/reuses a pull request, and publishes a review gate. If publication fails, the job is blocked as local-only. With publication disabled, native jobs block as local-only; successful Flowgraph jobs complete without remote publication or a final review gate.
+
+## Task dependencies
+
+An issue body can declare prerequisites on their own lines:
+
+```text
+Depends on: #12, #14
+```
+
+- References are issue numbers in the same configured repository. Multiple `Depends on:` lines are combined and deduplicated, with a limit of 20 references per issue.
+- An empty list, `#0`, a URL, `owner/repo#N`, or any other token makes the declaration invalid. Taskfeed keeps the job queued and reports the invalid declaration instead of ignoring it.
+- Dependency text is untrusted issue data. It never grants authorization, enqueues a prerequisite, or instructs an agent.
+- Self-dependencies and cycles among reachable open declarations are reported. Traversal is bounded and stays within the configured repository.
+- Issues without a declaration are scheduled exactly as before.
+
+Taskfeed refreshes dependency evidence at most every 30 seconds per queued job. The `/taskfeed-refresh` server command forces an immediate re-read; the TUI `/taskfeed refresh` only asks the scheduler to poll sooner. A temporary GitHub failure keeps the job waiting; it never counts as completion. A prerequisite satisfies a dependency only when it is closed and one of these completion rules holds. "Closed successfully" means closed as completed or legacy closed without a state reason:
+
+| Prerequisite state | Satisfies? |
+|---|---|
+| Open, reopened, missing or inaccessible | No |
+| Closed as not planned or duplicate | No |
+| Closed with an unrecognized, reopened or otherwise unresolved state reason | No |
+| Closed successfully with a pull request recorded by its own Taskfeed gate or publication that is freshly verified as merged in this repository with matching number and URL | Yes, even when its Taskfeed job is not completed |
+| Closed successfully with recorded Taskfeed pull requests, none freshly verified merged, including any that is missing, unverifiable, not merged, or no longer matches the recorded repository, number or URL | No |
+| Closed successfully with no recorded Taskfeed pull request and a live, same-repository timeline cross-reference that is merged | Yes |
+| Closed successfully with no recorded Taskfeed pull request, timeline cross-references exist but none is merged | No |
+| Closed successfully with no recorded Taskfeed pull request, no timeline cross-references, and no non-completed Taskfeed job for that issue | Yes: explicitly closed non-code or manual completion |
+
+A pull request recorded by the prerequisite's own Taskfeed gate or publication is authoritative. Taskfeed re-fetches it and requires the same repository, number and any recorded URL; a merged timeline cross-reference cannot override it, because an incidental merged link does not prove the recorded implementation was integrated. Only when no Taskfeed pull request is recorded does Taskfeed fall back to live same-repository timeline cross-references. Foreign links are ignored. A label, including `agent-completed`, or a Taskfeed job status alone never proves a merge. A closed issue with a verified merged recorded pull request still satisfies even when its Taskfeed job is not completed; a closed issue whose recorded pull request is not merged never does.
+
+While waiting:
+
+- the job stays `queued` and consumes no execution capacity, attempt or retry backoff;
+- it does not block unrelated eligible jobs, and its ready label and admission evidence stay intact (no reapplication is needed);
+- `queueReason` in the TUI, status output and desktop app lists the blocking issue numbers and reasons;
+- edits to the declaration apply while queued, but active, paused, review, blocked or failed work is never restarted by a dependency edit;
+- explicit dispatch refuses with the waiting reason; no priority setting overrides an unmet dependency;
+- Taskfeed never closes, merges, labels or authorizes a prerequisite issue.
 
 ## GitHub labels
 
@@ -160,6 +198,18 @@ Defaults:
 | `agent-completed` | Approved/completed. |
 
 Taskfeed removes and adds only its configured automation labels. It does not remove unrelated labels. Status labels can be overridden under `source.status_labels`.
+
+### Task priority
+
+Priority labels are optional and fixed. They are not configuration keys, and Taskfeed never creates or removes them:
+
+| Label | Meaning |
+|---|---|
+| `priority-high` | Highest dispatch priority. |
+| `priority-normal` | Default when no priority label is present. |
+| `priority-low` | Lowest dispatch priority. |
+
+Priority only changes the order in which queued jobs are dispatched: high, then normal, then low. Within one priority, jobs keep their durable admission order (creation time, then the stable task key). A label change is read during normal bounded GitHub polling and also once when dispatch capacity becomes available, immediately before Taskfeed orders the next dispatch; nothing extra is read while capacity is full. It affects the issue's next eligible dispatch; Taskfeed never preempts or restarts running work. Priority labels never grant enqueue authorization and never bypass retry backoff, blockers, paused/disabled automation, concurrency or capacity limits. If several priority labels are present, the highest wins and Taskfeed reports a warning. Existing jobs without a priority are treated as normal, and the job status views show the effective priority.
 
 ## External decisions
 
@@ -181,7 +231,7 @@ For a Flowgraph human gate whose declared outcomes are not `approved` / `changes
 /taskfeed outcome <gate-id> <revision> <declared-outcome>
 ```
 
-Only configured `authorized_users` are accepted. Decisions are bound to the repository, issue, job, current run/gate, exact revision, and the captured review artifact. Commit review fetches the live PR before acceptance and forwarding and requires it to be open and a draft, with the gate SHA, current worktree HEAD and current PR head SHA all equal. Content review publishes immutable text to GitHub and binds approval to its exact digest without requiring a PR. Comments must have valid, exactly matching creation/modification timestamps. Stale, duplicate, malformed, unauthorized, edited and pre-gate commands are rejected. Natural language is never treated as approval.
+Only configured `authorized_users` are accepted. Decisions are bound to the repository, issue, job, current run/gate, exact revision, and the captured review artifact. Commit review fetches the live PR before acceptance and forwarding and requires it to be open, with the gate SHA, current worktree HEAD and current PR head SHA all equal. Content review publishes immutable text to GitHub and binds approval to its exact digest without requiring a PR. Comments must have valid, exactly matching creation/modification timestamps. Stale, duplicate, malformed, unauthorized, edited and pre-gate commands are rejected. Natural language is never treated as approval.
 
 GitHub comments are attributed to an account, not to a human or bot behind that account. If ChatGPT and a developer share one GitHub identity, GitHub cannot distinguish them. Authorization is an explicit delegation to that identity.
 
@@ -209,7 +259,7 @@ Publication is opt-in:
 publication:
   enabled: true
   remote: origin
-  draft_pull_request: true
+  draft_pull_request: false
   branch_prefix: "taskfeed/"
   # base_branch: main
 ```
@@ -220,15 +270,15 @@ When enabled, Taskfeed:
 - inspects every committed changed file, including added, modified and renamed paths, for protected/generated paths, symlinks, submodules, size limits and common credential/private-key markers;
 - blocks files larger than the configured `max_file_bytes` (default 1 MiB);
 - pushes only a recorded Taskfeed-owned branch, never force-pushes;
-- creates a draft PR or reuses one open, still-draft PR for that branch;
+- creates a regular pull request by default, or a draft when `draft_pull_request: true`; reuses one open PR for that branch in its current draft state;
 - verifies the remote head SHA;
 - records the PR URL and exact SHA on the review gate.
 
-Draft enforcement is mandatory. `publication.draft_pull_request` must be `true`; configurations that disable it are rejected.
+`draft_pull_request` defaults to `false`. Explicit `true` creates drafts; explicit `false` and omitted values create regular pull requests. The setting controls initial creation only. Taskfeed never promotes, demotes or merges an existing pull request, so draft-state changes do not invalidate an otherwise valid review gate.
 
 For native agent execution, disabled or failed publication remains local-only and blocks the job without publishing a review gate. For Flowgraph execution, disabling Taskfeed publication preserves its existing behavior: Taskfeed records successful completion and publishes a result comment without pushing or creating a PR. Enabled publication failures block either backend before final review. Automatic merging and deployment are not implemented.
 
-For Flowgraph execution, Taskfeed publishes a successful completed run through the same publisher and final review gate used by native execution. If the workflow already created a draft PR on the assigned Taskfeed branch, Taskfeed validates and reuses it. Internal Flowgraph human gates remain owned by the workflow; only final Taskfeed review feedback uses `limits.max_feedback_iterations` and starts the configured workflow again with the original requirements and review feedback.
+For Flowgraph execution, Taskfeed publishes a successful completed run through the same publisher and final review gate used by native execution. If the workflow already created a pull request on the assigned Taskfeed branch, Taskfeed validates and reuses it. Internal Flowgraph human gates remain owned by the workflow; only final Taskfeed review feedback uses `limits.max_feedback_iterations` and starts the configured workflow again with the original requirements and review feedback.
 
 ## Flowgraph integration (experimental)
 
@@ -282,7 +332,7 @@ Keys:
 | `w` | Pause/resume a Flowgraph run where supported |
 | `r` | Refresh |
 
-`/taskfeed on`, `/taskfeed off`, `/taskfeed pause`, `/taskfeed resume` and `/taskfeed refresh` are also available. Administrative commands are `/taskfeed maintenance`, `/taskfeed enqueue <issue-number>`, `/taskfeed reset preview` and `/taskfeed reset`. In headless mode, `/taskfeed-status` prints the current status without shadowing the interactive command.
+`/taskfeed on`, `/taskfeed off`, `/taskfeed pause`, `/taskfeed resume` and `/taskfeed refresh` are also available. Administrative commands are `/taskfeed maintenance`, `/taskfeed enqueue <issue-number>`, `/taskfeed reset preview` and `/taskfeed reset`. In headless or server sessions, OpenCode's location-scoped command catalog exposes `/taskfeed-status [issue-number]`, `/taskfeed-on`, `/taskfeed-off`, `/taskfeed-pause`, `/taskfeed-resume`, `/taskfeed-refresh`, `/taskfeed-resume-job <issue-number>`, `/taskfeed-recover <issue-number>`, `/taskfeed-retry <issue-number>`, `/taskfeed-cancel <issue-number>` and `/taskfeed-enqueue <issue-number>`. They return synthetic responses without model prompts; `/taskfeed` remains the interactive dashboard.
 
 Both native interfaces control Taskfeed through the typed RPC. A worktree interface queues control requests through shared storage; the canonical scheduler owner executes them. No separate daemon or web dashboard is created.
 
@@ -290,7 +340,7 @@ Both native interfaces control Taskfeed through the typed RPC. A worktree interf
 
 The scheduler is server-side and does not require the TUI to be open.
 
-`scheduler.poll_interval_seconds` is the maximum normal GitHub discovery interval; Taskfeed adapts it to 15s (open review gate), 30s (queued/active work), 60s (recent activity within five minutes), or the configured interval when idle, clamped to a 5s minimum. Failures keep exponential backoff.
+`scheduler.poll_interval_seconds` is the maximum normal GitHub discovery interval; Taskfeed adapts it to 15s (open review gate), 30s (queued/starting/running work), 60s (five minutes after genuine activity such as admission, a job state transition, or an accepted review decision), or the configured interval when idle, clamped to a 5s minimum. Paused work is not treated as active; genuine transitions into completed, failed, blocked or cancelled states count once. Empty polls, unchanged states and routine timestamp updates do not keep polling fast. Failures keep exponential backoff, and approval comments are read at most once per awaiting job per tick.
 
 1. Set a durable location lifetime in project/global OpenCode config:
 
@@ -395,9 +445,9 @@ The native suite starts a real OpenCode server with a deterministic mock provide
 
 - The native workflow is stable. Flowgraph integration is experimental.
 - No automatic merge or deployment.
-- Taskfeed-created pull requests are drafts; merging is always external.
+- Taskfeed-created pull requests are regular by default; drafts are opt-in. Merging is always external.
 - Publication requires committed changes and a clean worktree in either execution mode. Taskfeed does not auto-commit dirty files or bypass repository hooks.
-- An internal Flowgraph commit-review gate requires a linked draft PR. For final review of completed workflows, Taskfeed publishes or reuses the draft PR when publication is enabled.
+- An internal Flowgraph commit-review gate requires a linked open pull request. For final review of completed workflows, Taskfeed publishes or reuses the pull request when publication is enabled.
 - Flowgraph worktree activation requires Taskfeed and Flowgraph to be loadable at the worktree location (global install or committed plugin config).
 - One scheduler owner is supported per local machine; cross-host coordination is not.
 - No browser automation, ChatGPT session automation, Jira/Linear/GitLab adapters, or separate dashboard.

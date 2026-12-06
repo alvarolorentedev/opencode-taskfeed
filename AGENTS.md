@@ -32,7 +32,7 @@ Taskfeed is an OpenCode V2 automation plugin. Read this before changing code.
 - Strictly validate config, repository IDs, labels, job IDs, gate IDs, revisions, SHAs, paths and worktree ownership.
 - Configuration, agents and Flowgraph workflows are resolved from the canonical checkout. A worktree must not change trusted policy.
 - Enqueue authorization is independent of the ready label; approval authorization is independent of enqueue authorization. Re-read current labels and the active timeline event immediately before creating a job, and persist admission evidence. Context reload after admission must not require the consumed label.
-- Approval decisions must bind to the exact gate, revision, review artifact and authorized GitHub account. Reject edited/replayed/stale/malformed commands. Re-fetch the live draft PR or published content and compare the artifact immediately before accepting and forwarding.
+- Approval decisions must bind to the exact gate, revision, review artifact and authorized GitHub account. Reject edited/replayed/stale/malformed commands. Re-fetch the live PR or published content and compare the artifact immediately before accepting and forwarding.
 - Capacity is released only after confirmed completion/cancellation or proven pre-admission rejection. Missing sessions/runs, timeouts and lost responses retain ambiguous capacity.
 - Worker side effects require a live request, cancellation check, scheduler lease/generation, claim, job/run identity and capacity reservation immediately before admission. Preserve deterministic provider request IDs.
 - Publication scans complete outgoing history from the trusted remote baseline and pushes only the exact validated SHA. Existing PR draft/branch/base state is checked before push.
@@ -40,7 +40,7 @@ Taskfeed is an OpenCode V2 automation plugin. Read this before changing code.
 - Lease and capacity mutations are token+generation fenced under a local mutex; never let a former owner release or heartbeat a replacement.
 - Native prompt IDs are deterministic OpenCode message IDs. Recovery requires exact job/attempt/worktree metadata; never adopt an arbitrary session.
 - Flowgraph side effects require a live trusted-context snapshot, scheduler generation and unexpired request. Worktree agent definitions are pinned from canonical; plugin/local-source drift fails closed.
-- Publication is draft-only. Inspect every committed changed path and file; reject symlinks/submodules, protected/generated paths, oversized files and probable secrets.
+- Publication creates regular pull requests by default; drafts are opt-in. Inspect every committed changed path and file; reject symlinks/submodules, protected/generated paths, oversized files and probable secrets.
 
 ## Engineering rules
 

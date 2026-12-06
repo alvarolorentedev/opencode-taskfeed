@@ -44,7 +44,7 @@ creates an isolated worktree, runs the `build` agent, and expects the agent to
 commit and leave the worktree clean.
 
 With publication enabled, Taskfeed pushes only its Taskfeed branch and opens a
-draft pull request, then posts a review gate on the issue. Review the draft PR,
+pull request, then posts a review gate on the issue. Review the pull request,
 then request rework or approve:
 
 ```text

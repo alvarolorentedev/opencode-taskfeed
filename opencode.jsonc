@@ -2,8 +2,12 @@
   "$schema": "https://opencode.ai/config.json",
   "plugins": [
     // The local pin resolves the same verified package at every worktree location.
-    "{file:~/.config/taskfeed/runtime-plugin}",
-    "@alvarolorentedev/opencode-flowgraph@1.2.0"
+    // Global capacity is 4; mirror config changes into active worktrees.
+    {
+      "package": "{file:~/.config/taskfeed/runtime-plugin}",
+      "options": { "globalConcurrency": 4 },
+    },
+    "@alvarolorentedev/opencode-flowgraph@1.3.0"
   ],
   "commands": {
     "release": {

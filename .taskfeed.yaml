@@ -1,3 +1,4 @@
+# Shared server capacity is configured as globalConcurrency=4 in opencode.jsonc.
 version: 1
 
 source:
@@ -18,7 +19,7 @@ execution:
 scheduler:
   enabled: true
   poll_interval_seconds: 300
-  concurrency: 1
+  concurrency: 4
 
 workspace:
   isolation: worktree
@@ -42,5 +43,5 @@ publication:
   provider: github
   remote: origin
   base_branch: main
-  draft_pull_request: true
+  draft_pull_request: false
   branch_prefix: taskfeed/

@@ -14,7 +14,6 @@ export function reviewedCommitMatches(
 ): boolean {
   return (
     artifact.pull.state === "open" &&
-    artifact.pull.draft === true &&
     (gate.artifact?.type !== "commit" || gate.artifact.headRef === undefined || artifact.pull.headRef === gate.artifact.headRef) &&
     artifact.pull.headSHA === gate.remoteHeadSHA &&
     artifact.localHeadSHA === gate.commitSHA &&
@@ -52,7 +51,7 @@ export async function currentArtifact(job: Job, gate: Gate, backend: ReadyBacken
   }
   const artifact = { kind: "commit" as const, localHeadSHA: local.headSHA, pull }
   if (pull.number !== gate.pullRequestNumber || pull.url !== gate.pullRequestURL || !reviewedCommitMatches(gate, artifact)) {
-    throw new DecisionError("artifact_changed", `Draft PR #${pull.number} or its reviewed commit changed (${pull.state}${pull.draft ? ", draft" : ""}). Restore the draft and retry publication to request a fresh review.`)
+    throw new DecisionError("artifact_changed", `Pull request #${pull.number} or its reviewed commit changed (${pull.state}). Publish the reviewed commit again to request a fresh review.`)
   }
   return artifact
 }

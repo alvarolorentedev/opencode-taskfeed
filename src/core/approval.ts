@@ -151,9 +151,6 @@ export function validateDecision(context: DecisionContext): {
     if (pull.state !== "open") {
       throw new DecisionError("artifact_changed", "The reviewed pull request is no longer open.")
     }
-    if (pull.draft !== true) {
-      throw new DecisionError("artifact_changed", "The reviewed pull request is not a draft; Taskfeed will not continue.")
-    }
     if (gate.commitSHA !== gate.remoteHeadSHA) {
       throw new DecisionError("artifact_changed", "The recorded local and remote reviewed commits disagree.")
     }

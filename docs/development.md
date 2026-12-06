@@ -59,7 +59,7 @@ bun run test:real:github     # opt-in disposable GitHub repository suite
 The native suite starts a real `opencode serve` against a temporary repository
 and a deterministic OpenAI-compatible mock provider. It exercises issue
 discovery, authorization, label consumption, an isolated worktree, real file
-edits and commits, draft PR publication, changes requested, rework in the same
+edits and commits, pull request publication, changes requested, rework in the same
 session, approval of the exact new commit, and restart recovery without
 duplicate execution. It uses no Flowgraph installation and no paid model quota.
 

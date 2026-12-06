@@ -83,7 +83,7 @@ describe("Taskfeed Kanban", () => {
   })
 
   it("shows terminal summaries and removes terminal control characters from issue text", () => {
-    expect(jobCardSummary(job("awaiting_approval"))).toBe("Draft PR #42")
+    expect(jobCardSummary(job("awaiting_approval"))).toBe("PR #42")
     expect(jobCardSummary(job("blocked"))).toBe("Session unavailable")
     expect(jobCardSummary(job("failed"))).toBe("Provider failed")
     expect(jobCardSummary(job("cancelled"))).toBe("Cancelled")

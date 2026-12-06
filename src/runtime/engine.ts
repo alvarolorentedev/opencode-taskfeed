@@ -13,6 +13,7 @@ import type {
   ControlOutcome,
   ControlRequest,
   DecisionComment,
+  DependencyState,
   ExecutionEvidence,
   ExecutionObservation,
   ExecutionRef,
@@ -47,6 +48,7 @@ import { GitHubJobControls } from "./github-job-controls.js"
 import { buildMaintenanceReport, buildResetPreflight } from "./maintenance.js"
 import { currentArtifact, reviewedCommitMatches, type ArtifactState } from "./review-artifacts.js"
 import { createJob, isTerminal, labelPlan, taskKeyFor, toJobView, transition } from "../core/state.js"
+import { compareByPriority, parsePriority, priorityConflictWarning } from "../core/priority.js"
 import { DecisionError, validateDecision, type ParsedCommand } from "../core/approval.js"
 import {
   artifactMarker,
@@ -60,6 +62,7 @@ import {
 } from "../core/comments.js"
 import { buildNativePrompt } from "../executors/native/prompt.js"
 import { workflowObjective } from "../executors/flowgraph/objective.js"
+import { dependencyEvidenceFresh, dependencyQueueReason, evaluateDependencies } from "./dependencies.js"
 import { queueReasons } from "./queue-reasons.js"
 import { PLUGIN_VERSION } from "../version.js"
 import { redact } from "../util/redact.js"
@@ -127,11 +130,13 @@ export class TaskfeedEngine {
   private warnings: string[] = []
   private readonly githubControls: GitHubJobControls
   private readonly decisionPollAt = new Map<string, number>()
+  private readonly approvalReadsThisTick = new Set<string>()
   private readonly externalPollAt = new Map<string, number>()
   private readonly decisionPollMs: number
   private preparedHash: string | undefined
   private prepared = false
   private prepareRetryAt = 0
+  private dispatchCapacityAvailable = false
   private tickPromise: Promise<void> | undefined
   private exclusiveTail: Promise<void> = Promise.resolve()
 
@@ -153,8 +158,10 @@ export class TaskfeedEngine {
     })
   }
 
-  /** Status transitions that should extend the recent-activity window.
-   *  Terminal and indefinitely blocked outcomes do not keep polling fast. */
+  /** Status-only comparison. Every genuine state transition extends the
+   *  recent-activity window exactly once; unchanged states and timestamp
+   *  updates never do. Terminal, blocked and paused statuses still never
+   *  count as active work. */
   private hasMeaningfulTransition(
     previous: readonly { jobID: string; status: JobStatus }[],
     current: readonly { jobID: string; status: JobStatus }[],
@@ -163,9 +170,7 @@ export class TaskfeedEngine {
     for (const job of current) {
       const previousStatus = previousMap.get(job.jobID)
       if (previousStatus === undefined) return true
-      if (previousStatus !== job.status && !isTerminal(job.status) && job.status !== "blocked") {
-        return true
-      }
+      if (previousStatus !== job.status) return true
     }
     return false
   }
@@ -175,7 +180,7 @@ export class TaskfeedEngine {
     let desired: number
     if (jobs.some((job) => job.status === "awaiting_approval" && job.gate?.status === "open")) {
       desired = 15_000
-    } else if (jobs.some((job) => ["queued", "starting", "running", "paused"].includes(job.status))) {
+    } else if (jobs.some((job) => ["queued", "starting", "running"].includes(job.status))) {
       desired = 30_000
     } else if (this.lastMeaningfulActivityAt !== null && now - this.lastMeaningfulActivityAt < 300_000) {
       desired = 60_000
@@ -212,7 +217,8 @@ export class TaskfeedEngine {
     }
   }
 
-  private async runTick(): Promise<void> {
+  private async runTick(forceDependencyRefresh = false): Promise<void> {
+    this.approvalReadsThisTick.clear()
     try {
       this.leaderActive = await this.options.leader.isLeader()
       if (!this.leaderActive) return
@@ -254,7 +260,7 @@ export class TaskfeedEngine {
           }
           if (isTerminal(job.status)) {
             await this.releaseCapacity(job)
-            if ((job.status === "completed" || job.externalOutcome?.kind === "closed") && job.resultCommentID === undefined) {
+            if ((job.status === "completed" || (job.externalOutcome !== undefined && job.externalOutcome.kind !== "missing")) && job.resultCommentID === undefined) {
               await this.publishResult(job, loaded.backends, job.externalOutcome?.message ?? job.gate?.summary ?? job.completion?.summary ?? "Execution completed", job.gate?.evidence ?? job.completion?.evidence ?? [])
             }
             return
@@ -287,6 +293,10 @@ export class TaskfeedEngine {
             await this.reconcileActive(job, loaded.backends)
           } else if (job.status === "failed" && enabled && !settings.paused && job.retryAt !== undefined && job.retryAt <= now && job.attempts < config.limits.max_attempts + job.extraAttemptsUsed) {
             await this.retry(job.jobID, false, false, false)
+          } else if (job.status === "queued" && enabled && !settings.paused && this.prepared) {
+            // Refresh queued dependency evidence even when project capacity is
+            // full, so the queue reason names the actual prerequisite.
+            await this.refreshDependencies(job, loaded.backends, forceDependencyRefresh)
           }
         })
       }
@@ -305,8 +315,11 @@ export class TaskfeedEngine {
       }
       if (enabled && !settings.paused && this.prepared) {
         if (this.pollFailures === 0 && this.nextPollAt > 0) {
-          const candidate = now + this.computePollIntervalMs(now, jobs, config.scheduler.poll_interval_seconds)
-          if (candidate < this.nextPollAt) this.nextPollAt = candidate
+          const intervalMs = this.computePollIntervalMs(now, jobs, config.scheduler.poll_interval_seconds)
+          const candidate = now + intervalMs
+          if (candidate < this.nextPollAt) {
+            this.nextPollAt = candidate
+          }
         }
         const beforePollStates = jobs.map((job) => ({ jobID: job.jobID, status: job.status }))
         if (now >= this.nextPollAt) await this.poll(loaded.backends, jobs)
@@ -317,6 +330,8 @@ export class TaskfeedEngine {
         await this.dispatchQueued(loaded.backends, jobs, pendingRemoval)
         jobs = await this.options.store.list()
         if (this.hasMeaningfulTransition(beforeDispatchStates, jobs)) this.lastMeaningfulActivityAt = now
+      } else {
+        this.dispatchCapacityAvailable = false
       }
       jobs = await this.options.store.list()
       const beforeDecisionStates = jobs.map((job) => ({ jobID: job.jobID, status: job.status }))
@@ -485,7 +500,7 @@ export class TaskfeedEngine {
       this.nextPollAt = 0
       this.githubControls.refresh()
       this.externalPollAt.clear()
-      await this.runTick()
+      await this.runTick(true)
     })
   }
 
@@ -571,6 +586,10 @@ export class TaskfeedEngine {
       await this.retry(jobID)
       if ((await this.options.store.get(jobID))?.status !== "queued") return
     }
+    const refreshed = await this.refreshDependencies((await this.options.store.get(jobID))!, backend, true)
+    if (refreshed.dependencies?.blockers.length) {
+      throw new Refusal(dependencyQueueReason(refreshed.dependencies))
+    }
     const active = (await this.options.store.list()).filter(
       (item) => item.jobID !== job.jobID && item.capacity !== null && !isTerminal(item.status),
     )
@@ -584,6 +603,7 @@ export class TaskfeedEngine {
     const updated = await this.options.store.get(jobID)
     if (updated && !(await this.dispatchOne(updated, backend))) {
       const current = await this.options.store.get(jobID)
+      if (current?.dependencies?.blockers.length) throw new Refusal(dependencyQueueReason(current.dependencies))
       throw new Refusal(current?.blocker?.message ?? "The job remains queued for execution capacity")
     }
   }
@@ -609,6 +629,7 @@ export class TaskfeedEngine {
     // completed historical reference. Close the gate without asking Flowgraph
     // to cancel that old run or treating its state as evidence about rework.
     if (
+      external === undefined &&
       job.status === "awaiting_approval" &&
       job.execution.type === "workflow" &&
       job.gate?.kind === "native_review" &&
@@ -641,6 +662,7 @@ export class TaskfeedEngine {
       await this.markAmbiguous(job)
       await this.options.store.mutate(job.jobID, (current) =>
         transition(current, "blocked", "Cancellation cannot be proven without an execution reference", this.now(), {
+          ...(external ? { externalOutcome: external } : {}),
           capacity: current.capacity,
           blocker: {
             code: "cancel_unproven",
@@ -734,8 +756,10 @@ export class TaskfeedEngine {
               action:
                 "Inspect the native session, then use recovery, orphan recovery or deletion. Capacity remains reserved.",
             }
-            if (current.status === "blocked") return { ...current, blocker, capacity: current.capacity, updatedAt: this.now() }
+            const outcomePatch = external ? { externalOutcome: external } : {}
+            if (current.status === "blocked") return { ...current, ...outcomePatch, blocker, capacity: current.capacity, updatedAt: this.now() }
             return transition(current, "blocked", blocker.message, this.now(), {
+              ...outcomePatch,
               blocker,
               capacity: current.capacity,
             })
@@ -752,8 +776,10 @@ export class TaskfeedEngine {
           at: this.now(),
           action: "Wait for Taskfeed to reconcile the request, or inspect the native session. Capacity remains reserved.",
         }
-        if (current.status === "blocked") return { ...current, blocker, capacity: current.capacity, updatedAt: this.now() }
+        const outcomePatch = external ? { externalOutcome: external } : {}
+        if (current.status === "blocked") return { ...current, ...outcomePatch, blocker, capacity: current.capacity, updatedAt: this.now() }
         return transition(current, "blocked", blocker.message, this.now(), {
+          ...outcomePatch,
           blocker,
           capacity: current.capacity,
         })
@@ -763,6 +789,7 @@ export class TaskfeedEngine {
     if (!(await this.releaseCapacity(job))) {
       await this.options.store.mutate(job.jobID, (current) =>
         transition(current, "blocked", "Cancellation could not release capacity", this.now(), {
+          ...(external ? { externalOutcome: external } : {}),
           blocker: {
             code: "cancel_release_unconfirmed",
             message: "Taskfeed could not confirm release of the retained capacity slot",
@@ -835,7 +862,7 @@ export class TaskfeedEngine {
       throw new Refusal(`Issue #${job.task.issueNumber} cannot be retried from ${job.status}`)
     }
     if (job.status !== "cancelled" && await this.reconcileExternalState(job, backend)) return
-    if (job.status === "cancelled" && await backend.source.getIssueState(job.task) !== "open") {
+    if (job.status === "cancelled" && (await backend.source.getIssueState(job.task)).state !== "open") {
       throw new Refusal("Reopen the GitHub issue before retrying this job.")
     }
     if (job.status === "blocked" && job.gate?.kind === "workflow_human" && job.gate.status === "open" && !job.pendingDecision) {
@@ -875,6 +902,7 @@ export class TaskfeedEngine {
     await this.options.store.mutate(jobID, (current) =>
       transition(current, "queued", "Retry queued in the assigned worktree", this.now(), {
         ...this.retireExecution(current),
+        dependencies: undefined,
         blocker: null,
         retryAt: undefined,
         lastError: undefined,
@@ -886,7 +914,7 @@ export class TaskfeedEngine {
           summary: current.completion?.summary ?? current.recovery?.summary,
         } : undefined,
         externalOutcome: undefined,
-        ...(current.externalOutcome?.kind === "closed" ? { resultCommentID: undefined } : {}),
+        ...(current.externalOutcome !== undefined ? { resultCommentID: undefined } : {}),
         ...(overLimit ? { extraAttemptsUsed: current.extraAttemptsUsed + 1 } : {}),
       }),
     )
@@ -1301,6 +1329,7 @@ export class TaskfeedEngine {
       }),
     )
     await this.options.store.clearRemoved(taskKey)
+    this.warnPriorityConflicts(issueNumber, context.labels)
     this.nextPollAt = 0
   }
 
@@ -1479,6 +1508,22 @@ export class TaskfeedEngine {
 
   private addWarning(message: string): void {
     this.warnings = [...this.warnings.filter((item) => item !== message), message].slice(-20)
+  }
+
+  private warnPriorityConflicts(issueNumber: number, labels: readonly string[]): void {
+    const warning = priorityConflictWarning(issueNumber, parsePriority(labels))
+    if (warning) this.addWarning(warning)
+  }
+
+  /** Priority is metadata: this never bumps revision, events, attempts or admission order. */
+  private async refreshPriority(job: Job, labels: readonly string[]): Promise<void> {
+    if (isTerminal(job.status)) return
+    this.warnPriorityConflicts(job.task.issueNumber, labels)
+    const priority = parsePriority(labels).priority
+    if (priority === job.priority) return
+    await this.options.store.mutate(job.jobID, (current) =>
+      isTerminal(current.status) || current.priority === priority ? current : { ...current, priority },
+    )
   }
 
   private assertSchedulerOwner(action: string): void {
@@ -2203,14 +2248,19 @@ export class TaskfeedEngine {
     })).catch(() => undefined)
   }
 
-  private async blockAmbiguous(job: Job, blocker: { code: string; message: string; action?: string }): Promise<void> {
+  private async blockAmbiguous(
+    job: Job,
+    blocker: { code: string; message: string; action?: string },
+    patch: Partial<Job> = {},
+  ): Promise<void> {
     if (!(await this.options.leader.isLeader())) return
     await this.markAmbiguous(job)
     await this.options.store.mutate(job.jobID, (current) => {
       if (current.status === "blocked") {
-        return { ...current, blocker: { ...blocker, at: this.now() }, lastError: blocker.message, updatedAt: this.now() }
+        return { ...current, ...patch, blocker: { ...blocker, at: this.now() }, lastError: blocker.message, updatedAt: this.now() }
       }
       return transition(current, "blocked", blocker.message, this.now(), {
+        ...patch,
         blocker: { ...blocker, at: this.now() },
         lastError: blocker.message,
       })
@@ -2315,7 +2365,10 @@ export class TaskfeedEngine {
         }
         const existing = jobs.find((job) => job.taskKey === taskKey)
         if (existing) {
-          await this.isolateJob(existing, () => this.githubControls.queueReadyReconsideration(existing, issue, backend))
+          await this.isolateJob(existing, async () => {
+            await this.refreshPriority(existing, issue.labels)
+            await this.githubControls.queueReadyReconsideration(existing, issue, backend)
+          })
           continue
         }
         const context = await backend.source.loadContext(issue).catch((error) => {
@@ -2353,7 +2406,10 @@ export class TaskfeedEngine {
             jobID: `tf_${this.newID()}`,
           }),
         ).catch((error) => this.addWarning(`Issue #${issue.number} could not be saved: ${errorMessage(error)}`))
-        if (saved) admittedAny = true
+        if (saved) {
+          admittedAny = true
+          this.warnPriorityConflicts(issue.number, issue.labels)
+        }
       }
       // Admission evidence is durable. Consuming the trigger label at dispatch
       // does not withdraw an already admitted queued or retried job.
@@ -2362,7 +2418,8 @@ export class TaskfeedEngine {
       this.pollError = null
       if (admittedAny) this.lastMeaningfulActivityAt = now
       const postJobs = await this.options.store.list()
-      this.nextPollAt = now + this.computePollIntervalMs(now, postJobs, backend.config.config.scheduler.poll_interval_seconds)
+      const interval = this.computePollIntervalMs(now, postJobs, backend.config.config.scheduler.poll_interval_seconds)
+      this.nextPollAt = now + interval
     } catch (error) {
       this.pollFailures = Math.min(this.pollFailures + 1, 4)
       const delaySeconds = Math.min(
@@ -2383,14 +2440,76 @@ export class TaskfeedEngine {
   ): Promise<void> {
     const config = backend.config.config
     let active = jobs.filter((job) => job.capacity && !isTerminal(job.status)).length
-    for (const job of jobs) {
+    const eligible = (job: Job) =>
+      job.status === "queued" && job.task.repository === backend.config.repository && !pendingRemoval.has(job.jobID)
+    let candidates = jobs.filter(eligible).sort(compareByPriority)
+    // Priorities are cached and polled at a bounded interval. When capacity
+    // becomes available, read the queued candidates once before ordering so a
+    // label change since the last poll cannot start the wrong task.
+    const dispatchable = await this.hasDispatchCapacity(active, config.scheduler.concurrency)
+    if (dispatchable && !this.dispatchCapacityAvailable && candidates.length > 1) {
+      for (const job of candidates) {
+        await this.isolateJob(job, async () => {
+          const issue = await backend.source.getIssueState(job.task)
+          if (issue.state !== "missing") await this.refreshPriority(job, issue.labels)
+        })
+      }
+      candidates = (await this.options.store.list()).filter(eligible).sort(compareByPriority)
+    }
+    for (const job of candidates) {
       if (active >= config.scheduler.concurrency) break
-      if (job.status !== "queued" || job.task.repository !== backend.config.repository || pendingRemoval.has(job.jobID)) continue
       await this.isolateJob(job, async () => {
         await this.dispatchOne(job, backend)
       })
       if ((await this.options.store.get(job.jobID))?.capacity) active++
     }
+    this.dispatchCapacityAvailable = await this.hasDispatchCapacity(active, config.scheduler.concurrency)
+  }
+
+  /** Capacity for the next dispatch, read from the shared boundary. Unavailable capacity is never assumed. */
+  private async hasDispatchCapacity(active: number, concurrency: number): Promise<boolean> {
+    if (active >= concurrency) return false
+    try {
+      const snapshot = await this.options.capacity.snapshot()
+      return snapshot.used < snapshot.limit
+    } catch {
+      return false
+    }
+  }
+
+  /**
+   * Refreshes persisted prerequisite evidence for queued work. Provider
+   * failures become blockers, never satisfaction, and a status change while
+   * awaiting the source is preserved.
+   */
+  private async refreshDependencies(job: Job, backend: ReadyBackends, force: boolean): Promise<Job> {
+    if (job.status !== "queued" || job.task.repository !== backend.config.repository) return job
+    if (!force && dependencyEvidenceFresh(job.dependencies, this.now())) return job
+    const now = this.now()
+    let dependencies: DependencyState
+    try {
+      dependencies = await evaluateDependencies({
+        repository: job.task.repository,
+        issueNumber: job.task.issueNumber,
+        source: backend.source,
+        ...(job.dependencies === undefined ? {} : { previous: job.dependencies }),
+        now,
+        findJob: (taskKey) => this.options.store.findByTaskKey(taskKey),
+      })
+    } catch (error) {
+      const message = errorMessage(error)
+      dependencies = {
+        declared: job.dependencies?.declared ?? [],
+        checkedAt: now,
+        blockers: [{ issueNumber: null, reason: `Could not evaluate dependencies: ${message}`.slice(0, 500) }],
+      }
+      this.addWarning(`Dependency check failed for #${job.task.issueNumber}: ${message}`)
+    }
+    return await this.options.store.mutate(job.jobID, (current) =>
+      current.status === "queued"
+        ? { ...current, dependencies, updatedAt: this.now() }
+        : current,
+    )
   }
 
   private async dispatchOne(job: Job, backend: ReadyBackends): Promise<boolean> {
@@ -2412,6 +2531,10 @@ export class TaskfeedEngine {
       )
       return false
     }
+    // Prerequisites gate dispatch before any capacity acquisition or attempt
+    // increment, so waiting work never consumes execution resources.
+    const refreshed = await this.refreshDependencies(job, backend, false)
+    if (refreshed.status !== "queued" || refreshed.dependencies?.blockers.length) return false
     if (job.executionRef || job.pendingDecision?.admission) throw new Refusal("A prior execution still requires reconciliation")
     const existingSlot = await this.projectCapacitySlot(job.jobID).catch(() => undefined)
     const capacity = await this.acquire(job, "active", existingSlot !== undefined)
@@ -2691,6 +2814,8 @@ export class TaskfeedEngine {
 
   private async syncLabels(job: Job | undefined, backend: ReadyBackends): Promise<void> {
     if (!job) return
+    // Do not touch labels on a confirmed missing/deleted issue.
+    if (job.externalOutcome?.kind === "missing") return
     let ready = job.labels.ready
     if (job.status !== "queued" && job.status !== "discovered" &&
       ready.some((label) => backend.config.config.source.labels.includes(label)) && job.admission) {
@@ -3238,35 +3363,6 @@ export class TaskfeedEngine {
       })
       return
     }
-    if (pull && pull.draft !== true) {
-      if (!(await this.releaseCapacity(job))) {
-        await this.blockReleaseUnconfirmed(job, "The linked GitHub pull request is not a draft")
-        return
-      }
-      await this.options.store.mutate(job.jobID, (current) => {
-        const patch = {
-          capacity: null,
-          publication: {
-            status: "local_only" as const,
-            branch: job.workspace?.branch,
-            pullRequestNumber: pull.number,
-            pullRequestURL: pull.url,
-            ...(pull.headSHA === undefined ? {} : { headSHA: pull.headSHA }),
-            error: "The linked pull request is not a draft",
-          },
-          blocker: {
-            code: "remote_artifact_not_draft",
-            message: "The linked GitHub pull request is not a draft",
-            at: this.now(),
-            action: "Mark the pull request as a draft or configure the workflow to create draft review artifacts.",
-          },
-          lastError: "Linked pull request is not a draft",
-        }
-        if (current.status === "blocked") return { ...current, ...patch, updatedAt: this.now() }
-        return transition(current, "blocked", "Linked pull request is not a draft", this.now(), patch)
-      })
-      return
-    }
     if (!state.exists || !headSHA || !state.clean || !pull || !pull.headSHA || pull.headRef !== job.workspace.branch) {
       const code = !state.exists || !headSHA
         ? "workspace_missing"
@@ -3632,10 +3728,14 @@ export class TaskfeedEngine {
     if (!(await this.options.leader.isLeader())) return
     const gate = job.gate
     if (!gate || gate.status !== "open" || gate.commentID === undefined) return
+    // Reconcile and the final loop both poll open gates. One approval read per
+    // job per tick keeps a slow tick from reading the same decisions twice.
+    if (this.approvalReadsThisTick.has(job.jobID)) return
     const now = this.now()
     const last = this.decisionPollAt.get(job.jobID) ?? 0
     if (now - last < this.decisionPollMs) return
     this.decisionPollAt.set(job.jobID, now)
+    this.approvalReadsThisTick.add(job.jobID)
     let artifact: ArtifactState
     try {
       artifact = await currentArtifact(job, gate, backend)
@@ -3649,7 +3749,7 @@ export class TaskfeedEngine {
     }
     let comments: readonly DecisionComment[]
     try {
-      comments = await backend.source.readDecisions(job)
+      comments = await backend.source.readDecisions(job, "approval")
     } catch (error) {
       this.addWarning(`Could not read approval comments: ${errorMessage(error)}`)
       return
@@ -4267,8 +4367,18 @@ export class TaskfeedEngine {
   }
 
   private async reconcileExternalState(job: Job, backend: ReadyBackends): Promise<boolean> {
-    const gate = job.gate
     const issue = await backend.source.getIssueState(job.task)
+    // A missing issue has no durable GitHub target. Settle locally before any
+    // pull-request lookup so a deleted issue is never reported as merged.
+    if (issue.state === "missing") {
+      await this.settleExternalOutcome(job, backend, {
+        kind: "missing",
+        message: `GitHub issue #${job.task.issueNumber} is missing or deleted. Worktree changes and execution history were retained.`,
+      })
+      return true
+    }
+    await this.refreshPriority(job, issue.labels)
+    const gate = job.gate
     if (gate?.pullRequestNumber && gate.remoteHeadSHA && job.workspace) {
       const pull = await backend.source.getPullRequest(job.task.repository, gate.pullRequestNumber)
       const associated = pull?.number === gate.pullRequestNumber && pull.url === gate.pullRequestURL &&
@@ -4281,12 +4391,12 @@ export class TaskfeedEngine {
         })
         return true
       }
-      if (issue === "open" && !job.pendingDecision?.admission &&
+      if (issue.state === "open" && !job.pendingDecision?.admission &&
           (job.status === "awaiting_approval" || job.completion) &&
-          (!associated || pull.state !== "open" || !pull.draft ||
+          (!associated || pull.state !== "open" ||
             (job.status === "awaiting_approval" && gate.status === "open" && pull.headSHA !== gate.remoteHeadSHA))) {
         const reason = associated
-          ? `PR #${pull.number} is ${pull.state}${pull.draft ? " (draft)" : ""} at ${pull.headSHA}; the saved review requires the open draft at ${gate.remoteHeadSHA}.`
+          ? `PR #${pull.number} is ${pull.state} at ${pull.headSHA}; the saved review requires the open pull request at ${gate.remoteHeadSHA}.`
           : `Could not verify the associated PR #${gate.pullRequestNumber} and worktree branch.`
         if (job.blocker?.code !== "review_artifact_changed" || job.blocker.message !== reason) {
           await this.invalidateReviewGate(job, gate, reason, backend)
@@ -4294,10 +4404,10 @@ export class TaskfeedEngine {
         return true
       }
     }
-    if (issue === "open") return false
+    if (issue.state === "open") return false
     await this.settleExternalOutcome(job, backend, {
-      kind: issue,
-      message: `GitHub issue #${job.task.issueNumber} is ${issue}. Worktree changes and execution history were retained.`,
+      kind: issue.state,
+      message: `GitHub issue #${job.task.issueNumber} is ${issue.state}. Worktree changes and execution history were retained.`,
     })
     return true
   }
@@ -4314,13 +4424,14 @@ export class TaskfeedEngine {
         code: "external_outcome_admission_unconfirmed",
         message: outcome.message,
         action: "Inspect the original provider request and verify its admission before releasing capacity.",
-      })
+      }, { externalOutcome: outcome })
       return
     }
     await this.cancel(job.jobID, outcome)
   }
 
   private async publishBlocker(job: Job, backend: ReadyBackends): Promise<void> {
+    if (job.externalOutcome?.kind === "missing") return
     if (job.status !== "blocked" && job.status !== "failed" && !job.blocker) return
     const body = redact(blockerComment(job))
     const hash = stableHash(body, 64)
@@ -4341,6 +4452,9 @@ export class TaskfeedEngine {
     evidence: readonly ExecutionEvidence[],
   ): Promise<void> {
     if (job.resultCommentID !== undefined) return
+    // A confirmed missing/deleted issue has no durable GitHub target for a result
+    // comment. Keep the local external outcome and status instead of retrying.
+    if (job.externalOutcome?.kind === "missing") return
     try {
       const published = await backend.source.upsertComment({
         repository: job.task.repository,
@@ -4355,6 +4469,26 @@ export class TaskfeedEngine {
       }))
     } catch (error) {
       this.addWarning(`Could not publish result for #${job.task.issueNumber}: ${errorMessage(error)}`)
+      // Only a definitive not-found suppresses the result comment; transient,
+      // auth or rate-limit failures keep retrying at the normal terminal cadence.
+      let state: "open" | "closed" | "missing"
+      try {
+        state = (await backend.source.getIssueState(job.task)).state
+      } catch (checkError) {
+        this.addWarning(`Could not verify issue #${job.task.issueNumber} after result publication failed: ${errorMessage(checkError)}`)
+        return
+      }
+      if (state !== "missing") return
+      await this.options.store.mutate(job.jobID, (current) => current.externalOutcome?.kind === "missing"
+        ? current
+        : {
+            ...current,
+            externalOutcome: {
+              kind: "missing",
+              message: current.externalOutcome?.message ?? `GitHub issue #${job.task.issueNumber} is missing or deleted. Worktree changes and execution history were retained.`,
+            },
+            updatedAt: this.now(),
+          })
     }
   }
 }

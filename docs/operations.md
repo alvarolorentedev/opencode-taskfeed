@@ -38,6 +38,23 @@ Only the canonical checkout can acquire the lease or run a tick. Worktree observ
 
 Supported boundary: one local OpenCode server/user on one machine. Cross-host exactly-once execution is not supported. Local state is source of truth for execution ownership; GitHub is source of truth for requirements and decisions.
 
+## Adaptive discovery polling
+
+GitHub discovery adapts `scheduler.poll_interval_seconds` (the configured maximum) deterministically:
+
+- 15 seconds while an external review gate is open awaiting approval.
+- 30 seconds while work is queued, starting or running. Paused work is not treated as active.
+- 60 seconds for five minutes after genuine activity (admission, a job state transition, or an accepted review decision).
+- the configured maximum when idle.
+
+Intervals are clamped to a 5-second minimum and never exceed the configured maximum. Empty polls, unchanged job states, routine timestamp updates, terminal jobs and indefinitely paused work do not keep polling fast. Genuine transitions into completed, failed, blocked or cancelled states count once as activity. Each tick reads approval decisions at most once per awaiting job, even if the tick takes longer than the approval throttle; remote-control comment reads use a separate purpose tag and count against their own throttle. Discovery failures retain exponential backoff and are not bypassed by activity changes; a successful discovery resets backoff. Manual refresh resets the discovery deadline. The one-second reconciliation tick is unchanged. Pausing or disabling automation stops automatic discovery and dispatch.
+
+## Dispatch order and priority
+
+Among queued jobs in the configured repository, Taskfeed dispatches highest priority first: `priority-high`, then `priority-normal` (also the default when no priority label is present), then `priority-low`. Within one priority, it preserves durable admission order using the stored job creation time, with the stable task key as the final deterministic tie-break. The sort runs on a copy for each dispatch pass; it never changes admission timestamps, attempts, revisions or event history.
+
+Priority is refreshed from the labels Taskfeed already reads: the bounded ready-issue listing, the issue JSON fetched during external-state reconciliation, and one read of each queued candidate when dispatch capacity becomes available, immediately before that dispatch pass re-orders the candidates. A change affects the issue's next eligible dispatch after a successful read; it never preempts, restarts or reorders running work. These reads are bounded: none run while project or global capacity is full, so a busy scheduler performs no extra reads per tick. If GitHub cannot be read, the last persisted priority is retained rather than falling back to normal. Priorities are stored in the job record and survive restarts. When an issue carries several recognized priority labels, the highest wins and a deterministic warning names the issue and labels. Priority labels do not authorize enqueue and do not bypass disabled or paused automation, retry backoff, blockers, project concurrency or global capacity.
+
 ## Global capacity
 
 Capacity slots are file-backed and shared across projects in the local server boundary. Every adoption, heartbeat, ambiguous mark and release is serialized by a capacity mutex and fenced by token+generation, so a former owner cannot overwrite a newer adoption. A slot is created before workspace/session admission and released only after confirmed completion, confirmed cancellation or proven rejection before admission. Timeouts, missing sessions/runs, failed cancellation and lost provider responses retain the slot in `ambiguous` state. Adopting an existing slot requires explicit recovery and increments its generation.
@@ -88,7 +105,7 @@ Post one of these commands on the issue associated with an existing job:
 
 | Comment | Operation |
 |---|---|
-| `/taskfeed status` | Report the job, attempt, blocker and draft PR when available |
+| `/taskfeed status` | Report the job, attempt, blocker and pull request when available |
 | `/taskfeed resume` | Continue existing work |
 | `/taskfeed recover` | Reconcile the preceding execution |
 | `/taskfeed retry` | Retry execution or publication according to the saved outcome |
@@ -102,7 +119,7 @@ Run these in a session at the canonical checkout. They use OpenCode's authentica
 
 A blocked job publishes a single diagnostic comment per job. Taskfeed updates that comment when the blocker or capacity state changes. The comment and server status commands show the blocker code, reason, retained capacity and the next recovery action.
 
-An external merge of the associated PR at the reviewed SHA records a completed external outcome and invalidates the old gate. Closing or deleting the issue stops outstanding execution through the provider and retains ambiguous capacity until inactivity is confirmed. A closed unmerged, non-draft or changed PR invalidates its gate. Restore the associated open draft if review should continue, then retry publication from the saved candidate.
+An external merge of the associated PR at the reviewed SHA records a completed external outcome and invalidates the old gate. Closing or deleting the issue stops outstanding execution through the provider and retains ambiguous capacity until inactivity is confirmed. A closed unmerged or changed PR invalidates its gate; a draft-state change alone does not. Restore the associated open PR if review should continue, then retry publication from the saved candidate. Taskfeed publishes an actionable result comment for merged or closed issues once terminal reconciliation is confirmed. Deleted/missing issues are reconciled locally and reported through status without a GitHub result comment. Transient GitHub API failures are retried and never treated as a closed, merged or deleted resource.
 
 Taskfeed refreshes the configured remote base before creating a worktree. If an existing Flowgraph worktree has different executable policy, bring its policy into agreement with the canonical checkout before resuming it. A fast-forward to the trusted base is appropriate when it preserves the assigned branch and all local work. Taskfeed checks the policy before activating the location.
 
@@ -142,10 +159,10 @@ Reset removes only the current project's Taskfeed keys and releases only that pr
 | `workspace_preparation_failed` | The configured remote, base branch or default branch could not be resolved, no remote exists while `workspace.local_only` is false, the repository/worktree was ambiguous, or preparation retries were exhausted. No execution was admitted. Fix the reported remote/branch/worktree problem and retry; existing branches, commits and dirty files are preserved. |
 | `base_unrecorded` (workspace preparation detail) | A legacy task branch exists without a persisted original base. Inspect it manually; Taskfeed will not recompute a base or delete/reset the work. |
 | `dirty_worktree` | Resume the configured execution in the existing worktree. Check its reported commit or permission blocker. |
-| `remote_artifact_missing` (Flowgraph human gate) | Publish a draft PR on the assigned Taskfeed branch for commit-based workflow review, or expose a typed content artifact for plan review. Taskfeed rechecks. |
+| `remote_artifact_missing` (Flowgraph human gate) | Publish a pull request on the assigned Taskfeed branch for commit-based workflow review, or expose a typed content artifact for plan review. Taskfeed rechecks. |
 | `remote_sha_mismatch` | Update the PR or rerun explicitly. |
 | `decision_stale` | Wait for a fresh gate and decide the new revision. |
-| `review_artifact_changed` | The PR/draft state, worktree HEAD, content digest or original approval comment changed. Review the current artifact and start a fresh review; the old decision is not replayed. |
+| `review_artifact_changed` | The PR state/head, worktree HEAD, content digest or original approval comment changed. Review the current artifact and start a fresh review; the old decision is not replayed. |
 | `trusted_context_changed` | Worktree executable policy, agent definitions or plugins no longer match the canonical snapshot. Restore them and start a fresh workflow; the run is cancelled. |
 | `decision_precheck_failed` | No provider side effect occurred. Taskfeed rechecks the persisted decision/artifact before forwarding. |
 | `decision_forward_ambiguous` | The provider may have admitted the decision. Capacity is retained; inspect the provider and do not replay automatically. |
@@ -207,4 +224,5 @@ The suite refuses the production Taskfeed repository, requires an exact allowlis
 - **Flowgraph unavailable:** ensure Flowgraph is configured and visible in the worktree, not only the canonical checkout.
 - **Flowgraph worker inactive:** commit plugin config/workflow files and/or install plugins globally. Taskfeed fails closed.
 - **Publication blocked:** check remote credentials, branch fast-forward state, clean worktree, protected paths/secrets and PR head SHA.
+- **Queued issue waits on dependencies:** read `queueReason` in the TUI or status output. Verify each prerequisite is closed as completed (or explicitly closed non-code). When its Taskfeed job recorded an implementation pull request, that pull request must be freshly verified merged in the configured repository; when none was recorded, associated timeline pull requests must include a merged same-repository one. Merged incidental cross-references cannot override an unmerged recorded pull request. Correct any invalid `Depends on:` syntax. Taskfeed retries within 30 seconds; the `/taskfeed-refresh` server command forces an immediate dependency re-read, while TUI `/taskfeed refresh` only requests a scheduler refresh.
 - **No jobs:** automation disabled, config invalid, GitHub auth/permission failure, no ready label, or ready label applied by an unauthorized account.

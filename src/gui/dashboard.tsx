@@ -490,7 +490,7 @@ function JobDetails(props: {
   return (
     <div class="tf-detail">
       <div class="tf-title">#{job().task.issueNumber} {job().task.title}</div>
-      <div class="tf-muted">{job().status} · revision {job().revision} · attempt {job().attempts} · feedback {job().feedbackIterations}</div>
+      <div class="tf-muted">{job().status} · revision {job().revision} · attempt {job().attempts} · feedback {job().feedbackIterations} · priority {job().priority}</div>
       <Show when={job().branch}><div class="tf-muted">Branch: {job().branch}</div></Show>
       <Show when={job().commitSHA}><div class="tf-muted">Commit: {job().commitSHA}</div></Show>
       <Show when={job().workspaceDirectory}><div class="tf-muted">Worktree: {job().workspaceDirectory}</div></Show>
