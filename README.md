@@ -56,7 +56,7 @@ Add Taskfeed to your global OpenCode configuration or your project's committed `
 
 ~~~jsonc
 {
-  "plugins": ["@alvarolorentedev/opencode-taskfeed@0.5.0"]
+  "plugins": ["@alvarolorentedev/opencode-taskfeed@0.7.1"]
 }
 ~~~
 
@@ -117,7 +117,7 @@ Install both plugins in OpenCode:
 ~~~jsonc
 {
   "plugins": [
-    "@alvarolorentedev/opencode-taskfeed@0.5.0",
+    "@alvarolorentedev/opencode-taskfeed@0.7.1",
     "@alvarolorentedev/opencode-flowgraph@1.2.0"
   ]
 }
