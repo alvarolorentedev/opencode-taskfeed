@@ -69,7 +69,7 @@ const RunDetail = z
     currentStep: z.any().nullable().optional(),
     currentSteps: z.array(Step).optional(),
     blockers: z.array(Blocker).optional(),
-    pendingPermissions: z.array(z.any()).default([]),
+    pendingPermissions: z.array(z.any()).optional(),
     resumable: z.boolean().optional(),
     readOnly: z.literal(true).optional(),
   })

@@ -63,13 +63,7 @@ export class GitHubJobControls {
     const now = this.options.now()
     if (now - (this.remotePollAt.get(job.jobID) ?? -Infinity) < pollIntervalMs) return
     this.remotePollAt.set(job.jobID, now)
-    let comments
-    try {
-      comments = await backend.source.readDecisions(job, "control")
-    } catch (error) {
-      if (error instanceof GitHubError && error.retryable) this.remotePollAt.delete(job.jobID)
-      throw error
-    }
+    const comments = await backend.source.readDecisions(job, "control")
     for (const comment of comments) {
       const first = comment.body.trim().split(/\s+/u)
       if (first[0] !== "/taskfeed" || ["approve", "request-changes", "outcome"].includes(first[1] ?? "")) continue
@@ -136,7 +130,10 @@ export class GitHubJobControls {
             outcome = error instanceof Refusal ? "refused" : "failed"
             message = errorMessage(error)
           }
-          result = (await this.options.store.completeControl(control.id, outcome, redact(message))) ?? control
+          result = await this.options.store.completeControl(control.id, outcome, redact(message)).catch((error) => {
+            this.deferControl(control.id, error)
+            throw error
+          }) ?? control
         }
         if (result.status === "pending") return
         try {
@@ -145,15 +142,7 @@ export class GitHubJobControls {
             marker: `<!-- taskfeed:control:${control.id} -->`,
             body: `Taskfeed ${control.action} ${result.status}. ${result.message ?? ""}`,
           })
-        } catch (error) {
-          if (error instanceof GitHubError && error.retryable) {
-            this.deferControl(control.id, error)
-            return
-          }
-          throw error
-        }
-        if (remote.kind === "label") {
-          try {
+          if (remote.kind === "label") {
             const live = await this.authorizeJobReady(job, backend)
             if (live && this.readyEvidence(live) === remote.digest) {
               await backend.source.applyLabels({
@@ -161,33 +150,37 @@ export class GitHubJobControls {
                 add: [], remove: backend.config.config.source.labels,
               })
             }
-          } catch (error) {
-            if (error instanceof GitHubError && error.retryable) {
-              this.deferControl(control.id, error)
-              return
-            }
-            throw error
           }
+          await this.options.store.updateControl(control.id, { reported: true })
+        } catch (error) {
+          this.deferControl(control.id, error)
+          throw error
         }
-        await this.options.store.updateControl(control.id, { reported: true })
         this.operationRetry.delete(control.id)
       })
     }
   }
 
-  private deferControl(id: string, error: GitHubError): void {
+  private deferControl(id: string, error: unknown): void {
     const failures = Math.min((this.operationRetry.get(id)?.failures ?? 0) + 1, 16)
-    const retryAt = error.retryAt ?? this.options.now() + Math.min(300_000, 5_000 * 2 ** (failures - 1))
+    const now = this.options.now()
+    const fallback = now + Math.min(300_000, 5_000 * 2 ** (failures - 1))
+    const retryAt = error instanceof GitHubError && error.retryAt !== undefined && error.retryAt > now
+      ? error.retryAt : fallback
     this.operationRetry.set(id, { failures, retryAt })
   }
 
   async authorizeJobReady(job: Job, backend: ReadyBackends) {
-    return await backend.source.authorizeAdmission({
+    const live = await backend.source.authorizeAdmission({
       repository: job.task.repository, number: job.task.issueNumber, title: job.task.title,
       url: job.task.issueURL, updatedAt: job.task.updatedAt, labels: [],
     }, this.enqueuePolicy(backend)).catch((error) => {
       if (["forbidden", "not_found"].includes((error && typeof error === "object" && "code" in error ? String(error.code) : ""))) return undefined
       throw error
     })
+    if (live && (live.repository !== job.task.repository || live.issueNumber !== job.task.issueNumber || live.issueURL !== job.task.issueURL)) {
+      throw new Refusal("The ready event does not match the admitted issue")
+    }
+    return live
   }
 }

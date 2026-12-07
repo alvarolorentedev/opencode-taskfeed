@@ -1,6 +1,6 @@
 {
   "name": "@alvarolorentedev/opencode-taskfeed",
-  "version": "0.7.3",
+  "version": "0.7.4",
   "description": "Turn GitHub issues into AI coding agent work and reviewed pull requests. Native OpenCode plugin with Git worktrees, Kanban and optional Flowgraph workflows.",
   "type": "module",
   "license": "Apache-2.0",

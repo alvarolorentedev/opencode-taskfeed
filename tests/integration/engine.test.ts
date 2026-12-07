@@ -1,7 +1,8 @@
-import { mkdtemp, rm } from "node:fs/promises"
+import { execFileSync } from "node:child_process"
+import { mkdtemp, rm, writeFile } from "node:fs/promises"
 import os from "node:os"
 import path from "node:path"
-import { afterEach, describe, expect, it } from "vitest"
+import { afterEach, describe, expect, it, vi } from "vitest"
 import { TaskfeedConfigSchema } from "../../src/config/schema.js"
 import type { LoadedConfig } from "../../src/config/load.js"
 import { approvalCommand, changesCommand } from "../../src/core/approval.js"
@@ -40,7 +41,9 @@ import { ProjectStore } from "../../src/storage/jobs.js"
 import { MemoryKV } from "../helpers/memory.js"
 import { FileMutex } from "../../src/storage/locks.js"
 import { MemoryLogger } from "../helpers/memory.js"
-import { GitHubError } from "../../src/sources/github/client.js"
+import { GitHubClient, GitHubError } from "../../src/sources/github/client.js"
+import { GitHubSource } from "../../src/sources/github/source.js"
+import { blockerComment } from "../../src/core/comments.js"
 import { stableHash } from "../../src/util/ids.js"
 
 const fixtureTime = new Date().toISOString()
@@ -229,7 +232,7 @@ class FakeExecutor implements Executor {
   readonly mode: "agent" | "workflow"
   starts = 0
   startedJobIDs: string[] = []
-  startInputs: Array<{ requestID?: string; objective?: string }> = []
+  startInputs: Array<Partial<Parameters<Executor["start"]>[0]>> = []
   private readonly requestRuns = new Map<string, string>()
   submits = 0
   submitInputs: Array<{ prompt?: string }> = []
@@ -255,7 +258,7 @@ class FakeExecutor implements Executor {
     this.mode = mode
   }
   async validate() {}
-  async start(input?: { jobID?: string; requestID?: string; objective?: string }) {
+  async start(input?: Parameters<Executor["start"]>[0]) {
     this.starts++
     if (input?.jobID) this.startedJobIDs.push(input.jobID)
     this.startInputs.push(input ?? {})
@@ -482,6 +485,7 @@ async function setup(input: {
   pollIntervalSeconds?: number
   decisionPollMs?: number
   source?: FakeSource
+  backendSource?: WorkSource
   executor?: FakeExecutor
   validator?: FakeExecutor
   store?: ProjectStore
@@ -512,7 +516,7 @@ async function setup(input: {
   )
   const backend: ReadyBackends = {
     config,
-    source,
+    source: input.backendSource ?? source,
     executors: { agent: input.validator ?? executor, workflow: executor } as never,
     workspace,
     publisher,
@@ -706,8 +710,15 @@ describe("scheduler and approval flows", () => {
     expect(base.executor.starts).toBe(0)
     expect((await base.capacity.snapshot()).used).toBe(0)
 
+    await base.engine.tick()
+    const reads = base.source.issueStateCalls
+    now += 999
+    await base.engine.tick()
+    expect(base.source.issueStateCalls).toBe(reads)
+    expect(workspace.prepareInputs).toHaveLength(1)
+
     workspace.prepareError = undefined
-    now += 1_001
+    now += 2
     await base.engine.tick()
     job = (await base.store.list())[0]!
     expect(job).toMatchObject({ status: "running", attempts: 1, preparationFailures: undefined })
@@ -2429,27 +2440,33 @@ describe("scheduler and approval flows", () => {
   it("never treats an unavailable capacity snapshot as proof that capacity was released", async () => {
     const root = path.join(await temp(), "capacity")
     const inner = new CapacityManager(1, root)
+    let unavailable = false
     const broken: CapacityPort = {
       acquire: (input) => inner.acquire(input),
       heartbeat: (slot) => inner.heartbeat(slot),
       markAmbiguous: (slot) => inner.markAmbiguous(slot),
-      release: async () => {
-        throw new Error("capacity storage unavailable")
+      release: async (slot) => {
+        if (unavailable) throw new Error("capacity storage unavailable")
+        return inner.release(slot)
       },
       snapshot: async () => {
-        throw new Error("capacity storage unavailable")
+        if (unavailable) throw new Error("capacity storage unavailable")
+        return inner.snapshot()
       },
     }
-    const { engine, executor, store } = await setup({ execution: "agent", capacity: broken })
+    const { engine, executor, publisher, store } = await setup({ execution: "agent", capacity: broken })
     await engine.tick()
     const job = (await store.list())[0]!
     expect(job.capacity).not.toBeNull()
+    unavailable = true
     executor.state = { state: "completed", sessionID: executor.sessionID, summary: "done", evidence: [] }
     await engine.tick()
     const blocked = (await store.list())[0]!
     expect(blocked.status).toBe("blocked")
     expect(blocked.blocker?.code).toBe("capacity_release_unconfirmed")
     expect(blocked.capacity?.token).toBe(job.capacity?.token)
+    await engine.tick()
+    expect(publisher.publishes).toBe(1)
     // The real slot still exists; nothing was silently freed.
     expect((await inner.snapshot()).used).toBe(1)
   })
@@ -3056,6 +3073,57 @@ describe("scheduler and approval flows", () => {
     expect(publisher.publishes).toBe(1)
   })
 
+  it("backs off a pending local control when its outcome cannot be saved", async () => {
+    let now = 100_000
+    const { engine, source, store } = await setup({ execution: "agent", now: () => now, pollIntervalSeconds: 300 })
+    await engine.tick()
+    await engine.tick()
+    const job = (await store.list())[0]!
+    const control = await store.enqueueControl({ id: "ctl_save_failure", action: "recover", jobID: job.jobID, at: now, requestedBy: "tui" })
+    const complete = vi.spyOn(store, "completeControl").mockRejectedValueOnce(new Error("storage unavailable"))
+    const reads = source.issueStateCalls
+
+    await engine.tick()
+    expect(await engine.controlOutcome(control.id)).toMatchObject({ outcome: "pending" })
+    expect(source.issueStateCalls).toBe(reads + 1)
+    now += 1_000
+    await engine.tick()
+    expect(complete).toHaveBeenCalledTimes(1)
+    expect(source.issueStateCalls).toBe(reads + 1)
+
+    now += 5_000
+    await engine.tick()
+    expect(complete).toHaveBeenCalledTimes(2)
+    expect(await engine.controlOutcome(control.id)).toMatchObject({ outcome: "refused" })
+  })
+
+  it("backs off a GitHub control whose result comment cannot be delivered", async () => {
+    let now = 100_000
+    const { engine, source, store } = await setup({ execution: "agent", now: () => now, pollIntervalSeconds: 300 })
+    await engine.tick()
+    const command = "/taskfeed status"
+    const createdAt = new Date(now + 1_000).toISOString()
+    source.decisions = [{ id: 501, body: command, author: "alice", createdAt, updatedAt: createdAt }]
+    const read = vi.spyOn(source, "getComment")
+    const report = vi.spyOn(source, "upsertComment").mockRejectedValueOnce(new GitHubError("forbidden", "forbidden"))
+    now += 1_000
+    await engine.tick()
+    const [control] = await store.controls()
+    expect(control?.status).toBe("succeeded")
+    expect(control?.reported).toBeUndefined()
+    expect(read).toHaveBeenCalledTimes(1)
+    expect(report).toHaveBeenCalledTimes(1)
+
+    now += 4_999
+    await engine.tick()
+    expect(report).toHaveBeenCalledTimes(1)
+    now += 1
+    await engine.tick()
+    expect(report).toHaveBeenCalledTimes(2)
+    expect(read).toHaveBeenCalledTimes(1)
+    expect(await store.controls()).toMatchObject([{ status: "succeeded", reported: true }])
+  })
+
   it("reconsiders a fresh ready event once and refuses edited or unauthorized GitHub controls", async () => {
     let now = Date.now()
     const base = await setup({ execution: "agent", now: () => now })
@@ -3156,7 +3224,8 @@ describe("scheduler and approval flows", () => {
   })
 
   it("retries a confirmed Flowgraph rework rejection without retaining capacity", async () => {
-    const { engine, source, executor } = await setup({ execution: "workflow" })
+    let now = 100_000
+    const { engine, source, executor } = await setup({ execution: "workflow", now: () => now })
     await engine.tick()
     executor.state = { state: "completed", runID: "run_1", summary: "Done", evidence: [] }
     await engine.tick()
@@ -3174,7 +3243,12 @@ describe("scheduler and approval flows", () => {
     expect(job.capacity).toBeNull()
     expect(job.pendingDecision?.admission).toBeUndefined()
 
+    const read = vi.spyOn(source, "getComment")
     executor.startError = undefined
+    await engine.tick()
+    expect((await engine.snapshot()).jobs[0]?.status).toBe("awaiting_approval")
+    expect(read).not.toHaveBeenCalled()
+    now += 6_000
     await engine.tick()
     job = (await engine.snapshot()).jobs[0]!
     expect(job.status).toBe("running")
@@ -3184,7 +3258,8 @@ describe("scheduler and approval flows", () => {
   })
 
   it("recovers admitted Flowgraph rework by request without starting a duplicate or inspecting the prior run", async () => {
-    const { engine, source, executor } = await setup({ execution: "workflow" })
+    let now = 100_000
+    const { engine, source, executor } = await setup({ execution: "workflow", now: () => now })
     await engine.tick()
     executor.state = { state: "completed", runID: "run_1", summary: "Done", evidence: [] }
     await engine.tick()
@@ -3214,6 +3289,7 @@ describe("scheduler and approval flows", () => {
     expect(executor.inspectedRunIDs).toEqual([])
 
     executor.startError = undefined
+    now += 11_000
     await engine.tick()
     job = (await engine.snapshot()).jobs[0]!
     expect(job.status).toBe("running")
@@ -3223,6 +3299,36 @@ describe("scheduler and approval flows", () => {
     expect(executor.startInputs.at(-1)?.requestID).toBe(requestID)
     expect(executor.startInputs.at(-1)?.objective).toBe(objective)
     expect(executor.starts).toBe(2)
+  })
+
+  it("polls for a missing workflow review artifact at the configured interval", async () => {
+    let now = 100_000
+    const { engine, source, executor, store } = await setup({
+      execution: "workflow", now: () => now, pollIntervalSeconds: 300,
+    })
+    await engine.tick()
+    executor.state = {
+      state: "awaiting_approval",
+      runID: executor.runID,
+      runRevision: 3,
+      gate: {
+        kind: "workflow_human", reviewType: "commit", providerRevision: 3,
+        nodeID: "review", summary: "Review the implementation", evidence: [],
+      },
+    }
+    const linked = vi.spyOn(source, "listLinkedPullRequests")
+    await engine.tick()
+    expect((await store.list())[0]).toMatchObject({ status: "blocked", blocker: { code: "remote_artifact_missing" } })
+    expect(linked).toHaveBeenCalledTimes(1)
+
+    source.links = [{ number: 7, url: "https://github.com/owner/repo/pull/7", state: "open", headSHA: "abc123" }]
+    now += 299_000
+    await engine.tick()
+    expect(linked).toHaveBeenCalledTimes(1)
+    now += 1_000
+    await engine.tick()
+    expect(linked).toHaveBeenCalledTimes(2)
+    expect((await store.list())[0]).toMatchObject({ status: "awaiting_approval" })
   })
 
   it("opens a fresh commit review when the linked pull request moves on the assigned branch", async () => {
@@ -4649,7 +4755,7 @@ describe("adaptive GitHub polling", () => {
     await engine.tick()
     const job = await injectPausedWorkflow(store, config)
     executor.state = {
-      state: "blocked", runID: "run_1", resumable: false,
+      state: "blocked", runID: "run_1", resumable: false, inactive: true,
       error: { code: "workflow_route", message: "Flowgraph ended at a route pause", action: "Inspect the route outcome." },
     }
 
@@ -4658,6 +4764,118 @@ describe("adaptive GitHub polling", () => {
     expect(await store.get(job.jobID)).toMatchObject({ status: "blocked", attempts: 1, capacity: null, blocker: { code: "workflow_route" } })
     expect(executor.resumes).toBe(0)
     expect((await capacity.snapshot()).used).toBe(0)
+  })
+
+  it("retries a verified inactive route in the same worktree and PR with the existing review feedback", async () => {
+    const repo = await temp()
+    const directory = path.join(repo, "assigned")
+    const git = (cwd: string, ...args: string[]) => execFileSync("git", args, { cwd, encoding: "utf8" }).trim()
+    git(repo, "init", "-q", "--initial-branch=main")
+    git(repo, "config", "user.name", "Taskfeed Test")
+    git(repo, "config", "user.email", "test@example.invalid")
+    git(repo, "commit", "-q", "--allow-empty", "-m", "Base commit")
+    const workspace = new class extends FakeWorkspace {
+      override async prepare(input: Parameters<FakeWorkspace["prepare"]>[0]) {
+        const prepared = await super.prepare(input)
+        git(repo, "worktree", "add", "-q", "-b", prepared.branch, directory)
+        return { ...prepared, directory, baseSHA: git(repo, "rev-parse", "HEAD") }
+      }
+      override async state() {
+        return { ...await super.state(), headSHA: git(directory, "rev-parse", "HEAD") }
+      }
+    }()
+    const { engine, source, executor, store, publisher, capacity } = await setup({ execution: "workflow", workspace })
+    await engine.tick()
+    const first = (await store.list())[0]!
+    await writeFile(path.join(directory, "timeout.ts"), "export const timeout = 1000\n")
+    git(directory, "add", "timeout.ts")
+    git(directory, "commit", "-q", "-m", "Implement timeout")
+    const headSHA = git(directory, "rev-parse", "HEAD")
+    source.links = [{
+      number: 4, url: "https://github.com/owner/repo/pull/4", state: "open", headSHA, headRef: first.workspace!.branch,
+    }]
+    executor.state = { state: "completed", runID: "run_1", runRevision: 3, summary: "Implemented the timeout" }
+    await engine.tick()
+    const review = (await store.get(first.jobID))!
+    expect(review).toMatchObject({ status: "awaiting_approval", publication: { pullRequestNumber: 4, headSHA } })
+    const feedback = "Keep the timeout implementation and add the missing timeout test."
+    source.decisions = [{
+      id: 61, author: "alice",
+      body: `${changesCommand(review.gate!.id, review.gate!.revision).split("\n")[0]}\n\n${feedback}`,
+      ...reviewTimestamps(review.gate!),
+    }]
+    await engine.tick()
+    expect(await store.get(first.jobID)).toMatchObject({ status: "running", executionRef: { runID: "run_2" }, attempts: 1 })
+
+    await writeFile(path.join(directory, "timeout.test.ts"), "// Work in progress\n")
+    git(directory, "add", "timeout.test.ts")
+    git(directory, "commit", "-q", "-m", "Start addressing review feedback")
+    const history = git(directory, "log", "--format=%H")
+    const route = {
+      state: "blocked", runID: "run_2", runRevision: 5, resumable: false,
+      error: { code: "workflow_route", message: "Flowgraph ended at a route pause" },
+    } as const
+    executor.state = route
+    await engine.tick()
+    expect(await store.get(first.jobID)).toMatchObject({ status: "blocked", capacity: { state: "ambiguous" } })
+    executor.state = { ...route, inactive: true }
+    await engine.tick()
+    const blocked = (await store.get(first.jobID))!
+    expect(blocked).toMatchObject({ status: "blocked", blocker: { code: "workflow_route" }, capacity: null })
+    expect(blocked.executionHistory.map((ref) => ref.runID)).toEqual(["run_1"])
+    await expect(engine.resumeWorkflow(first.jobID)).rejects.toThrow(/no continuation/u)
+
+    for (const observation of [
+      route,
+      { state: "running", runID: "run_2", runRevision: 6 },
+      { state: "blocked", error: { code: "run_missing", message: "Flowgraph run is missing" } },
+      { ...route, inactive: true, runID: "another_run" },
+      { ...route, inactive: true, runRevision: 4 },
+    ] satisfies ExecutionObservation[]) {
+      executor.state = observation
+      await expect(engine.retry(first.jobID)).rejects.toThrow(/verify that the previous Flowgraph execution is inactive/u)
+      expect(await store.get(first.jobID)).toEqual(blocked)
+      expect(executor.inspectedRunIDs.at(-1)).toBe("run_2")
+    }
+    expect(executor.starts).toBe(2)
+
+    executor.state = { ...route, inactive: true }
+    const retries = await Promise.allSettled([engine.retry(first.jobID), engine.retry(first.jobID)])
+    expect(retries.filter(({ status }) => status === "fulfilled")).toHaveLength(1)
+    const preserved = {
+      workspace: blocked.workspace, publication: review.publication, gate: blocked.gate, feedbackIterations: 1,
+      executionHistory: [...blocked.executionHistory, blocked.executionRef],
+    }
+    expect(await store.get(first.jobID)).toMatchObject({ ...preserved, status: "queued", attempts: 1, executionRef: null })
+    expect((await capacity.snapshot()).used).toBe(0)
+
+    executor.state = { state: "running", runID: "run_3", runRevision: 1 }
+    await engine.tick()
+    await engine.tick()
+    expect(await store.get(first.jobID)).toMatchObject({
+      ...preserved, status: "running", attempts: 2, executionRef: { runID: "run_3" }, capacity: { state: "active" },
+    })
+    expect(executor.starts).toBe(3)
+    expect(executor.resumes).toBe(0)
+    expect(executor.cancels).toBe(0)
+    expect(executor.startInputs.at(-1)).toMatchObject({ attempt: 2, workspace: blocked.workspace })
+    const objective = executor.startInputs.at(-1)?.objective
+    expect(objective).toContain("existing pull request #4")
+    expect(objective).toContain("Implement only the remaining work")
+    expect(objective).toContain(feedback)
+    expect(publisher.publishes).toBe(1)
+    expect(await source.getPullRequest("owner/repo", 4)).toMatchObject(source.links[0]!)
+    expect(workspace.prepareInputs).toHaveLength(1)
+    expect(workspace.cleaned).toBe(0)
+    expect(git(directory, "log", "--format=%H")).toBe(history)
+    expect(git(directory, "branch", "--show-current")).toBe(blocked.workspace!.branch)
+    expect(git(directory, "status", "--porcelain")).toBe("")
+
+    executor.state = { ...route, runID: "run_3", inactive: true }
+    await engine.tick()
+    await expect(engine.retry(first.jobID)).rejects.toThrow(/Attempt limit 2 reached/u)
+    expect(await store.get(first.jobID)).toMatchObject({ status: "blocked", attempts: 2, executionRef: { runID: "run_3" } })
+    expect(executor.starts).toBe(3)
   })
 
   it("leaves an unreserved paused job unchanged when Flowgraph is temporarily unavailable", async () => {
@@ -5433,6 +5651,152 @@ function mergedPull(number: number): LinkedPullRequest {
 }
 
 describe("task dependencies", () => {
+  it("refreshes prerequisites at their deadline and verifies the live ready event before starting", async () => {
+    let now = 1_800_000_000_000
+    const source = new FakeSource(issueWith({ body: "Depends on: #14", enqueuedAt: now - 1_000 }))
+    const authorize = vi.spyOn(source, "authorizeAdmission")
+    const { capacity, config, engine, executor, store, workspace } = await setup({
+      execution: "agent", source, pollIntervalSeconds: 300, now: () => now,
+    })
+    const prepare = workspace.prepare.bind(workspace)
+    vi.spyOn(workspace, "prepare").mockImplementation(async (input) => {
+      // The authorized user reapplies the label while the worktree is being prepared.
+      source.issues[0] = { ...source.issues[0]!, enqueuedAt: now }
+      return await prepare(input)
+    })
+    const started = vi.spyOn(executor, "start")
+    await engine.tick()
+    const job = (await store.list())[0]!
+    expect(job.dependencies?.blockers[0]?.issueNumber).toBe(14)
+    expect(authorize).toHaveBeenCalledTimes(1)
+
+    source.dependencyIssues.set(14, { state: "closed", stateReason: "completed", body: "" })
+    now += 299_000
+    await engine.tick()
+    expect(started).not.toHaveBeenCalled()
+
+    const held = await capacity.acquire({ projectKey: "other", jobID: "other-job" })
+    now += 1_000
+    await engine.tick()
+    expect((await store.get(job.jobID))?.dependencies?.blockers).toEqual([])
+    const routineReads = source.issueStateCalls
+    now += 1_000
+    await engine.tick()
+    expect(source.issueStateCalls).toBe(routineReads)
+    expect(authorize).toHaveBeenCalledTimes(1)
+    expect(started).not.toHaveBeenCalled()
+
+    await capacity.release(held!)
+    now += 1_000
+    await engine.tick()
+    expect(started).toHaveBeenCalledTimes(1)
+    expect(source.issueStateCalls).toBeGreaterThan(routineReads)
+    expect(authorize).toHaveBeenCalledTimes(2)
+    expect(authorize.mock.invocationCallOrder[1]!).toBeLessThan(started.mock.invocationCallOrder[0]!)
+    expect(source.issues[0]?.labels).toContain(config.config.source.labels[0])
+    expect(await store.get(job.jobID)).toMatchObject({ status: "running", admission: job.admission, labels: { ready: [] } })
+    expect(executor.startInputs[0]?.task?.enqueuedAt).toBe(job.admission?.admittedAt)
+  })
+
+  it("does not start an executor if the issue closes during workspace preparation", async () => {
+    const { capacity, engine, executor, source, store, workspace } = await setup({ execution: "agent" })
+    const prepare = workspace.prepare.bind(workspace)
+    vi.spyOn(workspace, "prepare").mockImplementation(async (input) => {
+      source.issueState = "closed"
+      return await prepare(input)
+    })
+
+    await engine.tick()
+
+    expect(executor.starts).toBe(0)
+    expect((await store.list())[0]).toMatchObject({
+      status: "cancelled", attempts: 0, externalOutcome: { kind: "closed" }, capacity: null,
+    })
+    expect(await capacity.snapshot()).toMatchObject({ used: 0 })
+  })
+
+  it("bounds actual GitHub requests over an idle hour of scheduler ticks", async () => {
+    const start = 1_800_000_000_000
+    const pollMs = 300_000
+    let now = start
+    const requests: string[] = []
+    const liveReadyAt = new Date(start - 2_000).toISOString()
+    const client = new GitHubClient({
+      cwd: "/tmp",
+      repository: "owner/repo",
+      runner: {
+        async run(command, args) {
+          const endpoint = args.find((item) => item.startsWith("repos/") || item === "user")
+          if (endpoint) requests.push(endpoint)
+          let response: unknown = []
+          if (endpoint === "repos/owner/repo") {
+            response = { full_name: "owner/repo", default_branch: "main", permissions: { push: true } }
+          } else if (endpoint === "user") {
+            response = { login: "taskfeed" }
+          } else if (args[0] === "label") {
+            response = ["agent-ready", "agent-running", "agent-review", "agent-blocked", "agent-completed"].map((name) => ({ name }))
+          } else if (endpoint?.includes("/issues/21/timeline")) {
+            response = [{ event: "labeled", actor: { login: "alice" }, label: { name: "agent-ready" }, created_at: liveReadyAt }]
+          } else {
+            const number = Number(endpoint?.match(/\/issues\/(\d+)$/u)?.[1])
+            if (number) {
+              response = {
+                number,
+                title: `Issue ${number}`,
+                html_url: `https://github.com/owner/repo/issues/${number}`,
+                body: number === 12 || number === 13 ? "Depends on: #14" : "",
+                state: "open",
+                updated_at: liveReadyAt,
+                labels: number === 21 ? ["agent-ready", "agent-blocked"] : [],
+              }
+            }
+          }
+          return { command, args, exitCode: 0, stdout: JSON.stringify(response), stderr: "" }
+        },
+      },
+    })
+    const backendSource = new GitHubSource({
+      client, repository: "owner/repo", logger: new MemoryLogger(), snapshotCacheMs: pollMs, now: () => now,
+    })
+    const base = await setup({ execution: "workflow", backendSource, pollIntervalSeconds: 300, now: () => now })
+    for (const number of [12, 13, 20, 21, ...Array.from({ length: 10 }, (_, index) => 100 + index)]) {
+      const task = issueWith({ number, labels: number === 21 ? ["agent-ready"] : [], enqueuedAt: start - 1_000 })
+      const job = priorityJob(base.config, task, `tf_poll_${number}`, start - 1_000)
+      if (number === 20 || number === 21) {
+        const failed: Job = {
+          ...job, status: "failed", attempts: 2, preparationFailures: 4,
+          labels: { ...job.labels, applied: ["agent-blocked"] },
+        }
+        await base.store.create({
+          ...failed,
+          ...(number === 21 ? { admission: {
+            repository: task.repository, issueNumber: number, issueURL: task.url, actor: "alice", admittedAt: task.enqueuedAt,
+            labels: [{ name: "agent-ready", actor: "alice", at: new Date(task.enqueuedAt).toISOString() }],
+          } } : {}),
+          blockerCommentHash: stableHash(blockerComment(failed), 64),
+        })
+      } else if (number >= 100) {
+        await base.store.create({ ...job, status: "completed", resultCommentID: number, labels: { ready: [], applied: ["agent-completed"] } })
+      } else {
+        await base.store.create(job)
+      }
+    }
+
+    for (; now < start + 3_600_000; now += 1_000) await base.engine.tick()
+
+    expect(await base.capacity.snapshot()).toMatchObject({ used: 0 })
+    expect(base.executor.starts).toBe(0)
+    expect((await base.store.get("tf_poll_12"))?.dependencies?.blockers[0]?.issueNumber).toBe(14)
+    expect((await base.store.get("tf_poll_13"))?.dependencies?.blockers[0]?.issueNumber).toBe(14)
+    const issueReads = requests.filter((endpoint) => /\/issues\/\d+$/u.test(endpoint))
+    expect({ requests: requests.length, issueReads: issueReads.length }).toEqual({ requests: 112, issueReads: 85 })
+    for (const number of [12, 13]) {
+      expect(issueReads.filter((endpoint) => endpoint === `repos/owner/repo/issues/${number}`)).toHaveLength(24)
+    }
+    expect(issueReads.some((endpoint) => /\/issues\/10\d$/u.test(endpoint))).toBe(false)
+    expect((await client.diagnostics()).knownApiRequests).toBe(requests.length)
+  }, 30_000)
+
   it("keeps dependent work queued without capacity, attempts, ready-label loss or per-tick polling", async () => {
     let now = 100_000
     const source = new FakeSource(issueWith({ body: "Depends on: #14" }))

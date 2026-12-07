@@ -707,6 +707,8 @@ export interface ExecutionObservation {
   readonly error?: { code: string; message: string; action?: string }
   readonly promptObserved?: boolean
   readonly resumable?: boolean
+  /** The provider verified that the blocked execution has no active work. */
+  readonly inactive?: true
   readonly interruptedRevision?: number
   readonly pauseReason?: "user" | "route" | "no_progress"
   readonly pendingPermission?: { requestID: string; action: string; resources: readonly string[] }

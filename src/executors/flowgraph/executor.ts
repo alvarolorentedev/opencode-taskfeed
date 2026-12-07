@@ -65,7 +65,7 @@ function recoveryIdentity(input: { jobID: string; workspace: Workspace; attempt:
 }
 
 function runInactive(detail: FlowgraphRunDetail): boolean {
-  if (!runQuiescent(detail)) return false
+  if (!runQuiescent(detail) || detail.pendingPermissions?.length) return false
   if (!(["completed", "failed", "cancelled"] as string[]).includes(detail.run.status)) return false
   if (detail.run.status !== "cancelled") return true
   const cancellation = detail.run.cancel
@@ -345,7 +345,7 @@ export class FlowgraphExecutor implements Executor {
     const lastStep = last ? await this.lastStep(run.runID, last, input.workspaceDirectory) : undefined
     const evidence = this.evidence(lastStep)
     const summary = lastStep?.result?.summary?.slice(0, 8_000)
-    if (!runInactive(detail) && detail.pendingPermissions.length > 0) {
+    if (detail.pendingPermissions?.length) {
       return {
         state: "blocked",
         runID: run.runID,
@@ -360,16 +360,21 @@ export class FlowgraphExecutor implements Executor {
     }
     if (run.status === "paused" && run.pause?.reason === "route") {
       const outcome = run.steps.at(-1)?.outcome
+      const inactive = runQuiescent(detail) && detail.pendingPermissions?.length === 0 && detail.resumable !== true
       return {
         state: "blocked",
         runID: run.runID,
         runRevision: run.revision,
         usage,
+        summary,
         resumable: false,
+        ...(inactive ? { inactive: true } : {}),
         error: {
           code: "workflow_route",
           message: `Flowgraph ended at a route pause${outcome ? ` (${outcome})` : ""}`,
-          action: "Inspect the workflow route outcome. This run has no continuation; retry only after confirming the route is safe to repeat.",
+          action: inactive
+            ? "This run has no continuation. Inspect the route outcome before retrying in the existing worktree."
+            : "This run has no continuation. Wait until Flowgraph confirms that no work or permissions remain active before retrying.",
         },
       }
     }
@@ -558,7 +563,7 @@ export class FlowgraphExecutor implements Executor {
 
   private async confirmInterruptedNodes(detail: FlowgraphRunDetail, directory: string): Promise<boolean> {
     const { blockers, currentSteps, run } = detail
-    if (run.status !== "blocked" || detail.readOnly || !detail.resumable || detail.pendingPermissions.length ||
+    if (run.status !== "blocked" || detail.readOnly || !detail.resumable || detail.pendingPermissions?.length ||
         !blockers?.length || !currentSteps?.length ||
         blockers.some((blocker) => blocker.type !== "node_interrupted") ||
         currentSteps.some((step) => !blockers.some((blocker) => blocker.nodeID === step.nodeID) ||

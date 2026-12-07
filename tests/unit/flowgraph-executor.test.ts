@@ -225,7 +225,7 @@ describe("Flowgraph trusted execution context", () => {
 
   it("maps route pauses to non-resumable outcomes and never sends resume", async () => {
     const fake = client()
-    fake.getRun = async () => ({
+    const detail: FlowgraphRunDetail = {
       run: {
         runID: "run_1", requestID: "tf:job_1:1", project: { directory: worktree, canonical },
         workflowID: "wf", status: "paused", revision: 9, runSessionID: "sess_1", steps: [
@@ -233,18 +233,35 @@ describe("Flowgraph trusted execution context", () => {
         ], pause: { reason: "route", requestedAt: 10 },
       },
       currentSteps: [], pendingPermissions: [], resumable: false,
-    })
+    }
+    fake.getRun = async () => detail
     const instance = await executor({ client: fake })
     await instance.validate({ name: "wf", canonicalDirectory: canonical })
 
     const observation = await instance.inspect({ jobID: "job_1", attempt: 1, runID: "run_1", workspaceDirectory: worktree })
     expect(observation).toMatchObject({
       state: "blocked",
+      resumable: false,
+      inactive: true,
       error: { code: "workflow_route", message: expect.stringContaining("needs_review"), action: expect.stringContaining("no continuation") },
     })
     await expect(instance.resume({ jobID: "job_1", attempt: 1, runID: "run_1", workspaceDirectory: worktree }))
       .rejects.toBeInstanceOf(PreAdmissionError)
     expect(fake.calls).not.toContain("resumeRun")
+
+    for (const patch of [
+      { currentSteps: [{ stepID: "active", sessionID: "sess_1" }] },
+      { currentSteps: undefined },
+      { pendingPermissions: undefined },
+      { pendingPermissions: [{ id: "pending" }] },
+      { resumable: true },
+    ]) {
+      fake.getRun = async () => ({ ...detail, ...patch })
+      const observed = await instance.inspect({ jobID: "job_1", attempt: 1, runID: "run_1", workspaceDirectory: worktree })
+      expect(observed.state).toBe("blocked")
+      expect(observed.inactive).toBeUndefined()
+      expect(observed.resumable).not.toBe(true)
+    }
   })
 
   it("resumes a user pause and accepts compatible runtime and harmless config upgrades", async () => {
