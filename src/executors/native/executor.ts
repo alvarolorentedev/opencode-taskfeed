@@ -15,7 +15,7 @@ import type {
 import type { Logger } from "../../util/logger.js"
 import type { NativeBridge, NativeMessage, NativeSession } from "./bridge.js"
 import { buildNativePrompt } from "./prompt.js"
-import { changedKeys, contextDigests, executionPluginDigests, type TrustedContextProvider, type TrustedContextSnapshot } from "./trust.js"
+import { contextDigests, executionPluginDigests, policyDifferences, type TrustedContextProvider, type TrustedContextSnapshot } from "./trust.js"
 
 const AGENT_READY_TIMEOUT_MS = 10_000
 
@@ -24,11 +24,12 @@ function errorText(error: unknown): string {
 }
 
 function snapshotDifference(active: TrustedContextSnapshot, trusted: TrustedContextSnapshot): string[] {
-  const differences: string[] = []
-  if (active.configHash !== trusted.configHash) differences.push("executable policy (opencode.json, opencode.jsonc, .opencode/**)")
-  differences.push(...changedKeys(active.agents, trusted.agents).map((key) => `agent:${key}`))
-  differences.push(...changedKeys(executionPluginDigests(active.plugins), executionPluginDigests(trusted.plugins)).map((key) => `plugin:${key}`))
-  return differences
+  const differences = policyDifferences(trusted, active)
+  return [
+    ...(differences.config ? ["executable OpenCode configuration"] : []),
+    ...differences.agents.map((key) => `agent:${key}`),
+    ...differences.plugins.map((key) => `plugin:${key}`),
+  ]
 }
 
 export class NativeExecutor implements Executor {
@@ -76,7 +77,7 @@ export class NativeExecutor implements Executor {
     try {
       if (this.trust) {
         if (!trusted) throw new Error("Native execution has no canonical trusted configuration snapshot")
-        const worktreeConfig = await this.trust.configSnapshot(input.workspace.directory)
+        const worktreeConfig = await this.trust.configSnapshot(input.workspace.directory, trusted.configHash)
         if (worktreeConfig !== trusted.configHash) {
           throw new Error("Worktree executable policy differs from the canonical trusted configuration")
         }
@@ -100,9 +101,6 @@ export class NativeExecutor implements Executor {
       agent: input.execution.name,
       attempt: input.attempt,
     })
-    if (this.trust && trusted) {
-      await this.waitForTrustedContext(input.workspace.directory, trusted)
-    }
     return { sessionID: session.id }
   }
 
@@ -166,8 +164,7 @@ export class NativeExecutor implements Executor {
     if (input.workspaceDirectory && session.location.directory !== input.workspaceDirectory) {
       return { state: "blocked", error: { code: "workspace_isolation_failed", message: "Native session is outside the assigned worktree" } }
     }
-    const metadata = session.metadata?.taskfeed as { jobID?: string } | undefined
-    if (metadata?.jobID && metadata.jobID !== input.jobID) {
+    if (!this.ownsSession(session, input)) {
       return { state: "blocked", error: { code: "workspace_isolation_failed", message: "Native session belongs to a different Taskfeed job" } }
     }
     const allMessages = input.promptMessageID ? await this.bridge.messages(session.id) : undefined
@@ -283,11 +280,22 @@ export class NativeExecutor implements Executor {
     const feedback = input.decision.feedback.trim()
     if (!feedback) throw new Error("native changes request requires feedback")
     const prompt = buildNativePrompt(input.task, { feedback, attempt: input.attempt })
-    if (this.trust) {
-      if (!this.trusted) throw new Error("Native rework requires an authorized execution context")
-      await this.waitForTrustedContext(input.workspaceDirectory, this.trusted)
+    try {
+      const session = await this.bridge.getSession(input.sessionID)
+      if (!session || !this.ownsSession(session, input)) {
+        throw new Error("The native session no longer matches the recorded Taskfeed job and worktree")
+      }
+      if (this.trust) {
+        if (!this.trusted) throw new Error("Native rework requires an authorized execution context")
+        if (await this.trust.configSnapshot(input.workspaceDirectory, this.trusted.configHash) !== this.trusted.configHash) {
+          throw new Error("Worktree executable policy differs from the authorized snapshot")
+        }
+        await this.waitForTrustedContext(input.workspaceDirectory, this.trusted)
+      }
+      await input.verifyAdmission?.()
+    } catch (error) {
+      throw new PreAdmissionError(errorText(error), { cause: error })
     }
-    await input.verifyAdmission?.()
     const admitted = await this.bridge.prompt({
       sessionID: input.sessionID,
       text: prompt,
@@ -301,7 +309,16 @@ export class NativeExecutor implements Executor {
 
   async cancel(input: ExecutionInspectionInput): Promise<{ confirmed: boolean }> {
     if (!input.sessionID) return { confirmed: true }
-    return { confirmed: await this.bridge.interrupt(input.sessionID) }
+    const session = await this.bridge.getSession(input.sessionID)
+    return { confirmed: !!session && this.ownsSession(session, input) && await this.bridge.interrupt(input.sessionID) }
+  }
+
+  private ownsSession(session: NativeSession, input: ExecutionInspectionInput): boolean {
+    const metadata = session.metadata?.taskfeed as { jobID?: string; attempt?: number } | undefined
+    return session.id === input.sessionID &&
+      (!input.workspaceDirectory || session.location.directory === input.workspaceDirectory) &&
+      (!metadata?.jobID || metadata.jobID === input.jobID) &&
+      (input.attempt === undefined || metadata?.attempt === undefined || metadata.attempt === input.attempt)
   }
 
   async recover(input: {

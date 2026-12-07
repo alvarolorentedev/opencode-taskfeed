@@ -26,50 +26,6 @@ const BranchPrefix = z
   .regex(/^[A-Za-z0-9._/-]+$/u, "invalid branch prefix")
   .refine((value) => !value.startsWith("/") && !value.includes(".."), "invalid branch prefix")
 
-export const DEFAULT_PROTECTED_PATHS = [
-  ".taskfeed.yaml",
-  ".taskfeed/config.yaml",
-  ".env",
-  ".env.*",
-  "**/.env",
-  "**/.env.*",
-  "*.pem",
-  "**/*.pem",
-  "*.key",
-  "**/*.key",
-  "*.p12",
-  "**/*.p12",
-  "*.pfx",
-  "**/*.pfx",
-  "id_rsa*",
-  "**/id_rsa*",
-  "id_ed25519*",
-  "**/id_ed25519*",
-  ".npmrc",
-  "**/.npmrc",
-  ".pypirc",
-  "**/.pypirc",
-  ".aws/**",
-  "**/.aws/**",
-  ".ssh/**",
-  "**/.ssh/**",
-  "**/credentials",
-  "**/credentials.json",
-  "**/*.crt",
-  "**/*.cer",
-  "**/*.der",
-] as const
-
-export const DEFAULT_GENERATED_ARTIFACTS = [
-  "**/node_modules/**",
-  "**/dist/**",
-  "**/coverage/**",
-  "**/*.tgz",
-  "**/*.tar.gz",
-  "**/*.zip",
-  "**/*.log",
-] as const
-
 export const StatusLabelsSchema = z
   .object({
     running: Label.default("agent-running"),
@@ -168,12 +124,12 @@ export const TaskfeedConfigSchema = z
         protected_paths: z
           .array(z.string().min(1).max(300))
           .max(200)
-          .default([...DEFAULT_PROTECTED_PATHS]),
+          .default([]),
         generated_artifacts: z
           .array(z.string().min(1).max(300))
           .max(200)
-          .default([...DEFAULT_GENERATED_ARTIFACTS]),
-        max_file_bytes: z.number().int().min(1_024).max(100 * 1024 * 1024).default(1_048_576),
+          .default([]),
+        max_file_bytes: z.number().int().min(1_024).max(100 * 1024 * 1024).optional(),
       })
       .strict()
       .default({
@@ -182,9 +138,8 @@ export const TaskfeedConfigSchema = z
         remote: "origin",
         draft_pull_request: false,
         branch_prefix: "taskfeed/",
-        protected_paths: [...DEFAULT_PROTECTED_PATHS],
-        generated_artifacts: [...DEFAULT_GENERATED_ARTIFACTS],
-        max_file_bytes: 1_048_576,
+        protected_paths: [],
+        generated_artifacts: [],
       }),
   })
   .strict()

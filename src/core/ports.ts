@@ -138,6 +138,7 @@ export interface WorkspaceProvider {
     onPlan?: (plan: WorkspacePlan) => Promise<void>
   }): Promise<Workspace>
   state(workspace: Workspace): Promise<WorkspaceState>
+  restore?(workspace: Workspace, reviewedSHA: string): Promise<Workspace>
   cleanup(workspace: Workspace): Promise<void>
 }
 
@@ -151,6 +152,8 @@ export interface ExecutionStart {
 
 export interface ExecutionInspectionInput {
   readonly jobID: string
+  readonly attempt?: number
+  readonly rootSessionID?: string
   readonly sessionID?: string
   readonly runID?: string
   readonly workspaceDirectory?: string
@@ -209,6 +212,7 @@ export interface Executor {
     jobID: string
     workspace: Workspace
     attempt: number
+    rework?: { requestID: string; objective: string }
   }): Promise<ExecutionStart | undefined>
   /** Explicit developer override for a session the provider confirms no longer exists. */
   inspectOrphan?(input: {
@@ -236,7 +240,6 @@ export interface PublicationInput {
   readonly summary: string
   readonly evidence: readonly ExecutionEvidence[]
   readonly existingPullRequest?: { number: number; url: string; headSHA: string }
-  readonly scanFromBase?: boolean
   readonly preserveExistingPullRequestBody?: boolean
 }
 

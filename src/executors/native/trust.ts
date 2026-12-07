@@ -1,3 +1,4 @@
+import type { Stats } from "node:fs"
 import { lstat, readdir, readFile } from "node:fs/promises"
 import path from "node:path"
 import type { ExecutionContext } from "../../core/types.js"
@@ -5,6 +6,9 @@ import { stableHash } from "../../util/ids.js"
 import { PLUGIN_ID, PLUGIN_NAME } from "../../version.js"
 
 export interface TrustedContextSnapshot extends Omit<ExecutionContext, "workflowHash"> {
+  readonly legacyConfigHash?: string
+  readonly pluginAliases?: Readonly<Record<string, readonly string[]>>
+  readonly compatibleRuntimePlugins?: readonly string[]
   readonly agentDefinitions?: Readonly<Record<string, unknown>>
 }
 
@@ -22,7 +26,26 @@ export function executionPluginDigests(plugins: Readonly<Record<string, string>>
 
 export interface TrustedContextProvider {
   snapshot(directory: string): Promise<TrustedContextSnapshot>
-  configSnapshot(directory: string): Promise<string>
+  configSnapshot(directory: string, expected?: string): Promise<string>
+}
+
+export function policyDifferences(expected: TrustedContextSnapshot, actual: TrustedContextSnapshot): {
+  config: boolean; agents: string[]; plugins: string[]
+} {
+  const policy = executionPluginDigests(actual.plugins)
+  const plugins = executionPluginDigests(expected.plugins)
+  const legacy = expected.configHash === actual.legacyConfigHash
+  return {
+    config: expected.configHash !== actual.configHash && expected.configHash !== actual.legacyConfigHash,
+    agents: changedKeys(expected.agents, actual.agents),
+    plugins: changedKeys(plugins, policy).filter((key) => {
+      const pin = plugins[key]
+      if (!pin) return true
+      if (actual.pluginAliases?.[key]?.includes(pin)) return false
+      // Legacy pins included runtime versions. Only the verified distribution can use this migration.
+      return !(legacy && actual.compatibleRuntimePlugins?.includes(key))
+    }),
+  }
 }
 
 export function changedKeys(
@@ -39,12 +62,11 @@ export function trustedAgentsKey(projectKey: string, context?: ExecutionContext)
 }
 
 /** Hashes project-controlled executable policy before a worktree location is activated. */
-export async function hashExecutionConfig(directory: string): Promise<string> {
+export async function executionConfigDigests(directory: string): Promise<{ configHash: string; legacyConfigHash: string }> {
   const entries: Array<{ path: string; kind: string; mode: number; value: string }> = []
   let bytes = 0
   let count = 0
-  const addFile = async (file: string, relative: string) => {
-    const info = await lstat(file)
+  const addFile = async (file: string, relative: string, info: Stats) => {
     if (info.isSymbolicLink()) throw new Error(`Execution policy symlinks are not supported: ${relative}`)
     if (!info.isFile()) throw new Error(`Unsupported execution policy file: ${relative}`)
     if (info.size > 2 * 1024 * 1024) throw new Error(`Execution policy file is too large: ${relative}`)
@@ -59,7 +81,7 @@ export async function hashExecutionConfig(directory: string): Promise<string> {
       if (error.code === "ENOENT" || error.code === "ENOTDIR") return undefined
       throw error
     })
-    if (info) await addFile(file, name)
+    if (info) await addFile(file, name, info)
   }
   const root = path.join(directory, ".opencode")
   const rootInfo = await lstat(root).catch((error: NodeJS.ErrnoException) => {
@@ -72,19 +94,8 @@ export async function hashExecutionConfig(directory: string): Promise<string> {
       const file = path.join(current, entry.name)
       const child = relative ? `${relative}/${entry.name}` : entry.name
       const info = await lstat(file)
-      if (info.isSymbolicLink()) {
-        throw new Error(`Execution policy symlinks are not supported: ${child}`)
-      } else if (info.isDirectory()) {
-        await visit(file, child)
-      } else if (info.isFile()) {
-        if (info.size > 2 * 1024 * 1024) throw new Error(`Execution policy file is too large: ${child}`)
-        bytes += info.size
-        count++
-        if (bytes > 16 * 1024 * 1024 || count > 2_000) throw new Error("Execution policy tree is too large to verify")
-        entries.push({ path: child, kind: "file", mode: info.mode & 0o777, value: await readFile(file, "base64") })
-      } else {
-        throw new Error(`Unsupported execution policy entry: ${child}`)
-      }
+      if (info.isDirectory()) await visit(file, child)
+      else await addFile(file, child, info)
     }
   }
   if (rootInfo) {
@@ -92,7 +103,27 @@ export async function hashExecutionConfig(directory: string): Promise<string> {
     await visit(root, ".opencode")
   }
   entries.sort((left, right) => left.path.localeCompare(right.path))
-  return stableHash(JSON.stringify(entries), 64)
+  const legacyConfigHash = stableHash(JSON.stringify(entries), 64)
+  const policy = entries.flatMap(({ path: file, mode, value }) => {
+    // OpenCode resolves agent definitions and Taskfeed checks the pinned registry before admission.
+    if (/^\.opencode\/agents?\/.*\.md$/u.test(file)) return []
+    if (/(?:^|\/)opencode\.jsonc?$/u.test(file)) {
+      const content = Buffer.from(value, "base64").toString("utf8")
+      const config = JSON.parse(content
+        .replace(/"(?:[^"\\]|\\[\s\S])*"|\/\*[\s\S]*?\*\/|\/\/[^\r\n]*/gu, (token) => token.startsWith("/") ? " " : token)
+        .replace(/"(?:[^"\\]|\\[\s\S])*"|,\s*(?=[}\]])/gu, (token) => token.startsWith(",") ? "" : token))
+      if (config === null || typeof config !== "object" || Array.isArray(config)) throw new Error(`Invalid OpenCode configuration: ${file}`)
+      const { $schema: _schema, ...policy } = config as Record<string, unknown>
+      return [{ file, value: JSON.stringify(Object.fromEntries(Object.keys(policy).sort().map((key) => [key, policy[key]]))) }]
+    }
+    return [{ file, mode: mode & 0o111, value }]
+  })
+  return { configHash: stableHash(JSON.stringify(policy), 64), legacyConfigHash }
+}
+
+export async function hashExecutionConfig(directory: string, expected?: string): Promise<string> {
+  const { configHash, legacyConfigHash } = await executionConfigDigests(directory)
+  return expected === legacyConfigHash ? legacyConfigHash : configHash
 }
 
 export interface AgentEditorLike {

@@ -181,6 +181,17 @@ if ep.startswith("repos/owner/repo/issues/comments/"):
         if str(comment["id"]) == cid:
             out(comment)
     out({})
+if ep.startswith("repos/owner/repo/issues/comments?"):
+    comments_store = os.path.join(root, "comments.json")
+    published = json.load(open(comments_store)) if os.path.exists(comments_store) else []
+    approval = os.path.join(root, "approval.txt")
+    stored = os.path.join(root, "approval.json")
+    approval_number = os.path.join(root, "approval-sequence")
+    if os.path.exists(approval) and not os.path.exists(stored):
+        sequence = int(open(approval_number).read()) if os.path.exists(approval_number) else 600
+        open(approval_number, "w").write(str(sequence + 1))
+        json.dump({"id":sequence,"user":{"login":"alice"},"body":open(approval).read(),"created_at":now,"updated_at":now,"issue_url":"https://api.github.com/repos/owner/repo/issues/1"}, open(stored, "w"))
+    out(published + ([json.load(open(stored))] if os.path.exists(stored) else []))
 m = re.match(r"repos/owner/repo/issues/(\\d+)/comments", ep)
 if m:
     number = int(m.group(1))
@@ -416,6 +427,22 @@ async function writeFakeGh(root: string): Promise<{ bin: string; fakeRoot: strin
   await mkdir(fakeRoot, { recursive: true })
   await writeFile(path.join(bin, "gh"), fakeGh)
   await chmod(path.join(bin, "gh"), 0o755)
+  const gitBin = (await exec("which", ["git"])).stdout.trim()
+  const gitShim = path.join(bin, "git")
+  await writeFile(gitShim, `#!/usr/bin/env node
+const { spawnSync } = require("node:child_process")
+const args = process.argv.slice(2)
+const git = ${JSON.stringify(gitBin)}
+if (args[0] === "remote" && args[1] === "get-url") {
+  const result = spawnSync(git, args, { encoding: "utf8" })
+  process.stdout.write(result.stdout.trim() === ${JSON.stringify(path.join(root, "remote.git"))}
+    ? "https://github.com/owner/repo.git\\n" : result.stdout)
+  process.stderr.write(result.stderr)
+  process.exit(result.status ?? 1)
+}
+process.exit(spawnSync(git, args, { stdio: "inherit" }).status ?? 1)
+`)
+  await chmod(gitShim, 0o755)
   return { bin, fakeRoot }
 }
 
@@ -1725,6 +1752,84 @@ describe.skipIf(!enabled)("real OpenCode runtime", () => {
       await modelServer.close()
     }
   }, 185_000)
+
+  it("recovers completed Flowgraph jobs #137 and #140 from the 0.7.0 to 0.7.1 upgrade", async () => {
+    const modelServer = mockModelServer()
+    const model = await modelServer.start(await freePort())
+    const repo = await makeRepo({
+      execution: "workflow", publication: false, workflow: true, workflowKind: "inventory",
+      modelBaseUrl: model.url, agentName: "inventory-scout", extraIssues: [137, 140], concurrency: 2,
+    })
+    await writeFile(path.join(repo.fake.fakeRoot, "labels-1.json"), "[]")
+    const installed = path.join(repo.root, "plugins", "taskfeed")
+    const start = async () => await startServer({
+      root: repo.root, project: repo.project, xdg: repo.xdg, fakeRoot: repo.fake.fakeRoot, port: await freePort(),
+    })
+    const installRelease = async (version: string) => {
+      const source = path.join(repo.root, version)
+      const archive = path.join(repo.root, `${version}.tar`)
+      await mkdir(source)
+      await exec("git", ["-C", taskfeedPlugin, "archive", "--format=tar", `--output=${archive}`, version, "src", "package.json"])
+      await exec("tar", ["-xf", archive, "-C", source])
+      await replacePluginSource(installed, source)
+    }
+    const snapshot = (server: ServerHandle) => server.rpc("taskfeed", "getSnapshot", {}, repo.project)
+    let server: ServerHandle | undefined
+    try {
+      await installRelease("v0.7.0")
+      model.delay(25_000)
+      server = await start()
+      const original = await waitFor(async () => {
+        const { jobs } = await snapshot(server!)
+        return jobs.length === 2 && jobs.every((job: any) => job.status === "running" && job.runID) ? jobs : undefined
+      }, 65_000, "both 0.7.0 Flowgraph jobs")
+      const configs = await Promise.all(original.map(async (job: any) => {
+        const file = path.join(job.workspaceDirectory, "opencode.jsonc")
+        const config = await readFile(file, "utf8")
+        await writeFile(file, config + "\n// Keep the old Taskfeed observer blocked while Flowgraph finishes.\n")
+        return { file, config }
+      }))
+      await waitFor(async () => {
+        const { jobs } = await snapshot(server!)
+        return jobs.every((job: any) => job.blocker?.code === "trusted_context_changed") || undefined
+      }, 40_000, "the older observer blocking on worktree policy")
+      await waitFor(async () => {
+        const runs = await Promise.all(original.map((job: any) =>
+          server!.rpc("flowgraph", "getRun", { runID: job.runID }, repo.project)))
+        return runs.every((item) => item.run.status === "completed") ? runs : undefined
+      }, 70_000, "Flowgraph completing both original runs")
+      const heads = await Promise.all(original.map((job: any) => git(job.workspaceDirectory, "rev-parse", "HEAD")))
+      await server.close()
+      await Promise.all(configs.map(({ file, config }) => writeFile(file, config)))
+
+      await installRelease("v0.7.1")
+      server = await start()
+      await waitFor(async () => {
+        const { jobs } = await snapshot(server!)
+        return jobs.length === 2 && jobs.every((job: any) =>
+          job.blocker?.code === "trusted_context_changed" && /[Pp]lugin.*taskfeed/u.test(job.blocker.message)) || undefined
+      }, 65_000, "0.7.1 rejecting the original Taskfeed plugin digest")
+      await server.close()
+      const calls = model.calls()
+
+      await replacePluginSource(installed, packedTaskfeed)
+      server = await start()
+      const recovered = await waitFor(async () => {
+        const { jobs, scheduler } = await snapshot(server!)
+        return scheduler.globalUsed === 0 && jobs.length === 2 && jobs.every((job: any) => job.status === "completed")
+          ? jobs : undefined
+      }, 65_000, "the corrected runtime completing both blocked jobs")
+      for (const [index, before] of original.entries()) {
+        const after = recovered.find((job: any) => job.jobID === before.jobID)
+        expect(after).toMatchObject({ runID: before.runID, workspaceDirectory: before.workspaceDirectory, attempts: 1 })
+        expect(await git(after.workspaceDirectory, "rev-parse", "HEAD")).toBe(heads[index])
+      }
+      expect(model.calls()).toBe(calls)
+    } finally {
+      await server?.close()
+      await modelServer.close()
+    }
+  }, 270_000)
 
   it("recovers an interrupted Flowgraph node in the original run", async () => {
     const modelServer = mockModelServer()

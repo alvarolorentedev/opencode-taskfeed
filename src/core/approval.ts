@@ -37,7 +37,6 @@ export interface DecisionContext {
   readonly gate: Gate
   readonly comment: DecisionComment
   readonly authorizedUsers: readonly string[]
-  readonly currentHeadSHA: string | undefined
   readonly currentPullRequest: PullRequestInfo | undefined
   readonly currentContentHash?: string
   readonly processedCommentIDs?: readonly number[]
@@ -153,9 +152,6 @@ export function validateDecision(context: DecisionContext): {
     }
     if (gate.commitSHA !== gate.remoteHeadSHA) {
       throw new DecisionError("artifact_changed", "The recorded local and remote reviewed commits disagree.")
-    }
-    if (!context.currentHeadSHA || context.currentHeadSHA !== gate.commitSHA) {
-      throw new DecisionError("artifact_changed", "The worktree HEAD no longer matches the reviewed commit.")
     }
     if (pull.headSHA !== gate.remoteHeadSHA) {
       throw new DecisionError("artifact_changed", "The GitHub pull request head no longer matches the reviewed commit.")

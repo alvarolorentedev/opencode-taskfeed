@@ -6,19 +6,16 @@ import type { ReadyBackends } from "./backends.js"
 
 export type ArtifactState =
   | { kind: "content"; contentHash: string }
-  | { kind: "commit"; localHeadSHA: string; pull: PullRequestInfo }
+  | { kind: "commit"; pull: PullRequestInfo }
 
-export function reviewedCommitMatches(
-  gate: Gate,
-  artifact: Extract<ArtifactState, { kind: "commit" }>,
-): boolean {
-  return (
-    artifact.pull.state === "open" &&
-    (gate.artifact?.type !== "commit" || gate.artifact.headRef === undefined || artifact.pull.headRef === gate.artifact.headRef) &&
-    artifact.pull.headSHA === gate.remoteHeadSHA &&
-    artifact.localHeadSHA === gate.commitSHA &&
-    gate.commitSHA === gate.remoteHeadSHA
-  )
+export function matchesReviewPull(job: Job, gate: Gate, pull: PullRequestInfo): boolean {
+  const identity = gate.artifact?.type === "commit" ? gate.artifact : undefined
+  const branch = identity?.headRef ?? job.workspace?.branch
+  return Boolean(branch && pull.headRef === branch &&
+    pull.number === gate.pullRequestNumber && pull.url === gate.pullRequestURL &&
+    (pull.headRepository === undefined || pull.headRepository?.toLowerCase() === job.task.repository.toLowerCase()) &&
+    (!identity || (identity.repository === job.task.repository && identity.pullRequestNumber === pull.number &&
+      identity.url === pull.url && identity.headSHA === gate.remoteHeadSHA)))
 }
 
 export async function currentArtifact(job: Job, gate: Gate, backend: ReadyBackends): Promise<ArtifactState> {
@@ -40,18 +37,11 @@ export async function currentArtifact(job: Job, gate: Gate, backend: ReadyBacken
   if (!gate.pullRequestNumber) {
     throw new DecisionError("missing_remote_artifact", "The gate has no GitHub pull request number.")
   }
-  const local = job.workspace ? await backend.workspace.state(job.workspace) : undefined
-  if (!local?.exists || !local.clean || !local.headSHA) {
-    throw new DecisionError("artifact_changed", "The worktree is missing, dirty or has no reviewed commit.")
-  }
   const pull = await backend.source.getPullRequest(job.task.repository, gate.pullRequestNumber)
   if (!pull) throw new DecisionError("artifact_changed", "The reviewed GitHub pull request no longer exists.")
-  if (!job.workspace || pull.headRef !== job.workspace.branch) {
-    throw new DecisionError("artifact_changed", "The reviewed GitHub pull request no longer matches the assigned worktree branch.")
-  }
-  const artifact = { kind: "commit" as const, localHeadSHA: local.headSHA, pull }
-  if (pull.number !== gate.pullRequestNumber || pull.url !== gate.pullRequestURL || !reviewedCommitMatches(gate, artifact)) {
+  if (!matchesReviewPull(job, gate, pull) || pull.state !== "open" ||
+      pull.headSHA !== gate.remoteHeadSHA || gate.commitSHA !== gate.remoteHeadSHA) {
     throw new DecisionError("artifact_changed", `Pull request #${pull.number} or its reviewed commit changed (${pull.state}). Publish the reviewed commit again to request a fresh review.`)
   }
-  return artifact
+  return { kind: "commit", pull }
 }

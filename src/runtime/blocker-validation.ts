@@ -19,7 +19,7 @@ const STAGES: Readonly<Record<string, ValidationStage>> = {
 
 // Some publication failures describe an exact artifact problem that no retry
 // at the same commit can repair. They stay with the maintainer.
-const PERMANENT = /Publication blocked:|probable secret|protected path|generated artifact|oversized|exceeds the .* byte|symlink|symbolic link|submodule|annotated tag|unsafe git path|unsafe path|non-fast-forward|not a fast-forward|diverged|behind the current remote branch|behind remote|rebase|merge conflict/iu
+const PERMANENT = /Publication blocked:|probable secret|protected path|generated artifact|oversized|exceeds (?:the .* byte|GitHub)|symlink|symbolic link|does not match the authorized GitHub repository|unsafe git path|unsafe path|non-fast-forward|not a fast-forward|diverged|behind the current remote branch|behind remote|rebase|merge conflict/iu
 
 const OutcomeSchema = z.object({
   action: z.enum(["retry", "human_required"]),

@@ -7,7 +7,7 @@ import { FileMutex, isLockOwnerCurrent, projectLockPath, taskfeedRoot } from "..
 import { stableHash, uuid } from "../../util/ids.js"
 import type { TrustedContextSnapshot } from "../native/bridge.js"
 import { PreAdmissionError, type CapacityPort } from "../../core/ports.js"
-import { changedKeys, contextDigests, executionPluginDigests } from "../native/trust.js"
+import { contextDigests, policyDifferences } from "../native/trust.js"
 import { JobSchema } from "../../core/types.js"
 
 const TrustSnapshot = z
@@ -112,12 +112,9 @@ function requestIdentity(input: unknown): RegExpExecArray | null {
   return typeof requestID === "string" ? /^tf:([^:]+):(\d+)(?::|$)/u.exec(requestID) : null
 }
 
-function sameTrust(left: TrustedContextSnapshot, right: TrustedContextSnapshot): boolean {
-  return (
-    changedKeys(left.agents, right.agents).length === 0 &&
-    changedKeys(executionPluginDigests(left.plugins), executionPluginDigests(right.plugins)).length === 0 &&
-    left.configHash === right.configHash
-  )
+function sameTrust(expected: TrustedContextSnapshot, actual: TrustedContextSnapshot): boolean {
+  const differences = policyDifferences(expected, actual)
+  return !differences.config && differences.agents.length === 0 && differences.plugins.length === 0
 }
 
 /**
@@ -255,7 +252,7 @@ export class FlowgraphWorker {
           return
         }
         const currentTrust = await this.options.trust().catch(() => undefined)
-        if (!currentTrust || !sameTrust(currentTrust, claimed.trust)) {
+        if (!currentTrust || !sameTrust(claimed.trust, currentTrust)) {
           await this.respond(key, claimed, this.failure(claimed, "untrusted_context", "Worktree agent or plugin definitions no longer match the job's authorized snapshot", admitted ? "uncertain" : "rejected"))
           return
         }

@@ -9,6 +9,8 @@ import { FlowgraphExecutor, type FlowgraphClient } from "../executors/flowgraph/
 import { trustedAgentsKey } from "../executors/native/trust.js"
 import { WorkerFlowgraphClient } from "../executors/flowgraph/worker.js"
 import { FlowgraphRpc } from "../executors/flowgraph/rpc.js"
+import { JobSchema } from "../core/types.js"
+import type { CapacityPort } from "../core/ports.js"
 import type { KVPort } from "../storage/jobs.js"
 import { GitHubClient } from "../sources/github/client.js"
 import { GitHubSource } from "../sources/github/source.js"
@@ -25,6 +27,7 @@ export interface ServerBackendsOptions {
   readonly projectKey: string
   readonly canonicalDirectory: string
   readonly kv: KVPort
+  readonly capacity: CapacityPort
   readonly schedulerOwnsLocation?: () => Promise<boolean>
   readonly schedulerGeneration?: () => string | undefined
 }
@@ -120,13 +123,11 @@ export class ServerBackendsProvider implements BackendsProvider {
           path.resolve(directory) === path.resolve(this.options.canonicalDirectory)
         ) {
           await this.options.kv.set(trustedAgentsKey(this.options.projectKey, snapshot), snapshot.agentDefinitions as never)
-          if (config.execution.type === "agent") {
-            await this.options.kv.set(trustedAgentsKey(this.options.projectKey), snapshot.agentDefinitions as never)
-          }
+
         }
         return snapshot
       },
-      configSnapshot: (directory: string) => this.options.bridge.executionConfig(directory),
+      configSnapshot: (directory: string, expected?: string) => this.options.bridge.executionConfig(directory, expected),
     }
     const workerFlowgraph = new WorkerFlowgraphClient({
       kv: this.options.kv,
@@ -141,6 +142,20 @@ export class ServerBackendsProvider implements BackendsProvider {
       agent: new NativeExecutor(this.options.bridge, this.options.logger, trust),
       workflow: new FlowgraphExecutor({
         client: workerFlowgraph,
+        canonicalDirectory: this.options.canonicalDirectory,
+        verifyCancellation: async (input) => {
+          const job = JobSchema.parse(await this.options.kv.get(`${this.options.projectKey}/jobs/${input.jobID}`))
+          if (job.workspace?.directory !== input.workspaceDirectory ||
+              job.executionRef?.runID !== input.runID || !job.cancellation ||
+              (job.capacity && !await this.options.capacity.heartbeat({
+                projectKey: this.options.projectKey,
+                jobID: job.jobID,
+                token: job.capacity.token,
+                generation: job.capacity.generation,
+              })) || !await this.options.schedulerOwnsLocation?.()) {
+            throw new Error("Flowgraph cancellation no longer matches an owned Taskfeed execution")
+          }
+        },
         sessions: this.options.bridge,
         trust,
         logger: this.options.logger,

@@ -395,6 +395,7 @@ export const ControlRequestSchema = z.object({
   ]),
   jobID: z.string().optional(),
   authorizeExtraAttempt: z.boolean().optional(),
+  refreshExecutionPolicy: z.boolean().optional(),
   at: z.number().int().nonnegative(),
   requestedBy: z.string(),
   remote: z.discriminatedUnion("kind", [
@@ -615,6 +616,7 @@ export interface LinkedPullRequest {
 }
 
 export interface PullRequestInfo extends LinkedPullRequest {
+  readonly headRepository?: string | null
   readonly headSHA: string
   readonly headRef?: string
   readonly draft: boolean

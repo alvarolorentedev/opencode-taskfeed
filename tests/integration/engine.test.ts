@@ -284,7 +284,11 @@ class FakeExecutor implements Executor {
     this.cancels++
     return { confirmed: this.cancelConfirmed, observation: { state: "cancelled" as const } }
   }
-  async recover(): Promise<ExecutionStart | undefined> {
+  async recover(input?: { rework?: { requestID: string; objective: string } }): Promise<ExecutionStart | undefined> {
+    if (input?.rework) {
+      const runID = this.requestRuns.get(input.rework.requestID)
+      return runID === undefined ? undefined : { runID, runRevision: 1 }
+    }
     return this.starts > 0 ? { sessionID: this.sessionID } : undefined
   }
   orphanError?: Error
@@ -1389,6 +1393,29 @@ describe("scheduler and approval flows", () => {
     expect(diagnostics[0]?.body).toContain("Next action:")
   })
 
+  it("refreshes canonical policy only on an explicit local retry at a safe boundary", async () => {
+    const { engine, store, executor } = await setup({ execution: "agent" })
+    const configHash = "a".repeat(64)
+    executor.context = { agents: { build: "b".repeat(64) }, plugins: {}, configHash }
+    executor.startError = new PreAdmissionError("Executable policy required correction")
+    await engine.tick()
+    const before = (await store.list())[0]!
+    expect(before).toMatchObject({ status: "failed", attempts: 1, capacity: null, executionContext: { configHash } })
+
+    const updated = { ...executor.context, configHash: "c".repeat(64) }
+    executor.context = updated
+    executor.startError = undefined
+    const request = await engine.requestControl({
+      action: "retry", jobID: before.jobID, requestedBy: "server-command", refreshExecutionPolicy: true,
+    })
+    await engine.tick()
+    expect(await engine.controlOutcome(request.id)).toMatchObject({ outcome: "succeeded" })
+    expect(await store.get(before.jobID)).toMatchObject({
+      status: "running", attempts: 2, workspace: before.workspace, executionContext: updated,
+    })
+    await expect(engine.retry(before.jobID, false, false, true, true)).rejects.toThrow(/Reconcile active execution/)
+  })
+
   it("validates a repaired candidate through full publication and preserves the original evidence", async () => {
     const { engine, store, executor, publisher, workspace } = await setup({ execution: "agent" })
     const previous = "1".repeat(40)
@@ -1410,7 +1437,7 @@ describe("scheduler and approval flows", () => {
       gate: { remoteHeadSHA: replacement, evidence: [{ kind: "commit", value: replacement }] },
       candidateHistory: [{ completion: { headSHA: previous, summary: "Old evidence" }, publication: blocked.publication }],
     })
-    expect(publisher.inputs.at(-1)).toMatchObject({ headSHA: replacement, scanFromBase: true })
+    expect(publisher.inputs.at(-1)).toMatchObject({ headSHA: replacement })
     expect(executor.starts).toBe(1)
   })
 
@@ -2732,7 +2759,6 @@ describe("scheduler and approval flows", () => {
     expect(first.gate?.kind).toBe("native_review")
     expect(first.gate?.pullRequestNumber).toBe(4)
     expect(publisher.publishes).toBe(1)
-    expect(publisher.inputs[0]?.scanFromBase).toBe(true)
 
     source.decisions = [{
       id: 61,
@@ -3122,7 +3148,7 @@ describe("scheduler and approval flows", () => {
     expect(executor.responds).toEqual([])
   })
 
-  it("reconciles an uncertain Flowgraph rework using the same request without inspecting the prior run", async () => {
+  it("recovers admitted Flowgraph rework by request without starting a duplicate or inspecting the prior run", async () => {
     const { engine, source, executor } = await setup({ execution: "workflow" })
     await engine.tick()
     executor.state = { state: "completed", runID: "run_1", summary: "Done", evidence: [] }
@@ -3145,7 +3171,10 @@ describe("scheduler and approval flows", () => {
     expect(objective).toContain("Handle the edge case.")
     expect(executor.inspectedRunIDs).toEqual([])
 
+    const recover = executor.recover.bind(executor)
+    executor.recover = async () => { throw new Error("Flowgraph temporarily unavailable during cancellation") }
     await expect(engine.cancel(job.jobID)).rejects.toThrow("admission is still uncertain")
+    executor.recover = recover
     expect(executor.cancels).toBe(0)
     expect(executor.inspectedRunIDs).toEqual([])
 
@@ -3158,6 +3187,7 @@ describe("scheduler and approval flows", () => {
     expect(job.feedbackIterations).toBe(1)
     expect(executor.startInputs.at(-1)?.requestID).toBe(requestID)
     expect(executor.startInputs.at(-1)?.objective).toBe(objective)
+    expect(executor.starts).toBe(2)
   })
 
   it("opens a fresh commit review when the linked pull request moves on the assigned branch", async () => {
@@ -3239,7 +3269,31 @@ describe("scheduler and approval flows", () => {
     expect(executor.responds).toHaveLength(0)
   })
 
-  it("invalidates approval when the PR closes or the worktree HEAD changes", async () => {
+  it.each([
+    { exists: true, clean: false, headSHA: "abc123", dirtyFiles: ["uncommitted.txt"] },
+    { exists: false, clean: false, headSHA: "", dirtyFiles: [] },
+    { exists: true, clean: true, headSHA: "local-advanced", dirtyFiles: [] },
+  ])("approves an unchanged published commit with workspace state %j", async (localState) => {
+    const { engine, source, executor, workspace } = await setup({ execution: "agent" })
+    await engine.tick()
+    executor.state = { state: "completed", summary: "Done" }
+    await engine.tick()
+    const waiting = (await engine.snapshot()).jobs[0]!
+    expect(waiting.status).toBe("awaiting_approval")
+    workspace.stateValue = localState
+    source.decisions = [{
+      id: 801,
+      author: "alice",
+      body: approvalCommand(waiting.gate!.id, waiting.gate!.revision),
+      ...reviewTimestamps(waiting.gate!),
+    }]
+    await engine.tick()
+    expect((await engine.snapshot()).jobs[0]).toMatchObject({
+      status: "completed", gate: { status: "approved", remoteHeadSHA: "abc123" },
+    })
+  })
+
+  it("keeps a verified workflow decision pending until its reviewed workspace is usable", async () => {
     const { engine, source, executor, workspace } = await setup({ execution: "workflow" })
     source.links = [
       { number: 7, url: "https://github.com/owner/repo/pull/7", state: "open", headSHA: "abc123", draft: true },
@@ -3271,7 +3325,9 @@ describe("scheduler and approval flows", () => {
     ]
     workspace.stateValue = { exists: true, clean: true, headSHA: "local-moved", dirtyFiles: [] }
     await engine.tick()
-    expect((await engine.snapshot()).jobs[0]?.status).toBe("blocked")
+    expect((await engine.snapshot()).jobs[0]).toMatchObject({
+      status: "blocked", gate: { status: "approved" }, blocker: { code: "decision_precheck_failed" },
+    })
     expect(executor.responds).toHaveLength(0)
   })
 

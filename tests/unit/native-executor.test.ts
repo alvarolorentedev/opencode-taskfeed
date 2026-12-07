@@ -467,8 +467,22 @@ describe("native executor idempotency", () => {
     expect(observation.state).toBe("running")
   })
 
+  it("cancels the owned session without resolving current policy", async () => {
+    const bridge = new FakeBridge()
+    const session = await bridge.createSession()
+    const executor = new NativeExecutor(bridge, new MemoryLogger(), {
+      snapshot: async () => { throw new Error("policy changed") },
+      configSnapshot: async () => { throw new Error("policy changed") },
+    })
+    expect(await executor.cancel({ jobID: "different_job", sessionID: session.id, workspaceDirectory: workspace.directory }))
+      .toEqual({ confirmed: false })
+    expect(await executor.cancel({ jobID: "job1", sessionID: session.id, workspaceDirectory: workspace.directory }))
+      .toEqual({ confirmed: true })
+  })
+
   it("uses the stable decision request ID for native continuations", async () => {
     const bridge = new FakeBridge()
+    await bridge.createSession()
     const executor = new NativeExecutor(bridge, new MemoryLogger())
     const input = {
       jobID: "job1",

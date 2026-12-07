@@ -95,7 +95,6 @@ describe("approval commands", () => {
       gate,
       comment: comment(approvalCommand(gate.id, gate.revision)),
       authorizedUsers: ["alice"],
-      currentHeadSHA: "abc123",
       currentPullRequest: pull,
     })
     expect(result.decision.kind).toBe("approved")
@@ -105,8 +104,7 @@ describe("approval commands", () => {
         gate,
         comment: comment(approvalCommand(gate.id, gate.revision)),
         authorizedUsers: ["alice"],
-        currentHeadSHA: "different",
-        currentPullRequest: pull,
+        currentPullRequest: { ...pull, headSHA: "different" },
       }),
     ).toThrow(/no longer matches/)
   })
@@ -120,7 +118,6 @@ describe("approval commands", () => {
           gate,
           comment: comment(approvalCommand(gate.id, 3)),
           authorizedUsers: ["alice"],
-          currentHeadSHA: "abc123",
           currentPullRequest: pull,
         }),
       () =>
@@ -129,7 +126,6 @@ describe("approval commands", () => {
           gate,
           comment: comment(approvalCommand(gate.id, gate.revision), "mallory"),
           authorizedUsers: ["alice"],
-          currentHeadSHA: "abc123",
           currentPullRequest: pull,
         }),
       () =>
@@ -138,7 +134,6 @@ describe("approval commands", () => {
           gate,
           comment: { ...comment("not a command"), body: "not a command" },
           authorizedUsers: ["alice"],
-          currentHeadSHA: "abc123",
           currentPullRequest: pull,
         }),
       () =>
@@ -150,7 +145,6 @@ describe("approval commands", () => {
             createdAt: new Date(gate.createdAt - 60_000).toISOString(),
           },
           authorizedUsers: ["alice"],
-          currentHeadSHA: "abc123",
           currentPullRequest: pull,
         }),
     ]
@@ -170,7 +164,6 @@ describe("approval commands", () => {
           updatedAt: new Date(gate.createdAt + 5_000).toISOString(),
         },
         authorizedUsers: ["alice"],
-        currentHeadSHA: "abc123",
         currentPullRequest: pull,
       }),
     ).toThrow(/edited/)
@@ -184,7 +177,6 @@ describe("approval commands", () => {
           updatedAt: new Date().toISOString(),
         },
         authorizedUsers: ["alice"],
-        currentHeadSHA: "abc123",
         currentPullRequest: pull,
       }),
     ).toThrow()
@@ -199,7 +191,6 @@ describe("approval commands", () => {
         gate,
         comment: { ...original, updatedAt: new Date(Date.parse(original.createdAt) + 1_000).toISOString() },
         authorizedUsers: ["alice"],
-        currentHeadSHA: "abc123",
         currentPullRequest: pull,
       }),
     ).toThrow(/edited/)
@@ -212,7 +203,6 @@ describe("approval commands", () => {
       gate,
       comment: comment(approvalCommand(gate.id, gate.revision)),
       authorizedUsers: ["alice"],
-      currentHeadSHA: "abc123",
       currentPullRequest: pull,
     }
     expect(() =>
@@ -230,7 +220,6 @@ describe("approval commands", () => {
     expect(() =>
       validateDecision({ ...base, currentPullRequest: { ...pull, url: "https://github.com/owner/repo/pull/2" } }),
     ).toThrow(/no longer points/)
-    expect(() => validateDecision({ ...base, currentHeadSHA: "different" })).toThrow(/worktree HEAD/)
     expect(() => validateDecision({ ...base, currentPullRequest: undefined })).toThrow(/could not verify/)
   })
 
@@ -243,7 +232,6 @@ describe("approval commands", () => {
           gate,
           comment: comment(approvalCommand(gate.id, gate.revision)),
           authorizedUsers: ["alice"],
-          currentHeadSHA: "abc123",
           currentPullRequest: { ...pull, draft },
         }).decision.kind,
       ).toBe("approved")
@@ -258,7 +246,6 @@ describe("approval commands", () => {
         gate,
         comment: comment(approvalCommand(gate.id, gate.revision)),
         authorizedUsers: ["alice"],
-        currentHeadSHA: "abc123",
         currentPullRequest: pull,
         processedCommentIDs: [99],
       }),
@@ -273,7 +260,6 @@ describe("approval commands", () => {
         gate,
         comment: comment(approvalCommand(gate.id, gate.revision)),
         authorizedUsers: ["alice"],
-        currentHeadSHA: "abc123",
         currentPullRequest: pull,
       }).decision.outcome,
     ).toBe("approved")
@@ -283,7 +269,6 @@ describe("approval commands", () => {
         gate,
         comment: comment(outcomeCommand(gate.id, gate.revision, "blocked")),
         authorizedUsers: ["alice"],
-        currentHeadSHA: "abc123",
         currentPullRequest: pull,
       }),
     ).toThrow(/not available/)
@@ -305,7 +290,6 @@ describe("approval commands", () => {
         gate,
         comment: comment(approvalCommand(gate.id, gate.revision)),
         authorizedUsers: ["alice"],
-        currentHeadSHA: "abc",
         currentPullRequest: undefined,
       }),
     ).toThrow(/no remotely accessible pull request/)

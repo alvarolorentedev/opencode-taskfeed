@@ -5,7 +5,7 @@ import type { Plugin as PluginType } from "@opencode/plugin"
 import type { Agent } from "@opencode/schema/agent"
 import type { Logger } from "../../util/logger.js"
 import { stableHash } from "../../util/ids.js"
-import { hashExecutionConfig, type TrustedContextSnapshot } from "./trust.js"
+import { executionConfigDigests, hashExecutionConfig, type TrustedContextSnapshot } from "./trust.js"
 export type { TrustedContextSnapshot } from "./trust.js"
 
 function errorText(error: unknown): string {
@@ -174,7 +174,7 @@ export interface NativeBridge {
     attempt: number
   }): Promise<NativeSession>
   ensureLocation(directory: string): Promise<void>
-  executionConfig(directory: string): Promise<string>
+  executionConfig(directory: string, expected?: string): Promise<string>
   trustedContext(directory: string): Promise<TrustedContextSnapshot>
   prompt(input: {
     sessionID: string
@@ -309,34 +309,42 @@ export class OpenCodeNativeBridge implements NativeBridge {
     }
   }
 
-  async executionConfig(directory: string): Promise<string> {
-    return await hashExecutionConfig(directory)
+  async executionConfig(directory: string, expected?: string): Promise<string> {
+    return await hashExecutionConfig(directory, expected)
   }
 
   async trustedContext(directory: string): Promise<TrustedContextSnapshot> {
-    const [agents, plugins, configHash] = await Promise.all([
+    const [agents, plugins, config] = await Promise.all([
       this.ctx.agent.list({ location: { directory } }),
       this.ctx.plugin.list({ location: { directory } }),
-      this.executionConfig(directory),
+      executionConfigDigests(directory),
     ])
     const pluginEntries = await Promise.all(
       plugins.data.map(async (plugin) => {
         const source = plugin.source
-        const trustedSource =
-          source.type === "local"
-            ? { type: source.type, content: await hashLocalSource(source.path) }
-            : source
-        return [
-          plugin.id ??
-            `${source.type}:${
-              source.type === "local"
-                ? path.basename(source.path)
-                : source.type === "package"
-                  ? source.target
-                  : "plugin"
-            }`,
-          stableHash(stableJson({ source: trustedSource }), 64),
-        ] as const
+        const id = plugin.id ?? `${source.type}:${source.type === "local" ? path.basename(source.path)
+          : source.type === "package" ? source.target : "plugin"}`
+        const digest = (value: unknown) => stableHash(stableJson({ source: value }), 64)
+        if (source.type === "package") {
+          const { outdated: _outdated, updating: _updating, ...resolved } = source
+          const flowgraph = /^@alvarolorentedev\/opencode-flowgraph(?:@[^/]+)?$/u.test(source.target) && id === "flowgraph"
+          const aliases = [
+            digest(resolved), digest({ ...resolved, outdated: true }),
+            digest({ ...resolved, updating: true }), digest({ ...resolved, outdated: true, updating: true }),
+          ]
+          return { id, hash: digest(flowgraph ? { type: source.type, target: source.target } : resolved), aliases, compatibleRuntime: flowgraph }
+        }
+        if (source.type === "local") {
+          const content = await hashLocalSource(source.path)
+          const relative = path.relative(directory, source.path)
+          const entry = relative && !relative.startsWith(`..${path.sep}`) && relative !== ".." && !path.isAbsolute(relative)
+            ? `project:${relative}` : source.path
+          return {
+            id, hash: digest({ type: source.type, entry, content }),
+            aliases: [digest({ type: source.type, content })],
+          }
+        }
+        return { id, hash: digest(source), aliases: [] }
       }),
     )
     return {
@@ -345,8 +353,10 @@ export class OpenCodeNativeBridge implements NativeBridge {
           .map((agent) => [agent.id, stableHash(stableJson(normalizeAgent(agent)), 64)] as const)
           .sort(([left], [right]) => left.localeCompare(right)),
       ),
-      plugins: Object.fromEntries(pluginEntries.sort(([left], [right]) => left.localeCompare(right))),
-      configHash,
+      plugins: Object.fromEntries(pluginEntries.map(({ id, hash }) => [id, hash])),
+      pluginAliases: Object.fromEntries(pluginEntries.map(({ id, aliases }) => [id, aliases])),
+      compatibleRuntimePlugins: pluginEntries.filter((entry) => entry.compatibleRuntime).map(({ id }) => id),
+      ...config,
       agentDefinitions: Object.fromEntries(
         agents.data.map((agent) => [agent.id, normalizeAgent(agent)]),
       ),

@@ -98,6 +98,7 @@ export class TaskfeedService {
       projectKey,
       canonicalDirectory: canonical,
       kv,
+      capacity,
       schedulerGeneration: () => lease.token,
       schedulerOwnsLocation: () => lease.isLeader(),
     })
@@ -125,21 +126,20 @@ export class TaskfeedService {
           logger: options.logger,
         })
     let disposeTrust: (() => Promise<void>) | undefined
-    const nativeJob = !canLead ? (await store.list()).find((job) =>
-      job.execution.type === "agent" &&
+    const jobAtLocation = !canLead ? (await store.list()).find((job) =>
       !isTerminal(job.status) &&
       job.workspace !== null &&
       path.resolve(job.workspace.directory) === path.resolve(options.ctx.location.directory),
     ) : undefined
-    if (nativeJob) {
-      const definitions = await kv.get(trustedAgentsKey(projectKey, nativeJob.executionContext)).catch(() => undefined)
+    if (jobAtLocation?.executionContext) {
+      const definitions = await kv.get(trustedAgentsKey(projectKey, jobAtLocation.executionContext)).catch(() => undefined)
       if (definitions !== null && typeof definitions === "object" && !Array.isArray(definitions)) {
         const registration = await options.ctx.agent.transform((editor) =>
           applyTrustedAgents(editor as unknown as AgentEditorLike, definitions as Record<string, unknown>),
         )
         disposeTrust = () => registration.dispose()
       } else {
-        options.logger.debug("Taskfeed worktree has no canonical agent snapshot yet; native execution is unaffected")
+        options.logger.debug("Taskfeed worktree has no pinned canonical agent definitions; execution checks will verify the resolved definitions")
       }
     }
     return new TaskfeedService({
@@ -291,6 +291,7 @@ export class TaskfeedService {
     requestedBy?: string
     jobID: string
     authorizeExtraAttempt?: boolean
+    refreshExecutionPolicy?: boolean
   }): Promise<TaskfeedOperation> {
     this.requireCanLead(`request ${input.action}`)
     const request = await this.engine.requestControl({ ...input, requestedBy: input.requestedBy ?? "tui" })

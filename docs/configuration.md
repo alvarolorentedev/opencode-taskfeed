@@ -82,9 +82,9 @@ publication:
 | `publication.base_branch` | repository default | Pull-request base and fallback for the new-worktree base when `workspace.base_branch` is unset. |
 | `publication.draft_pull_request` | `false` | Create the pull request as a draft. Applies only to initial creation; existing PRs are never converted. |
 | `publication.branch_prefix` | `taskfeed/` | Taskfeed-owned branches only. |
-| `publication.protected_paths` | safe defaults | Nested secret/credential paths block publication when changed. |
-| `publication.generated_artifacts` | safe defaults | Generated paths that block publication. |
-| `publication.max_file_bytes` | `1048576` | Per-file publication size limit. |
+| `publication.protected_paths` | `[]` | Additional paths blocked in the final PR diff. Sensitive host paths are checked independently. |
+| `publication.generated_artifacts` | `[]` | Generated paths blocked in the final PR diff when explicitly listed. |
+| `publication.max_file_bytes` | unset | Optional per-file limit for the final PR diff. GitHub’s 100 MiB regular Git blob limit still applies. |
 
 Unknown keys and unsupported modes are rejected. Configuration is read only from the canonical checkout; edits made by an agent inside a worktree cannot change scheduler permissions or trusted configuration.
 
@@ -142,7 +142,7 @@ The existing project status and dashboard expose known and estimated requests gr
 
 At least one `enqueue_users` entry is required. It defaults to `authorized_users`. An issue ready label is accepted only when the latest active application of every configured ready label was made by an allowed account. Label removal withdraws authorization; removal and reapplication are evaluated from the current issue labels and timeline immediately before a durable job is created. The actor, label event IDs and timestamps are stored with the job. After admission, Taskfeed consumes the label and reloads context without requiring it again. A label alone is never authorization.
 
-`authorized_users` is the allowlist for approval commands and must be non-empty for native agent execution. Approval requires an unedited comment that matches the gate ID/revision. Commit-based review additionally requires a live open PR whose head SHA, the gate's reviewed SHA and the current worktree HEAD all agree. Content-based review binds to an immutable published content digest and needs no PR. The artifact and original comment are rechecked immediately before forwarding. GitHub cannot distinguish two users sharing one authenticated identity; delegation is explicit.
+`authorized_users` is the allowlist for approval commands and must be non-empty for native agent execution. Approval requires an unedited comment that matches the gate ID/revision. Commit-based review additionally requires a live open PR on the expected repository and branch at the gate's exact reviewed SHA. Content-based review binds to an immutable published content digest and needs no PR. The artifact and original comment are rechecked immediately before forwarding. Continuations that use a reviewed checkout also verify the necessary local state. GitHub cannot distinguish two users sharing one authenticated identity; delegation is explicit.
 
 ## Publication
 
@@ -169,7 +169,7 @@ publication:
   max_file_bytes: 1048576
 ```
 
-Defaults include nested `.env`, `.npmrc`, `.pypirc`, `.aws`, `.ssh`, private key/certificate patterns and a generated-artifact denylist. The scanner is a conservative internal denylist; add repository-specific paths or use an external scanner if your policy requires more.
+Explicit publication settings are preserved on upgrade. The implicit protected and generated path lists are empty, and there is no implicit 1 MiB review limit. Configuration changes, public certificate files, environment templates, dependency manifests, and generated assets can appear in review. Sensitive host paths, private keys, and common credentials are still checked throughout the outgoing history. Repository-specific path and file-size limits apply to the final PR diff.
 
 ## Global defaults
 

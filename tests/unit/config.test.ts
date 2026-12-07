@@ -98,6 +98,7 @@ describe("configuration", () => {
         projectKey: "test-project",
         canonicalDirectory: root,
         kv: new MemoryKV(),
+        capacity: {} as never,
       })
 
       await provider.get()
@@ -228,11 +229,9 @@ describe("configuration", () => {
       TaskfeedConfigSchema.parse({ ...base, publication: { enabled: true, draft_pull_request: false } }).publication.draft_pull_request,
     ).toBe(false)
     const parsed = TaskfeedConfigSchema.parse(base)
-    expect(parsed.publication.protected_paths).toContain("**/.env")
-    expect(parsed.publication.protected_paths).toContain(".taskfeed.yaml")
-    expect(parsed.publication.protected_paths).toContain(".taskfeed/config.yaml")
-    expect(parsed.publication.generated_artifacts).toContain("**/dist/**")
-    expect(parsed.publication.max_file_bytes).toBe(1_048_576)
+    expect(parsed.publication.protected_paths).toEqual([])
+    expect(parsed.publication.generated_artifacts).toEqual([])
+    expect(parsed.publication.max_file_bytes).toBeUndefined()
   })
 
   it("parses only credential-free GitHub remotes", () => {

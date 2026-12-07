@@ -13,7 +13,7 @@ export class Refusal extends Error {
 export interface ControlActions {
   dispatch(jobID: string): Promise<void>
   cancel(jobID: string): Promise<void>
-  retry(jobID: string, authorizeExtraAttempt: boolean): Promise<void>
+  retry(jobID: string, authorizeExtraAttempt: boolean, refreshExecutionPolicy?: boolean): Promise<void>
   recover(jobID: string): Promise<void>
   recoverOrphan(jobID: string): Promise<void>
   cleanupWorkspace(jobID: string): Promise<void>
@@ -33,7 +33,7 @@ export function executeControl(control: ControlRequest, actions: ControlActions)
     case "cancel":
       return actions.cancel(requireJobID("cancel"))
     case "retry":
-      return actions.retry(requireJobID("retry"), control.authorizeExtraAttempt === true)
+      return actions.retry(requireJobID("retry"), control.authorizeExtraAttempt === true, !control.remote && control.refreshExecutionPolicy === true)
     case "recover":
       return actions.recover(requireJobID("recover"))
     case "recover_orphan":

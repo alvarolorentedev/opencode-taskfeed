@@ -20,6 +20,16 @@ async function git(cwd: string, ...args: string[]): Promise<string> {
   return result.stdout.trim()
 }
 
+const fixtureRunner: CommandRunner = {
+  async run(command, args, options) {
+    const result = await new NodeCommandRunner().run(command, args, options)
+    return command === "git" && args[0] === "remote" && args[1] === "get-url" &&
+      path.isAbsolute(result.stdout.trim())
+      ? { ...result, stdout: "https://github.com/owner/repo.git\n" }
+      : result
+  },
+}
+
 class FakeGitHubClient {
   readonly pulls: Array<{ number: number; html_url: string; state: string; draft: boolean; head: { ref: string; sha: string }; base: { ref: string }; body?: string }> = []
   readonly creates: Array<Record<string, unknown>> = []
@@ -51,7 +61,7 @@ class FakeGitHubClient {
   }
 }
 
-async function fixture(options: { baseBranch?: string; draftPullRequest?: boolean } = {}) {
+async function fixture(options: { baseBranch?: string; draftPullRequest?: boolean; defaultPolicy?: boolean } = {}) {
   const root = await mkdtemp(path.join(os.tmpdir(), "taskfeed-publish-"))
   dirs.push(root)
   const remote = path.join(root, "remote.git")
@@ -86,7 +96,7 @@ async function fixture(options: { baseBranch?: string; draftPullRequest?: boolea
   const client = new FakeGitHubClient()
   const publisher = new GitHubPublisher({
     enabled: true,
-    runner: new NodeCommandRunner(),
+    runner: fixtureRunner,
     client: client as unknown as GitHubClient,
     logger: new MemoryLogger(),
     repository: "owner/repo",
@@ -95,9 +105,8 @@ async function fixture(options: { baseBranch?: string; draftPullRequest?: boolea
     remote: "origin",
     draftPullRequest: options.draftPullRequest ?? false,
     branchPrefix: "taskfeed/",
-    protectedPaths: [".taskfeed.yaml", ".taskfeed/config.yaml", ".env", "**/.env", "*.key", "**/*.key"],
-    generatedArtifacts: ["**/dist/**"],
-    maxFileBytes: 1_048_576,
+    protectedPaths: options.defaultPolicy ? [] : [".taskfeed.yaml", ".taskfeed/config.yaml", ".env", "**/.env", "*.key", "**/*.key"],
+    ...(options.defaultPolicy ? {} : { generatedArtifacts: ["**/dist/**"], maxFileBytes: 1_048_576 }),
   })
   ;(globalThis as { head?: string }).head = headSHA
   return { root, repo, remote, tree, workspace, headSHA, publisher, client }
@@ -312,7 +321,7 @@ describe("GitHub publication", () => {
     await git(tree, "commit", "-qm", "nested env")
     const nested = await publish(await git(tree, "rev-parse", "HEAD"))
     expect(nested.status).toBe("local_only")
-    expect(nested.error).toMatch(/protected/i)
+    expect(nested.error).toMatch(/sensitive host path/i)
 
     await git(tree, "reset", "--hard", headSHA)
     await mkdir(path.join(tree, "assets"), { recursive: true })
@@ -341,7 +350,7 @@ describe("GitHub publication", () => {
     await git(tree, "commit", "-qm", "rename env")
     const renamed = await publish(await git(tree, "rev-parse", "HEAD"), baseWithEnv)
     expect(renamed.status).toBe("local_only")
-    expect(renamed.error).toMatch(/protected/i)
+    expect(renamed.error).toMatch(/sensitive host path/i)
 
     await git(tree, "reset", "--hard", headSHA)
     await writeFile(path.join(tree, "large.bin"), Buffer.alloc(1_048_577, 1))
@@ -352,7 +361,7 @@ describe("GitHub publication", () => {
     expect(oversized.error).toMatch(/exceeds/)
 
     await git(tree, "reset", "--hard", headSHA)
-    await symlink("README.md", path.join(tree, "link.md"))
+    await symlink("../../outside", path.join(tree, "link.md"))
     await git(tree, "add", "link.md")
     await git(tree, "commit", "-qm", "symlink")
     const linked = await publish(await git(tree, "rev-parse", "HEAD"))
@@ -360,7 +369,7 @@ describe("GitHub publication", () => {
     expect(linked.error).toMatch(/symbolic link/i)
   })
 
-  it("rejects secrets and generated artifacts removed before the final commit", async () => {
+  it("rejects historical secrets and permits reverted repository hygiene changes", async () => {
     const { workspace, headSHA, publisher, tree, repo } = await fixture()
     const publish = async (sha: string) =>
       await publisher.publish({
@@ -393,10 +402,10 @@ describe("GitHub publication", () => {
     await git(tree, "commit", "-qm", "generated intermediate")
     await git(tree, "rm", "-q", "dist/bundle.js")
     await git(tree, "commit", "-qm", "remove generated")
-    const generated = await publish(await git(tree, "rev-parse", "HEAD"))
-    expect(generated.status).toBe("local_only")
-    expect(generated.error).toMatch(/generated artifacts/i)
-    expect(await git(repo, "ls-remote", "--heads", "origin", workspace.branch)).toBe("")
+    const candidate = await git(tree, "rev-parse", "HEAD")
+    ;(globalThis as { head?: string }).head = candidate
+    expect((await publish(candidate)).status).toBe("published")
+    expect(await git(repo, "ls-remote", "--heads", "origin", workspace.branch)).toContain(candidate)
   })
 
   it("publishes normal multi-commit history and pushes only the validated SHA", async () => {
@@ -430,7 +439,7 @@ describe("GitHub publication", () => {
 
   it("does not publish a HEAD that changes after validation", async () => {
     const { workspace, headSHA, tree, repo, client } = await fixture()
-    const delegate = new NodeCommandRunner()
+    const delegate = fixtureRunner
     const runner: CommandRunner = {
       async run(command, args, options) {
         if (command === "git" && args[0] === "push") {
@@ -477,7 +486,7 @@ describe("GitHub publication", () => {
     const { workspace, headSHA, tree, repo, client } = await fixture()
     const runner: CommandRunner = {
       async run(command, args, options) {
-        const result = await new NodeCommandRunner().run(command, args, options)
+        const result = await fixtureRunner.run(command, args, options)
         return args[0] === "rev-list" ? { ...result, truncated: true } : result
       },
     }
@@ -590,7 +599,7 @@ describe("GitHub publication", () => {
     client.pulls[0]!.base.ref = "main"
     client.pulls[0]!.number = 2
     const mismatched = await publisher.publish({ ...input, headSHA: next, existingPullRequest: reviewed })
-    expect(mismatched).toMatchObject({ status: "failed", error: expect.stringMatching(/previously reviewed/i) })
+    expect(mismatched).toMatchObject({ status: "failed", error: expect.stringMatching(/previously reviewed|expected Taskfeed branch/i) })
 
     expect(await git(repo, "ls-remote", "--heads", "origin", workspace.branch)).toContain(headSHA)
     expect(await git(repo, "ls-remote", "--heads", "origin", workspace.branch)).not.toContain(next)
@@ -633,7 +642,7 @@ describe("GitHub publication", () => {
       issueURL: "https://github.com/owner/repo/issues/1", title: "Recover publication",
       branch: workspace.branch, baseSHA: workspace.baseSHA, headSHA, workspace, summary: "Complete", evidence: [],
     })
-    expect(result).toMatchObject({ status: "local_only", error: expect.stringMatching(/protected path/u) })
+    expect(result).toMatchObject({ status: "local_only", error: expect.stringMatching(/sensitive host path/u) })
     expect(client.pulls).toHaveLength(0)
   })
 
@@ -684,7 +693,34 @@ describe("GitHub publication", () => {
       evidence: [],
     })
     expect(blocked.status).toBe("local_only")
-    expect(blocked.error).toMatch(/protected/i)
+    expect(blocked.error).toMatch(/sensitive host path/i)
+  })
+
+  it("publishes configuration, public certificates, fixtures, Git links and large assets with default policy", async () => {
+    const { workspace, publisher, tree, repo } = await fixture({ defaultPolicy: true })
+    await mkdir(path.join(tree, "dist"))
+    await writeFile(path.join(tree, ".taskfeed.yaml"), "version: 1\n")
+    await writeFile(path.join(tree, "opencode.jsonc"), '{"permissions": []}\n')
+    await writeFile(path.join(tree, ".env.example"), "AWS_ACCESS_KEY_ID=AKIAIOSFODNN7EXAMPLE\n")
+    await writeFile(path.join(tree, ".npmrc"), "//registry.npmjs.org/:_authToken=${NPM_TOKEN}\n")
+    await writeFile(path.join(tree, "public.pem"), pem("CERTIFICATE") + "\nMIIE\n")
+    await writeFile(path.join(tree, "dist", "asset.zip"), Buffer.alloc(1_048_577, 1))
+    await symlink("README.md", path.join(tree, "readme-link"))
+    await git(tree, "add", ".")
+    await mkdir(path.join(tree, "vendor", "dependency"), { recursive: true })
+    await git(tree, "update-index", "--add", "--cacheinfo", `160000,${workspace.baseSHA},vendor/dependency`)
+    await writeFile(path.join(tree, ".gitmodules"), '[submodule "vendor/dependency"]\npath = vendor/dependency\nurl = https://github.com/owner/dependency.git\n')
+    await git(tree, "add", ".gitmodules")
+    await git(tree, "commit", "-qm", "ordinary engineering changes")
+    const candidate = await git(tree, "rev-parse", "HEAD")
+    ;(globalThis as { head?: string }).head = candidate
+    const result = await publisher.publish({
+      jobID: "job-assets", repository: "owner/repo", issueNumber: 1, title: "Assets",
+      issueURL: "https://github.com/owner/repo/issues/1", workspace, branch: workspace.branch,
+      headSHA: candidate, baseSHA: workspace.baseSHA, summary: "review", evidence: [],
+    })
+    expect(result, result.error).toMatchObject({ status: "published", headSHA: candidate })
+    expect(await git(repo, "show", "HEAD:README.md")).toBe("hello")
   })
 
   it("refuses publication of changes to either Taskfeed config path", async () => {

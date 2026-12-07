@@ -143,6 +143,28 @@ export class NativeWorkspaceProvider implements WorkspaceProvider {
     }
   }
 
+  async restore(workspace: Workspace, reviewedSHA: string): Promise<Workspace> {
+    if (!SHA.test(reviewedSHA) || !SHA.test(workspace.baseSHA) ||
+        !workspace.branch.startsWith(this.options.branchPrefix)) {
+      throw new Error("Cannot verify the recorded worktree and reviewed commit")
+    }
+    const branch = assertSafeRef(workspace.branch, "recorded task branch")
+    const directory = await this.branchDirectory(branch)
+    if (directory) {
+      const existing = { ...workspace, directory }
+      const state = await this.state(existing)
+      if (state.exists && state.clean && state.headSHA === reviewedSHA) return existing
+      throw new Error("The recorded branch still has a registered worktree. Restore access or resolve its registration.")
+    }
+    if (await this.revParse(this.options.canonicalDirectory, `refs/heads/${branch}`, true) !== reviewedSHA) {
+      throw new Error("The saved Taskfeed branch must point at the reviewed commit before restoring its worktree")
+    }
+    await this.assertAncestor(workspace.baseSHA, reviewedSHA, this.options.canonicalDirectory)
+    const name = `taskfeed-review-${stableHash(branch, 12)}`
+    const restored = await this.createAndSwitch(name, branch, workspace.baseSHA)
+    return { ...workspace, directory: restored }
+  }
+
   async cleanup(workspace: Workspace): Promise<void> {
     const state = await this.state(workspace)
     if (!state.exists) throw new Error("Workspace no longer exists; nothing was deleted")

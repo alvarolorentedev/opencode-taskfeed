@@ -89,10 +89,12 @@ function projectStatus(snapshot: TaskfeedSnapshot): string {
 
 async function execute(service: TaskfeedService, name: Name, text: string): Promise<string> {
   const argument = text.trim()
+  const refreshExecutionPolicy = name === "taskfeed-retry" && /^[1-9]\d*\s+--refresh-policy$/u.test(argument)
   const needsIssue = name === "taskfeed-enqueue" || Object.hasOwn(jobActions, name)
-  const issue = /^[1-9]\d*$/u.test(argument) ? Number(argument) : undefined
+  const issueNumber = refreshExecutionPolicy ? argument.split(/\s+/u)[0]! : argument
+  const issue = /^[1-9]\d*$/u.test(issueNumber) ? Number(issueNumber) : undefined
   if (needsIssue || (name === SERVER_STATUS_COMMAND && argument)) {
-    if (!issue || !Number.isSafeInteger(issue)) return `Usage /${name} <issue-number>`
+    if (!issue || !Number.isSafeInteger(issue)) return `Usage /${name} <issue-number>${name === "taskfeed-retry" ? " [--refresh-policy]" : ""}`
     const snapshot = await service.snapshotStrict()
     if (!snapshot.config.repository) return snapshot.config.error ?? "Taskfeed has no configured repository"
     const jobs = snapshot.jobs.filter((job) => job.task.repository === snapshot.config.repository && job.task.issueNumber === issue)
@@ -109,7 +111,10 @@ async function execute(service: TaskfeedService, name: Name, text: string): Prom
     if (name === SERVER_STATUS_COMMAND) return jobStatus(job)
     await service.requireCommandOwner()
     const action = jobActions[name as keyof typeof jobActions]
-    const operation = await service.requestControl({ action, jobID: job.jobID, requestedBy: "server-command" })
+    const operation = await service.requestControl({
+      action, jobID: job.jobID, requestedBy: "server-command",
+      ...(refreshExecutionPolicy ? { refreshExecutionPolicy: true } : {}),
+    })
     const after = operation.snapshot.jobs.find((item) => item.jobID === job.jobID)
     return [`Taskfeed ${operation.outcome === "pending" ? "queued" : operation.outcome}. ${operation.message ?? "Request queued"}`, after ? jobStatus(after) : undefined].filter(Boolean).join("\n")
   }

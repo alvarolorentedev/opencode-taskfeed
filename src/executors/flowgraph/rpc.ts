@@ -18,7 +18,9 @@ const Workflow = z
 
 const RunSummary = z
   .object({
-    runID: z.string(),
+    runID: z.string().min(1).max(64),
+    requestID: z.string().min(1).max(128).optional(),
+    project: z.object({ directory: z.string(), canonical: z.string() }).passthrough().optional(),
     workflowID: z.string(),
     status: z.string(),
     revision: z.number(),

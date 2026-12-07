@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest"
 import { FlowgraphExecutor } from "../../src/executors/flowgraph/executor.js"
+import type { FlowgraphRunDetail } from "../../src/executors/flowgraph/rpc.js"
 import type { TrustedContextSnapshot } from "../../src/executors/native/bridge.js"
 import type { ExecutionContext, IssueTask, Workspace } from "../../src/core/types.js"
 import { PreAdmissionError } from "../../src/core/ports.js"
@@ -42,7 +43,7 @@ function client(input: { hash?: string; sessionDirectory?: string; workflowID?: 
   const detail = {
     run: {
       runID: "run_1",
-      workflowID: "wf",
+      workflowID: input.workflowID ?? "wf",
       status: "running",
       revision: 1,
       runSessionID: "sess_1",
@@ -69,7 +70,7 @@ function client(input: { hash?: string; sessionDirectory?: string; workflowID?: 
       starts.push(request)
       return { runID: "run_1", status: "running", revision: 1 }
     },
-    async getRun() {
+    async getRun(): Promise<FlowgraphRunDetail> {
       return detail
     },
     async getRunStep() {
@@ -100,12 +101,17 @@ async function executor(input: {
   client: ReturnType<typeof client>
   snapshot?: (directory: string) => Promise<TrustedContextSnapshot>
   configSnapshot?: (directory: string) => Promise<string>
+  getSession?: () => Promise<undefined>
+  ensureLocation?: () => Promise<void>
+  canonicalObservation?: boolean
 }) {
   return new FlowgraphExecutor({
     client: input.client as never,
+    ...(input.canonicalObservation ? { canonicalDirectory: canonical } : {}),
     sessions: {
-      async ensureLocation() {},
+      async ensureLocation() { await input.ensureLocation?.() },
       async getSession() {
+        if (input.getSession) return await input.getSession()
         return {
           id: "sess_1",
           location: { directory: input.client.sessionDirectory },
@@ -330,7 +336,7 @@ describe("Flowgraph trusted execution context", () => {
     expect(observation.gate).toBeUndefined()
   })
 
-  it("blocks inspection when the trusted context changes mid-run", async () => {
+  it("observes a running job after policy drift and holds ownership during the run", async () => {
     let trustedNow = true
     const fake = client()
     const instance = await executor({
@@ -346,9 +352,55 @@ describe("Flowgraph trusted execution context", () => {
       runID: "run_1",
       workspaceDirectory: worktree,
     })
-    expect(observation.state).toBe("blocked")
-    expect(observation.error?.code).toBe("trusted_context_changed")
+    expect(observation.state).toBe("running")
     expect(fake.calls).not.toContain("cancelRun")
+  })
+
+  it.each([137, 140])("reconciles completed historical Flowgraph execution for issue #%s without opening the worktree", async (issue) => {
+    const fake = client()
+    const jobID = `job_${issue}`
+    const run = {
+      runID: "run_1", workflowID: "wf", status: "completed", revision: 6,
+      requestID: `tf:${jobID}:1`, project: { directory: worktree, canonical },
+      runSessionID: "evicted-root", steps: [{ sessionID: "evicted-step", stepID: "step" }],
+    }
+    fake.getRun = async () => ({ run, currentSteps: [], pendingPermissions: [] })
+    const instance = (await executor({
+      client: fake,
+      canonicalObservation: true,
+      configSnapshot: async () => { throw new Error("worktree must stay closed") },
+      ensureLocation: async () => { throw new Error("worktree must stay closed") },
+      getSession: async () => { throw new Error("historical sessions were evicted") },
+    })).forContext({ ...trusted, plugins: { taskfeed: "0.7.0", flowgraph: "old" } }, "wf")
+    expect(await instance.inspect({ jobID, runID: run.runID, attempt: 1, workspaceDirectory: worktree }))
+      .toMatchObject({ state: "completed", runRevision: 6 })
+    expect(await instance.inspect({ jobID: "different_job", runID: run.runID, attempt: 1, workspaceDirectory: worktree }))
+      .toMatchObject({ state: "blocked", error: { code: "workspace_isolation_failed" } })
+    expect(fake.calls).toEqual([])
+  })
+
+  it("cancels the owned run through the canonical RPC after configuration changed", async () => {
+    const fake = client()
+    const run = {
+      runID: "run_1", workflowID: "wf", status: "running", revision: 1,
+      requestID: "tf:job_1:1", project: { directory: worktree, canonical },
+      runSessionID: "evicted-root", steps: [],
+    }
+    fake.getRun = async () => ({ run, pendingPermissions: [], currentSteps: [], })
+    fake.cancelRun = async () => {
+      Object.assign(run, { status: "cancelled", cancel: { nativeStopConfirmed: true } })
+      return { run }
+    }
+    const instance = await executor({
+      client: fake,
+      canonicalObservation: true,
+      ensureLocation: async () => { throw new Error("worktree must stay closed") },
+      getSession: async () => undefined,
+    })
+    expect(await instance.cancel({ jobID: "different_job", runID: run.runID, workspaceDirectory: worktree }))
+      .toEqual({ confirmed: false })
+    expect(await instance.cancel({ jobID: "job_1", runID: run.runID, workspaceDirectory: worktree }))
+      .toEqual({ confirmed: true })
   })
 
   it("recovers an existing job across a Taskfeed upgrade and sends review feedback to its current run", async () => {

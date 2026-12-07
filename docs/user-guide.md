@@ -267,8 +267,8 @@ publication:
 When enabled, Taskfeed:
 
 - refuses dirty worktrees;
-- inspects every committed changed file, including added, modified and renamed paths, for protected/generated paths, symlinks, submodules, size limits and common credential/private-key markers;
-- blocks files larger than the configured `max_file_bytes` (default 1 MiB);
+- scans outgoing history for credential markers, private keys and sensitive host paths;
+- applies explicitly configured path and file-size restrictions to the final PR diff and honors GitHub’s Git blob limit;
 - pushes only a recorded Taskfeed-owned branch, never force-pushes;
 - creates a regular pull request by default, or a draft when `draft_pull_request: true`; reuses one open PR for that branch in its current draft state;
 - verifies the remote head SHA;
