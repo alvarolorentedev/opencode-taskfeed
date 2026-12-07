@@ -310,6 +310,27 @@ describe("native executor idempotency", () => {
     const executor = new NativeExecutor(bridge, new MemoryLogger())
     const observation = await executor.inspect({ jobID: "job1", sessionID: session.id, promptMessageID: "msg-new" })
     expect(observation.state).toBe("running")
+    expect(observation.progress).toBe("2:0:0")
+  })
+
+  it("derives provider progress from messages and token usage, not from repeated inspection", async () => {
+    const bridge = new FakeBridge()
+    const session = await bridge.createSession()
+    bridge.sessions[0] = { ...session, time: {}, tokens: { input: 10, output: 5 } }
+    bridge.messagesBySession.set(session.id, [
+      { id: "msg-1", type: "user", metadata: { taskfeed: { jobID: "job1", attempt: 1, kind: "primary" } } },
+    ])
+    const executor = new NativeExecutor(bridge, new MemoryLogger())
+    const first = await executor.inspect({ jobID: "job1", sessionID: session.id, promptMessageID: "msg-1" })
+    const second = await executor.inspect({ jobID: "job1", sessionID: session.id, promptMessageID: "msg-1" })
+    expect(first.progress).toBe("1:10:5")
+    expect(second.progress).toBe(first.progress)
+    bridge.messagesBySession.set(session.id, [
+      ...(bridge.messagesBySession.get(session.id) ?? []),
+      { id: "msg-2", type: "assistant", content: [{ type: "text", text: "working" }] },
+    ])
+    const advanced = await executor.inspect({ jobID: "job1", sessionID: session.id, promptMessageID: "msg-1" })
+    expect(advanced.progress).toBe("2:10:5")
   })
 
   it("refuses native admission when worktree executable policy differs from canonical", async () => {

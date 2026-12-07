@@ -19,7 +19,7 @@ import { withRequestTimeout } from "./client/request.js"
 import { ProjectRefSchema, type ProjectRef } from "./project-contract.js"
 import { TaskfeedDashboardPage } from "./tui/dashboard.js"
 import { safeGitHubUrl } from "./ui/links.js"
-import { TASKFEED_LANES, groupJobsByLane, jobCardSummary, laneForJob, resolveKanbanSelection, terminalText, type TaskfeedLaneID } from "./ui/kanban.js"
+import { TASKFEED_LANES, groupJobsByLane, jobCardSummary, laneForJob, progressSummary, resolveKanbanSelection, terminalText, type TaskfeedLaneID } from "./ui/kanban.js"
 
 const PAGE = TUI_COMMAND
 type TaskfeedClient = RpcClient<TaskfeedRpcDefinition>
@@ -620,6 +620,11 @@ function TaskfeedPage(props: { data?: Record<string, unknown> }) {
                     {item().status} · revision {item().revision} · attempt {item().attempts} · feedback{" "}
                     {item().feedbackIterations} · priority {item().priority}
                   </text>
+                  <Show when={progressSummary(item())}>
+                    <text fg={item().progress?.stalledAt ? context.theme.text.feedback.warning.base : context.theme.text.muted}>
+                      {progressSummary(item())}
+                    </text>
+                  </Show>
                   <Show when={item().branch}>
                     <text fg={context.theme.text.muted}>Branch: {terminalText(item().branch ?? "")}</text>
                   </Show>

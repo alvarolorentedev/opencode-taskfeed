@@ -154,8 +154,15 @@ describe("configuration", () => {
     expect(parsed.scheduler.concurrency).toBe(1)
     expect(parsed.publication.enabled).toBe(false)
     expect(parsed.limits.max_attempts).toBe(2)
+    expect(parsed.limits.stall_seconds).toBe(3_600)
     expect(parsed.workspace.isolation).toBe("worktree")
     expect(parsed.workspace.local_only).toBe(false)
+  })
+
+  it("bounds stall thresholds", () => {
+    expect(() => TaskfeedConfigSchema.parse({ ...base, limits: { stall_seconds: 59 } })).toThrow()
+    expect(() => TaskfeedConfigSchema.parse({ ...base, limits: { stall_seconds: 7 * 24 * 60 * 60 + 1 } })).toThrow()
+    expect(TaskfeedConfigSchema.parse({ ...base, limits: { stall_seconds: 60 } }).limits.stall_seconds).toBe(60)
   })
 
   it("rejects unknown execution modes and keys", () => {

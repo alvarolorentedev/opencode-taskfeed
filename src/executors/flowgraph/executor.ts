@@ -315,6 +315,7 @@ export class FlowgraphExecutor implements Executor {
       source: "flowgraph_provider_reported",
       enforced: false,
     }
+    const progress = `${run.revision}:${run.steps.length}:${run.usage?.output ?? 0}`
     const last = run.steps.at(-1)
     const lastStep = last ? await this.lastStep(run.runID, last, input.workspaceDirectory) : undefined
     const evidence = this.evidence(lastStep)
@@ -429,7 +430,7 @@ export class FlowgraphExecutor implements Executor {
         },
       }
     }
-    return { state: "running", runID: run.runID, runRevision: run.revision, rootSessionID: run.runSessionID ?? undefined, usage }
+    return { state: "running", runID: run.runID, runRevision: run.revision, rootSessionID: run.runSessionID ?? undefined, usage, progress }
   }
 
   async respond(input: {

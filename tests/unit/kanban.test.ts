@@ -2,9 +2,11 @@ import { describe, expect, it } from "vitest"
 import { JobViewSchema, type JobStatus, type JobView } from "../../src/core/types.js"
 import {
   TASKFEED_LANES,
+  formatDuration,
   groupJobsByLane,
   jobCardSummary,
   laneForJob,
+  progressSummary,
   resolveKanbanSelection,
   terminalText,
 } from "../../src/ui/kanban.js"
@@ -89,5 +91,44 @@ describe("Taskfeed Kanban", () => {
     expect(jobCardSummary(job("cancelled"))).toBe("Cancelled")
     expect(terminalText("bad\u001b[31m title\u0007")).toBe("bad title")
     expect(laneForJob(groupJobsByLane([job("running")]), "running")).toBe("running")
+  })
+
+  it("formats bounded durations for stage diagnostics", () => {
+    expect(formatDuration(9_000)).toBe("9s")
+    expect(formatDuration(90_000)).toBe("1m")
+    expect(formatDuration(3_600_000)).toBe("1h")
+    expect(formatDuration(3_900_000)).toBe("1h 5m")
+    expect(formatDuration(90_000_000)).toBe("1d 1h")
+  })
+
+  it("summarizes live and stalled progress without inventing missing values", () => {
+    const now = 1_000_000
+    const running = JobViewSchema.parse({
+      ...job("running"),
+      progress: {
+        stage: "implementation", attempt: 2, startedAt: 500_000, lastProgressAt: 940_000,
+        lastObservedAt: 985_000, stalledAt: null, thresholdSeconds: 3_600,
+      },
+    })
+    expect(progressSummary(running, now)).toBe("implementation attempt 2 · last progress 1m ago · provider contact 15s ago")
+    const stalled = JobViewSchema.parse({
+      ...running,
+      status: "blocked",
+      blocker: { code: "stage_stalled", message: "No provider progress", at: 950_000 },
+      progress: { ...running.progress, stalledAt: 950_000 },
+    })
+    expect(progressSummary(stalled, now)).toBe(
+      "Stalled in implementation attempt 2 · no progress 1m · provider contact 15s ago · threshold 1h",
+    )
+    const finished = JobViewSchema.parse({
+      ...running,
+      status: "blocked",
+      blocker: { code: "publication_disabled", message: "Publication is disabled", at: 950_000 },
+      progress: { ...running.progress, stalledAt: 950_000 },
+    })
+    expect(progressSummary(finished, now)).toBe(
+      "implementation attempt 2 · last progress 1m ago · provider contact 15s ago",
+    )
+    expect(progressSummary(job("running"), now)).toBeUndefined()
   })
 })

@@ -57,6 +57,29 @@ describe("job state machine", () => {
     expect(observed.blocker?.at).toBe(4)
   })
 
+  it("scopes a stall marker to its blocked episode", () => {
+    const running = transition(newJob(), "starting", "start", 2)
+    const progress = {
+      stage: "implementation" as const, attempt: 1, startedAt: 2, at: 2, fingerprint: "1:1:1", thresholdSeconds: 60,
+    }
+    const stalled = transition({ ...running, stageProgress: progress }, "blocked", "no progress", 3, {
+      stageProgress: { ...progress, stalledAt: 3 },
+      blocker: { code: "stage_stalled", message: "no progress", at: 3 },
+    })
+    expect(stalled.stageProgress?.stalledAt).toBe(3)
+    expect(toJobView(stalled).progress?.stalledAt).toBe(3)
+
+    const resumed = transition(stalled, "running", "provider progress", 4)
+    expect(resumed.stageProgress?.stalledAt).toBeUndefined()
+    expect(toJobView(resumed).progress?.stalledAt).toBeNull()
+
+    const normalized = JobSchema.parse({
+      ...stalled,
+      blocker: { code: "publication_disabled", message: "Publication is disabled", at: 4 },
+    })
+    expect(normalized.stageProgress?.stalledAt).toBeUndefined()
+  })
+
   it("parses an alpha.1 job without the new recovery fields", () => {
     const job = newJob()
     const { executionHistory: _history, extraAttemptsUsed: _extra, priority: _priority, ...legacy } = job

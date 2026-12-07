@@ -38,6 +38,7 @@ limits:
   max_feedback_iterations: 3
   execution_timeout_seconds: 14400
   retry_backoff_seconds: 30
+  stall_seconds: 3600
 
 approvals:
   provider: github
@@ -72,6 +73,7 @@ publication:
 | `limits.max_feedback_iterations` | `3` | Bounded native-agent rework decisions. Flowgraph applies limits from its configured workflow. |
 | `limits.execution_timeout_seconds` | `14400` | Cancels overrunning execution. |
 | `limits.retry_backoff_seconds` | `30` | Retry backoff. |
+| `limits.stall_seconds` | `3600` | Maximum time without meaningful provider-side progress before the active implementation stage is blocked for diagnosis. Minimum 60, maximum 604800. Capacity is retained; the run is never killed or restarted. A value at or above `execution_timeout_seconds` is ineffective because the global timeout fires first. |
 | `blocker_validation.agent` | unset | Optional independent native OpenCode agent for diagnosing eligible blockers on a completed saved candidate: publication failures, pre-publication GitHub state failures and worktree verification failures. Configure the agent’s tools and permissions in OpenCode; it must exist in the pinned execution context. |
 | `blocker_validation.max_attempts` | `1` | Maximum bounded diagnostic attempts per saved candidate, from 1 to 3. |
 | `blocker_validation.timeout_seconds` | `90` | Diagnostic session timeout, from 10 to 600 seconds. |
@@ -90,9 +92,9 @@ Unknown keys and unsupported modes are rejected. Configuration is read only from
 
 ### Independent blocker validation
 
-`blocker_validation` is opt-in; leaving it unset disables independent validation, while deterministic bounded retries for temporary publication and worktree-verification failures still apply. When configured, the named existing native agent may diagnose only a saved-candidate `publication_failed`, `external_state_unavailable` or `workspace_unavailable` blocker, and only when the assigned worktree is clean at the saved commit, one capacity slot is free, and no deterministic retry is pending. A retry reuses the exact saved candidate: it does not rerun implementation, create a worktree or consume an implementation attempt.
+`blocker_validation` is opt-in; leaving it unset disables independent validation, while deterministic bounded retries for temporary publication and worktree-verification failures still apply. When configured, the named existing native agent may diagnose only a saved-candidate `publication_failed`, `external_state_unavailable` or `workspace_unavailable` blocker, and only when the assigned worktree is clean at the saved commit, one capacity slot is free, and no deterministic retry is pending. It may also diagnose a `stage_stalled` blocker using the job's existing capacity: that diagnosis is read-only, does not require a clean worktree or a saved candidate, and can never retry or release the active execution. A retry of a publication-stage blocker reuses the exact saved candidate: it does not rerun implementation, create a worktree or consume an implementation attempt.
 
-Exact-artifact and history blockers never reach the validator: probable secrets, protected or generated paths, oversized/symlink/submodule objects, annotated tags, unsafe paths, non-fast-forward/diverged/behind branches and merge conflicts. Review/approval changes, permissions, capacity ambiguity, attempt limits, preparation failures and interrupted execution also stay with their existing controls. The validator receives redacted stage evidence and durable job/worktree identity, never issue bodies or comments, and cannot grant approvals, change permissions, push, merge or choose a different commit. Only `retry` or `human_required` is accepted; invalid output, an unavailable agent, an exhausted budget or a changed candidate fails closed with one redacted diagnostic. The budget resets when the saved candidate changes.
+Exact-artifact and history blockers never reach the validator: probable secrets, protected or generated paths, oversized/symlink/submodule objects, annotated tags, unsafe paths, non-fast-forward/diverged/behind branches and merge conflicts. Review/approval changes, permissions, capacity ambiguity, attempt limits, preparation failures and interrupted execution also stay with their existing controls. The validator receives redacted stage evidence and durable job/worktree identity, never issue bodies or comments, and cannot grant approvals, change permissions, push, merge or choose a different commit. Only `retry` or `human_required` is accepted; invalid output, an unavailable agent, an exhausted budget or a changed candidate fails closed with one redacted diagnostic. The budget resets when the saved candidate or stall episode changes. For a stall, `retry` is refused because only provider-side progress may resume the execution.
 
 Dispatch priority labels are also fixed: `priority-high`, `priority-normal` (the default when absent) and `priority-low`. They are not part of `.taskfeed.yaml`; Taskfeed does not create or remove them. See the user guide for ordering and conflict behavior.
 

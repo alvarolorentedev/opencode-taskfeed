@@ -119,6 +119,7 @@ limits:
   max_feedback_iterations: 3
   execution_timeout_seconds: 14400
   retry_backoff_seconds: 30
+  stall_seconds: 3600
 
 approvals:
   provider: github
@@ -250,6 +251,8 @@ Completion criteria are explicit:
 - a publication artifact exists when external review is requested.
 
 Idle alone is not success. If a provider or outcome cannot be proven, the job is blocked rather than silently replayed.
+
+A long-running stage is tracked with provider-derived progress, not heartbeats. Taskfeed records native message/token or Flowgraph run/usage changes and, when no meaningful progress occurs for `limits.stall_seconds` (default one hour), blocks the job once with `stage_stalled`. The run is not killed or restarted: capacity, the session/run and the worktree stay reserved, the status line shows last progress/contact ages, and the job resumes automatically when provider progress returns. Waiting for review, permissions, dependencies or capacity is not a stall.
 
 ## Remote publication
 

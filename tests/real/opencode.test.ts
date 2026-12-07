@@ -567,6 +567,7 @@ async function makeRepo(input: {
   agentName?: string
   customAgent?: boolean
   executionTimeoutSeconds?: number
+  stallSeconds?: number
   extraIssues?: readonly number[]
   concurrency?: number
 }): Promise<{ root: string; project: string; xdg: string; baseSHA: string; fake: { bin: string; fakeRoot: string } }> {
@@ -670,10 +671,10 @@ approvals:
 publication:
   enabled: ${input.publication}
 ${
-  input.executionTimeoutSeconds === undefined
+  input.executionTimeoutSeconds === undefined && input.stallSeconds === undefined
     ? ""
     : `limits:
-  execution_timeout_seconds: ${input.executionTimeoutSeconds}`
+${input.executionTimeoutSeconds === undefined ? "" : `  execution_timeout_seconds: ${input.executionTimeoutSeconds}\n`}${input.stallSeconds === undefined ? "" : `  stall_seconds: ${input.stallSeconds}\n`}`
 }
 `,
   )
@@ -803,6 +804,56 @@ describe.skipIf(!enabled)("real OpenCode runtime", () => {
       await modelServer.close()
     }
   }, 180_000)
+
+  it("runs a native agent whose stage stalls, blocks it with a diagnostic and resumes on provider progress", async () => {
+    const modelPort = await freePort()
+    const modelServer = mockModelServer()
+    const model = await modelServer.start(modelPort)
+    const repo = await makeRepo({
+      execution: "agent",
+      publication: false,
+      modelBaseUrl: model.url,
+      stallSeconds: 60,
+    })
+    model.delay(75_000)
+    const server = await startServer({
+      root: repo.root,
+      project: repo.project,
+      xdg: repo.xdg,
+      fakeRoot: repo.fake.fakeRoot,
+      port: await freePort(),
+    })
+    try {
+      await new Promise((resolve) => setTimeout(resolve, 8_000))
+      await server.session(repo.project)
+      const stalled = await waitFor(async () => {
+        const snapshot = await server.rpc("taskfeed", "getSnapshot", {}, repo.project)
+        const job = snapshot.jobs[0]
+        return job?.status === "blocked" && job.blocker?.code === "stage_stalled" ? job : undefined
+      }, 120_000, "stalled native stage").catch(async (error) => {
+        await reportNativeFailure(server, repo.project, "stalled native stage")
+        throw error
+      })
+      expect(stalled.attempts).toBe(1)
+      expect(stalled.capacity?.state).toBe("active")
+      expect(stalled.progress?.stalledAt).toBeTruthy()
+      expect(stalled.blocker?.message).toContain("Last meaningful progress")
+
+      const recovered = await waitFor(async () => {
+        const snapshot = await server.rpc("taskfeed", "getSnapshot", {}, repo.project)
+        const job = snapshot.jobs[0]
+        return job?.status === "blocked" && job.publication?.status === "disabled" ? job : undefined
+      }, 180_000, "recovered stalled stage")
+      expect(recovered.attempts).toBe(1)
+      expect(recovered.blocker?.code).not.toBe("stage_stalled")
+      expect(model.commands()).toContain(
+        "printf 'created by mock agent\\n' > taskfeed-result.txt && git add taskfeed-result.txt && git commit -m 'mock implementation'",
+      )
+    } finally {
+      await server.close()
+      await modelServer.close()
+    }
+  }, 300_000)
 
   it("creates a fresh remote base worktree while the canonical checkout stays stale", async () => {
     const modelPort = await freePort()

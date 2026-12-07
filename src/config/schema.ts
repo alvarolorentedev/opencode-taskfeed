@@ -135,6 +135,8 @@ export const TaskfeedConfigSchema = z
         max_feedback_iterations: z.number().int().min(1).max(20).default(3),
         execution_timeout_seconds: z.number().int().min(60).max(7 * 24 * 60 * 60).default(4 * 60 * 60),
         retry_backoff_seconds: z.number().int().min(1).max(3_600).default(30),
+        /** Bounded threshold for meaningful provider-side progress in one stage. */
+        stall_seconds: z.number().int().min(60).max(7 * 24 * 60 * 60).default(3_600),
       })
       .strict()
       .default({
@@ -142,6 +144,7 @@ export const TaskfeedConfigSchema = z
         max_feedback_iterations: 3,
         execution_timeout_seconds: 4 * 60 * 60,
         retry_backoff_seconds: 30,
+        stall_seconds: 3_600,
       }),
     blocker_validation: z.object({
       agent: z.string().min(1).max(100),

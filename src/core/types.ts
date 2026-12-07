@@ -187,6 +187,25 @@ export const PublicationSchema = z.object({
 })
 export type Publication = z.infer<typeof PublicationSchema>
 
+/**
+ * Durable per-stage progress. `fingerprint` is derived from provider-side work
+ * (messages, tokens, run revision), never from scheduler heartbeats, so a
+ * credential-free timer write cannot mask a stalled execution.
+ */
+export const StallStageSchema = z.enum(["implementation"])
+export type StallStage = z.infer<typeof StallStageSchema>
+
+export const StageProgressSchema = z.object({
+  stage: StallStageSchema,
+  attempt: z.number().int().nonnegative(),
+  startedAt: z.number().int().nonnegative(),
+  at: z.number().int().nonnegative(),
+  fingerprint: z.string().min(1).max(200).optional(),
+  stalledAt: z.number().int().nonnegative().optional(),
+  thresholdSeconds: z.number().int().positive().optional(),
+}).strict()
+export type StageProgress = z.infer<typeof StageProgressSchema>
+
 export const ExecutionRefSchema = z.object({
   mode: z.enum(["agent", "workflow"]),
   sessionID: z.string().optional(),
@@ -285,7 +304,7 @@ const CompletionSchema = z.object({
   failures: z.number().int().nonnegative().optional(),
 })
 
-export const JobSchema = z.object({
+const JobRecordSchema = z.object({
   schemaVersion: z.literal(1),
   jobID: z.string().min(1),
   projectKey: z.string().min(1),
@@ -307,6 +326,8 @@ export const JobSchema = z.object({
   /** Consecutive workspace preparation failures; manual retry resets it. */
   preparationFailures: z.number().int().nonnegative().optional(),
   executionRef: ExecutionRefSchema.nullable(),
+  /** Last meaningful provider-side progress for the active stage. */
+  stageProgress: StageProgressSchema.optional(),
   launch: z.enum(["preparing", "admitting"]).optional(),
   completion: CompletionSchema.optional(),
   candidateHistory: z.array(z.object({
@@ -326,6 +347,10 @@ export const JobSchema = z.object({
     promptMessageID: z.string().min(1).optional(),
     stopRequestedAt: z.number().int().nonnegative().optional(),
     stopAttempts: z.number().int().nonnegative().optional(),
+    /** Stalled-execution diagnosis is read-only and retains the job's capacity. */
+    stage: z.enum(["publication", "publication_precheck", "worktree_verification", "stalled_execution"]).optional(),
+    /** Stall episode identity; a new episode resets the diagnostic budget. */
+    stallAt: z.number().int().nonnegative().optional(),
     /** Earliest time the next bounded validator attempt may start after a retry. */
     nextAttemptAt: z.number().int().nonnegative().optional(),
     result: z.object({
@@ -364,6 +389,16 @@ export const JobSchema = z.object({
   externalOutcome: ExternalOutcomeSchema.optional(),
   events: z.array(JobEventSchema).max(50).default([]),
 })
+
+/**
+ * A stall timestamp is meaningful only while its stage-stall blocker is
+ * active. Normalize at the persistence boundary so a finished or waiting
+ * stage can never report itself as stalled or inherit a previous episode.
+ */
+export const JobSchema = JobRecordSchema.transform((job) =>
+  (job.status === "blocked" && job.blocker?.code === "stage_stalled") || job.stageProgress?.stalledAt === undefined
+    ? job
+    : { ...job, stageProgress: { ...job.stageProgress, stalledAt: undefined } })
 export type Job = z.infer<typeof JobSchema>
 
 export const SettingsSchema = z.object({
@@ -455,6 +490,15 @@ export const JobViewSchema = z.object({
   pendingDecision: PendingDecisionSchema.nullable(),
   blocker: BlockerSchema.nullable(),
   cancellation: CancellationSchema.nullable(),
+  progress: z.object({
+    stage: StallStageSchema,
+    attempt: z.number().int().nonnegative(),
+    startedAt: z.number().int().nonnegative(),
+    lastProgressAt: z.number().int().nonnegative(),
+    lastObservedAt: z.number().int().nonnegative().nullable(),
+    stalledAt: z.number().int().nonnegative().nullable(),
+    thresholdSeconds: z.number().int().positive().nullable(),
+  }).strict().nullable().default(null),
   queueReason: z.string().nullable(),
   labels: z.array(z.string()),
   createdAt: z.number().int().nonnegative(),
@@ -704,6 +748,8 @@ export interface ExecutionObservation {
   readonly evidence?: readonly ExecutionEvidence[]
   readonly error?: { code: string; message: string; action?: string }
   readonly promptObserved?: boolean
+  /** Opaque, monotonic evidence of provider-side work; absent when unknown. */
+  readonly progress?: string
   readonly resumable?: boolean
   readonly interruptedRevision?: number
   readonly pendingPermission?: { requestID: string; action: string; resources: readonly string[] }

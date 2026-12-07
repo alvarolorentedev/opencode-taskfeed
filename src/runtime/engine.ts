@@ -34,6 +34,7 @@ import type {
   RemoteSourceStatus,
   ResetReport,
   Settings,
+  StageProgress,
   Workspace,
 } from "../core/types.js"
 import { JobStatusSchema } from "../core/types.js"
@@ -67,6 +68,7 @@ import { buildNativePrompt } from "../executors/native/prompt.js"
 import { workflowObjective } from "../executors/flowgraph/objective.js"
 import { dependencyEvidenceFresh, dependencyQueueReason, evaluateDependencies } from "./dependencies.js"
 import { queueReasons } from "./queue-reasons.js"
+import { evaluateStall } from "./stall.js"
 import { PLUGIN_VERSION } from "../version.js"
 import { redact } from "../util/redact.js"
 import { stableHash, uuid } from "../util/ids.js"
@@ -78,6 +80,8 @@ const CANCEL_RETRY_MS = 60_000
 const MAX_CANCEL_ATTEMPTS = 3
 const CONTROL_OUTCOME_TTL_MS = 15 * 60_000
 const MAX_WORKSPACE_PREPARATION_FAILURES = 4
+const STALL_CODE = "stage_stalled"
+const STALL_ACTION = "The provider still reports this run active. Capacity, the execution reference and the worktree are retained; Taskfeed never kills or restarts a slow run. New provider-side progress resumes the job automatically. Use /taskfeed-recover only after the provider proves inactivity, or /taskfeed-cancel to stop it."
 
 
 export interface EngineOptions {
@@ -370,6 +374,12 @@ export class TaskfeedEngine {
             await this.syncLabels(job, loaded.backends)
           } catch (error) {
             this.addWarning(`Label check failed for #${job.task.issueNumber}: ${errorMessage(error)}`)
+          }
+          if (enabled && !settings.paused && job.status === "blocked" && job.blocker?.code === "stage_stalled") {
+            // The diagnostic comment goes out before this read-only validator
+            // starts; validationPending suppresses comment churn afterwards.
+            const latest = await this.options.store.get(job.jobID)
+            if (latest) await this.isolateJob(latest, () => this.startBlockerValidation(latest, loaded.backends))
           }
         }
       }
@@ -1925,6 +1935,7 @@ export class TaskfeedEngine {
           },
         }
       }
+      if (await this.reconcileStageProgress(job, observation, backend)) return
       await this.handleObservation(job, observation, backend)
       return
     }
@@ -2702,6 +2713,7 @@ export class TaskfeedEngine {
       transition(value, "starting", `Attempt ${attempt} preparing`, this.now(), {
         launch: "preparing",
         startedAt: this.now(),
+        stageProgress: undefined,
         capacity,
         cancellation: null,
         blocker: null,
@@ -3024,17 +3036,111 @@ export class TaskfeedEngine {
     }
   }
 
-  private async handleObservation(job: Job, observation: ExecutionObservation, backend: ReadyBackends): Promise<void> {
-    const ref = job.executionRef
-      ? {
-          ...job.executionRef,
-          ...(observation.sessionID ? { sessionID: observation.sessionID } : {}),
-          ...(observation.runID ? { runID: observation.runID } : {}),
-          ...(observation.runRevision !== undefined ? { runRevision: observation.runRevision } : {}),
-          ...(observation.rootSessionID ? { rootSessionID: observation.rootSessionID } : {}),
-          lastObservedAt: this.now(),
+  private observedRef(job: Job, observation: ExecutionObservation): ExecutionRef | null {
+    if (!job.executionRef) return null
+    return {
+      ...job.executionRef,
+      ...(observation.sessionID ? { sessionID: observation.sessionID } : {}),
+      ...(observation.runID ? { runID: observation.runID } : {}),
+      ...(observation.runRevision !== undefined ? { runRevision: observation.runRevision } : {}),
+      ...(observation.rootSessionID ? { rootSessionID: observation.rootSessionID } : {}),
+      lastObservedAt: this.now(),
+    }
+  }
+
+  /**
+   * A stall is a lack of provider-side progress, not a lack of scheduler
+   * events. It blocks for diagnosis with capacity and the execution reference
+   * retained; recovery happens only when the provider fingerprint advances.
+   */
+  private async reconcileStageProgress(
+    job: Job,
+    observation: ExecutionObservation,
+    backend: ReadyBackends,
+  ): Promise<boolean> {
+    if (observation.state !== "starting" && observation.state !== "running") return false
+    const blockedStalled = job.status === "blocked" && job.blocker?.code === STALL_CODE
+    const decision = evaluateStall({
+      status: job.status,
+      blockerCode: job.blocker?.code,
+      attempts: job.attempts,
+      startedAt: job.startedAt,
+      stageProgress: job.stageProgress,
+      progress: observation.progress,
+      thresholdSeconds: backend.config.config.limits.stall_seconds,
+      now: this.now(),
+      inactive: job.completion !== undefined || job.gate?.status === "open" ||
+        job.pendingDecision !== null || job.cancellation !== null,
+    })
+    if (decision.kind === "ignore") {
+      if (!blockedStalled) return false
+      await this.options.store.mutate(job.jobID, (current) =>
+        current.status === "blocked" && current.blocker?.code === STALL_CODE
+          ? { ...current, executionRef: this.observedRef(current, observation), updatedAt: this.now() }
+          : current)
+      return true
+    }
+    if (decision.kind === "baseline") {
+      await this.options.store.mutate(job.jobID, (current) =>
+        (current.status === "starting" || current.status === "running") &&
+        current.attempts === decision.stageProgress.attempt && current.startedAt === decision.stageProgress.startedAt
+          ? { ...current, stageProgress: decision.stageProgress, updatedAt: this.now() }
+          : current)
+      return false
+    }
+    if (decision.kind === "advanced") {
+      await this.options.store.mutate(job.jobID, (current) => {
+        const active = current.status === "starting" || current.status === "running" ||
+          (current.status === "blocked" && current.blocker?.code === STALL_CODE)
+        if (!active || current.attempts !== decision.stageProgress.attempt ||
+            current.startedAt !== decision.stageProgress.startedAt) {
+          return current
         }
-      : null
+        // Only the stalled blocker and its validator are cleared; capacity,
+        // execution identity and the worktree stay exactly as they were.
+        const wasStalled = current.blocker?.code === STALL_CODE
+        return {
+          ...current,
+          stageProgress: decision.stageProgress,
+          ...(wasStalled ? { blocker: null, lastError: undefined, blockerValidation: undefined } : {}),
+          updatedAt: this.now(),
+        }
+      })
+      return false
+    }
+    if (blockedStalled) {
+      await this.options.store.mutate(job.jobID, (current) =>
+        current.status === "blocked" && current.blocker?.code === STALL_CODE
+          ? { ...current, executionRef: this.observedRef(current, observation), updatedAt: this.now() }
+          : current)
+      return true
+    }
+    const now = this.now()
+    const message = this.stallMessage(decision.stageProgress, now)
+    await this.options.store.mutate(job.jobID, (current) => {
+      if (current.status !== "starting" && current.status !== "running") return current
+      return transition(current, "blocked", message, now, {
+        stageProgress: decision.stageProgress,
+        executionRef: this.observedRef(current, observation),
+        blocker: { code: STALL_CODE, message, at: now, action: STALL_ACTION },
+        lastError: message,
+      })
+    })
+    return true
+  }
+
+  private stallMessage(progress: StageProgress, now: number): string {
+    const elapsed = Math.max(0, Math.round((now - progress.at) / 1_000))
+    return [
+      `Implementation attempt ${progress.attempt} made no meaningful progress for ${elapsed}s (threshold ${progress.thresholdSeconds ?? "configured"}s).`,
+      `Last meaningful progress: ${new Date(progress.at).toISOString()}.`,
+      `Last provider contact: ${new Date(now).toISOString()}.`,
+      "The provider still reports the run active.",
+    ].join(" ")
+  }
+
+  private async handleObservation(job: Job, observation: ExecutionObservation, backend: ReadyBackends): Promise<void> {
+    const ref = this.observedRef(job, observation)
     const withRef = (current: Job): Job => (ref ? { ...current, executionRef: ref, updatedAt: this.now() } : current)
 
     switch (observation.state) {
@@ -3046,9 +3152,15 @@ export class TaskfeedEngine {
           job.status === "paused" ||
           job.status === "awaiting_approval"
         ) {
-          await this.options.store.mutate(job.jobID, (current) =>
-            transition(current, "running", "Execution is running", this.now(), withRef(current)),
-          )
+          await this.options.store.mutate(job.jobID, (current) => {
+            // Resuming from a waiting state rebaselines the stall window; a
+            // provider-side advance remains the only proof of work.
+            const resumed = current.status === "blocked" || current.status === "paused" || current.status === "awaiting_approval"
+            return transition(current, "running", "Execution is running", this.now(), {
+              ...withRef(current),
+              ...(resumed && current.stageProgress ? { stageProgress: { ...current.stageProgress, at: this.now() } } : {}),
+            })
+          })
         } else {
           await this.options.store.mutate(job.jobID, (current) => withRef(current))
         }
@@ -3788,13 +3900,12 @@ export class TaskfeedEngine {
   }
 
   private async startBlockerValidation(job: Job, backend: ReadyBackends): Promise<void> {
+    if (validationPending(job)) return
     const config = backend.config.config.blocker_validation
     const workspace = job.workspace
     const prior = job.blockerValidation
     if (!config || !workspace || job.status !== "blocked" || job.completion?.retryAt !== undefined ||
-        job.capacity || job.pendingDecision || job.cancellation || job.launch === "admitting") return
-    if (prior?.result?.action === "human_required" &&
-        (job.completion?.headSHA === undefined || prior.headSHA === job.completion.headSHA)) return
+        job.pendingDecision || job.cancellation || job.launch === "admitting") return
     const support = validationSupport(job)
     if (support.kind === "permanent") {
       await this.annotateBlockerValidation(job,
@@ -3802,6 +3913,17 @@ export class TaskfeedEngine {
       return
     }
     if (support.kind !== "eligible") return
+    const stalled = support.stage === "stalled_execution"
+    // A stalled run keeps its existing capacity. Starting a second slot here
+    // would either duplicate the obligation or release a reservation that is
+    // still protecting an active provider run.
+    if (stalled ? !job.capacity : job.capacity !== null) return
+    const stallAt = stalled ? job.stageProgress?.stalledAt : undefined
+    const sameEpisode = stalled
+      ? prior?.stage === "stalled_execution" && prior.stallAt === stallAt
+      : undefined
+    if (prior?.result?.action === "human_required" &&
+        (stalled ? sameEpisode : (job.completion?.headSHA === undefined || prior.headSHA === job.completion.headSHA))) return
     const executor = job.executionContext && backend.executors.agent.forContext?.(job.executionContext, config.agent)
     if (!job.executionContext?.agents[config.agent] || !executor?.submit ||
         (job.execution.type === "agent" && job.execution.name === config.agent)) {
@@ -3809,8 +3931,10 @@ export class TaskfeedEngine {
         "Independent validation is unavailable: the configured validator agent is not usable in the pinned execution context.")
       return
     }
-    const jobs = await this.options.store.list()
-    if (jobs.filter((item) => item.capacity && !isTerminal(item.status)).length >= backend.config.config.scheduler.concurrency) return
+    if (!stalled) {
+      const jobs = await this.options.store.list()
+      if (jobs.filter((item) => item.capacity && !isTerminal(item.status)).length >= backend.config.config.scheduler.concurrency) return
+    }
     let state: Awaited<ReturnType<WorkspaceProvider["state"]>>
     try {
       state = await backend.workspace.state(workspace)
@@ -3818,45 +3942,53 @@ export class TaskfeedEngine {
       // Deterministic retry owns temporary worktree failures; no session starts without a verified candidate.
       return
     }
-    if (!state.exists || !state.clean || !state.headSHA || !/^[0-9a-f]{40}$/u.test(state.headSHA)) return
-    const recorded = job.completion?.headSHA
-    if (recorded !== undefined && !/^[0-9a-f]{40}$/u.test(recorded)) {
+    // A stall diagnosis is read-only: uncommitted implementation work is
+    // expected, so only presence and a full HEAD commit are required.
+    if (stalled) {
+      if (!state.exists || !state.headSHA || !/^[0-9a-f]{40}$/u.test(state.headSHA)) return
+    } else if (!state.exists || !state.clean || !state.headSHA || !/^[0-9a-f]{40}$/u.test(state.headSHA)) {
+      return
+    }
+    const recorded = stalled ? state.headSHA : job.completion?.headSHA
+    if (!stalled && recorded !== undefined && !/^[0-9a-f]{40}$/u.test(recorded)) {
       await this.annotateBlockerValidation(job,
         "Independent validation was refused because the saved candidate is not a full commit SHA.")
       return
     }
-    if (recorded !== undefined && recorded !== state.headSHA) {
+    if (!stalled && recorded !== undefined && recorded !== state.headSHA) {
       await this.annotateBlockerValidation(job,
         "Independent validation was refused because the worktree HEAD no longer matches the saved candidate.")
       return
     }
     const headSHA = recorded ?? state.headSHA
-    if (recorded === undefined) {
+    if (!stalled && recorded === undefined) {
       job = await this.options.store.mutate(job.jobID, (value) => value.completion
         ? { ...value, completion: { ...value.completion, headSHA }, updatedAt: this.now() }
         : value)
     }
-    const sameCandidate = prior?.headSHA === headSHA
-    const attempts = sameCandidate ? prior.attempts : 0
-    if (sameCandidate && prior.nextAttemptAt !== undefined && this.now() < prior.nextAttemptAt) return
+    const matching = stalled ? sameEpisode === true : prior?.headSHA === headSHA
+    const attempts = matching && prior ? prior.attempts : 0
+    if (matching && prior?.nextAttemptAt !== undefined && this.now() < prior.nextAttemptAt) return
     if (attempts >= config.max_attempts) {
       await this.annotateBlockerValidation(job,
         `Independent validation budget is exhausted after ${attempts} of ${config.max_attempts} attempts.`)
       return
     }
     if (!(await this.options.leader.isLeader())) return
-    if (!(await this.acquire(job, "active"))) return
+    if (!stalled && !(await this.acquire(job, "active"))) return
     const startedAt = this.now()
     const validation = {
       agent: config.agent, headSHA, attempts: attempts + 1,
       startedAt, deadlineAt: startedAt + config.timeout_seconds * 1_000, originalAction: job.blocker?.action,
+      stage: support.stage,
+      ...(stallAt === undefined ? {} : { stallAt }),
     }
     const current = await this.options.store.mutate(job.jobID, (value) => ({
       ...value,
       blockerValidation: validation,
       blocker: value.blocker ? {
         ...value.blocker,
-        action: `Independent validation (${support.stage}) is running attempt ${validation.attempts} of ${config.max_attempts}; capacity is reserved.`,
+        action: `Independent validation (${support.stage}) is running attempt ${validation.attempts} of ${config.max_attempts}; ${stalled ? "capacity remains reserved" : "capacity is reserved"}.`,
       } : null,
     }))
     const jobID = `${job.jobID}-validator`
@@ -3871,7 +4003,20 @@ export class TaskfeedEngine {
       }))
     } catch (error) {
       if (!(error instanceof PreAdmissionError)) {
-        await this.markAmbiguous(current)
+        if (stalled) {
+          const fence = validationFence(current)
+          if (fence) {
+            // The execution capacity belongs to the active run, not to this
+            // read-only diagnosis; never mark it ambiguous from here.
+            await this.finishBlockerValidation(fence, {
+              action: "human_required",
+              reason: "The read-only validator admission was ambiguous. The stalled execution keeps its capacity reservation.",
+              evidence: [],
+            })
+          }
+        } else {
+          await this.markAmbiguous(current)
+        }
         return
       }
       const fence = validationFence(current)
@@ -3907,6 +4052,7 @@ export class TaskfeedEngine {
     const workspace = job.workspace
     const jobID = `${job.jobID}-validator`
     const attempt = validation.attempts
+    const stalled = validation.stage === "stalled_execution"
     const recovered = !validation.sessionID || !validation.promptMessageID
       ? await withTimeout(executor.recover?.({ jobID, workspace, attempt }) ?? Promise.resolve(undefined), PROVIDER_TIMEOUT_MS, "Blocker validator recovery")
         .catch(() => undefined)
@@ -3916,11 +4062,21 @@ export class TaskfeedEngine {
       if ((this.now() >= validation.deadlineAt || cancel) && job.capacity?.state !== "ambiguous") {
         const latest = await this.options.store.get(job.jobID)
         if (latest && isCurrentValidationAttempt(latest, fence) && latest.capacity?.state !== "ambiguous") {
-          await this.blockAmbiguous(latest, {
-            code: latest.blocker?.code ?? "publication_failed",
-            message: latest.blocker?.message ?? "The validator could not be reconciled",
-            action: "The validator session could not be verified using its saved job and attempt. Inspect OpenCode before retrying. Capacity is retained.",
-          })
+          if (stalled) {
+            // The stalled execution still owns this capacity; only the
+            // validator's diagnosis is unavailable.
+            await this.finishBlockerValidation(fence, {
+              action: "human_required",
+              reason: "The read-only validator session could not be reconciled. The stalled execution keeps its capacity reservation.",
+              evidence: [],
+            })
+          } else {
+            await this.blockAmbiguous(latest, {
+              code: latest.blocker?.code ?? "publication_failed",
+              message: latest.blocker?.message ?? "The validator could not be reconciled",
+              action: "The validator session could not be verified using its saved job and attempt. Inspect OpenCode before retrying. Capacity is retained.",
+            })
+          }
         }
       }
       return
@@ -3938,7 +4094,18 @@ export class TaskfeedEngine {
       }), PROVIDER_TIMEOUT_MS, "Blocker validator prompt").catch(() => undefined)
       if (!admitted?.promptMessageID) {
         const latest = await this.options.store.get(job.jobID)
-        if (latest && isCurrentValidationAttempt(latest, fence)) await this.markAmbiguous(latest)
+        if (!latest || !isCurrentValidationAttempt(latest, fence)) return
+        if (stalled) {
+          if (this.now() >= validation.deadlineAt) {
+            await this.finishBlockerValidation(fence, {
+              action: "human_required",
+              reason: "The read-only validator prompt could not be admitted before its deadline. The stalled execution keeps its capacity reservation.",
+              evidence: [],
+            })
+          }
+          return
+        }
+        await this.markAmbiguous(latest)
         return
       }
       promptMessageID = admitted.promptMessageID
@@ -3987,7 +4154,17 @@ export class TaskfeedEngine {
     const latest = await this.options.store.get(job.jobID)
     if (!latest || !isCurrentValidationAttempt(latest, fence)) return
     if (!observation || !this.provesInactive(observation)) {
-      if (overdue && latest.capacity?.state !== "ambiguous") await this.markAmbiguous(latest)
+      if (overdue && latest.capacity?.state !== "ambiguous") {
+        if (stalled) {
+          await this.finishBlockerValidation(fence, {
+            action: "human_required",
+            reason: "The read-only validator did not stop before its deadline. The stalled execution keeps its capacity reservation.",
+            evidence: [],
+          })
+        } else {
+          await this.markAmbiguous(latest)
+        }
+      }
       return
     }
     const outcome = observation.state === "completed" && !cancel
@@ -3999,6 +4176,7 @@ export class TaskfeedEngine {
   private async finishBlockerValidation(fence: ValidationFence, result: ReturnType<typeof validationOutcome>): Promise<void> {
     const latest = await this.options.store.get(fence.jobID)
     if (!latest || !isCurrentValidationAttempt(latest, fence)) return
+    const retainCapacity = latest.blockerValidation?.stage === "stalled_execution"
     const refusal = this.validationRetryRefusal(latest)
     const outcome = result.action === "retry" && refusal
       ? {
@@ -4007,7 +4185,9 @@ export class TaskfeedEngine {
           evidence: result.evidence,
         }
       : result
-    if (!(await this.releaseCapacity(latest))) return
+    // A stalled validator never owned a separate slot and never proves the run
+    // inactive, so it must not release the execution's existing reservation.
+    if (!retainCapacity && !(await this.releaseCapacity(latest))) return
     const nextAttemptAt = outcome.action === "retry"
       ? this.validationBackoffAt(fence.jobID, fence.attempts)
       : undefined
@@ -4017,7 +4197,7 @@ export class TaskfeedEngine {
       // must not consume a newer attempt's reservation.
       if (!validation || validation.result || validation.attempts !== fence.attempts ||
           validation.headSHA !== fence.headSHA) return value
-      if (value.capacity !== null) return value
+      if (!retainCapacity && value.capacity !== null) return value
       return {
         ...value,
         blockerValidation: { ...validation, result: outcome, nextAttemptAt },
@@ -4040,10 +4220,13 @@ export class TaskfeedEngine {
     if (job.pendingDecision) return "A review decision is pending."
     if (job.launch === "admitting") return "Execution admission is in progress."
     if (job.capacity?.state === "ambiguous") return "Capacity is ambiguous."
-    if (!job.completion?.headSHA || job.blockerValidation?.headSHA !== job.completion.headSHA) return "The saved candidate changed."
     const support = validationSupport(job)
     if (support.kind === "permanent") return support.reason
     if (support.kind !== "eligible") return "This blocker is no longer eligible for independent validation."
+    if (support.stage === "stalled_execution") {
+      return "A stalled execution cannot be replayed automatically; only provider-side progress resumes it."
+    }
+    if (!job.completion?.headSHA || job.blockerValidation?.headSHA !== job.completion.headSHA) return "The saved candidate changed."
     return undefined
   }
 

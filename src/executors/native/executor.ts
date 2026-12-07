@@ -172,7 +172,15 @@ export class NativeExecutor implements Executor {
     }
     const allMessages = input.promptMessageID ? await this.bridge.messages(session.id) : undefined
     const promptObserved = allMessages?.some((message) => message.id === input.promptMessageID)
-    const ref = { sessionID: session.id, ...(promptObserved === undefined ? {} : { promptObserved }) }
+    const ref = {
+      sessionID: session.id,
+      // Provider-side work only: message count plus token usage. Heartbeats
+      // and Taskfeed's own writes never change this fingerprint.
+      ...(allMessages === undefined ? {} : {
+        progress: `${allMessages.length}:${session.tokens?.input ?? 0}:${session.tokens?.output ?? 0}`,
+      }),
+      ...(promptObserved === undefined ? {} : { promptObserved }),
+    }
     const permissions = await this.bridge.permissions(input.sessionID)
     if (permissions.length > 0) {
       const first = permissions[0]!

@@ -210,6 +210,22 @@ describe("Flowgraph trusted execution context", () => {
     expect(outside.calls).toContain("cancelRun")
   })
 
+  it("exposes monotonic provider progress for stall detection", async () => {
+    const fake = client()
+    const instance = await executor({ client: fake })
+    await instance.validate({ name: "wf", canonicalDirectory: canonical })
+    const running = await instance.inspect({ jobID: "job_1", runID: "run_1", workspaceDirectory: worktree })
+    expect(running).toMatchObject({ state: "running", progress: "1:0:0" })
+
+    fake.getRun = async () => ({
+      run: { runID: "run_1", workflowID: "wf", status: "running", revision: 2, runSessionID: "sess_1", steps: [], usage: { output: 5 } },
+      currentSteps: [],
+      pendingPermissions: [],
+    })
+    const advanced = await instance.inspect({ jobID: "job_1", runID: "run_1", workspaceDirectory: worktree })
+    expect(advanced).toMatchObject({ state: "running", progress: "2:0:5" })
+  })
+
   it("maps a provider-exposed content artifact into the external gate contract", async () => {
     const fake = client()
     const content = "Technical plan"

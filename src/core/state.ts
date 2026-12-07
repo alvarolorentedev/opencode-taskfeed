@@ -43,9 +43,15 @@ export function transition(
   }
   if (!canTransition(job.status, to)) throw new InvalidTransition(job.status, to)
   const event = { at, status: to, message: message.slice(0, 500) }
+  // Progress evidence belongs to an active attempt only; a queued retry or a
+  // terminal state must not inherit it.
+  const progress = to === "queued" || to === "completed" || to === "cancelled" || to === "failed"
+    ? { stageProgress: undefined }
+    : {}
   return JobSchema.parse({
     ...job,
     ...patch,
+    ...progress,
     status: to,
     revision: job.revision + 1,
     updatedAt: at,
@@ -184,6 +190,17 @@ export function toJobView(job: Job, queueReason: string | null = null): JobView 
     pendingDecision: job.pendingDecision,
     blocker: job.blocker,
     cancellation: job.cancellation,
+    progress: job.stageProgress
+      ? {
+          stage: job.stageProgress.stage,
+          attempt: job.stageProgress.attempt,
+          startedAt: job.stageProgress.startedAt,
+          lastProgressAt: job.stageProgress.at,
+          lastObservedAt: job.executionRef?.lastObservedAt ?? null,
+          stalledAt: job.stageProgress.stalledAt ?? null,
+          thresholdSeconds: job.stageProgress.thresholdSeconds ?? null,
+        }
+      : null,
     queueReason,
     labels: [job.task.repository, ...job.labels.applied],
     createdAt: job.createdAt,

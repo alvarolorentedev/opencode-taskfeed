@@ -75,6 +75,35 @@ export function jobCardSummary(job: JobView): string {
   return job.status === "paused" ? "Paused" : job.status
 }
 
+export function formatDuration(ms: number): string {
+  const seconds = Math.max(0, Math.floor(ms / 1_000))
+  if (seconds < 60) return `${seconds}s`
+  const minutes = Math.floor(seconds / 60)
+  if (minutes < 60) return `${minutes}m`
+  const hours = Math.floor(minutes / 60)
+  if (hours < 24) return minutes % 60 === 0 ? `${hours}h` : `${hours}h ${minutes % 60}m`
+  const days = Math.floor(hours / 24)
+  return hours % 24 === 0 ? `${days}d` : `${days}d ${hours % 24}h`
+}
+
+/** Live stage/inactivity/contact ages for status surfaces. */
+export function progressSummary(job: JobView, now = Date.now()): string | undefined {
+  const progress = job.progress
+  if (!progress) return undefined
+  const contact = progress.lastObservedAt === null
+    ? "provider contact unknown"
+    : `provider contact ${formatDuration(now - progress.lastObservedAt)} ago`
+  // A stall marker is only meaningful while the stage-stall blocker owns the
+  // job; a stale record from a finished episode must not colour the status.
+  if (job.status === "blocked" && job.blocker?.code === "stage_stalled" && progress.stalledAt !== null) {
+    const threshold = progress.thresholdSeconds === null
+      ? "configured threshold"
+      : `threshold ${formatDuration(progress.thresholdSeconds * 1_000)}`
+    return `Stalled in ${progress.stage} attempt ${progress.attempt} · no progress ${formatDuration(now - progress.lastProgressAt)} · ${contact} · ${threshold}`
+  }
+  return `${progress.stage} attempt ${progress.attempt} · last progress ${formatDuration(now - progress.lastProgressAt)} ago · ${contact}`
+}
+
 /** GitHub issue text is untrusted and must not inject terminal controls. */
 export function terminalText(value: string): string {
   return value

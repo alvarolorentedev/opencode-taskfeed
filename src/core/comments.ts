@@ -1,4 +1,4 @@
-import type { ExecutionEvidence, Gate, Job } from "./types.js"
+import type { ExecutionEvidence, Gate, Job, JobView, StageProgress } from "./types.js"
 import { approvalCommand, changesCommand, outcomeCommand } from "./approval.js"
 
 function quote(value: string, max = 6_000): string {
@@ -161,10 +161,41 @@ export function resultComment(input: {
   ].join("\n")
 }
 
-export function blockerDetails(job: Pick<Job, "blocker" | "capacity" | "status"> & { lastError?: string | null }, hasExecution: boolean): string[] {
+function iso(at: number): string {
+  return new Date(at).toISOString()
+}
+
+function stallProgress(job: {
+  stageProgress?: StageProgress
+  progress?: JobView["progress"]
+}): Pick<StageProgress, "stage" | "attempt" | "at" | "stalledAt" | "thresholdSeconds"> | undefined {
+  if (job.stageProgress) {
+    return {
+      stage: job.stageProgress.stage,
+      attempt: job.stageProgress.attempt,
+      at: job.stageProgress.at,
+      stalledAt: job.stageProgress.stalledAt,
+      thresholdSeconds: job.stageProgress.thresholdSeconds,
+    }
+  }
+  const progress = job.progress
+  if (!progress) return undefined
+  return {
+    stage: progress.stage,
+    attempt: progress.attempt,
+    at: progress.lastProgressAt,
+    stalledAt: progress.stalledAt ?? undefined,
+    thresholdSeconds: progress.thresholdSeconds ?? undefined,
+  }
+}
+
+export function blockerDetails(
+  job: Pick<Job, "blocker" | "capacity" | "status"> & { lastError?: string | null; stageProgress?: StageProgress; progress?: JobView["progress"] },
+  hasExecution: boolean,
+): string[] {
   const blocker = job.blocker
   if (!blocker && job.status !== "blocked" && job.status !== "failed") return []
-  return [
+  const details = [
     `[${blocker?.code ?? job.status}] ${blocker?.message ?? job.lastError ?? "Execution needs attention."}`,
     job.capacity
       ? `Capacity reservation: ${job.capacity.state}; execution may still be active.`
@@ -173,6 +204,17 @@ export function blockerDetails(job: Pick<Job, "blocker" | "capacity" | "status">
         : "Capacity reservation: none. No execution reference was recorded.",
     `Next action: ${blocker?.action ?? "Inspect the saved outcome with /taskfeed-recover, then resume if inactivity is confirmed."}`,
   ]
+  // Absolute timestamps keep the single blocker comment idempotent across ticks.
+  const stall = blocker?.code === "stage_stalled" ? stallProgress(job) : undefined
+  if (stall) {
+    details.push(
+      `Stage: ${stall.stage} (attempt ${stall.attempt})`,
+      `Last meaningful progress: ${iso(stall.at)}`,
+      ...(stall.stalledAt === undefined ? [] : [`Stalled since: ${iso(stall.stalledAt)}`]),
+      ...(stall.thresholdSeconds === undefined ? [] : [`Stall threshold: ${stall.thresholdSeconds}s`]),
+    )
+  }
+  return details
 }
 
 export function blockerComment(job: Job): string {
