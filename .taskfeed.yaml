@@ -19,7 +19,7 @@ execution:
 scheduler:
   enabled: true
   poll_interval_seconds: 300
-  concurrency: 4
+  concurrency: 2
 
 workspace:
   isolation: worktree
