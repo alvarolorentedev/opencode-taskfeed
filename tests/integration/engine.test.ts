@@ -2041,6 +2041,79 @@ describe("scheduler and approval flows", () => {
     expect(validator.submits).toBe(1)
   })
 
+  it("ignores a delayed validator completion after a newer attempt and reservation exist", async () => {
+    const executor = workflowWithValidator()
+    const validator = new FakeExecutor("agent")
+    const base = await setup({ execution: "workflow", executor, validator })
+    base.workspace.stateValue.headSHA = "1".repeat(40)
+    await base.engine.tick()
+    executor.state = { state: "completed", runID: executor.runID }
+    base.publisher.failure = { status: "failed", error: "GitHub unavailable after a retry" }
+    await base.engine.tick()
+    await base.engine.tick()
+    const pending = (await base.store.list())[0]!
+    expect(pending.blockerValidation).toMatchObject({ attempts: 1 })
+    expect(pending.capacity?.state).toBe("active")
+    const oldReservation = pending.capacity!
+
+    let replacement: Awaited<ReturnType<typeof base.capacity.acquire>>
+    let delayed = false
+    const original = validator.inspect.bind(validator)
+    validator.inspect = async (input) => {
+      if (delayed) return await original(input)
+      delayed = true
+      // Another scheduler finishes attempt 1 and starts attempt 2 while this
+      // observation is delayed between inspection and completion.
+      expect(await base.capacity.release({
+        projectKey: "project",
+        jobID: pending.jobID,
+        token: oldReservation.token,
+        generation: oldReservation.generation,
+      })).toBe(true)
+      replacement = await base.capacity.acquire({ projectKey: "project", jobID: pending.jobID, state: "active" })
+      expect(replacement).toBeDefined()
+      await base.store.mutate(pending.jobID, (current) => ({
+        ...current,
+        capacity: replacement
+          ? { token: replacement.token, generation: replacement.generation, state: replacement.state }
+          : null,
+        blockerValidation: {
+          ...current.blockerValidation!,
+          attempts: current.blockerValidation!.attempts + 1,
+          sessionID: "sess_replacement",
+          promptMessageID: "msg_replacement",
+        },
+      }))
+      return { state: "completed", summary: JSON.stringify({ action: "retry", reason: "Stale diagnosis", evidence: [] }) }
+    }
+    await base.engine.tick()
+
+    const after = (await base.store.get(pending.jobID))!
+    expect(after.blockerValidation).toMatchObject({
+      attempts: 2,
+      sessionID: "sess_replacement",
+      promptMessageID: "msg_replacement",
+    })
+    expect(after.blockerValidation?.result).toBeUndefined()
+    expect(after.capacity).toEqual({ token: replacement!.token, generation: replacement!.generation, state: "active" })
+    expect(after.completion?.retryAt).toBeUndefined()
+    expect(after.blocker?.action).not.toContain("Stale diagnosis")
+    expect(await base.capacity.snapshot()).toMatchObject({ used: 1, slots: [{ token: replacement!.token }] })
+    expect(validator.starts).toBe(1)
+    expect(validator.submits).toBe(1)
+    expect(executor.starts).toBe(1)
+
+    // The newer attempt still finishes normally and releases its own reservation.
+    validator.state = { state: "completed", summary: JSON.stringify({ action: "retry", reason: "Fresh diagnosis", evidence: [] }) }
+    await base.engine.tick()
+    const finished = (await base.store.get(pending.jobID))!
+    expect(finished.blockerValidation).toMatchObject({ attempts: 2, result: { action: "retry", reason: "Fresh diagnosis" } })
+    expect(finished.capacity).toBeNull()
+    expect(await base.capacity.snapshot()).toMatchObject({ used: 0 })
+    expect(validator.starts).toBe(1)
+    expect(validator.submits).toBe(1)
+  })
+
   it("reconciles an externally merged PR during saved rework without executing or publishing again", async () => {
     const base = await setup({ execution: "workflow", publication: true })
     await base.engine.tick()

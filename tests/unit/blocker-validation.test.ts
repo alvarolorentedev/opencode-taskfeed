@@ -2,6 +2,8 @@ import { describe, expect, it } from "vitest"
 import { JobSchema, type Job } from "../../src/core/types.js"
 import { createJob } from "../../src/core/state.js"
 import {
+  isCurrentValidationAttempt,
+  validationFence,
   validationOutcome,
   validationPrompt,
   validationSupport,
@@ -113,6 +115,61 @@ describe("blocker validation support", () => {
 
   it("needs a blocker to validate", () => {
     expect(validationSupport(fixture({ blocker: null }))).toEqual({ kind: "not_applicable" })
+  })
+})
+
+describe("blocker validation attempt fence", () => {
+  function pending(patch: Partial<Job> = {}): Job {
+    return fixture({
+      blockerValidation: {
+        agent: "diagnose",
+        headSHA: candidate,
+        attempts: 2,
+        startedAt: 1,
+        deadlineAt: 1_000,
+      },
+      capacity: { token: "token-a", generation: 3, state: "active" },
+      ...patch,
+    })
+  }
+
+  it("binds a pending attempt to its reserved capacity", () => {
+    const job = pending()
+    const fence = validationFence(job)
+    expect(fence).toEqual({
+      jobID: "job_1",
+      attempts: 2,
+      headSHA: candidate,
+      capacity: { token: "token-a", generation: 3 },
+    })
+    expect(isCurrentValidationAttempt(job, fence!)).toBe(true)
+    expect(isCurrentValidationAttempt(undefined, fence!)).toBe(false)
+  })
+
+  it.each<[string, (job: Job) => Job]>([
+    ["the attempt advanced", (job) => ({ ...job, blockerValidation: { ...job.blockerValidation!, attempts: 3 } })],
+    ["the candidate changed", (job) => ({ ...job, blockerValidation: { ...job.blockerValidation!, headSHA: "2".repeat(40) } })],
+    ["a result was recorded", (job) => ({
+      ...job,
+      blockerValidation: {
+        ...job.blockerValidation!,
+        result: { action: "retry" as const, reason: "done", evidence: [] },
+      },
+    })],
+    ["the reservation token changed", (job) => ({ ...job, capacity: { ...job.capacity!, token: "token-b" } })],
+    ["the reservation generation changed", (job) => ({ ...job, capacity: { ...job.capacity!, generation: 4 } })],
+    ["the reservation disappeared", (job) => ({ ...job, capacity: null })],
+  ])("rejects a stale record when %s", (_label, change) => {
+    const job = pending()
+    expect(isCurrentValidationAttempt(change(job), validationFence(job)!)).toBe(false)
+  })
+
+  it("matches a missing reservation only while the attempt is pending", () => {
+    const crashed = pending({ capacity: null })
+    const fence = validationFence(crashed)!
+    expect(fence.capacity).toBeNull()
+    expect(isCurrentValidationAttempt(crashed, fence)).toBe(true)
+    expect(isCurrentValidationAttempt(pending(), fence)).toBe(false)
   })
 })
 

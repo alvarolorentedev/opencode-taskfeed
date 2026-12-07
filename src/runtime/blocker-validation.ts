@@ -41,6 +41,37 @@ export function validationPending(job: Job): boolean {
   return job.blockerValidation !== undefined && job.blockerValidation.result === undefined
 }
 
+/** Identity of the validator attempt that owns the job, including its reservation. */
+export type ValidationFence = {
+  jobID: string
+  attempts: number
+  headSHA: string
+  /** Null covers the release-before-result crash window; it only matches a stored null. */
+  capacity: { token: string; generation: number } | null
+}
+
+export function validationFence(job: Job): ValidationFence | undefined {
+  const validation = job.blockerValidation
+  if (!validation) return undefined
+  return {
+    jobID: job.jobID,
+    attempts: validation.attempts,
+    headSHA: validation.headSHA,
+    capacity: job.capacity ? { token: job.capacity.token, generation: job.capacity.generation } : null,
+  }
+}
+
+export function isCurrentValidationAttempt(job: Job | undefined, fence: ValidationFence): boolean {
+  if (!job || job.jobID !== fence.jobID) return false
+  const validation = job.blockerValidation
+  if (!validation || validation.result !== undefined) return false
+  if (validation.attempts !== fence.attempts || validation.headSHA !== fence.headSHA) return false
+  if (!job.capacity) return fence.capacity === null
+  return fence.capacity !== null &&
+    job.capacity.token === fence.capacity.token &&
+    job.capacity.generation === fence.capacity.generation
+}
+
 /** The validator submits in a worktree, so it needs only durable job identity — never live issue content. */
 export function validationTask(job: Job): IssueTask {
   return {
