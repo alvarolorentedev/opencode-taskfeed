@@ -873,6 +873,31 @@ describe("scheduler and approval flows", () => {
     expect((await engine.snapshot()).scheduler.lastError).toBeNull()
   })
 
+  it("reconciles an existing trusted-context block after the runtime is corrected without starting another attempt", async () => {
+    const { engine, executor, store, capacity } = await setup({ execution: "workflow" })
+    await engine.tick()
+    const admitted = (await store.list())[0]!
+    expect(admitted).toMatchObject({ status: "running", attempts: 1 })
+
+    executor.state = {
+      state: "blocked",
+      runID: executor.runID,
+      error: { code: "trusted_context_changed", message: "Taskfeed runtime changed" },
+    }
+    await engine.tick()
+    const blocked = (await store.get(admitted.jobID))!
+    expect(blocked).toMatchObject({ status: "blocked", attempts: 1, blocker: { code: "trusted_context_changed" } })
+    expect((await capacity.snapshot()).ambiguous).toBe(1)
+
+    executor.state = { state: "running", runID: executor.runID }
+    await engine.tick()
+    const recovered = (await store.get(admitted.jobID))!
+    expect(recovered).toMatchObject({ status: "running", attempts: 1, executionRef: { runID: executor.runID } })
+    expect(recovered.workspace).toEqual(admitted.workspace)
+    expect(executor.starts).toBe(1)
+    expect((await capacity.snapshot()).used).toBe(1)
+  })
+
   it("recovers an inactive blocked execution, preserves its history and releases capacity", async () => {
     const { engine, executor, store, capacity } = await setup({ execution: "agent" })
     await engine.tick()

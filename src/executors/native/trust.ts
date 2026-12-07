@@ -2,13 +2,22 @@ import { lstat, readdir, readFile } from "node:fs/promises"
 import path from "node:path"
 import type { ExecutionContext } from "../../core/types.js"
 import { stableHash } from "../../util/ids.js"
+import { PLUGIN_ID, PLUGIN_NAME } from "../../version.js"
 
 export interface TrustedContextSnapshot extends Omit<ExecutionContext, "workflowHash"> {
   readonly agentDefinitions?: Readonly<Record<string, unknown>>
 }
 
 export function contextDigests(snapshot: TrustedContextSnapshot): Omit<ExecutionContext, "workflowHash"> {
-  return { agents: snapshot.agents, plugins: snapshot.plugins, configHash: snapshot.configHash }
+  return { agents: snapshot.agents, plugins: executionPluginDigests(snapshot.plugins), configHash: snapshot.configHash }
+}
+
+/** Taskfeed owns orchestration, not the policy of the job it admitted. */
+export function executionPluginDigests(plugins: Readonly<Record<string, string>>): Record<string, string> {
+  return Object.fromEntries(Object.entries(plugins).filter(([id]) => {
+    const packageID = id.startsWith("package:") ? id.slice("package:".length) : id
+    return id !== PLUGIN_ID && packageID !== PLUGIN_NAME && !packageID.startsWith(`${PLUGIN_NAME}@`)
+  }))
 }
 
 export interface TrustedContextProvider {

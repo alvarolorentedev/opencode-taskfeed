@@ -3,10 +3,10 @@ import { ConsoleLogger } from "./util/logger.js"
 import { registerServerCommands } from "./runtime/server-commands.js"
 import { TaskfeedRpc } from "./rpc.js"
 import { TaskfeedService } from "./runtime/service.js"
-import { PLUGIN_NAME, PLUGIN_VERSION } from "./version.js"
+import { PLUGIN_ID, PLUGIN_NAME, PLUGIN_VERSION } from "./version.js"
 
 export default Plugin.define({
-  id: "taskfeed",
+  id: PLUGIN_ID,
   async setup(ctx) {
     const logger = new ConsoleLogger()
     let emitChanged: ((data: { at: number }) => Promise<void>) | undefined

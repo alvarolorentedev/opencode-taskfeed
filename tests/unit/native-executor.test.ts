@@ -10,7 +10,7 @@ import type {
 import { OpenCodeNativeBridge } from "../../src/executors/native/bridge.js"
 import { NativeExecutor } from "../../src/executors/native/executor.js"
 import { PreAdmissionError } from "../../src/core/ports.js"
-import type { IssueTask, Workspace } from "../../src/core/types.js"
+import type { ExecutionContext, IssueTask, Workspace } from "../../src/core/types.js"
 import { MemoryLogger } from "../helpers/memory.js"
 
 const task: IssueTask = {
@@ -351,6 +351,40 @@ describe("native executor idempotency", () => {
       execution: { type: "agent", name: "build" },
       attempt: 1,
     })).rejects.toThrow(/execution context no longer matches/)
+  })
+
+  it("resumes an existing native job when only Taskfeed's plugin version changed", async () => {
+    const bridge = new FakeBridge()
+    let taskfeedVersion = "plugin-v1"
+    const trust = {
+      snapshot: async () => ({
+        agents: { build: "agent" },
+        plugins: { taskfeed: taskfeedVersion, review: "review-plugin" },
+        configHash: "config",
+      }),
+      configSnapshot: async () => "config",
+    }
+    const runtime = new NativeExecutor(bridge, new MemoryLogger(), trust)
+    await runtime.validate({ name: "build", canonicalDirectory: "/tmp/canonical" })
+    const oldContext: ExecutionContext = {
+      agents: { build: "agent" },
+      plugins: { taskfeed: "plugin-v1", review: "review-plugin" },
+      configHash: "config",
+    }
+
+    taskfeedVersion = "plugin-v2"
+    const existingJob = runtime.forContext(oldContext)
+    const session = await existingJob.start({
+      jobID: "job1",
+      task,
+      workspace,
+      prompt: "continue the existing work",
+      idempotencyKey: "idem",
+      execution: { type: "agent", name: "build" },
+      attempt: 1,
+    })
+    expect(session.sessionID).toBe("sess_1")
+    expect(bridge.sessions).toHaveLength(1)
   })
 
   it("activates the worktree and validates the agent there before creating a session", async () => {

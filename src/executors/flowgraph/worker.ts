@@ -7,7 +7,7 @@ import { FileMutex, isLockOwnerCurrent, projectLockPath, taskfeedRoot } from "..
 import { stableHash, uuid } from "../../util/ids.js"
 import type { TrustedContextSnapshot } from "../native/bridge.js"
 import { PreAdmissionError, type CapacityPort } from "../../core/ports.js"
-import { changedKeys, contextDigests } from "../native/trust.js"
+import { changedKeys, contextDigests, executionPluginDigests } from "../native/trust.js"
 import { JobSchema } from "../../core/types.js"
 
 const TrustSnapshot = z
@@ -115,7 +115,7 @@ function requestIdentity(input: unknown): RegExpExecArray | null {
 function sameTrust(left: TrustedContextSnapshot, right: TrustedContextSnapshot): boolean {
   return (
     changedKeys(left.agents, right.agents).length === 0 &&
-    changedKeys(left.plugins, right.plugins).length === 0 &&
+    changedKeys(executionPluginDigests(left.plugins), executionPluginDigests(right.plugins)).length === 0 &&
     left.configHash === right.configHash
   )
 }

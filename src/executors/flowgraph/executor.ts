@@ -13,7 +13,7 @@ import type {
 } from "../../core/types.js"
 import type { Logger } from "../../util/logger.js"
 import { stableHash } from "../../util/ids.js"
-import { changedKeys, contextDigests, type TrustedContextProvider, type TrustedContextSnapshot } from "../native/trust.js"
+import { changedKeys, contextDigests, executionPluginDigests, type TrustedContextProvider, type TrustedContextSnapshot } from "../native/trust.js"
 import type { FlowgraphRpcDefinition, FlowgraphRun, FlowgraphRunDetail, FlowgraphStep } from "./rpc.js"
 import { workflowObjective } from "./objective.js"
 
@@ -131,7 +131,7 @@ export class FlowgraphExecutor implements Executor {
       client: this.client, sessions: this.sessions, trust: this.trust,
       logger: this.logger, verificationTimeoutMs: this.verificationTimeoutMs,
     })
-    executor.trusted = context
+    executor.trusted = contextDigests(context)
     if (context.workflowHash) executor.validatedWorkflowHashes.set(name, context.workflowHash)
     return executor
   }
@@ -265,7 +265,7 @@ export class FlowgraphExecutor implements Executor {
         error: {
           code: "trusted_context_changed",
           message: errorText(error),
-          action: "Restore the worktree's authorized agent and plugin versions before resuming this workflow.",
+          action: "Restore the listed agent/plugin definitions or compare opencode.json, opencode.jsonc and .opencode policy files with the canonical checkout before resuming.",
         },
       }
     }
@@ -581,10 +581,13 @@ export class FlowgraphExecutor implements Executor {
     }
     if (current.configHash !== this.trusted.configHash) {
       throw new FlowgraphIsolationError(
-        "Worktree executable policy no longer matches the authorized configuration",
+        "Worktree executable policy no longer matches the authorized configuration. Compare opencode.json, opencode.jsonc and .opencode files with the canonical checkout.",
       )
     }
-    const pluginDiff = changedKeys(this.trusted.plugins, current.plugins).sort()
+    const pluginDiff = changedKeys(
+      executionPluginDigests(this.trusted.plugins),
+      executionPluginDigests(current.plugins),
+    ).sort()
     if (pluginDiff.length > 0) {
       throw new FlowgraphIsolationError(
         `Plugin configuration at the worktree location does not match the authorized configuration (${pluginDiff.slice(0, 10).join(", ")})`,
@@ -596,7 +599,7 @@ export class FlowgraphExecutor implements Executor {
     if (!this.trusted) throw new FlowgraphIsolationError("Taskfeed has no canonical trusted execution snapshot")
     if (await this.trust.configSnapshot(directory) !== this.trusted.configHash) {
       throw new FlowgraphIsolationError(
-        "Worktree executable policy differs from the authorized snapshot before location activation. Inspect opencode.json(c) and .opencode in the assigned worktree.",
+        "Worktree executable policy differs from the authorized snapshot before location activation. Compare opencode.json, opencode.jsonc and .opencode files with the canonical checkout.",
       )
     }
     await this.sessions.ensureLocation(directory)

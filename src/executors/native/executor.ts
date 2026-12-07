@@ -15,7 +15,7 @@ import type {
 import type { Logger } from "../../util/logger.js"
 import type { NativeBridge, NativeMessage, NativeSession } from "./bridge.js"
 import { buildNativePrompt } from "./prompt.js"
-import { changedKeys, contextDigests, type TrustedContextProvider, type TrustedContextSnapshot } from "./trust.js"
+import { changedKeys, contextDigests, executionPluginDigests, type TrustedContextProvider, type TrustedContextSnapshot } from "./trust.js"
 
 const AGENT_READY_TIMEOUT_MS = 10_000
 
@@ -25,9 +25,9 @@ function errorText(error: unknown): string {
 
 function snapshotDifference(active: TrustedContextSnapshot, trusted: TrustedContextSnapshot): string[] {
   const differences: string[] = []
-  if (active.configHash !== trusted.configHash) differences.push("executable policy")
+  if (active.configHash !== trusted.configHash) differences.push("executable policy (opencode.json, opencode.jsonc, .opencode/**)")
   differences.push(...changedKeys(active.agents, trusted.agents).map((key) => `agent:${key}`))
-  differences.push(...changedKeys(active.plugins, trusted.plugins).map((key) => `plugin:${key}`))
+  differences.push(...changedKeys(executionPluginDigests(active.plugins), executionPluginDigests(trusted.plugins)).map((key) => `plugin:${key}`))
   return differences
 }
 
@@ -58,7 +58,7 @@ export class NativeExecutor implements Executor {
 
   forContext(context: ExecutionContext): NativeExecutor {
     const executor = new NativeExecutor(this.bridge, this.logger, this.trust)
-    executor.trusted = context
+    executor.trusted = { ...context, plugins: executionPluginDigests(context.plugins) }
     return executor
   }
 

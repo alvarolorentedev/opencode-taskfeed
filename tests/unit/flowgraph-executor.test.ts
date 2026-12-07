@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest"
 import { FlowgraphExecutor } from "../../src/executors/flowgraph/executor.js"
 import type { TrustedContextSnapshot } from "../../src/executors/native/bridge.js"
-import type { IssueTask, Workspace } from "../../src/core/types.js"
+import type { ExecutionContext, IssueTask, Workspace } from "../../src/core/types.js"
 import { PreAdmissionError } from "../../src/core/ports.js"
 import { MemoryLogger } from "../helpers/memory.js"
 import { stableHash } from "../../src/util/ids.js"
@@ -29,7 +29,11 @@ const workspace: Workspace = {
   strategy: "git",
   createdAt: 1,
 }
-const trusted: TrustedContextSnapshot = { agents: { build: "agent" }, plugins: { taskfeed: "plugin" }, configHash: "config" }
+const trusted: TrustedContextSnapshot = {
+  agents: { build: "agent" },
+  plugins: { taskfeed: "plugin-v1", flowgraph: "flowgraph-plugin" },
+  configHash: "config",
+}
 
 function client(input: { hash?: string; sessionDirectory?: string; workflowID?: string } = {}) {
   const calls: string[] = []
@@ -168,7 +172,7 @@ describe("Flowgraph trusted execution context", () => {
       configSnapshot: async (directory) => (directory === canonical ? "config" : "changed"),
     })
     await instance.validate({ name: "wf", canonicalDirectory: canonical })
-    await expect(start(instance)).rejects.toThrow(/executable policy differs/)
+    await expect(start(instance)).rejects.toThrow(/executable policy differs.*opencode\.json/u)
     expect(fake.calls).toEqual([])
   })
 
@@ -189,10 +193,10 @@ describe("Flowgraph trusted execution context", () => {
     const instance = await executor({
       client: fake,
       snapshot: async (directory) =>
-        directory === canonical ? trusted : { ...trusted, plugins: { taskfeed: "changed" } },
+        directory === canonical ? trusted : { ...trusted, plugins: { ...trusted.plugins, flowgraph: "changed" } },
     })
     await instance.validate({ name: "wf", canonicalDirectory: canonical })
-    await expect(start(instance)).rejects.toThrow(/Plugin configuration/)
+    await expect(start(instance)).rejects.toThrow(/Plugin configuration.*flowgraph/u)
     expect(fake.calls).toEqual([])
   })
 
@@ -345,5 +349,65 @@ describe("Flowgraph trusted execution context", () => {
     expect(observation.state).toBe("blocked")
     expect(observation.error?.code).toBe("trusted_context_changed")
     expect(fake.calls).not.toContain("cancelRun")
+  })
+
+  it("recovers an existing job across a Taskfeed upgrade and sends review feedback to its current run", async () => {
+    const fake = client()
+    const upgraded: TrustedContextSnapshot = {
+      ...trusted,
+      plugins: { taskfeed: "plugin-v2", flowgraph: "flowgraph-plugin" },
+    }
+    fake.getRun = async () => ({
+      run: { runID: "run_1", workflowID: "wf", status: "blocked", revision: 4, runSessionID: "sess_1", steps: [] },
+      currentSteps: [],
+      pendingPermissions: [],
+      blockers: [{
+        type: "human_input",
+        message: "Review the changes",
+        nodeID: "implementation-review",
+        outcomes: ["approved", "changes_requested"],
+        review: { gateID: "gate_4", type: "content", content: "Current implementation" },
+      }],
+    })
+    const instance = await executor({ client: fake, snapshot: async () => upgraded })
+    await instance.validate({ name: "wf", canonicalDirectory: canonical })
+
+    const oldContext: ExecutionContext = {
+      configHash: "config",
+      agents: trusted.agents,
+      plugins: trusted.plugins,
+      workflowHash: "hash",
+    }
+    expect(instance.captureContext("wf")?.plugins).toEqual({ flowgraph: "flowgraph-plugin" })
+    const existingJob = instance.forContext(oldContext, "wf")
+    const inspection = await existingJob.inspect({ jobID: "job_1", runID: "run_1", workspaceDirectory: worktree })
+    expect(inspection.state).toBe("awaiting_approval")
+    expect(inspection.gate?.providerGateID).toBe("gate_4")
+
+    await existingJob.respond({
+      jobID: "job_1",
+      task,
+      runID: "run_1",
+      workspaceDirectory: worktree,
+      gate: {
+        providerRevision: inspection.gate?.providerRevision,
+        providerGateID: inspection.gate?.providerGateID,
+        nodeID: inspection.gate?.nodeID,
+        outcomes: inspection.gate?.outcomes,
+      },
+      decision: { kind: "changes_requested", feedback: "Keep the current API and fix the null case." },
+      requestID: "review-feedback-1",
+      attempt: 1,
+    })
+
+    expect(fake.responses).toEqual([expect.objectContaining({
+      runID: "run_1",
+      gateID: "gate_4",
+      expectedRevision: 4,
+      outcome: "changes_requested",
+      feedback: "Keep the current API and fix the null case.",
+    })])
+    expect(fake.starts).toEqual([])
+    expect(fake.calls).toEqual(["respondRun"])
   })
 })
