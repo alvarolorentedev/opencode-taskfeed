@@ -106,11 +106,13 @@ describe("Taskfeed Kanban", () => {
     const running = JobViewSchema.parse({
       ...job("running"),
       progress: {
-        stage: "implementation", attempt: 2, startedAt: 500_000, lastProgressAt: 940_000,
+        stage: "implementation", activity: "execution", attempt: 2, startedAt: 500_000, lastProgressAt: 940_000,
         lastObservedAt: 985_000, stalledAt: null, thresholdSeconds: 3_600,
       },
     })
-    expect(progressSummary(running, now)).toBe("implementation attempt 2 · last progress 1m ago · provider contact 15s ago")
+    expect(progressSummary(running, now)).toBe(
+      "implementation execution attempt 2 · last progress 1m ago · last successful observation 15s ago",
+    )
     const stalled = JobViewSchema.parse({
       ...running,
       status: "blocked",
@@ -118,7 +120,7 @@ describe("Taskfeed Kanban", () => {
       progress: { ...running.progress, stalledAt: 950_000 },
     })
     expect(progressSummary(stalled, now)).toBe(
-      "Stalled in implementation attempt 2 · no progress 1m · provider contact 15s ago · threshold 1h",
+      "Suspected stall in implementation execution attempt 2 · no meaningful progress 1m · last successful observation 15s ago · threshold 1h · liveness indeterminate",
     )
     const finished = JobViewSchema.parse({
       ...running,
@@ -127,7 +129,26 @@ describe("Taskfeed Kanban", () => {
       progress: { ...running.progress, stalledAt: 950_000 },
     })
     expect(progressSummary(finished, now)).toBe(
-      "implementation attempt 2 · last progress 1m ago · provider contact 15s ago",
+      "implementation execution attempt 2 · last progress 1m ago · last successful observation 15s ago",
+    )
+    const review = JobViewSchema.parse({ ...running, status: "awaiting_approval" })
+    expect(progressSummary(review, now)).toBe("waiting for human review")
+    const retrying = JobViewSchema.parse({
+      ...review,
+      status: "blocked",
+      blocker: { code: "publication_failed", message: "GitHub unavailable", at: 950_000 },
+      publication: { status: "failed", retryAt: now + 30_000 },
+    })
+    expect(progressSummary(retrying, now)).toBe("waiting for publication retry at 1970-01-01T00:17:10.000Z")
+    const delivery = JobViewSchema.parse({
+      ...running,
+      progress: {
+        stage: "review_publication", activity: "delivery", attempt: 1, startedAt: 500_000,
+        lastProgressAt: 940_000, lastObservedAt: 985_000, stalledAt: null, thresholdSeconds: 900,
+      },
+    })
+    expect(progressSummary(delivery, now)).toBe(
+      "review/publication delivery attempt 1 · last progress 1m ago · last successful observation 15s ago",
     )
     expect(progressSummary(job("running"), now)).toBeUndefined()
   })

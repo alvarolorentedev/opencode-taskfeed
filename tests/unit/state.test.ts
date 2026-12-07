@@ -68,6 +68,11 @@ describe("job state machine", () => {
     })
     expect(stalled.stageProgress?.stalledAt).toBe(3)
     expect(toJobView(stalled).progress?.stalledAt).toBe(3)
+    expect(toJobView(stalled).progress?.activity).toBe("execution")
+    expect(toJobView({
+      ...stalled,
+      stageProgress: { ...stalled.stageProgress!, observedAt: 2, fingerprint: "delivery:abc" },
+    }).progress).toMatchObject({ activity: "delivery", lastObservedAt: 2 })
 
     const resumed = transition(stalled, "running", "provider progress", 4)
     expect(resumed.stageProgress?.stalledAt).toBeUndefined()

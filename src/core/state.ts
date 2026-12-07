@@ -1,5 +1,5 @@
 import type { AdmissionAuthorization, IssueTask } from "./types.js"
-import { JobSchema, type ExecutionMode, type Job, type JobStatus, type JobView, type StatusLabels } from "./types.js"
+import { JobSchema, stallActivity, type ExecutionMode, type Job, type JobStatus, type JobView, type StatusLabels } from "./types.js"
 import { parsePriority } from "./priority.js"
 
 const ALLOWED: Readonly<Record<JobStatus, readonly JobStatus[]>> = {
@@ -193,10 +193,11 @@ export function toJobView(job: Job, queueReason: string | null = null): JobView 
     progress: job.stageProgress
       ? {
           stage: job.stageProgress.stage,
+          activity: stallActivity(job.stageProgress),
           attempt: job.stageProgress.attempt,
           startedAt: job.stageProgress.startedAt,
           lastProgressAt: job.stageProgress.at,
-          lastObservedAt: job.executionRef?.lastObservedAt ?? null,
+          lastObservedAt: job.stageProgress.observedAt ?? job.executionRef?.lastObservedAt ?? null,
           stalledAt: job.stageProgress.stalledAt ?? null,
           thresholdSeconds: job.stageProgress.thresholdSeconds ?? null,
         }

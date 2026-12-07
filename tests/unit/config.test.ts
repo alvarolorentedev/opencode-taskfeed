@@ -163,6 +163,18 @@ describe("configuration", () => {
     expect(() => TaskfeedConfigSchema.parse({ ...base, limits: { stall_seconds: 59 } })).toThrow()
     expect(() => TaskfeedConfigSchema.parse({ ...base, limits: { stall_seconds: 7 * 24 * 60 * 60 + 1 } })).toThrow()
     expect(TaskfeedConfigSchema.parse({ ...base, limits: { stall_seconds: 60 } }).limits.stall_seconds).toBe(60)
+    expect(TaskfeedConfigSchema.parse({
+      ...base,
+      limits: { stall_seconds: 60, stall_seconds_by_stage: { implementation: 120, review_publication: 900 } },
+    }).limits.stall_seconds_by_stage).toEqual({ implementation: 120, review_publication: 900 })
+    expect(() => TaskfeedConfigSchema.parse({
+      ...base,
+      limits: { stall_seconds: 60, stall_seconds_by_stage: { review_publication: 59 } },
+    })).toThrow()
+    expect(() => TaskfeedConfigSchema.parse({
+      ...base,
+      limits: { stall_seconds: 60, stall_seconds_by_stage: { integration: 60 } },
+    })).toThrow()
   })
 
   it("rejects unknown execution modes and keys", () => {

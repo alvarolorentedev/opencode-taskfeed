@@ -1,4 +1,5 @@
 import type { ExecutionEvidence, Gate, Job, JobView, StageProgress } from "./types.js"
+import { stallActivity, stallStageLabel } from "./types.js"
 import { approvalCommand, changesCommand, outcomeCommand } from "./approval.js"
 
 function quote(value: string, max = 6_000): string {
@@ -168,24 +169,30 @@ function iso(at: number): string {
 function stallProgress(job: {
   stageProgress?: StageProgress
   progress?: JobView["progress"]
-}): Pick<StageProgress, "stage" | "attempt" | "at" | "stalledAt" | "thresholdSeconds"> | undefined {
+}): { progress: Pick<StageProgress, "stage" | "attempt" | "at" | "stalledAt" | "thresholdSeconds">; activity: "execution" | "delivery" } | undefined {
   if (job.stageProgress) {
     return {
-      stage: job.stageProgress.stage,
-      attempt: job.stageProgress.attempt,
-      at: job.stageProgress.at,
-      stalledAt: job.stageProgress.stalledAt,
-      thresholdSeconds: job.stageProgress.thresholdSeconds,
+      progress: {
+        stage: job.stageProgress.stage,
+        attempt: job.stageProgress.attempt,
+        at: job.stageProgress.at,
+        stalledAt: job.stageProgress.stalledAt,
+        thresholdSeconds: job.stageProgress.thresholdSeconds,
+      },
+      activity: stallActivity(job.stageProgress),
     }
   }
   const progress = job.progress
   if (!progress) return undefined
   return {
-    stage: progress.stage,
-    attempt: progress.attempt,
-    at: progress.lastProgressAt,
-    stalledAt: progress.stalledAt ?? undefined,
-    thresholdSeconds: progress.thresholdSeconds ?? undefined,
+    progress: {
+      stage: progress.stage,
+      attempt: progress.attempt,
+      at: progress.lastProgressAt,
+      stalledAt: progress.stalledAt ?? undefined,
+      thresholdSeconds: progress.thresholdSeconds ?? undefined,
+    },
+    activity: progress.activity,
   }
 }
 
@@ -208,10 +215,13 @@ export function blockerDetails(
   const stall = blocker?.code === "stage_stalled" ? stallProgress(job) : undefined
   if (stall) {
     details.push(
-      `Stage: ${stall.stage} (attempt ${stall.attempt})`,
-      `Last meaningful progress: ${iso(stall.at)}`,
-      ...(stall.stalledAt === undefined ? [] : [`Stalled since: ${iso(stall.stalledAt)}`]),
-      ...(stall.thresholdSeconds === undefined ? [] : [`Stall threshold: ${stall.thresholdSeconds}s`]),
+      `Stage: ${stallStageLabel(stall.progress.stage)} (attempt ${stall.progress.attempt})`,
+      `Activity: ${stall.activity}`,
+      `Last meaningful progress: ${iso(stall.progress.at)}`,
+      ...(stall.progress.stalledAt === undefined ? [] : [`Stalled since: ${iso(stall.progress.stalledAt)}`]),
+      ...(stall.progress.thresholdSeconds === undefined ? [] : [`Stall threshold: ${stall.progress.thresholdSeconds}s`]),
+      `Waiting reason: none; this ${stall.activity} stage is active rather than waiting for review, permission, dependency, capacity or retry backoff.`,
+      "Liveness: indeterminate; Taskfeed has not proven the operation stopped.",
     )
   }
   return details

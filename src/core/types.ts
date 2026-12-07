@@ -189,10 +189,10 @@ export type Publication = z.infer<typeof PublicationSchema>
 
 /**
  * Durable per-stage progress. `fingerprint` is derived from provider-side work
- * (messages, tokens, run revision), never from scheduler heartbeats, so a
- * credential-free timer write cannot mask a stalled execution.
+ * (messages, tokens, run revision) or saved delivery checkpoints, never from
+ * scheduler heartbeats, so a credential-free timer write cannot mask a stall.
  */
-export const StallStageSchema = z.enum(["implementation"])
+export const StallStageSchema = z.enum(["implementation", "review_publication"])
 export type StallStage = z.infer<typeof StallStageSchema>
 
 export const StageProgressSchema = z.object({
@@ -200,11 +200,24 @@ export const StageProgressSchema = z.object({
   attempt: z.number().int().nonnegative(),
   startedAt: z.number().int().nonnegative(),
   at: z.number().int().nonnegative(),
+  /** Last successful observation of this stage's progress source. */
+  observedAt: z.number().int().nonnegative().optional(),
   fingerprint: z.string().min(1).max(200).optional(),
   stalledAt: z.number().int().nonnegative().optional(),
   thresholdSeconds: z.number().int().positive().optional(),
 }).strict()
 export type StageProgress = z.infer<typeof StageProgressSchema>
+
+export function stallStageLabel(stage: StallStage): string {
+  return stage === "implementation" ? "implementation" : "review/publication"
+}
+
+/** Delivery fingerprints are post-completion checkpoints; execution fingerprints are provider observations. */
+export function stallActivity(progress: Pick<StageProgress, "stage" | "fingerprint">): "execution" | "delivery" {
+  if (progress.fingerprint?.startsWith("delivery:")) return "delivery"
+  if (progress.fingerprint?.startsWith("exec:")) return "execution"
+  return progress.stage === "implementation" ? "execution" : "delivery"
+}
 
 export const ExecutionRefSchema = z.object({
   mode: z.enum(["agent", "workflow"]),
@@ -347,8 +360,8 @@ const JobRecordSchema = z.object({
     promptMessageID: z.string().min(1).optional(),
     stopRequestedAt: z.number().int().nonnegative().optional(),
     stopAttempts: z.number().int().nonnegative().optional(),
-    /** Stalled-execution diagnosis is read-only and retains the job's capacity. */
-    stage: z.enum(["publication", "publication_precheck", "worktree_verification", "stalled_execution"]).optional(),
+    /** Stalled-execution or stalled-publication diagnosis is read-only and retains capacity. */
+    stage: z.enum(["publication", "publication_precheck", "worktree_verification", "stalled_execution", "stalled_publication"]).optional(),
     /** Stall episode identity; a new episode resets the diagnostic budget. */
     stallAt: z.number().int().nonnegative().optional(),
     /** Earliest time the next bounded validator attempt may start after a retry. */
@@ -492,6 +505,7 @@ export const JobViewSchema = z.object({
   cancellation: CancellationSchema.nullable(),
   progress: z.object({
     stage: StallStageSchema,
+    activity: z.enum(["execution", "delivery"]),
     attempt: z.number().int().nonnegative(),
     startedAt: z.number().int().nonnegative(),
     lastProgressAt: z.number().int().nonnegative(),

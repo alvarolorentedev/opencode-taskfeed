@@ -56,6 +56,10 @@ Completion uses native session outcome, pending permissions, idle-hook backgroun
 
 Native-agent request-changes decisions continue the same session and worktree, bounded by `max_feedback_iterations`. Decisions at Flowgraph-owned human gates are forwarded to the same run; Flowgraph owns their routing, limits, and internal lifecycle. After a successful workflow run, Taskfeed uses its shared publisher and final review gate. Changes requested at that Taskfeed-owned gate start the configured workflow again in the existing Taskfeed worktree with the original issue requirements and untrusted review feedback. Those final review iterations use `max_feedback_iterations`; internal Flowgraph gate decisions do not.
 
+## Stalled work and delivery
+
+Taskfeed tracks meaningful progress per observable stage. Normal implementation and changes-requested rework use the provider observation (native message/token counts or the Flowgraph run revision/usage). A saved completion being published and delivered to review uses only durable delivery checkpoints: completion head SHA, publication status/head/PR/base advance, candidate history and review gate/artifact identity. An unchanged checkpoint past the stage threshold produces one suspected-stall diagnostic with indeterminate liveness; it never claims the run stopped, and it retains capacity and saved evidence. Scheduled retry backoff, human review, permissions, dependencies and capacity waiting are excluded. Integration-stage checkpoints are not exposed until #23; when they exist, they join this same stage configuration, fingerprint and evaluator rather than a second engine.
+
 ## Flowgraph (experimental)
 
 Flowgraph execution is opt-in and experimental. The stable native-agent execution does not require Flowgraph. A completed workflow run uses Taskfeed's existing publisher, review gate and finalizer, regardless of whether the workflow already opened a pull request.

@@ -137,6 +137,14 @@ export const TaskfeedConfigSchema = z
         retry_backoff_seconds: z.number().int().min(1).max(3_600).default(30),
         /** Bounded threshold for meaningful provider-side progress in one stage. */
         stall_seconds: z.number().int().min(60).max(7 * 24 * 60 * 60).default(3_600),
+        /** Optional per-stage override; absent stages fall back to stall_seconds. */
+        stall_seconds_by_stage: z
+          .object({
+            implementation: z.number().int().min(60).max(7 * 24 * 60 * 60).optional(),
+            review_publication: z.number().int().min(60).max(7 * 24 * 60 * 60).optional(),
+          })
+          .strict()
+          .optional(),
       })
       .strict()
       .default({

@@ -120,6 +120,10 @@ limits:
   execution_timeout_seconds: 14400
   retry_backoff_seconds: 30
   stall_seconds: 3600
+  # Optional per-stage overrides; omitted stages use stall_seconds.
+  # stall_seconds_by_stage:
+  #   implementation: 3600
+  #   review_publication: 900
 
 approvals:
   provider: github
@@ -252,7 +256,7 @@ Completion criteria are explicit:
 
 Idle alone is not success. If a provider or outcome cannot be proven, the job is blocked rather than silently replayed.
 
-A long-running stage is tracked with provider-derived progress, not heartbeats. Taskfeed records native message/token or Flowgraph run/usage changes and, when no meaningful progress occurs for `limits.stall_seconds` (default one hour), blocks the job once with `stage_stalled`. The run is not killed or restarted: capacity, the session/run and the worktree stay reserved, the status line shows last progress/contact ages, and the job resumes automatically when provider progress returns. Waiting for review, permissions, dependencies or capacity is not a stall.
+A long-running stage is tracked with stage-specific progress, not heartbeats. Implementation and changes-requested rework use native message/token or Flowgraph run/usage changes; saved-candidate publication/review delivery uses only durable completion/publication/review checkpoints. When no meaningful progress occurs within the stage threshold (`limits.stall_seconds`, or `limits.stall_seconds_by_stage.implementation` / `.review_publication`), Taskfeed blocks the job once with `stage_stalled` as a suspected stall with indeterminate liveness. The work is not killed, restarted or replayed: capacity, the session/run or saved publication evidence, and the worktree stay reserved. The status line shows stage, activity, last-progress and last-observation ages, and the job resumes automatically when the stage fingerprint changes. Waiting for human review, permissions, dependencies, capacity or a scheduled retry backoff is not a stall.
 
 ## Remote publication
 

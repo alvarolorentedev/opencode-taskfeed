@@ -1,4 +1,5 @@
 import type { JobView, JobStatus } from "../core/types.js"
+import { stallStageLabel } from "../core/types.js"
 
 export const TASKFEED_LANES = [
   { id: "queued", label: "Queued", statuses: ["discovered", "queued"] },
@@ -88,20 +89,26 @@ export function formatDuration(ms: number): string {
 
 /** Live stage/inactivity/contact ages for status surfaces. */
 export function progressSummary(job: JobView, now = Date.now()): string | undefined {
+  if (job.status === "awaiting_approval") return "waiting for human review"
   const progress = job.progress
   if (!progress) return undefined
-  const contact = progress.lastObservedAt === null
-    ? "provider contact unknown"
-    : `provider contact ${formatDuration(now - progress.lastObservedAt)} ago`
+  const retryAt = job.publication?.retryAt ?? job.gate?.noticeFailure?.retryAt
+  if (job.status === "blocked" && retryAt !== undefined && retryAt > now) {
+    return `waiting for ${job.publication?.retryAt === retryAt ? "publication" : "review notice"} retry at ${new Date(retryAt).toISOString()}`
+  }
+  const stage = stallStageLabel(progress.stage)
+  const observation = progress.lastObservedAt === null
+    ? "last successful observation unknown"
+    : `last successful observation ${formatDuration(now - progress.lastObservedAt)} ago`
   // A stall marker is only meaningful while the stage-stall blocker owns the
   // job; a stale record from a finished episode must not colour the status.
   if (job.status === "blocked" && job.blocker?.code === "stage_stalled" && progress.stalledAt !== null) {
     const threshold = progress.thresholdSeconds === null
       ? "configured threshold"
       : `threshold ${formatDuration(progress.thresholdSeconds * 1_000)}`
-    return `Stalled in ${progress.stage} attempt ${progress.attempt} · no progress ${formatDuration(now - progress.lastProgressAt)} · ${contact} · ${threshold}`
+    return `Suspected stall in ${stage} ${progress.activity} attempt ${progress.attempt} · no meaningful progress ${formatDuration(now - progress.lastProgressAt)} · ${observation} · ${threshold} · liveness indeterminate`
   }
-  return `${progress.stage} attempt ${progress.attempt} · last progress ${formatDuration(now - progress.lastProgressAt)} ago · ${contact}`
+  return `${stage} ${progress.activity} attempt ${progress.attempt} · last progress ${formatDuration(now - progress.lastProgressAt)} ago · ${observation}`
 }
 
 /** GitHub issue text is untrusted and must not inject terminal controls. */

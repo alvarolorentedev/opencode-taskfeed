@@ -837,7 +837,9 @@ describe.skipIf(!enabled)("real OpenCode runtime", () => {
       expect(stalled.attempts).toBe(1)
       expect(stalled.capacity?.state).toBe("active")
       expect(stalled.progress?.stalledAt).toBeTruthy()
+      expect(stalled.blocker?.message).toContain("Suspected stall")
       expect(stalled.blocker?.message).toContain("Last meaningful progress")
+      expect(stalled.blocker?.message).toContain("Liveness is indeterminate")
 
       const recovered = await waitFor(async () => {
         const snapshot = await server.rpc("taskfeed", "getSnapshot", {}, repo.project)

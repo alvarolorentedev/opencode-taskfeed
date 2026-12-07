@@ -41,6 +41,7 @@ import { FileMutex } from "../../src/storage/locks.js"
 import { MemoryLogger } from "../helpers/memory.js"
 import { GitHubError } from "../../src/sources/github/client.js"
 import { stableHash } from "../../src/util/ids.js"
+import { deliveryFingerprint } from "../../src/runtime/stall.js"
 
 const fixtureTime = new Date().toISOString()
 
@@ -417,6 +418,7 @@ function loaded(
   validator = false,
   validatorMaxAttempts?: number,
   stallSeconds = 3_600,
+  stallSecondsByStage?: { implementation?: number; review_publication?: number },
 ): LoadedConfig {
   const config = TaskfeedConfigSchema.parse({
     version: 1,
@@ -424,7 +426,11 @@ function loaded(
     execution: { type: execution, name: execution === "agent" ? "build" : "development" },
     scheduler: { enabled: schedulerEnabled, poll_interval_seconds: pollIntervalSeconds, concurrency },
     workspace: { isolation: "worktree", ...(bases.workspace ? { base_branch: bases.workspace } : {}) },
-    limits: { max_attempts: 2, max_feedback_iterations: 2, execution_timeout_seconds: 3600, retry_backoff_seconds: 1, stall_seconds: stallSeconds },
+    limits: {
+      max_attempts: 2, max_feedback_iterations: 2, execution_timeout_seconds: 3600, retry_backoff_seconds: 1,
+      stall_seconds: stallSeconds,
+      ...(stallSecondsByStage === undefined ? {} : { stall_seconds_by_stage: stallSecondsByStage }),
+    },
     approvals: { authorized_users: ["alice"], enqueue_users: ["alice"] },
     ...(validator ? {
       blocker_validation: {
@@ -473,6 +479,7 @@ async function setup(input: {
   bases?: { workspace?: string; publication?: string }
   validatorMaxAttempts?: number
   stallSeconds?: number
+  stallSecondsByStage?: { implementation?: number; review_publication?: number }
 }) {
   const source = input.source ?? new FakeSource(issue())
   const executor = input.executor ?? new FakeExecutor(input.execution)
@@ -488,6 +495,7 @@ async function setup(input: {
     input.validator !== undefined,
     input.validatorMaxAttempts,
     input.stallSeconds,
+    input.stallSecondsByStage,
   )
   const backend: ReadyBackends = {
     config,
@@ -2892,18 +2900,22 @@ describe("scheduler and approval flows", () => {
     executor.state = { state: "running", progress: "1:10:5" }
     await engine.tick()
     const baseline = (await store.get(started.jobID))!
-    expect(baseline.stageProgress).toMatchObject({ stage: "implementation", attempt: 1, at: now, fingerprint: "1:10:5" })
+    expect(baseline.stageProgress).toMatchObject({
+      stage: "implementation", attempt: 1, at: now, observedAt: now, fingerprint: "exec:1:10:5",
+    })
 
     now += 60_001
     await engine.tick()
     const stalled = (await store.get(started.jobID))!
     expect(stalled.status).toBe("blocked")
     expect(stalled.blocker).toMatchObject({ code: "stage_stalled" })
+    expect(stalled.blocker?.message).toContain("Suspected stall")
     expect(stalled.blocker?.message).toContain("Last meaningful progress")
-    expect(stalled.blocker?.message).toContain("Last provider contact")
+    expect(stalled.blocker?.message).toContain("Last successful observation")
+    expect(stalled.blocker?.message).toContain("Liveness is indeterminate")
     expect(stalled.capacity).toEqual(started.capacity)
     expect(stalled.executionRef?.sessionID).toBe(started.executionRef?.sessionID)
-    expect(stalled.stageProgress).toMatchObject({ fingerprint: "1:10:5", stalledAt: now, thresholdSeconds: 60 })
+    expect(stalled.stageProgress).toMatchObject({ fingerprint: "exec:1:10:5", stalledAt: now, thresholdSeconds: 60 })
     expect(executor.starts).toBe(1)
     expect(executor.cancels).toBe(0)
     expect((await capacity.snapshot()).used).toBe(1)
@@ -2923,7 +2935,7 @@ describe("scheduler and approval flows", () => {
     const resumed = (await store.get(started.jobID))!
     expect(resumed.status).toBe("running")
     expect(resumed.blocker).toBeNull()
-    expect(resumed.stageProgress).toMatchObject({ at: now, fingerprint: "2:10:5" })
+    expect(resumed.stageProgress).toMatchObject({ at: now, fingerprint: "exec:2:10:5" })
     expect(resumed.stageProgress?.stalledAt).toBeUndefined()
     expect(resumed.capacity).toEqual(started.capacity)
     expect(executor.starts).toBe(1)
@@ -3184,8 +3196,357 @@ describe("scheduler and approval flows", () => {
     expect(validator.starts).toBe(2)
   })
 
-  it("does not treat a queued dependency wait as a stalled execution", async () => {
-    let now = 100_000
+  it("tracks a changes-requested rework as review/publication and resumes on progress", async () => {
+    let now = Date.now()
+    const { engine, store, executor, source } = await setup({
+      execution: "agent", now: () => now, stallSeconds: 60,
+    })
+    await engine.tick()
+    const job = (await store.list())[0]!
+    executor.state = { state: "completed", sessionID: executor.sessionID, summary: "done", evidence: [] }
+    await engine.tick()
+    const waiting = (await store.get(job.jobID))!
+    expect(waiting.status).toBe("awaiting_approval")
+    source.decisions = [{
+      id: 50,
+      author: "alice",
+      body: `${changesCommand(waiting.gate!.id, waiting.gate!.revision)}\n\nPlease add a test.`,
+      ...reviewTimestamps(waiting.gate!),
+    }]
+    await engine.tick()
+    expect((await store.get(job.jobID))?.status).toBe("running")
+    const reworkCapacity = (await store.get(job.jobID))!.capacity
+
+    executor.state = { state: "running", sessionID: executor.sessionID, progress: "5:1:1" }
+    await engine.tick()
+    const baseline = (await store.get(job.jobID))!
+    expect(baseline.stageProgress).toMatchObject({
+      stage: "review_publication", fingerprint: "exec:5:1:1", thresholdSeconds: 60,
+    })
+    expect(baseline.stageProgress?.stalledAt).toBeUndefined()
+
+    // Healthy rework keeps advancing past the threshold without a stall.
+    for (let step = 2; step <= 3; step++) {
+      now += 45_000
+      executor.state = { state: "running", sessionID: executor.sessionID, progress: `${step + 4}:1:1` }
+      await engine.tick()
+      expect(await store.get(job.jobID)).toMatchObject({ status: "running", blocker: null })
+    }
+
+    now += 60_001
+    await engine.tick()
+    const stalled = (await store.get(job.jobID))!
+    expect(stalled.status).toBe("blocked")
+    expect(stalled.blocker).toMatchObject({ code: "stage_stalled" })
+    expect(stalled.stageProgress).toMatchObject({ stage: "review_publication", stalledAt: now })
+    expect(stalled.stageProgress?.fingerprint).toBe("exec:7:1:1")
+    expect(stalled.capacity).toEqual(reworkCapacity)
+    expect(executor.starts).toBe(1)
+    expect(executor.cancels).toBe(0)
+
+    executor.state = { state: "running", sessionID: executor.sessionID, progress: "8:1:1" }
+    await engine.tick()
+    const resumed = (await store.get(job.jobID))!
+    expect(resumed.status).toBe("running")
+    expect(resumed.blocker).toBeNull()
+    expect(resumed.stageProgress).toMatchObject({ stage: "review_publication", fingerprint: "exec:8:1:1" })
+    expect(resumed.stageProgress?.stalledAt).toBeUndefined()
+    expect(executor.starts).toBe(1)
+  })
+
+  it("does not stall an execution whose provider exposes no progress fingerprint", async () => {
+    let now = Date.now()
+    const { engine, store } = await setup({ execution: "agent", now: () => now, stallSeconds: 60 })
+    await engine.tick()
+    const job = (await store.list())[0]!
+    now += 3_600_000
+    await engine.tick()
+    expect(await store.get(job.jobID)).toMatchObject({ status: "running", blocker: null, stageProgress: undefined })
+  })
+
+  it("blocks a stalled saved-candidate delivery once and resumes when checkpoints advance", async () => {
+    let now = Date.now()
+    const candidate = "1".repeat(40)
+    const base = await setup({
+      execution: "agent", now: () => now, stallSeconds: 3_600,
+      stallSecondsByStage: { review_publication: 60 },
+    })
+    base.workspace.stateValue.headSHA = candidate
+    await base.engine.tick()
+    const started = (await base.store.list())[0]!
+    const stalledAt = now - 61_000
+    await base.store.mutate(started.jobID, (current) => {
+      const withCompletion = {
+        ...current,
+        completion: { summary: "Saved candidate", evidence: [{ kind: "commit" as const, value: candidate }], headSHA: candidate },
+      }
+      return {
+        ...withCompletion,
+        stageProgress: {
+          stage: "review_publication" as const,
+          attempt: current.attempts,
+          startedAt: current.startedAt!,
+          at: stalledAt,
+          observedAt: stalledAt,
+          fingerprint: deliveryFingerprint(withCompletion)!,
+          thresholdSeconds: 60,
+        },
+      }
+    })
+    await base.engine.tick()
+    const stalled = (await base.store.get(started.jobID))!
+    expect(stalled).toMatchObject({ status: "blocked", blocker: { code: "stage_stalled" } })
+    expect(stalled.blocker?.message).toContain("Suspected stall")
+    expect(stalled.blocker?.message).toContain("review/publication delivery stage")
+    expect(stalled.blocker?.message).toContain("Liveness is indeterminate")
+    expect(stalled.capacity).toEqual(started.capacity)
+    expect(stalled.completion?.headSHA).toBe(candidate)
+    expect(stalled.stageProgress).toMatchObject({ stage: "review_publication", thresholdSeconds: 60 })
+    expect(base.executor.starts).toBe(1)
+    expect(base.executor.cancels).toBe(0)
+    expect(base.publisher.publishes).toBe(0)
+
+    const upserts = base.source.upserts
+    now += 5_000
+    await base.engine.tick()
+    const repeated = (await base.store.get(started.jobID))!
+    expect(repeated.status).toBe("blocked")
+    expect(repeated.revision).toBe(stalled.revision)
+    expect(repeated.blocker?.at).toBe(stalled.blocker?.at)
+    expect(base.source.upserts).toBe(upserts)
+
+    const restarted = await setup({
+      execution: "agent", now: () => now, source: base.source, store: base.store, executor: base.executor,
+      capacity: base.capacity, workspace: base.workspace, publisher: base.publisher,
+      stallSeconds: 3_600, stallSecondsByStage: { review_publication: 60 },
+    })
+    await restarted.engine.tick()
+    const after = (await base.store.get(started.jobID))!
+    expect(after.status).toBe("blocked")
+    expect(after.stageProgress).toEqual(repeated.stageProgress)
+    expect(base.source.upserts).toBe(upserts)
+    expect(base.executor.starts).toBe(1)
+
+    await base.store.mutate(started.jobID, (current) => ({
+      ...current,
+      publication: {
+        status: "published", branch: current.workspace!.branch, remote: "origin",
+        pullRequestNumber: 4, pullRequestURL: "https://github.com/owner/repo/pull/4", headSHA: candidate,
+      },
+    }))
+    base.source.links = [{
+      number: 4, url: "https://github.com/owner/repo/pull/4", state: "open",
+      headSHA: candidate, headRef: started.workspace!.branch,
+    }]
+    now += 1
+    await restarted.engine.tick()
+    const resumed = (await base.store.get(started.jobID))!
+    expect(resumed).toMatchObject({ status: "awaiting_approval" })
+    expect(resumed.blocker).toBeNull()
+    expect(base.executor.starts).toBe(1)
+    expect(base.publisher.publishes).toBe(1)
+  })
+
+  it("does not treat a scheduled publication retry as a delivery stall", async () => {
+    let now = Date.now()
+    const base = await setup({ execution: "agent", now: () => now, stallSeconds: 60 })
+    await base.engine.tick()
+    const job = (await base.store.list())[0]!
+    await base.store.mutate(job.jobID, (current) => ({
+      ...current,
+      status: "blocked",
+      completion: {
+        summary: "Saved candidate", evidence: [], retryAt: now + 60_000,
+      },
+      publication: { status: "failed", error: "GitHub unavailable", retryable: true, retryAt: now + 60_000 },
+      blocker: { code: "publication_failed", message: "GitHub unavailable", at: now, action: "Retry publication." },
+      stageProgress: {
+        stage: "review_publication", attempt: current.attempts, startedAt: current.startedAt!,
+        at: now - 120_000, observedAt: now - 120_000, fingerprint: "delivery:stale", thresholdSeconds: 60,
+      },
+    }))
+    await base.engine.tick()
+    const waiting = (await base.store.get(job.jobID))!
+    expect(waiting.blocker?.code).toBe("publication_failed")
+    expect(waiting.stageProgress?.stalledAt).toBeUndefined()
+    expect(base.publisher.publishes).toBe(0)
+
+    base.publisher.failure = { status: "failed", error: "GitHub still unavailable", retryable: true }
+    now += 60_000
+    await base.engine.tick()
+    const retried = (await base.store.get(job.jobID))!
+    expect(retried.blocker?.code).toBe("publication_failed")
+    expect(base.publisher.publishes).toBe(1)
+  })
+
+  it("lets a stalled-publication validator retry the same saved candidate without rerunning implementation", async () => {
+    let now = Date.now()
+    const candidate = "1".repeat(40)
+    const executor = workflowWithValidator()
+    const validator = new FakeExecutor("agent")
+    const base = await setup({
+      execution: "workflow", executor, validator, now: () => now, stallSeconds: 3_600,
+      stallSecondsByStage: { review_publication: 60 },
+    })
+    base.workspace.stateValue.headSHA = candidate
+    await base.engine.tick()
+    const job = (await base.store.list())[0]!
+    const stalledAt = now - 61_000
+    await base.store.mutate(job.jobID, (current) => {
+      const withCompletion = {
+        ...current,
+        completion: { summary: "Saved candidate", evidence: [{ kind: "commit" as const, value: candidate }], headSHA: candidate },
+      }
+      return {
+        ...withCompletion,
+        stageProgress: {
+          stage: "review_publication" as const,
+          attempt: current.attempts,
+          startedAt: current.startedAt!,
+          at: stalledAt,
+          observedAt: stalledAt,
+          fingerprint: deliveryFingerprint(withCompletion)!,
+          thresholdSeconds: 60,
+        },
+      }
+    })
+    await base.engine.tick()
+    const stalled = (await base.store.get(job.jobID))!
+    expect(stalled).toMatchObject({
+      status: "blocked",
+      blocker: { code: "stage_stalled" },
+      blockerValidation: { stage: "stalled_publication", attempts: 1, headSHA: candidate },
+    })
+    expect(stalled.capacity).toEqual(job.capacity)
+    expect(validator.starts).toBe(1)
+
+    validator.state = {
+      state: "completed",
+      summary: JSON.stringify({ action: "retry", reason: "Publishing can proceed.", evidence: ["checked the candidate"] }),
+    }
+    await base.engine.tick()
+    const diagnosed = (await base.store.get(job.jobID))!
+    expect(diagnosed.blockerValidation?.result).toMatchObject({ action: "retry" })
+    expect(diagnosed.capacity).not.toBeNull()
+    expect(diagnosed.completion?.headSHA).toBe(candidate)
+
+    now = diagnosed.completion!.retryAt!
+    base.source.links = [{
+      number: 4, url: "https://github.com/owner/repo/pull/4", state: "open",
+      headSHA: candidate, headRef: job.workspace!.branch,
+    }]
+    await base.engine.tick()
+    const resumed = (await base.store.get(job.jobID))!
+    expect(resumed.status).toBe("awaiting_approval")
+    expect(resumed.blocker).toBeNull()
+    expect(executor.starts).toBe(1)
+    expect(base.publisher.publishes).toBe(1)
+  })
+
+  it("keeps a human_required publication-stall diagnosis and its capacity without retrying", async () => {
+    let now = Date.now()
+    const candidate = "1".repeat(40)
+    const executor = workflowWithValidator()
+    const validator = new FakeExecutor("agent")
+    const base = await setup({
+      execution: "workflow", executor, validator, now: () => now, stallSeconds: 3_600,
+      stallSecondsByStage: { review_publication: 60 },
+    })
+    base.workspace.stateValue.headSHA = candidate
+    await base.engine.tick()
+    const job = (await base.store.list())[0]!
+    const stalledAt = now - 61_000
+    await base.store.mutate(job.jobID, (current) => {
+      const withCompletion = {
+        ...current,
+        completion: { summary: "Saved candidate", evidence: [], headSHA: candidate },
+      }
+      return {
+        ...withCompletion,
+        stageProgress: {
+          stage: "review_publication" as const,
+          attempt: current.attempts,
+          startedAt: current.startedAt!,
+          at: stalledAt,
+          observedAt: stalledAt,
+          fingerprint: deliveryFingerprint(withCompletion)!,
+          thresholdSeconds: 60,
+        },
+      }
+    })
+    await base.engine.tick()
+    expect(validator.starts).toBe(1)
+
+    validator.state = {
+      state: "completed",
+      summary: JSON.stringify({ action: "human_required", reason: "The saved candidate must be inspected.", evidence: [] }),
+    }
+    await base.engine.tick()
+    const diagnosed = (await base.store.get(job.jobID))!
+    expect(diagnosed).toMatchObject({
+      status: "blocked",
+      blocker: { code: "stage_stalled" },
+      blockerValidation: { result: { action: "human_required" } },
+    })
+    expect(diagnosed.capacity).not.toBeNull()
+    expect(diagnosed.completion?.headSHA).toBe(candidate)
+    expect(base.publisher.publishes).toBe(0)
+    expect(validator.starts).toBe(1)
+  })
+
+  it("refuses a stalled-publication retry when the saved candidate changed", async () => {
+    let now = Date.now()
+    const candidate = "1".repeat(40)
+    const executor = workflowWithValidator()
+    const validator = new FakeExecutor("agent")
+    const base = await setup({
+      execution: "workflow", executor, validator, now: () => now, stallSeconds: 3_600,
+      stallSecondsByStage: { review_publication: 60 },
+    })
+    base.workspace.stateValue.headSHA = candidate
+    await base.engine.tick()
+    const job = (await base.store.list())[0]!
+    const stalledAt = now - 61_000
+    await base.store.mutate(job.jobID, (current) => {
+      const withCompletion = {
+        ...current,
+        completion: { summary: "Saved candidate", evidence: [], headSHA: candidate },
+      }
+      return {
+        ...withCompletion,
+        stageProgress: {
+          stage: "review_publication" as const,
+          attempt: current.attempts,
+          startedAt: current.startedAt!,
+          at: stalledAt,
+          observedAt: stalledAt,
+          fingerprint: deliveryFingerprint(withCompletion)!,
+          thresholdSeconds: 60,
+        },
+      }
+    })
+    await base.engine.tick()
+    expect(validator.starts).toBe(1)
+
+    await base.store.mutate(job.jobID, (current) => ({
+      ...current,
+      completion: { ...current.completion!, headSHA: "2".repeat(40) },
+    }))
+    validator.state = {
+      state: "completed",
+      summary: JSON.stringify({ action: "retry", reason: "Publishing can proceed.", evidence: [] }),
+    }
+    await base.engine.tick()
+    const diagnosed = (await base.store.get(job.jobID))!
+    expect(diagnosed.blockerValidation?.result).toMatchObject({
+      action: "human_required",
+      reason: expect.stringContaining("saved candidate changed"),
+    })
+    expect(diagnosed.capacity).not.toBeNull()
+    expect(base.publisher.publishes).toBe(0)
+  })
+
+  it("does not treat a queued dependency wait as a stalled execution", async () => {    let now = 100_000
     const source = new FakeSource(issueWith({ body: "Depends on: #14" }))
     source.dependencyIssues.set(14, { state: "open", stateReason: null, body: "" })
     const { engine, store, executor } = await setup({

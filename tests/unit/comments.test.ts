@@ -23,9 +23,9 @@ function stalled(): Job {
     attempts: 1,
     blocker: {
       code: "stage_stalled",
-      message: "Implementation attempt 1 made no meaningful progress for 3600s (threshold 3600s). Last meaningful progress: 2026-01-01T00:00:00.000Z. Last provider contact: 2026-01-01T01:00:00.000Z. The provider still reports the run active.",
+      message: "Suspected stall in the implementation execution stage (attempt 1): no meaningful progress for 3600s (threshold 3600s). Last meaningful progress: 2026-01-01T00:00:00.000Z. Last successful observation: 2026-01-01T01:00:00.000Z. Liveness is indeterminate.",
       at: 3_600_000,
-      action: "The provider still reports this run active.",
+      action: "Taskfeed cannot prove liveness.",
     },
     capacity: { token: "token", generation: 1, state: "active" },
     stageProgress: {
@@ -36,15 +36,34 @@ function stalled(): Job {
 }
 
 describe("stage stall diagnostics", () => {
-  it("adds stable absolute stage, progress, stall and threshold evidence", () => {
+  it("adds stable absolute stage, activity, progress, stall and threshold evidence", () => {
     const details = blockerDetails(stalled(), true)
     expect(details).toEqual(expect.arrayContaining([
       "Stage: implementation (attempt 1)",
+      "Activity: execution",
       "Last meaningful progress: 1970-01-01T00:00:00.000Z",
       "Stalled since: 1970-01-01T01:00:00.000Z",
       "Stall threshold: 3600s",
+      "Waiting reason: none; this execution stage is active rather than waiting for review, permission, dependency, capacity or retry backoff.",
+      "Liveness: indeterminate; Taskfeed has not proven the operation stopped.",
     ]))
     expect(details.join(" ")).not.toMatch(/\bago\b/u)
+  })
+
+  it("distinguishes a stalled review/publication delivery checkpoint", () => {
+    const job = {
+      ...stalled(),
+      stageProgress: {
+        ...stalled().stageProgress!,
+        stage: "review_publication" as const,
+        fingerprint: "delivery:abc",
+      },
+    }
+    expect(blockerDetails(job, true)).toEqual(expect.arrayContaining([
+      "Stage: review/publication (attempt 1)",
+      "Activity: delivery",
+      "Liveness: indeterminate; Taskfeed has not proven the operation stopped.",
+    ]))
   })
 
   it("does not add stage evidence to unrelated blockers and keeps the comment stable", () => {
@@ -53,5 +72,6 @@ describe("stage stall diagnostics", () => {
     expect(blockerDetails(other, true).some((line) => line.startsWith("Stage:"))).toBe(false)
     expect(blockerComment(job)).toBe(blockerComment(job))
     expect(blockerComment(job)).toContain("[stage_stalled]")
+    expect(blockerComment(job)).toContain("Suspected stall")
   })
 })

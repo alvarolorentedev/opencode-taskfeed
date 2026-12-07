@@ -19,6 +19,10 @@ limits:
   execution_timeout_seconds: 14400
   retry_backoff_seconds: 30
   stall_seconds: 3600
+  # Optional stage-specific thresholds; omitted stages use stall_seconds.
+  # stall_seconds_by_stage:
+  #   implementation: 3600
+  #   review_publication: 900
 approvals:
   provider: github
   authorized_users:

@@ -67,9 +67,16 @@ describe("blocker validation support", () => {
     ["publication_failed", "GitHub HTTP 502", "publication"],
     ["external_state_unavailable", "GitHub state could not be verified before publication", "publication_precheck"],
     ["workspace_unavailable", "Taskfeed could not validate the completed worktree", "worktree_verification"],
-    ["stage_stalled", "Implementation attempt 1 made no meaningful progress", "stalled_execution"],
+    ["stage_stalled", "Suspected stall in review/publication delivery", "stalled_publication"],
   ] as const)("accepts %s with an ordinary message", (code, message, stage) => {
     expect(validationSupport(fixture({ blocker: { code, message, at: 1 } }))).toEqual({ kind: "eligible", stage })
+  })
+
+  it("classifies a stall without a saved completion as an execution stall", () => {
+    expect(validationSupport(fixture({
+      completion: undefined,
+      blocker: { code: "stage_stalled", message: "Suspected stall in implementation execution", at: 1 },
+    }))).toEqual({ kind: "eligible", stage: "stalled_execution" })
   })
 
   it.each([
@@ -202,21 +209,39 @@ describe("blocker validation diagnostics", () => {
     expect(prompt).not.toContain("<script>")
   })
 
-  it("names a stalled stage and carries absolute progress and contact times", () => {
+  it("names a stalled execution stage and carries absolute progress and contact times", () => {
     const job = fixture({
       completion: undefined,
-      blocker: { code: "stage_stalled", message: "Implementation attempt 1 made no meaningful progress", at: 1 },
+      blocker: { code: "stage_stalled", message: "Suspected stall in implementation execution", at: 1 },
       stageProgress: {
-        stage: "implementation", attempt: 1, startedAt: 1_000, at: 2_000,
-        fingerprint: "1:1:1", stalledAt: 3_000, thresholdSeconds: 60,
+        stage: "implementation", attempt: 1, startedAt: 1_000, at: 2_000, observedAt: 2_500,
+        fingerprint: "exec:1:1:1", stalledAt: 3_000, thresholdSeconds: 60,
       },
       executionRef: { mode: "agent", sessionID: "sess_1", startedAt: 1_000, lastObservedAt: 2_500 },
     })
     const prompt = validationPrompt(job, validation(job))
     expect(prompt).toContain("stalled_execution")
+    expect(prompt).toContain("cannot prove the run stopped")
     expect(prompt).toContain("1970-01-01T00:00:02.000Z")
     expect(prompt).toContain("1970-01-01T00:00:02.500Z")
     expect(prompt).toContain("1970-01-01T00:00:03.000Z")
+  })
+
+  it("describes a stalled publication as delivery evidence that may retry the same candidate", () => {
+    const job = fixture({
+      blocker: { code: "stage_stalled", message: "Suspected stall in review/publication delivery", at: 1 },
+      stageProgress: {
+        stage: "review_publication", attempt: 1, startedAt: 1_000, at: 2_000, observedAt: 2_500,
+        fingerprint: "delivery:abc", stalledAt: 3_000, thresholdSeconds: 900,
+      },
+      executionRef: null,
+    })
+    const prompt = validationPrompt(job, validation(job))
+    expect(prompt).toContain("stalled_publication")
+    expect(prompt).toContain("delivery stage")
+    expect(prompt).toContain("same saved candidate")
+    expect(prompt).toContain("1970-01-01T00:00:02.500Z")
+    expect(prompt).toContain("900")
   })
 
   it("builds the validator task from durable identity", () => {

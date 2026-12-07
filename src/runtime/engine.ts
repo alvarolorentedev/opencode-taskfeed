@@ -35,9 +35,11 @@ import type {
   ResetReport,
   Settings,
   StageProgress,
+  StallStage,
   Workspace,
 } from "../core/types.js"
 import { JobStatusSchema } from "../core/types.js"
+import { stallStageLabel } from "../core/types.js"
 import type { TaskfeedSnapshot } from "../core/types.js"
 import type { ConfigState } from "../config/load.js"
 import type { LoadedConfig } from "../config/load.js"
@@ -69,6 +71,7 @@ import { workflowObjective } from "../executors/flowgraph/objective.js"
 import { dependencyEvidenceFresh, dependencyQueueReason, evaluateDependencies } from "./dependencies.js"
 import { queueReasons } from "./queue-reasons.js"
 import { evaluateStall } from "./stall.js"
+import { activeExecutionStage, deliveryFingerprint, stallThreshold } from "./stall.js"
 import { PLUGIN_VERSION } from "../version.js"
 import { redact } from "../util/redact.js"
 import { stableHash, uuid } from "../util/ids.js"
@@ -81,7 +84,8 @@ const MAX_CANCEL_ATTEMPTS = 3
 const CONTROL_OUTCOME_TTL_MS = 15 * 60_000
 const MAX_WORKSPACE_PREPARATION_FAILURES = 4
 const STALL_CODE = "stage_stalled"
-const STALL_ACTION = "The provider still reports this run active. Capacity, the execution reference and the worktree are retained; Taskfeed never kills or restarts a slow run. New provider-side progress resumes the job automatically. Use /taskfeed-recover only after the provider proves inactivity, or /taskfeed-cancel to stop it."
+const STALL_ACTION = "Taskfeed reports a suspected stall and cannot prove liveness: the provider may still be running this work. Capacity, the execution reference and the worktree are retained; Taskfeed does not claim the run stopped and never kills or restarts a slow run. New provider-side progress resumes the job automatically. Use /taskfeed-recover only after the provider proves inactivity, or /taskfeed-cancel to stop it."
+const STALL_DELIVERY_ACTION = "Taskfeed reports a suspected delivery stall and cannot prove liveness: the saved publication/review checkpoints have not advanced. Capacity, the saved completion/publication evidence and the worktree are retained; Taskfeed does not claim the operation stopped and never replays implementation. New delivery checkpoints resume the job automatically; an independent validator may retry the same saved candidate."
 
 
 export interface EngineOptions {
@@ -341,11 +345,13 @@ export class TaskfeedEngine {
           } else if (job.pendingDecision && this.remoteAvailable()) {
             await this.resumePendingDecision(job, loaded.backends)
           } else if (job.completion && this.remoteAvailable()) {
-            if (job.status !== "blocked" || job.blocker?.code === "capacity_release_unconfirmed" ||
-                (job.completion.retryAt !== undefined && job.completion.retryAt <= now)) {
-              await this.handleSuccessfulCompletion(job, { state: "completed", ...job.completion }, loaded.backends)
+            await this.reconcileDeliveryProgress(job, loaded.backends)
+            const latest = (await this.options.store.get(job.jobID)) ?? job
+            if (latest.status !== "blocked" || latest.blocker?.code === "capacity_release_unconfirmed" ||
+                (latest.completion?.retryAt !== undefined && latest.completion.retryAt <= now)) {
+              await this.handleSuccessfulCompletion(latest, { state: "completed", ...latest.completion! }, loaded.backends)
             } else if (enabled && !settings.paused) {
-              await this.startBlockerValidation(job, loaded.backends)
+              await this.startBlockerValidation(latest, loaded.backends)
             }
           } else if (ACTIVE.has(job.status) && (job.status !== "blocked" || job.capacity)) {
             await this.reconcileActive(job, loaded.backends, enabled && !settings.paused)
@@ -994,7 +1000,9 @@ export class TaskfeedEngine {
         ? state?.clean && (!candidate || state.headSHA === candidate)
         : candidate || state?.clean
       if (publishSaved) {
-        await this.handleSuccessfulCompletion(job, { state: "completed", ...job.completion }, backend)
+        await this.rebaselineDeliveryAttempt(job, backend)
+        job = (await this.options.store.get(jobID)) ?? job
+        await this.handleSuccessfulCompletion(job, { state: "completed", ...job.completion! }, backend)
         await this.requirePublicationOutcome(jobID)
         return
       }
@@ -1065,6 +1073,8 @@ export class TaskfeedEngine {
     if (!backend) throw new Refusal("Taskfeed configuration is not ready")
     if (await this.reconcileExternalState(job, backend)) return
     if (job.completion) {
+      await this.rebaselineDeliveryAttempt(job, backend)
+      job = (await this.options.store.get(jobID)) ?? job
       await this.handleSuccessfulCompletion(job, { state: "completed", ...job.completion }, backend)
       await this.requirePublicationOutcome(jobID)
       return
@@ -3049,9 +3059,9 @@ export class TaskfeedEngine {
   }
 
   /**
-   * A stall is a lack of provider-side progress, not a lack of scheduler
-   * events. It blocks for diagnosis with capacity and the execution reference
-   * retained; recovery happens only when the provider fingerprint advances.
+   * A stall is a lack of meaningful stage progress, not a lack of scheduler
+   * events. It blocks for diagnosis with capacity available for inspection;
+   * recovery happens only when the stage fingerprint advances.
    */
   private async reconcileStageProgress(
     job: Job,
@@ -3059,34 +3069,47 @@ export class TaskfeedEngine {
     backend: ReadyBackends,
   ): Promise<boolean> {
     if (observation.state !== "starting" && observation.state !== "running") return false
-    const blockedStalled = job.status === "blocked" && job.blocker?.code === STALL_CODE
+    const stage = activeExecutionStage(job)
+    const blockedStalled = job.status === "blocked" && job.blocker?.code === STALL_CODE &&
+      job.stageProgress?.stage === stage
+    const now = this.now()
     const decision = evaluateStall({
+      stage,
       status: job.status,
       blockerCode: job.blocker?.code,
       attempts: job.attempts,
       startedAt: job.startedAt,
       stageProgress: job.stageProgress,
-      progress: observation.progress,
-      thresholdSeconds: backend.config.config.limits.stall_seconds,
-      now: this.now(),
+      progress: observation.progress === undefined ? undefined : `exec:${observation.progress}`,
+      thresholdSeconds: stallThreshold(backend.config.config.limits, stage),
+      now,
       inactive: job.completion !== undefined || job.gate?.status === "open" ||
         job.pendingDecision !== null || job.cancellation !== null,
     })
     if (decision.kind === "ignore") {
       if (!blockedStalled) return false
       await this.options.store.mutate(job.jobID, (current) =>
-        current.status === "blocked" && current.blocker?.code === STALL_CODE
-          ? { ...current, executionRef: this.observedRef(current, observation), updatedAt: this.now() }
+        current.status === "blocked" && current.blocker?.code === STALL_CODE && current.stageProgress?.stage === stage
+          ? {
+              ...current,
+              executionRef: this.observedRef(current, observation),
+              stageProgress: current.stageProgress === undefined
+                ? current.stageProgress
+                : { ...current.stageProgress, observedAt: now },
+              updatedAt: now,
+            }
           : current)
       return true
     }
-    if (decision.kind === "baseline") {
+    if (decision.kind === "observed" || decision.kind === "baseline") {
       await this.options.store.mutate(job.jobID, (current) =>
-        (current.status === "starting" || current.status === "running") &&
+        (current.status === "starting" || current.status === "running" ||
+          (current.status === "blocked" && current.blocker?.code === STALL_CODE)) &&
         current.attempts === decision.stageProgress.attempt && current.startedAt === decision.stageProgress.startedAt
-          ? { ...current, stageProgress: decision.stageProgress, updatedAt: this.now() }
+          ? { ...current, stageProgress: decision.stageProgress, updatedAt: now }
           : current)
-      return false
+      // Baseline and plain observations never resume a blocked stage by themselves.
+      return blockedStalled
     }
     if (decision.kind === "advanced") {
       await this.options.store.mutate(job.jobID, (current) => {
@@ -3096,27 +3119,32 @@ export class TaskfeedEngine {
             current.startedAt !== decision.stageProgress.startedAt) {
           return current
         }
-        // Only the stalled blocker and its validator are cleared; capacity,
-        // execution identity and the worktree stay exactly as they were.
-        const wasStalled = current.blocker?.code === STALL_CODE
+        // Only this stage's stalled blocker and its validator are cleared;
+        // capacity, execution identity and the worktree stay exactly as they were.
+        const wasStalled = current.blocker?.code === STALL_CODE &&
+          current.stageProgress?.stage === decision.stageProgress.stage
         return {
           ...current,
           stageProgress: decision.stageProgress,
           ...(wasStalled ? { blocker: null, lastError: undefined, blockerValidation: undefined } : {}),
-          updatedAt: this.now(),
+          updatedAt: now,
         }
       })
       return false
     }
     if (blockedStalled) {
       await this.options.store.mutate(job.jobID, (current) =>
-        current.status === "blocked" && current.blocker?.code === STALL_CODE
-          ? { ...current, executionRef: this.observedRef(current, observation), updatedAt: this.now() }
+        current.status === "blocked" && current.blocker?.code === STALL_CODE && current.stageProgress?.stage === stage
+          ? {
+              ...current,
+              executionRef: this.observedRef(current, observation),
+              stageProgress: decision.stageProgress,
+              updatedAt: now,
+            }
           : current)
       return true
     }
-    const now = this.now()
-    const message = this.stallMessage(decision.stageProgress, now)
+    const message = this.stallMessage(decision.stageProgress, now, "execution")
     await this.options.store.mutate(job.jobID, (current) => {
       if (current.status !== "starting" && current.status !== "running") return current
       return transition(current, "blocked", message, now, {
@@ -3129,13 +3157,145 @@ export class TaskfeedEngine {
     return true
   }
 
-  private stallMessage(progress: StageProgress, now: number): string {
+  /**
+   * Delivery progress is derived only from saved post-completion checkpoints:
+   * a publication attempt that keeps producing the same checkpoint is a
+   * suspected stall even though the process may still be waiting on I/O.
+   */
+  private async reconcileDeliveryProgress(job: Job, backend: ReadyBackends): Promise<void> {
+    if (job.completion === undefined) return
+    const now = this.now()
+    const stage = "review_publication" as const
+    const blockedStalled = job.status === "blocked" && job.blocker?.code === STALL_CODE &&
+      job.stageProgress?.stage === stage
+    // A scheduled retry, validator retry or manual retry starts a fresh delivery
+    // window. The wait before it must not count as a stall.
+    if (job.completion.retryAt !== undefined && job.completion.retryAt <= now) {
+      await this.rebaselineDeliveryAttempt(job, backend)
+      return
+    }
+    if (job.status === "blocked" && job.blocker?.code === STALL_CODE && !blockedStalled) {
+      // Completion supersedes an older execution stall; delivery is now active.
+      await this.rebaselineDeliveryAttempt(job, backend)
+      return
+    }
+    const waiting =
+      job.pendingDecision !== null ||
+      job.cancellation !== null ||
+      job.gate?.status === "open" ||
+      job.publication?.status === "disabled" ||
+      (job.completion.retryAt !== undefined && job.completion.retryAt > now) ||
+      (job.publication?.retryAt !== undefined && job.publication.retryAt > now) ||
+      (job.gate?.noticeFailure?.retryAt !== undefined && job.gate.noticeFailure.retryAt > now) ||
+      (job.status === "blocked" && !blockedStalled)
+    if (waiting) return
+    // A new suspected delivery stall must retain the reservation that protects
+    // the active publication attempt. A released job is reconciled by its
+    // existing blocker path rather than reported as an active stall.
+    if (!blockedStalled && job.capacity === null) return
+    if (job.status !== "running" && job.status !== "starting" && !blockedStalled) return
+    const fingerprint = deliveryFingerprint(job)
+    if (fingerprint === undefined) return
+    const decision = evaluateStall({
+      stage,
+      status: job.status,
+      blockerCode: job.blocker?.code,
+      attempts: job.attempts,
+      startedAt: job.startedAt ?? job.stageProgress?.startedAt ?? now,
+      stageProgress: job.stageProgress,
+      progress: fingerprint,
+      thresholdSeconds: stallThreshold(backend.config.config.limits, stage),
+      now,
+      inactive: false,
+    })
+    if (decision.kind === "ignore") return
+    const active = (current: Job) =>
+      (current.status === "running" || current.status === "starting" ||
+        (current.status === "blocked" && current.blocker?.code === STALL_CODE)) &&
+      current.completion !== undefined &&
+      current.attempts === decision.stageProgress.attempt
+    if (decision.kind === "observed" || decision.kind === "baseline") {
+      await this.options.store.mutate(job.jobID, (current) =>
+        active(current) ? { ...current, stageProgress: decision.stageProgress, updatedAt: now } : current)
+      return
+    }
+    if (decision.kind === "advanced") {
+      await this.options.store.mutate(job.jobID, (current) => {
+        if (!active(current)) return current
+        const wasStalled = current.blocker?.code === STALL_CODE && current.stageProgress?.stage === stage
+        const patch = {
+          stageProgress: decision.stageProgress,
+          ...(wasStalled ? { blocker: null, lastError: undefined, blockerValidation: undefined } : {}),
+        } satisfies Partial<Job>
+        return wasStalled && current.status === "blocked"
+          ? transition(current, "running", "Delivery checkpoints advanced; the suspected stall is cleared", now, patch)
+          : { ...current, ...patch, updatedAt: now }
+      })
+      return
+    }
+    if (blockedStalled) {
+      await this.options.store.mutate(job.jobID, (current) =>
+        current.status === "blocked" && current.blocker?.code === STALL_CODE && current.stageProgress?.stage === stage
+          ? { ...current, stageProgress: decision.stageProgress, updatedAt: now }
+          : current)
+      return
+    }
+    const message = this.stallMessage(decision.stageProgress, now, "delivery")
+    await this.options.store.mutate(job.jobID, (current) => {
+      if (current.status !== "running" && current.status !== "starting") return current
+      return transition(current, "blocked", message, now, {
+        stageProgress: decision.stageProgress,
+        blocker: { code: STALL_CODE, message, at: now, action: STALL_DELIVERY_ACTION },
+        lastError: message,
+      })
+    })
+  }
+
+  private deliveryProgress(job: Job, at: number, backend: ReadyBackends): StageProgress | undefined {
+    const fingerprint = deliveryFingerprint(job)
+    if (fingerprint === undefined) return undefined
+    return {
+      stage: "review_publication",
+      attempt: job.attempts,
+      startedAt: job.startedAt ?? job.stageProgress?.startedAt ?? at,
+      at,
+      observedAt: at,
+      fingerprint,
+      thresholdSeconds: stallThreshold(backend.config.config.limits, "review_publication"),
+    }
+  }
+
+  /** Starts a fresh delivery window without touching the saved completion or worktree. */
+  private async rebaselineDeliveryAttempt(job: Job, backend: ReadyBackends): Promise<void> {
+    const at = this.now()
+    await this.options.store.mutate(job.jobID, (current) => {
+      if (current.completion === undefined) return current
+      const progress = this.deliveryProgress(current, at, backend)
+      if (progress === undefined) return current
+      const wasStalled = current.blocker?.code === STALL_CODE
+      const patch = {
+        stageProgress: progress,
+        ...(wasStalled ? { blocker: null, lastError: undefined, blockerValidation: undefined } : {}),
+        updatedAt: at,
+      } satisfies Partial<Job>
+      return wasStalled && current.status === "blocked"
+        ? transition(current, "running", "Resumed delivery of the saved completion", at, patch)
+        : { ...current, ...patch }
+    })
+  }
+
+  private stallMessage(progress: StageProgress, now: number, activity: "execution" | "delivery"): string {
     const elapsed = Math.max(0, Math.round((now - progress.at) / 1_000))
+    const threshold = progress.thresholdSeconds ?? "configured"
+    const observed = progress.observedAt ?? now
+    const label = stallStageLabel(progress.stage)
     return [
-      `Implementation attempt ${progress.attempt} made no meaningful progress for ${elapsed}s (threshold ${progress.thresholdSeconds ?? "configured"}s).`,
+      `Suspected stall in the ${label} ${activity} stage (attempt ${progress.attempt}): no meaningful progress for ${elapsed}s (threshold ${threshold}s).`,
       `Last meaningful progress: ${new Date(progress.at).toISOString()}.`,
-      `Last provider contact: ${new Date(now).toISOString()}.`,
-      "The provider still reports the run active.",
+      `Last successful observation: ${new Date(observed).toISOString()}.`,
+      `Elapsed: ${elapsed}s.`,
+      `Waiting reason: none; Taskfeed found this stage actively ${activity === "execution" ? "running" : "delivering"} rather than waiting for review, permission, dependency, capacity or retry backoff.`,
+      `Liveness is indeterminate: Taskfeed cannot prove the ${activity === "execution" ? "execution" : "delivery"} stopped and does not claim it did.`,
     ].join(" ")
   }
 
@@ -3158,7 +3318,9 @@ export class TaskfeedEngine {
             const resumed = current.status === "blocked" || current.status === "paused" || current.status === "awaiting_approval"
             return transition(current, "running", "Execution is running", this.now(), {
               ...withRef(current),
-              ...(resumed && current.stageProgress ? { stageProgress: { ...current.stageProgress, at: this.now() } } : {}),
+              ...(resumed && current.stageProgress
+                ? { stageProgress: { ...current.stageProgress, at: this.now(), observedAt: this.now() } }
+                : {}),
             })
           })
         } else {
@@ -3281,11 +3443,22 @@ export class TaskfeedEngine {
   ): Promise<void> {
     if (!(await this.options.leader.isLeader())) return
     if (!job.completion) {
-      job = await this.options.store.mutate(job.jobID, (current) => ({
-        ...current,
-        completion: { summary: (observation.summary ?? "").slice(0, 8_000), evidence: [...(observation.evidence ?? [])] },
-        updatedAt: this.now(),
-      }))
+      job = await this.options.store.mutate(job.jobID, (current) => {
+        const withCompletion = {
+          ...current,
+          completion: { summary: (observation.summary ?? "").slice(0, 8_000), evidence: [...(observation.evidence ?? [])] },
+          updatedAt: this.now(),
+        }
+        const progress = this.deliveryProgress(withCompletion, this.now(), backend)
+        const wasStalled = current.blocker?.code === STALL_CODE
+        return {
+          ...withCompletion,
+          ...(progress === undefined ? {} : { stageProgress: progress }),
+          // Completion proves implementation progress; any earlier stage-stall
+          // diagnosis is superseded by delivery.
+          ...(wasStalled ? { blocker: null, lastError: undefined, blockerValidation: undefined } : {}),
+        }
+      })
     }
     try {
       if (await this.reconcileExternalState(job, backend)) return
@@ -3913,17 +4086,18 @@ export class TaskfeedEngine {
       return
     }
     if (support.kind !== "eligible") return
-    const stalled = support.stage === "stalled_execution"
-    // A stalled run keeps its existing capacity. Starting a second slot here
-    // would either duplicate the obligation or release a reservation that is
-    // still protecting an active provider run.
-    if (stalled ? !job.capacity : job.capacity !== null) return
-    const stallAt = stalled ? job.stageProgress?.stalledAt : undefined
-    const sameEpisode = stalled
-      ? prior?.stage === "stalled_execution" && prior.stallAt === stallAt
+    const retained = support.stage === "stalled_execution" || support.stage === "stalled_publication"
+    const publicationStall = support.stage === "stalled_publication"
+    // A stalled execution or saved-candidate delivery keeps its existing
+    // capacity. Starting a second slot here would either duplicate the
+    // obligation or release a reservation that is still protecting active work.
+    if (retained ? !job.capacity : job.capacity !== null) return
+    const stallAt = retained ? job.stageProgress?.stalledAt : undefined
+    const sameEpisode = retained
+      ? prior?.stage === support.stage && prior.stallAt === stallAt
       : undefined
     if (prior?.result?.action === "human_required" &&
-        (stalled ? sameEpisode : (job.completion?.headSHA === undefined || prior.headSHA === job.completion.headSHA))) return
+        (retained ? sameEpisode : (job.completion?.headSHA === undefined || prior.headSHA === job.completion.headSHA))) return
     const executor = job.executionContext && backend.executors.agent.forContext?.(job.executionContext, config.agent)
     if (!job.executionContext?.agents[config.agent] || !executor?.submit ||
         (job.execution.type === "agent" && job.execution.name === config.agent)) {
@@ -3931,7 +4105,7 @@ export class TaskfeedEngine {
         "Independent validation is unavailable: the configured validator agent is not usable in the pinned execution context.")
       return
     }
-    if (!stalled) {
+    if (!retained) {
       const jobs = await this.options.store.list()
       if (jobs.filter((item) => item.capacity && !isTerminal(item.status)).length >= backend.config.config.scheduler.concurrency) return
     }
@@ -3942,31 +4116,50 @@ export class TaskfeedEngine {
       // Deterministic retry owns temporary worktree failures; no session starts without a verified candidate.
       return
     }
-    // A stall diagnosis is read-only: uncommitted implementation work is
-    // expected, so only presence and a full HEAD commit are required.
-    if (stalled) {
+    // An execution-stall diagnosis is read-only: uncommitted implementation work
+    // is expected. A publication-stall diagnosis requires the saved candidate's
+    // clean worktree so validation cannot approve changing it.
+    if (retained) {
       if (!state.exists || !state.headSHA || !/^[0-9a-f]{40}$/u.test(state.headSHA)) return
+      if (publicationStall && !state.clean) return
     } else if (!state.exists || !state.clean || !state.headSHA || !/^[0-9a-f]{40}$/u.test(state.headSHA)) {
       return
     }
-    const recorded = stalled ? state.headSHA : job.completion?.headSHA
-    if (!stalled && recorded !== undefined && !/^[0-9a-f]{40}$/u.test(recorded)) {
-      await this.annotateBlockerValidation(job,
-        "Independent validation was refused because the saved candidate is not a full commit SHA.")
-      return
-    }
-    if (!stalled && recorded !== undefined && recorded !== state.headSHA) {
-      await this.annotateBlockerValidation(job,
-        "Independent validation was refused because the worktree HEAD no longer matches the saved candidate.")
-      return
+    let recorded: string | undefined
+    if (support.stage === "stalled_execution") {
+      recorded = state.headSHA
+    } else if (support.stage === "stalled_publication") {
+      recorded = job.completion?.headSHA
+      if (recorded === undefined || !/^[0-9a-f]{40}$/u.test(recorded)) {
+        await this.annotateBlockerValidation(job,
+          "Independent validation was refused because the saved candidate is not a full commit SHA.")
+        return
+      }
+      if (recorded !== state.headSHA) {
+        await this.annotateBlockerValidation(job,
+          "Independent validation was refused because the worktree HEAD no longer matches the saved candidate.")
+        return
+      }
+    } else {
+      recorded = job.completion?.headSHA
+      if (recorded !== undefined && !/^[0-9a-f]{40}$/u.test(recorded)) {
+        await this.annotateBlockerValidation(job,
+          "Independent validation was refused because the saved candidate is not a full commit SHA.")
+        return
+      }
+      if (recorded !== undefined && recorded !== state.headSHA) {
+        await this.annotateBlockerValidation(job,
+          "Independent validation was refused because the worktree HEAD no longer matches the saved candidate.")
+        return
+      }
     }
     const headSHA = recorded ?? state.headSHA
-    if (!stalled && recorded === undefined) {
+    if (!retained && recorded === undefined) {
       job = await this.options.store.mutate(job.jobID, (value) => value.completion
         ? { ...value, completion: { ...value.completion, headSHA }, updatedAt: this.now() }
         : value)
     }
-    const matching = stalled ? sameEpisode === true : prior?.headSHA === headSHA
+    const matching = retained ? sameEpisode === true : prior?.headSHA === headSHA
     const attempts = matching && prior ? prior.attempts : 0
     if (matching && prior?.nextAttemptAt !== undefined && this.now() < prior.nextAttemptAt) return
     if (attempts >= config.max_attempts) {
@@ -3975,7 +4168,7 @@ export class TaskfeedEngine {
       return
     }
     if (!(await this.options.leader.isLeader())) return
-    if (!stalled && !(await this.acquire(job, "active"))) return
+    if (!retained && !(await this.acquire(job, "active"))) return
     const startedAt = this.now()
     const validation = {
       agent: config.agent, headSHA, attempts: attempts + 1,
@@ -3988,7 +4181,7 @@ export class TaskfeedEngine {
       blockerValidation: validation,
       blocker: value.blocker ? {
         ...value.blocker,
-        action: `Independent validation (${support.stage}) is running attempt ${validation.attempts} of ${config.max_attempts}; ${stalled ? "capacity remains reserved" : "capacity is reserved"}.`,
+        action: `Independent validation (${support.stage}) is running attempt ${validation.attempts} of ${config.max_attempts}; ${retained ? "capacity remains reserved" : "capacity is reserved"}.`,
       } : null,
     }))
     const jobID = `${job.jobID}-validator`
@@ -4003,14 +4196,14 @@ export class TaskfeedEngine {
       }))
     } catch (error) {
       if (!(error instanceof PreAdmissionError)) {
-        if (stalled) {
+        if (retained) {
           const fence = validationFence(current)
           if (fence) {
-            // The execution capacity belongs to the active run, not to this
+            // The stage capacity belongs to the active work, not to this
             // read-only diagnosis; never mark it ambiguous from here.
             await this.finishBlockerValidation(fence, {
               action: "human_required",
-              reason: "The read-only validator admission was ambiguous. The stalled execution keeps its capacity reservation.",
+              reason: "The read-only validator admission was ambiguous. The stalled stage keeps its capacity reservation.",
               evidence: [],
             })
           }
@@ -4052,7 +4245,7 @@ export class TaskfeedEngine {
     const workspace = job.workspace
     const jobID = `${job.jobID}-validator`
     const attempt = validation.attempts
-    const stalled = validation.stage === "stalled_execution"
+    const retained = validation.stage === "stalled_execution" || validation.stage === "stalled_publication"
     const recovered = !validation.sessionID || !validation.promptMessageID
       ? await withTimeout(executor.recover?.({ jobID, workspace, attempt }) ?? Promise.resolve(undefined), PROVIDER_TIMEOUT_MS, "Blocker validator recovery")
         .catch(() => undefined)
@@ -4062,12 +4255,12 @@ export class TaskfeedEngine {
       if ((this.now() >= validation.deadlineAt || cancel) && job.capacity?.state !== "ambiguous") {
         const latest = await this.options.store.get(job.jobID)
         if (latest && isCurrentValidationAttempt(latest, fence) && latest.capacity?.state !== "ambiguous") {
-          if (stalled) {
-            // The stalled execution still owns this capacity; only the
+          if (retained) {
+            // The stalled stage still owns this capacity; only the
             // validator's diagnosis is unavailable.
             await this.finishBlockerValidation(fence, {
               action: "human_required",
-              reason: "The read-only validator session could not be reconciled. The stalled execution keeps its capacity reservation.",
+              reason: "The read-only validator session could not be reconciled. The stalled stage keeps its capacity reservation.",
               evidence: [],
             })
           } else {
@@ -4095,11 +4288,11 @@ export class TaskfeedEngine {
       if (!admitted?.promptMessageID) {
         const latest = await this.options.store.get(job.jobID)
         if (!latest || !isCurrentValidationAttempt(latest, fence)) return
-        if (stalled) {
+        if (retained) {
           if (this.now() >= validation.deadlineAt) {
             await this.finishBlockerValidation(fence, {
               action: "human_required",
-              reason: "The read-only validator prompt could not be admitted before its deadline. The stalled execution keeps its capacity reservation.",
+              reason: "The read-only validator prompt could not be admitted before its deadline. The stalled stage keeps its capacity reservation.",
               evidence: [],
             })
           }
@@ -4155,10 +4348,10 @@ export class TaskfeedEngine {
     if (!latest || !isCurrentValidationAttempt(latest, fence)) return
     if (!observation || !this.provesInactive(observation)) {
       if (overdue && latest.capacity?.state !== "ambiguous") {
-        if (stalled) {
+        if (retained) {
           await this.finishBlockerValidation(fence, {
             action: "human_required",
-            reason: "The read-only validator did not stop before its deadline. The stalled execution keeps its capacity reservation.",
+            reason: "The read-only validator did not stop before its deadline. The stalled stage keeps its capacity reservation.",
             evidence: [],
           })
         } else {
@@ -4176,7 +4369,8 @@ export class TaskfeedEngine {
   private async finishBlockerValidation(fence: ValidationFence, result: ReturnType<typeof validationOutcome>): Promise<void> {
     const latest = await this.options.store.get(fence.jobID)
     if (!latest || !isCurrentValidationAttempt(latest, fence)) return
-    const retainCapacity = latest.blockerValidation?.stage === "stalled_execution"
+    const stage = latest.blockerValidation?.stage
+    const retainCapacity = stage === "stalled_execution" || stage === "stalled_publication"
     const refusal = this.validationRetryRefusal(latest)
     const outcome = result.action === "retry" && refusal
       ? {
@@ -4185,8 +4379,8 @@ export class TaskfeedEngine {
           evidence: result.evidence,
         }
       : result
-    // A stalled validator never owned a separate slot and never proves the run
-    // inactive, so it must not release the execution's existing reservation.
+    // A stalled validator never owned a separate slot and never proves the work
+    // inactive, so it must not release the stage's existing reservation.
     if (!retainCapacity && !(await this.releaseCapacity(latest))) return
     const nextAttemptAt = outcome.action === "retry"
       ? this.validationBackoffAt(fence.jobID, fence.attempts)
@@ -4227,6 +4421,9 @@ export class TaskfeedEngine {
       return "A stalled execution cannot be replayed automatically; only provider-side progress resumes it."
     }
     if (!job.completion?.headSHA || job.blockerValidation?.headSHA !== job.completion.headSHA) return "The saved candidate changed."
+    // A stalled publication is retried at the same saved candidate without
+    // starting a new implementation attempt; the exact-candidate check above
+    // keeps a changed worktree or history fail-closed.
     return undefined
   }
 
