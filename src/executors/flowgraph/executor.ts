@@ -341,12 +341,15 @@ export class FlowgraphExecutor implements Executor {
       source: "flowgraph_provider_reported",
       enforced: false,
     }
+    const timing = detail.executionElapsedMs === undefined || detail.executionBudgetMs === undefined ? {} :
+      { workflowExecution: { elapsedMs: detail.executionElapsedMs, budgetMs: detail.executionBudgetMs } }
     const last = run.steps.at(-1)
     const lastStep = last ? await this.lastStep(run.runID, last, input.workspaceDirectory) : undefined
     const evidence = this.evidence(lastStep)
     const summary = lastStep?.result?.summary?.slice(0, 8_000)
     if (detail.pendingPermissions?.length) {
       return {
+        ...timing,
         state: "blocked",
         runID: run.runID,
         runRevision: run.revision,
@@ -379,9 +382,16 @@ export class FlowgraphExecutor implements Executor {
       }
     }
     if (run.status === "paused") {
+      if (!runQuiescent(detail) && (detail.currentSteps !== undefined || run.activeStep)) {
+        return {
+          ...timing, state: "blocked", runID: run.runID, runRevision: run.revision,
+          error: { code: "run_cleanup_unconfirmed", message: "Flowgraph paused while native work may still be active" },
+        }
+      }
       return {
         state: "paused", runID: run.runID, runRevision: run.revision, usage,
         resumable: detail.resumable,
+        ...(this.confirmRecoveryCheckpoint(detail) ? { interruptedRevision: run.revision } : {}),
         ...(run.pause?.reason === undefined ? {} : { pauseReason: run.pause.reason }),
       }
     }
@@ -401,6 +411,13 @@ export class FlowgraphExecutor implements Executor {
       }
       const text = summary ?? `Flowgraph run ${run.runID} ${run.status}`
       if (run.status === "completed") {
+        const workflowOutcome = lastStep?.result?.outcome === "no_change" ? "no_change" as const : undefined
+        if (last?.outcome === "no_change" && workflowOutcome === undefined) {
+          return {
+            ...timing, state: "blocked", runID: run.runID, runRevision: run.revision,
+            error: { code: "flowgraph_unavailable", message: "Flowgraph's canonical no-change result is temporarily unavailable" },
+          }
+        }
         return {
           state: "completed",
           runID: run.runID,
@@ -408,6 +425,7 @@ export class FlowgraphExecutor implements Executor {
           summary: text,
           evidence,
           usage,
+          ...(workflowOutcome === undefined ? {} : { workflowOutcome }),
         }
       }
       if (run.status === "cancelled") {
@@ -467,13 +485,16 @@ export class FlowgraphExecutor implements Executor {
       }
       const blocker = blockers[0] ?? run.blocker
       const interrupted = await this.confirmInterruptedNodes(detail, input.workspaceDirectory)
+      const manualRecovery = this.confirmRecoveryCheckpoint(detail)
       return {
+        ...timing,
         state: "blocked",
         runID: run.runID,
         runRevision: run.revision,
         usage,
         resumable: detail.resumable === true && !detail.readOnly,
-        ...(interrupted ? { interruptedRevision: run.revision } : {}),
+        ...(interrupted || manualRecovery ? { interruptedRevision: run.revision } : {}),
+        ...(manualRecovery ? { inactive: true as const } : {}),
         error: {
           code: blocker?.type ?? "flowgraph_blocked",
           message: blocker?.message ?? "Flowgraph run is blocked",
@@ -481,7 +502,7 @@ export class FlowgraphExecutor implements Executor {
         },
       }
     }
-    return { state: "running", runID: run.runID, runRevision: run.revision, rootSessionID: run.runSessionID ?? undefined, usage }
+    return { ...timing, state: "running", runID: run.runID, runRevision: run.revision, rootSessionID: run.runSessionID ?? undefined, usage }
   }
 
   async respond(input: {
@@ -573,6 +594,12 @@ export class FlowgraphExecutor implements Executor {
       session.time.idle !== undefined && session.outcome === "interrupted")
   }
 
+  private confirmRecoveryCheckpoint(detail: FlowgraphRunDetail): boolean {
+    return (detail.run.status === "blocked" || detail.run.status === "paused" && detail.run.pause?.reason === "user") &&
+      detail.resumable === true && !detail.readOnly &&
+      detail.recoveryRequiresConfirmation === true && runQuiescent(detail) && detail.pendingPermissions?.length === 0
+  }
+
   async resume(input: ExecutionInspectionInput & {
     interruptedRevision?: number
     verifyAdmission?: () => Promise<void>
@@ -587,7 +614,7 @@ export class FlowgraphExecutor implements Executor {
       }
       const confirmRetry = input.interruptedRevision !== undefined
       if (confirmRetry && (input.interruptedRevision !== detail.run.revision ||
-          !(await this.confirmInterruptedNodes(detail, input.workspaceDirectory)))) {
+          !(this.confirmRecoveryCheckpoint(detail) || await this.confirmInterruptedNodes(detail, input.workspaceDirectory)))) {
         throw new PreAdmissionError("The interrupted Flowgraph checkpoint changed or its sessions could not be verified")
       }
       if (detail.run.status === "paused" && (detail.run.pause?.reason === "route" || detail.resumable === false)) {

@@ -278,6 +278,7 @@ export const JobTaskSchema = z.object({
 export type JobTask = z.infer<typeof JobTaskSchema>
 
 const CompletionSchema = z.object({
+  workflowOutcome: z.literal("no_change").optional(),
   summary: z.string(),
   evidence: z.array(z.object({ kind: z.enum(["file", "command", "url", "note", "commit"]), value: z.string() })),
   headSHA: z.string().optional(),
@@ -703,6 +704,8 @@ export interface ExecutionObservation {
   readonly runRevision?: number
   readonly gate?: ExternalGate
   readonly summary?: string
+  readonly workflowOutcome?: "no_change"
+  readonly workflowExecution?: { elapsedMs: number; budgetMs: number }
   readonly evidence?: readonly ExecutionEvidence[]
   readonly error?: { code: string; message: string; action?: string }
   readonly promptObserved?: boolean

@@ -71,6 +71,9 @@ const RunDetail = z
     blockers: z.array(Blocker).optional(),
     pendingPermissions: z.array(z.any()).optional(),
     resumable: z.boolean().optional(),
+    executionElapsedMs: z.number().int().nonnegative().optional(),
+    executionBudgetMs: z.number().int().nonnegative().optional(),
+    recoveryRequiresConfirmation: z.literal(true).optional(),
     readOnly: z.literal(true).optional(),
   })
   .passthrough()

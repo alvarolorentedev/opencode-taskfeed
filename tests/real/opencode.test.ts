@@ -464,7 +464,7 @@ async function cleanup(): Promise<void> {
 
 afterAll(cleanup)
 
-function mockModelServer() {
+function mockModelServer(workflowOutcome: "done" | "no_change" = "done") {
   let calls = 0
   let toolCalls = 0
   let initialDelayMs = 0
@@ -507,7 +507,7 @@ function mockModelServer() {
       }
       response.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache" })
       const send = (value: unknown) => response.write(`data: ${JSON.stringify(value)}\n\n`)
-      if (!hasToolResult) {
+      if (!hasToolResult && workflowOutcome !== "no_change") {
         toolCalls++
         const command = slowTool && !rework
           ? "sleep 300"
@@ -541,7 +541,7 @@ function mockModelServer() {
             index: 0,
             delta: {
               role: "assistant",
-              tool_calls: [{ index: 0, id: `call_${toolCalls}`, type: "function", function: { name: "flowgraph_report", arguments: JSON.stringify({ outcome: "done", summary: "Mock workflow node completed in the Taskfeed worktree.", feedback: "", evidence: [] }) } }],
+              tool_calls: [{ index: 0, id: `call_${toolCalls}`, type: "function", function: { name: "flowgraph_report", arguments: JSON.stringify({ outcome: workflowOutcome, summary: "Mock workflow node completed in the Taskfeed worktree.", feedback: "", evidence: [] }) } }],
             },
             finish_reason: null,
           }],
@@ -589,7 +589,7 @@ async function makeRepo(input: {
   execution: "agent" | "workflow"
   publication: boolean
   workflow?: boolean
-  workflowKind?: "plan" | "implementation" | "inventory"
+  workflowKind?: "plan" | "implementation" | "inventory" | "no-change"
   modelBaseUrl?: string
   agentName?: string
   customAgent?: boolean
@@ -617,6 +617,14 @@ async function makeRepo(input: {
     await mkdir(path.join(project, ".opencode", "agents"), { recursive: true })
     await cp(path.join(fixtures, ".flowgraph", "workflows", "inventory.yaml"), path.join(project, ".flowgraph", "workflows", "inventory.yaml"))
     await cp(path.join(fixtures, ".opencode", "agents", "inventory-scout.md"), path.join(project, ".opencode", "agents", "inventory-scout.md"))
+  } else if (input.workflowKind === "no-change") {
+    await writeFile(path.join(project, ".flowgraph", "workflows", "no-change.yaml"), `version: 1
+name: no-change
+entry: inspect
+limits: { max_steps: 1, timeout_seconds: 300 }
+nodes:
+  inspect: { agent: build, routes: { no_change: complete } }
+`)
   } else if (input.workflow) {
     await writeFile(
       path.join(project, ".flowgraph", "workflows", "taskfeed-plan.yaml"),
@@ -685,7 +693,7 @@ execution:
         ? "taskfeed-plan"
         : input.workflowKind === "inventory"
           ? "inventory"
-          : "taskfeed-implementation"
+          : input.workflowKind === "no-change" ? "no-change" : "taskfeed-implementation"
   }
 scheduler:
   enabled: true
@@ -1710,6 +1718,38 @@ describe.skipIf(!enabled)("real OpenCode runtime", () => {
       expect(step.agentID).toBe("inventory-scout")
       expect(worktree).not.toBe(repo.project)
       expect(model.commands().length).toBeGreaterThan(0)
+    } finally {
+      await server.close()
+      await modelServer.close()
+    }
+  }, 180_000)
+
+  it("completes a canonical Flowgraph no-change outcome without a pull request", async () => {
+    const modelServer = mockModelServer("no_change")
+    const model = await modelServer.start(await freePort())
+    const repo = await makeRepo({
+      execution: "workflow", publication: true, workflow: true, workflowKind: "no-change", modelBaseUrl: model.url,
+    })
+    const server = await startServer({
+      root: repo.root, project: repo.project, xdg: repo.xdg, fakeRoot: repo.fake.fakeRoot, port: await freePort(),
+    })
+    try {
+      await server.session(repo.project)
+      const completed = await waitFor(async () => {
+        const { jobs, scheduler } = await server.rpc("taskfeed", "getSnapshot", {}, repo.project)
+        const job = jobs[0]
+        if (job?.status === "completed" && scheduler.globalUsed === 0) return job
+        if (["blocked", "failed", "awaiting_approval"].includes(job?.status)) return job
+      }, 90_000, "canonical no-change completion")
+      expect(await git(completed.workspaceDirectory, "rev-parse", "HEAD")).toBe(repo.baseSHA)
+      expect({ status: completed.status, blocker: completed.blocker }).toMatchObject({ status: "completed" })
+      expect(completed.gate).toBeFalsy()
+      expect(completed.publication?.pullRequestURL).toBeUndefined()
+      const detail = await server.rpc("flowgraph", "getRun", { runID: completed.runID }, completed.workspaceDirectory)
+      const step = await server.rpc("flowgraph", "getRunStep", {
+        runID: completed.runID, stepID: detail.run.steps[0].stepID,
+      }, completed.workspaceDirectory)
+      expect(step.result.outcome).toBe("no_change")
     } finally {
       await server.close()
       await modelServer.close()

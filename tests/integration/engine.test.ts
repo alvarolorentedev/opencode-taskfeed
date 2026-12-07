@@ -2411,6 +2411,41 @@ describe("scheduler and approval flows", () => {
     expect((await capacity.snapshot()).used).toBe(0)
   })
 
+  it("uses the verified Flowgraph budget after a wait or node retry extension", async () => {
+    const { engine, executor, store } = await setup({ execution: "workflow", publication: false })
+    await engine.tick()
+    const job = (await store.list())[0]!
+    await store.mutate(job.jobID, (current) => ({ ...current, startedAt: Date.now() - 7_200_000 }))
+    executor.state = {
+      state: "running", runID: executor.runID,
+      workflowExecution: { elapsedMs: 3_900_000, budgetMs: 4_200_000 },
+    }
+    await engine.tick()
+    expect(await store.get(job.jobID)).toMatchObject({ status: "running", executionRef: { runID: executor.runID } })
+    expect(executor.cancels).toBe(0)
+    executor.state = { ...executor.state, workflowExecution: { elapsedMs: 4_250_000, budgetMs: 4_200_000 } }
+    await engine.tick()
+    expect(executor.cancels).toBe(1)
+  })
+
+  it("releases capacity for a verified stopped recovery checkpoint and resumes it only on request", async () => {
+    const { engine, executor, store, capacity } = await setup({ execution: "workflow", publication: false })
+    await engine.tick()
+    const job = (await store.list())[0]!
+    executor.state = {
+      state: "blocked", runID: executor.runID, runRevision: 7, interruptedRevision: 7,
+      resumable: true, inactive: true, error: { code: "recovery", message: "Retry requires confirmation" },
+    }
+    await engine.tick()
+    await engine.tick()
+    expect(await store.get(job.jobID)).toMatchObject({ status: "blocked", capacity: null, blocker: { code: "recovery" } })
+    expect((await capacity.snapshot()).used).toBe(0)
+    expect(executor.resumes).toBe(0)
+    await engine.resumeWorkflow(job.jobID)
+    expect(executor.lastResume).toEqual({ runID: executor.runID, interruptedRevision: 7 })
+    expect(executor.starts).toBe(1)
+  })
+
   it("blocks on a deleted native session after timeout and allows orphan recovery and retry", async () => {
     const { engine, executor, store, capacity } = await setup({ execution: "agent" })
     await engine.tick()
@@ -5247,6 +5282,19 @@ describe("adaptive polling extras", () => {
     now += 300_000
     await engine.tick()
     expect(src.listReadyCalls).toBe(2)
+  })
+
+  it("completes a Flowgraph no-change outcome when the assigned worktree is unchanged", async () => {
+    const base = await setup({ execution: "workflow", publication: true })
+    await base.engine.tick()
+    const job = (await base.store.list())[0]!
+    base.workspace.stateValue.headSHA = job.workspace!.baseSHA
+    base.executor.state = { state: "completed", workflowOutcome: "no_change", summary: "No changes needed" }
+
+    await base.engine.tick()
+
+    expect(await base.store.get(job.jobID)).toMatchObject({ status: "completed", completion: { workflowOutcome: "no_change" } })
+    expect(base.publisher.publishes).toBe(0)
   })
 
   it("supports agent execution backend", async () => {

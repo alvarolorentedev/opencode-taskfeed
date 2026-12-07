@@ -424,6 +424,90 @@ describe("Flowgraph trusted execution context", () => {
     expect(cancellation.confirmed).toBe(false)
   })
 
+  it("preserves canonical no-change completions and reports workflow timing", async () => {
+    const fake = client()
+    const instance = await executor({ client: fake })
+    await instance.validate({ name: "wf", canonicalDirectory: canonical })
+    const completed: FlowgraphRunDetail = {
+      run: {
+        runID: "run_1", requestID: "tf:job_1:1", project: { directory: worktree, canonical },
+        workflowID: "wf", status: "completed", revision: 5, runSessionID: "sess_1",
+        steps: [{ stepID: "step_1", sessionID: "sess_1", status: "completed", outcome: "no_change" }],
+      },
+      currentSteps: [], pendingPermissions: [],
+    }
+    fake.getRun = async () => completed
+    fake.getRunStep = async () => ({ stepID: "step_1", result: { outcome: "no_change", summary: "No changes needed" } })
+    expect(await instance.inspect({ jobID: "job_1", attempt: 1, runID: "run_1", workspaceDirectory: worktree }))
+      .toMatchObject({ state: "completed", workflowOutcome: "no_change", summary: "No changes needed" })
+
+    fake.getRunStep = async () => ({ stepID: "step_1", result: {} })
+    expect(await instance.inspect({ jobID: "job_1", attempt: 1, runID: "run_1", workspaceDirectory: worktree }))
+      .toMatchObject({ state: "blocked", error: { code: "flowgraph_unavailable" } })
+
+    fake.getRun = async () => ({
+      ...completed,
+      run: { ...completed.run, status: "running", steps: [] },
+      executionElapsedMs: 120_000,
+      executionBudgetMs: 240_000,
+    })
+    expect(await instance.inspect({ jobID: "job_1", attempt: 1, runID: "run_1", workspaceDirectory: worktree }))
+      .toMatchObject({ state: "running", workflowExecution: { elapsedMs: 120_000, budgetMs: 240_000 } })
+  })
+
+  it("keeps paused runs blocked while native work may still be active", async () => {
+    const fake = client()
+    fake.getRun = async () => ({
+      run: {
+        runID: "run_1", requestID: "tf:job_1:1", project: { directory: worktree, canonical },
+        workflowID: "wf", status: "paused", revision: 3, runSessionID: "sess_1", steps: [],
+        pause: { reason: "user", requestedAt: 10 },
+      },
+      currentSteps: [{ stepID: "active", sessionID: "sess_1", status: "running" }],
+      pendingPermissions: [], resumable: true,
+    })
+    const instance = await executor({ client: fake })
+    await instance.validate({ name: "wf", canonicalDirectory: canonical })
+    expect(await instance.inspect({ jobID: "job_1", attempt: 1, runID: "run_1", workspaceDirectory: worktree }))
+      .toMatchObject({ state: "blocked", error: { code: "run_cleanup_unconfirmed" } })
+  })
+
+  it("only retries a quiescent Flowgraph recovery checkpoint with confirmation", async () => {
+    const fake = client()
+    const checkpoint: FlowgraphRunDetail = {
+      run: {
+        runID: "run_1", requestID: "tf:job_1:1", project: { directory: worktree, canonical },
+        workflowID: "wf", status: "blocked", revision: 4, runSessionID: "sess_1", steps: [],
+      },
+      currentSteps: [],
+      blockers: [{ type: "recovery", message: "A previous node needs confirmation", nodeID: "build" }],
+      pendingPermissions: [], resumable: true, recoveryRequiresConfirmation: true,
+    }
+    fake.getRun = async () => checkpoint
+    const instance = await executor({ client: fake })
+    await instance.validate({ name: "wf", canonicalDirectory: canonical })
+    const observation = await instance.inspect({ jobID: "job_1", attempt: 1, runID: "run_1", workspaceDirectory: worktree })
+    expect(observation).toMatchObject({
+      state: "blocked", resumable: true, inactive: true, interruptedRevision: 4, error: { code: "recovery" },
+    })
+
+    let verifiedAdmission = 0
+    await instance.resume({
+      jobID: "job_1", attempt: 1, runID: "run_1", workspaceDirectory: worktree, interruptedRevision: 4,
+      verifyAdmission: async () => { verifiedAdmission++ },
+    })
+    expect(verifiedAdmission).toBe(1)
+    expect(fake.resumeRequests).toEqual([expect.objectContaining({ expectedRevision: 4, confirmRetry: true })])
+
+    fake.getRun = async () => ({ ...checkpoint, currentSteps: [{ stepID: "active", sessionID: "sess_1", status: "running" }] })
+    const active = await instance.inspect({ jobID: "job_1", attempt: 1, runID: "run_1", workspaceDirectory: worktree })
+    expect(active).toMatchObject({ state: "blocked", error: { code: "recovery" } })
+    expect(active.inactive).toBeUndefined()
+    await expect(instance.resume({
+      jobID: "job_1", attempt: 1, runID: "run_1", workspaceDirectory: worktree, interruptedRevision: 4,
+    })).rejects.toBeInstanceOf(PreAdmissionError)
+  })
+
   it("requires provider quiescence before exposing a human gate", async () => {
     const fake = client()
     fake.getRun = async () => ({

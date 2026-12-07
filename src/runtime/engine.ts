@@ -347,7 +347,7 @@ export class TaskfeedEngine {
             } else if (retryAt === undefined && !ready && enabled && !settings.paused) {
               await this.startBlockerValidation(job, loaded.backends)
             }
-          } else if (ACTIVE.has(job.status) && (job.status !== "blocked" || job.capacity)) {
+          } else if (ACTIVE.has(job.status) && (job.status !== "blocked" || job.capacity || job.blocker?.code === "recovery")) {
             await this.reconcileActive(job, loaded.backends, enabled && !settings.paused)
           } else if (job.status === "failed" && enabled && !settings.paused && this.remoteAvailable() &&
                      job.retryAt !== undefined && job.retryAt <= now && job.attempts < config.limits.max_attempts + job.extraAttemptsUsed &&
@@ -1145,6 +1145,12 @@ export class TaskfeedEngine {
     const target = await this.recoveryObservation(job, backend, executor)
     job = target.job
     const observation = target.observation
+    if (observation.state === "blocked" && observation.error?.code === "recovery" &&
+        observation.inactive && observation.interruptedRevision !== undefined) {
+      if (job.status !== "blocked") await this.handleObservation(job, observation, backend)
+      await this.resumeWorkflow(job.jobID)
+      return
+    }
     if (observation.state === "awaiting_approval" && observation.gate && job.execution.type === "workflow") {
       await this.handleObservation(job, observation, backend)
       await this.requirePublicationOutcome(jobID)
@@ -1897,7 +1903,7 @@ export class TaskfeedEngine {
       )
       return
     }
-    if (job.status === "paused" && !job.capacity && !job.cancellation) {
+    if ((job.status === "paused" || job.blocker?.code === "recovery") && !job.capacity && !job.cancellation) {
       await this.observeUnreservedPaused(job, backend)
       return
     }
@@ -1976,8 +1982,8 @@ export class TaskfeedEngine {
     }
     const executor = this.executorFor(backend, job)
     const timeoutMs = backend.config.config.limits.execution_timeout_seconds * 1_000
-    const timedOut = job.startedAt !== undefined && this.now() - job.startedAt > timeoutMs
-    if (!timedOut && !job.executionRef?.promptMessageID && executor.mode === "agent" && executor.submit && job.executionRef && !job.cancellation && job.status !== "blocked") {
+    const legacyTimedOut = job.startedAt !== undefined && this.now() - job.startedAt > timeoutMs
+    if (!legacyTimedOut && !job.executionRef?.promptMessageID && executor.mode === "agent" && executor.submit && job.executionRef && !job.cancellation && job.status !== "blocked") {
       if (!this.remoteAvailable() || !this.retryAllowed(this.executionRetry, job.jobID)) return
       const task = await this.loadTask(job, backend).catch((error) => {
         this.recordRetry(this.executionRetry, job.jobID, error)
@@ -2038,7 +2044,7 @@ export class TaskfeedEngine {
         "Execution inspection",
       )
     } catch (error) {
-      if (timedOut) {
+      if (legacyTimedOut && executor.mode !== "workflow") {
         await this.blockTimedOut(job, "unknown", `Execution timed out and the provider could not be inspected: ${errorMessage(error)}`)
         return
       }
@@ -2063,10 +2069,15 @@ export class TaskfeedEngine {
       }
       return
     }
+    const timing = observation.workflowExecution
+    const waiting = observation.state === "paused" || observation.state === "awaiting_approval" ||
+      ["permission_pending", "recovery", "run_cleanup_unconfirmed", "flowgraph_unavailable", "workspace_unverified"].includes(observation.error?.code ?? "")
+    const timedOut = !waiting && (timing === undefined ? legacyTimedOut :
+      timing.elapsedMs > Math.max(timeoutMs, timing.budgetMs) + PROVIDER_TIMEOUT_MS)
     // Execution state is inspected before timeout handling: a finished, failed,
     // interrupted or cancelled execution must be reconciled even after timeout.
     if (!timedOut) {
-      if (allowRecovery && job.executionContext && job.status === "blocked" &&
+      if (allowRecovery && job.executionContext && job.status === "blocked" && observation.error?.code === "node_interrupted" &&
           observation.interruptedRevision !== undefined && observation.runID &&
           !job.pendingDecision && job.capacity && !job.cancellation) {
         const { runID, interruptedRevision: revision } = observation
@@ -3396,14 +3407,14 @@ export class TaskfeedEngine {
       case "blocked": {
         const code = observation.error?.code ?? "execution_blocked"
         const message = observation.error?.message ?? "Execution is blocked"
-        if (code === "workflow_route" && observation.inactive === true) {
+        if ((code === "workflow_route" || code === "recovery") && observation.inactive === true) {
           await this.settle(job, "blocked", message, (current) => ({
             ...withRef(current),
             blocker: {
               code,
               message,
               at: this.now(),
-              action: observation.error?.action ?? "Inspect the workflow route outcome; this run has no continuation.",
+              action: observation.error?.action,
             },
             lastError: message,
           }))
@@ -3475,7 +3486,10 @@ export class TaskfeedEngine {
     if (!job.completion) {
       job = await this.options.store.mutate(job.jobID, (current) => ({
         ...current,
-        completion: { summary: (observation.summary ?? "").slice(0, 8_000), evidence: [...(observation.evidence ?? [])] },
+        completion: {
+          summary: (observation.summary ?? "").slice(0, 8_000), evidence: [...(observation.evidence ?? [])],
+          ...(observation.workflowOutcome === undefined ? {} : { workflowOutcome: observation.workflowOutcome }),
+        },
         updatedAt: this.now(),
       }))
     }
@@ -3550,6 +3564,12 @@ export class TaskfeedEngine {
       return
     }
     const workspace = job.workspace
+    if (job.execution.type === "workflow" && job.completion?.workflowOutcome === "no_change" &&
+        state.headSHA === workspace.baseSHA && !candidate && !job.candidateHistory?.length &&
+        !job.publication && !job.gate && !job.pendingDecision) {
+      await this.settle(job, "completed", "Flowgraph completed with no implementation changes", { blocker: null, lastError: undefined })
+      return
+    }
     if (!candidate) {
       job = await this.options.store.mutate(job.jobID, (current) => ({
         ...current, completion: { ...current.completion!, headSHA: state.headSHA },
