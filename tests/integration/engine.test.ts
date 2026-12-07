@@ -49,6 +49,18 @@ function reviewTimestamps(gate: { createdAt: number }): { createdAt: string; upd
   return { createdAt: timestamp, updatedAt: timestamp }
 }
 const dirs: string[] = []
+class CountingKV extends MemoryKV {
+  readonly writes: string[] = []
+
+  override async set(key: string, value: Parameters<MemoryKV["set"]>[1]): Promise<void> {
+    this.writes.push(key)
+    await super.set(key, value)
+  }
+
+  jobWrites(): number {
+    return this.writes.filter((key) => key.includes("/jobs/")).length
+  }
+}
 async function temp(): Promise<string> {
   const dir = await mkdtemp(path.join(os.tmpdir(), "taskfeed-engine-"))
   dirs.push(dir)
@@ -215,6 +227,7 @@ class FakeExecutor implements Executor {
   startInputs: Array<{ requestID?: string; objective?: string }> = []
   private readonly requestRuns = new Map<string, string>()
   submits = 0
+  submitInputs: Array<{ prompt?: string }> = []
   responds: Array<{ kind: string; feedback: string }> = []
   cancels = 0
   inspectedRunIDs: Array<string | undefined> = []
@@ -245,8 +258,9 @@ class FakeExecutor implements Executor {
     if (this.startError) throw this.startError
     return this.mode === "agent" ? { sessionID: this.sessionID } : { runID: this.runID, runRevision: 1 }
   }
-  async submit() {
+  async submit(input?: { prompt?: string }) {
     this.submits++
+    this.submitInputs.push(input ?? {})
     if (this.submitError) throw this.submitError
     return { promptMessageID: "msg_1" }
   }
@@ -286,6 +300,7 @@ class FakeWorkspace implements WorkspaceProvider {
   stateValue = { exists: true, clean: true, headSHA: "abc123", dirtyFiles: [] as string[] }
   baseBranch = "main"
   prepareError?: Error
+  stateError?: Error
   prepareInputs: Array<{ baseBranch?: string; plan?: WorkspacePlan; onPlan?: unknown }> = []
   async prepare(input: {
     jobID: string
@@ -316,6 +331,7 @@ class FakeWorkspace implements WorkspaceProvider {
     }
   }
   async state() {
+    if (this.stateError) throw this.stateError
     return this.stateValue
   }
   async cleanup() {
@@ -395,6 +411,7 @@ function loaded(
   pollIntervalSeconds = 5,
   bases: { workspace?: string; publication?: string } = {},
   validator = false,
+  validatorMaxAttempts?: number,
 ): LoadedConfig {
   const config = TaskfeedConfigSchema.parse({
     version: 1,
@@ -404,7 +421,13 @@ function loaded(
     workspace: { isolation: "worktree", ...(bases.workspace ? { base_branch: bases.workspace } : {}) },
     limits: { max_attempts: 2, max_feedback_iterations: 2, execution_timeout_seconds: 3600, retry_backoff_seconds: 1 },
     approvals: { authorized_users: ["alice"], enqueue_users: ["alice"] },
-    ...(validator ? { blocker_validation: { agent: "diagnose", timeout_seconds: 10 } } : {}),
+    ...(validator ? {
+      blocker_validation: {
+        agent: "diagnose",
+        timeout_seconds: 10,
+        ...(validatorMaxAttempts === undefined ? {} : { max_attempts: validatorMaxAttempts }),
+      },
+    } : {}),
     publication: {
       enabled: publication,
       remote: "origin",
@@ -443,12 +466,22 @@ async function setup(input: {
   leader?: { value: boolean }
   canLead?: boolean
   bases?: { workspace?: string; publication?: string }
+  validatorMaxAttempts?: number
 }) {
   const source = input.source ?? new FakeSource(issue())
   const executor = input.executor ?? new FakeExecutor(input.execution)
   const workspace = input.workspace ?? new FakeWorkspace()
   const publisher = input.publisher ?? new FakePublisher(input.publication ?? true)
-  const config = loaded(input.execution, input.publication ?? true, input.schedulerEnabled ?? true, input.concurrency ?? 1, input.pollIntervalSeconds ?? 5, input.bases, input.validator !== undefined)
+  const config = loaded(
+    input.execution,
+    input.publication ?? true,
+    input.schedulerEnabled ?? true,
+    input.concurrency ?? 1,
+    input.pollIntervalSeconds ?? 5,
+    input.bases,
+    input.validator !== undefined,
+    input.validatorMaxAttempts,
+  )
   const backend: ReadyBackends = {
     config,
     source,
@@ -520,6 +553,12 @@ function fakeWorkspace(): Workspace {
     strategy: "fake",
     createdAt: 100_000,
   }
+}
+
+function workflowWithValidator(): FakeExecutor {
+  const executor = new FakeExecutor("workflow")
+  executor.context = { agents: { diagnose: "a".repeat(64) }, plugins: {}, configHash: "b".repeat(64), workflowHash: "workflow" }
+  return executor
 }
 
 describe("scheduler and approval flows", () => {
@@ -1452,6 +1491,556 @@ describe("scheduler and approval flows", () => {
     }
   })
 
+  it("retries a temporarily unavailable worktree deterministically without starting the validator", async () => {
+    let now = Date.now()
+    const executor = workflowWithValidator()
+    const validator = new FakeExecutor("agent")
+    const base = await setup({ execution: "workflow", executor, validator, now: () => now })
+    base.workspace.stateValue.headSHA = "1".repeat(40)
+    await base.engine.tick()
+    executor.state = { state: "completed", runID: executor.runID }
+    base.workspace.stateError = new Error("worktree storage unavailable")
+    await base.engine.tick()
+    const blocked = (await base.store.list())[0]!
+    expect(blocked).toMatchObject({
+      status: "blocked", blocker: { code: "workspace_unavailable" }, completion: { retryAt: expect.any(Number) }, capacity: null,
+    })
+    expect(validator.starts).toBe(0)
+
+    now = blocked.completion!.retryAt!
+    base.workspace.stateError = undefined
+    base.source.links = [{ number: 4, url: "https://github.com/owner/repo/pull/4", state: "open", headSHA: "1".repeat(40) }]
+    await base.engine.tick()
+    expect((await base.store.list())[0]).toMatchObject({
+      status: "awaiting_approval", completion: { headSHA: "1".repeat(40) },
+    })
+    expect(validator.starts).toBe(0)
+    expect(executor.starts).toBe(1)
+  })
+
+  it("starts bounded validation after automatic workspace retries are exhausted and binds the candidate", async () => {
+    let now = Date.now()
+    const executor = workflowWithValidator()
+    const validator = new FakeExecutor("agent")
+    const base = await setup({ execution: "workflow", executor, validator, now: () => now })
+    base.workspace.stateValue.headSHA = "3".repeat(40)
+    await base.engine.tick()
+    executor.state = { state: "completed", runID: executor.runID }
+    base.workspace.stateError = new Error("worktree unavailable")
+    await base.engine.tick()
+    for (let retry = 0; retry < 5; retry++) {
+      const current = (await base.store.list())[0]!
+      expect(current.completion?.retryAt).toBeDefined()
+      now = current.completion!.retryAt!
+      await base.engine.tick()
+    }
+    const exhausted = (await base.store.list())[0]!
+    expect(exhausted).toMatchObject({ status: "blocked", blocker: { code: "workspace_unavailable" } })
+    expect(exhausted.completion?.retryAt).toBeUndefined()
+    expect(validator.starts).toBe(0)
+
+    base.workspace.stateError = undefined
+    await base.engine.tick()
+    const checking = (await base.store.list())[0]!
+    expect(checking.completion?.headSHA).toBe("3".repeat(40))
+    expect(checking.blockerValidation).toMatchObject({ headSHA: "3".repeat(40), attempts: 1 })
+    expect(checking.capacity?.state).toBe("active")
+    expect(validator.starts).toBe(1)
+    expect(executor.starts).toBe(1)
+  })
+
+  it("validates a non-retryable GitHub state blocker from durable identity and retries publication only", async () => {
+    let now = Date.now()
+    const executor = workflowWithValidator()
+    const validator = new FakeExecutor("agent")
+    const base = await setup({ execution: "workflow", executor, validator, now: () => now })
+    base.workspace.stateValue.headSHA = "1".repeat(40)
+    await base.engine.tick()
+    base.source.issueStateError = new Error("GitHub API unavailable")
+    base.source.loadContextError = new Error("issue content unavailable")
+    executor.state = { state: "completed", runID: executor.runID }
+    await base.engine.tick()
+    const blocked = (await base.store.list())[0]!
+    expect(blocked).toMatchObject({ status: "blocked", blocker: { code: "external_state_unavailable" }, capacity: null })
+    expect(validator.starts).toBe(0)
+
+    base.source.issueStateError = undefined
+    await base.engine.tick()
+    expect(validator.starts).toBe(1)
+    expect((await base.store.list())[0]?.completion?.headSHA).toBe("1".repeat(40))
+    validator.state = {
+      state: "completed",
+      summary: JSON.stringify({ action: "retry", reason: "GitHub is reachable again", evidence: ["checked the worktree"] }),
+    }
+    await base.engine.tick()
+    expect(validator.submits).toBe(1)
+    expect(validator.submitInputs[0]?.prompt).toContain("publication_precheck")
+    expect(validator.submitInputs[0]?.prompt).not.toContain("Please fix it.")
+    const diagnosed = (await base.store.list())[0]!
+    expect(diagnosed).toMatchObject({
+      blockerValidation: { result: { action: "retry", reason: "GitHub is reachable again" } },
+      capacity: null, attempts: 1,
+    })
+
+    now = diagnosed.completion!.retryAt!
+    base.source.links = [{ number: 4, url: "https://github.com/owner/repo/pull/4", state: "open", headSHA: "1".repeat(40) }]
+    await base.engine.tick()
+    expect((await base.store.list())[0]).toMatchObject({ status: "awaiting_approval", blocker: null })
+    expect(executor.starts).toBe(1)
+    expect(validator.starts).toBe(1)
+    expect(base.workspace.prepareInputs).toHaveLength(1)
+  })
+
+  it.each([
+    "Candidate contains a probable secret",
+    "Candidate commit is not a fast-forward of the remote base branch; merge conflict",
+  ])("refuses autonomous validation for a permanent blocker: %s", async (message) => {
+    const executor = workflowWithValidator()
+    const validator = new FakeExecutor("agent")
+    const kv = new CountingKV()
+    const base = await setup({ execution: "workflow", executor, validator, kv })
+    base.workspace.stateValue.headSHA = "1".repeat(40)
+    await base.engine.tick()
+    executor.state = { state: "completed", runID: executor.runID }
+    base.publisher.failure = { status: "failed", error: message }
+    await base.engine.tick()
+    expect((await base.store.list())[0]).toMatchObject({ status: "blocked", blocker: { code: "publication_failed" } })
+    await base.engine.tick()
+    const refused = (await base.store.list())[0]!
+    expect(refused.blockerValidation).toBeUndefined()
+    expect(refused.blocker?.action).toContain("Independent validation was refused")
+    expect(refused.blocker?.action).toContain(
+      message.includes("probable secret")
+        ? "Rotate any confirmed credential and remove it from the entire outgoing history before retrying."
+        : "Resolve the publication failure, then retry the saved candidate.",
+    )
+    expect(validator.starts).toBe(0)
+    expect(executor.starts).toBe(1)
+    expect(await base.capacity.snapshot()).toMatchObject({ used: 0 })
+    const diagnostics = base.source.comments.filter(({ marker }) => marker.includes(":blocker:"))
+    expect(diagnostics).toHaveLength(1)
+    expect(diagnostics[0]?.body).toContain("Independent validation was refused")
+    expect(diagnostics[0]?.body).toContain(
+      message.includes("probable secret")
+        ? "Rotate any confirmed credential and remove it from the entire outgoing history before retrying."
+        : "Resolve the publication failure, then retry the saved candidate.",
+    )
+    const writes = kv.jobWrites()
+    await base.engine.tick()
+    const stillRefused = (await base.store.list())[0]!
+    expect(stillRefused.blocker?.action?.match(/Independent validation was refused/gu)).toHaveLength(1)
+    expect(base.source.comments.filter(({ marker }) => marker.includes(":blocker:"))).toHaveLength(1)
+    expect(kv.jobWrites()).toBe(writes)
+    expect(await base.capacity.snapshot()).toMatchObject({ used: 0 })
+  })
+
+  it("never publishes when the candidate changes during validation", async () => {
+    let now = Date.now()
+    const executor = workflowWithValidator()
+    const validator = new FakeExecutor("agent")
+    const base = await setup({ execution: "workflow", executor, validator, now: () => now })
+    base.workspace.stateValue.headSHA = "1".repeat(40)
+    await base.engine.tick()
+    executor.state = { state: "completed", runID: executor.runID }
+    base.publisher.failure = { status: "failed", error: "GitHub unavailable after a retry" }
+    await base.engine.tick()
+    await base.engine.tick()
+    expect(validator.starts).toBe(1)
+
+    base.workspace.stateValue.headSHA = "2".repeat(40)
+    validator.state = { state: "completed", summary: JSON.stringify({ action: "retry", reason: "Retry the saved candidate", evidence: [] }) }
+    await base.engine.tick()
+    const diagnosed = (await base.store.list())[0]!
+    expect(diagnosed.completion?.retryAt).toBeDefined()
+    const publishes = base.publisher.publishes
+    now = diagnosed.completion!.retryAt!
+    await base.engine.tick()
+    const changed = (await base.store.list())[0]!
+    expect(changed.blocker?.code).toBe("publication_head_changed")
+    expect(base.publisher.publishes).toBe(publishes)
+    expect(executor.starts).toBe(1)
+    expect(changed.capacity).toBeNull()
+  })
+
+  it("exhausts the per-candidate validator budget and reports why recovery stopped", async () => {
+    let now = Date.now()
+    const executor = workflowWithValidator()
+    const validator = new FakeExecutor("agent")
+    const kv = new CountingKV()
+    const base = await setup({ execution: "workflow", executor, validator, now: () => now, kv })
+    base.workspace.stateValue.headSHA = "1".repeat(40)
+    await base.engine.tick()
+    executor.state = { state: "completed", runID: executor.runID }
+    base.publisher.failure = { status: "failed", error: "GitHub unavailable after a retry" }
+    await base.engine.tick()
+    await base.engine.tick()
+    expect(validator.starts).toBe(1)
+    validator.state = { state: "completed", summary: JSON.stringify({ action: "retry", reason: "Publication recovered", evidence: [] }) }
+    await base.engine.tick()
+    const diagnosed = (await base.store.list())[0]!
+    expect(diagnosed.blockerValidation?.result?.action).toBe("retry")
+
+    now = diagnosed.completion!.retryAt! + 2_000
+    await base.engine.tick()
+    expect((await base.store.list())[0]).toMatchObject({ status: "blocked", blocker: { code: "publication_failed" }, completion: { retryAt: undefined } })
+    await base.engine.tick()
+    const exhausted = (await base.store.list())[0]!
+    expect(exhausted.blocker?.action).toContain("Independent validation budget is exhausted after 1 of 1 attempts")
+    expect(exhausted.blocker?.action).toContain("Resolve the publication failure, then retry the saved candidate.")
+    expect(validator.starts).toBe(1)
+    expect(validator.submits).toBe(1)
+    expect(executor.starts).toBe(1)
+    expect(await base.capacity.snapshot()).toMatchObject({ used: 0 })
+    const diagnostics = base.source.comments.filter(({ marker }) => marker.includes(":blocker:"))
+    expect(diagnostics).toHaveLength(1)
+    expect(diagnostics[0]?.body).toContain("budget is exhausted")
+    expect(diagnostics[0]?.body).toContain("Resolve the publication failure, then retry the saved candidate.")
+    expect(diagnostics[0]?.body).toContain("Independent validation: retry.")
+    const writes = kv.jobWrites()
+    await base.engine.tick()
+    const stillExhausted = (await base.store.list())[0]!
+    expect(stillExhausted.blocker?.action?.match(/Independent validation budget is exhausted/gu)).toHaveLength(1)
+    expect(base.source.comments.filter(({ marker }) => marker.includes(":blocker:"))).toHaveLength(1)
+    expect(kv.jobWrites()).toBe(writes)
+  })
+
+  it("publishes one redacted human-required diagnostic and never starts another validator", async () => {
+    const executor = workflowWithValidator()
+    const validator = new FakeExecutor("agent")
+    const base = await setup({ execution: "workflow", executor, validator })
+    base.workspace.stateValue.headSHA = "1".repeat(40)
+    await base.engine.tick()
+    executor.state = { state: "completed", runID: executor.runID }
+    base.publisher.failure = { status: "failed", error: "GitHub unavailable after a retry" }
+    await base.engine.tick()
+    await base.engine.tick()
+    validator.state = {
+      state: "completed",
+      summary: JSON.stringify({
+        action: "human_required",
+        reason: "Rotate token=supersecretvalue before retrying",
+        evidence: ["worktree still has the saved commit"],
+      }),
+    }
+    await base.engine.tick()
+    const human = (await base.store.list())[0]!
+    expect(human).toMatchObject({
+      status: "blocked",
+      blockerValidation: { result: { action: "human_required" } },
+      completion: { headSHA: "1".repeat(40), summary: expect.any(String) },
+      capacity: null,
+    })
+    await base.engine.tick()
+    const diagnostics = base.source.comments.filter(({ marker }) => marker.includes(":blocker:"))
+    expect(diagnostics).toHaveLength(1)
+    expect(diagnostics[0]?.body).toContain("Independent validation: human_required.")
+    expect(diagnostics[0]?.body).toContain("Rotate token=[redacted]")
+    expect(diagnostics[0]?.body).not.toContain("supersecretvalue")
+    expect(diagnostics[0]?.body).toContain("requires maintainer action")
+    await base.engine.tick()
+    expect(validator.starts).toBe(1)
+    expect(validator.submits).toBe(1)
+    expect(executor.starts).toBe(1)
+  })
+
+  it("downgrades a validator retry to human_required when the saved candidate changed", async () => {
+    const executor = workflowWithValidator()
+    const validator = new FakeExecutor("agent")
+    const base = await setup({ execution: "workflow", executor, validator })
+    base.workspace.stateValue.headSHA = "1".repeat(40)
+    await base.engine.tick()
+    executor.state = { state: "completed", runID: executor.runID }
+    base.publisher.failure = { status: "failed", error: "GitHub unavailable after a retry" }
+    await base.engine.tick()
+    await base.engine.tick()
+    await base.engine.tick()
+    const pending = (await base.store.list())[0]!
+    expect(pending.blockerValidation).toMatchObject({ attempts: 1, headSHA: "1".repeat(40) })
+    expect(validator.starts).toBe(1)
+    expect(validator.submits).toBe(1)
+
+    await base.store.mutate(pending.jobID, (current) => ({
+      ...current,
+      completion: { ...current.completion!, headSHA: "2".repeat(40) },
+    }))
+    validator.state = {
+      state: "completed",
+      summary: JSON.stringify({ action: "retry", reason: "Retry the saved candidate", evidence: ["checked the worktree"] }),
+    }
+    await base.engine.tick()
+    const diagnosed = (await base.store.list())[0]!
+    expect(diagnosed.blockerValidation?.result).toMatchObject({
+      action: "human_required",
+      reason: expect.stringContaining("saved candidate changed"),
+      evidence: ["checked the worktree"],
+    })
+    expect(diagnosed.completion?.retryAt).toBeUndefined()
+    expect(diagnosed.capacity).toBeNull()
+    expect(await base.capacity.snapshot()).toMatchObject({ used: 0 })
+    const publishes = base.publisher.publishes
+    await base.engine.tick()
+    expect(base.publisher.publishes).toBe(publishes)
+    expect(validator.starts).toBe(1)
+    expect(executor.starts).toBe(1)
+    expect((await base.store.list())[0]?.blocker?.action).toContain("saved candidate changed")
+  })
+
+  it("downgrades a validator retry to human_required when validator capacity is ambiguous", async () => {
+    const executor = workflowWithValidator()
+    const validator = new FakeExecutor("agent")
+    const base = await setup({ execution: "workflow", executor, validator })
+    base.workspace.stateValue.headSHA = "1".repeat(40)
+    await base.engine.tick()
+    executor.state = { state: "completed", runID: executor.runID }
+    base.publisher.failure = { status: "failed", error: "GitHub unavailable after a retry" }
+    await base.engine.tick()
+    await base.engine.tick()
+    await base.engine.tick()
+    const pending = (await base.store.list())[0]!
+    expect(pending.capacity?.state).toBe("active")
+    await base.capacity.markAmbiguous({
+      projectKey: "project",
+      jobID: pending.jobID,
+      token: pending.capacity!.token,
+      generation: pending.capacity!.generation,
+    })
+    await base.store.mutate(pending.jobID, (current) => ({
+      ...current,
+      capacity: current.capacity ? { ...current.capacity, state: "ambiguous" } : null,
+    }))
+    validator.state = {
+      state: "completed",
+      summary: JSON.stringify({ action: "retry", reason: "GitHub is reachable again", evidence: [] }),
+    }
+    await base.engine.tick()
+    const diagnosed = (await base.store.list())[0]!
+    expect(diagnosed.blockerValidation?.result).toMatchObject({
+      action: "human_required",
+      reason: expect.stringContaining("Capacity is ambiguous"),
+    })
+    expect(diagnosed.completion?.retryAt).toBeUndefined()
+    expect(diagnosed.capacity).toBeNull()
+    expect(await base.capacity.snapshot()).toMatchObject({ used: 0, ambiguous: 0 })
+    const publishes = base.publisher.publishes
+    await base.engine.tick()
+    expect(base.publisher.publishes).toBe(publishes)
+    expect(validator.starts).toBe(1)
+    expect(executor.starts).toBe(1)
+  })
+
+  it("downgrades a validator retry when the blocker becomes permanent during validation", async () => {
+    const executor = workflowWithValidator()
+    const validator = new FakeExecutor("agent")
+    const base = await setup({ execution: "workflow", executor, validator })
+    base.workspace.stateValue.headSHA = "1".repeat(40)
+    await base.engine.tick()
+    executor.state = { state: "completed", runID: executor.runID }
+    base.publisher.failure = { status: "failed", error: "GitHub unavailable after a retry" }
+    await base.engine.tick()
+    await base.engine.tick()
+    await base.engine.tick()
+    const pending = (await base.store.list())[0]!
+    expect(validator.starts).toBe(1)
+    expect(validator.submits).toBe(1)
+
+    await base.store.mutate(pending.jobID, (current) => ({
+      ...current,
+      blocker: {
+        ...current.blocker!,
+        message: "Candidate contains a probable secret",
+        action: "Inspect the flagged object locally and remove it from the entire outgoing history before retrying.",
+      },
+    }))
+    validator.state = {
+      state: "completed",
+      summary: JSON.stringify({ action: "retry", reason: "The commit looks publishable", evidence: [] }),
+    }
+    await base.engine.tick()
+    const diagnosed = (await base.store.list())[0]!
+    expect(diagnosed.blockerValidation?.result).toMatchObject({
+      action: "human_required",
+      reason: expect.stringContaining("artifact or history problem"),
+    })
+    expect(diagnosed.completion?.retryAt).toBeUndefined()
+    expect(diagnosed.capacity).toBeNull()
+    const publishes = base.publisher.publishes
+    await base.engine.tick()
+    expect(base.publisher.publishes).toBe(publishes)
+    expect(validator.starts).toBe(1)
+    expect((await base.store.list())[0]?.blocker?.action).toContain("Independent validation requires maintainer action")
+    expect((await base.store.list())[0]?.blocker?.action).toContain("Recovery was refused: This blocker describes an artifact or history problem")
+  })
+
+  it("refuses to start validation when the worktree HEAD no longer matches the saved candidate", async () => {
+    const executor = workflowWithValidator()
+    const validator = new FakeExecutor("agent")
+    const base = await setup({ execution: "workflow", executor, validator })
+    base.workspace.stateValue.headSHA = "1".repeat(40)
+    await base.engine.tick()
+    executor.state = { state: "completed", runID: executor.runID }
+    base.publisher.failure = { status: "failed", error: "GitHub unavailable after a retry" }
+    await base.engine.tick()
+    base.workspace.stateValue.headSHA = "2".repeat(40)
+    await base.engine.tick()
+    const refused = (await base.store.list())[0]!
+    expect(refused.blockerValidation).toBeUndefined()
+    expect(refused.blocker?.action).toContain("worktree HEAD no longer matches the saved candidate")
+    expect(refused.blocker?.action).toContain("Resolve the publication failure, then retry the saved candidate.")
+    expect(refused.capacity).toBeNull()
+    expect(validator.starts).toBe(0)
+    expect(executor.starts).toBe(1)
+    expect(await base.capacity.snapshot()).toMatchObject({ used: 0 })
+    await base.engine.tick()
+    const diagnostics = base.source.comments.filter(({ marker }) => marker.includes(":blocker:"))
+    expect(diagnostics).toHaveLength(1)
+    expect(diagnostics[0]?.body).toContain("worktree HEAD no longer matches the saved candidate")
+    expect(diagnostics[0]?.body).toContain("Resolve the publication failure, then retry the saved candidate.")
+  })
+
+  it("reports an unavailable pinned validator agent without starting a session", async () => {
+    const executor = new FakeExecutor("workflow")
+    executor.context = {
+      agents: { development: "a".repeat(64) },
+      plugins: {},
+      configHash: "b".repeat(64),
+      workflowHash: "workflow",
+    }
+    const validator = new FakeExecutor("agent")
+    const kv = new CountingKV()
+    const base = await setup({ execution: "workflow", executor, validator, kv })
+    base.workspace.stateValue.headSHA = "1".repeat(40)
+    await base.engine.tick()
+    executor.state = { state: "completed", runID: executor.runID }
+    base.publisher.failure = { status: "failed", error: "GitHub unavailable after a retry" }
+    await base.engine.tick()
+    await base.engine.tick()
+    const refused = (await base.store.list())[0]!
+    expect(refused.blockerValidation).toBeUndefined()
+    expect(refused.blocker?.action).toContain("Independent validation is unavailable")
+    expect(refused.blocker?.action).toContain("Resolve the publication failure, then retry the saved candidate.")
+    expect(refused.capacity).toBeNull()
+    expect(validator.starts).toBe(0)
+    expect(executor.starts).toBe(1)
+    expect(await base.capacity.snapshot()).toMatchObject({ used: 0 })
+    const writes = kv.jobWrites()
+    await base.engine.tick()
+    const diagnostics = base.source.comments.filter(({ marker }) => marker.includes(":blocker:"))
+    expect(diagnostics).toHaveLength(1)
+    expect(diagnostics[0]?.body).toContain("Independent validation is unavailable")
+    expect(diagnostics[0]?.body).toContain("Resolve the publication failure, then retry the saved candidate.")
+    expect(kv.jobWrites()).toBe(writes)
+  })
+
+  it("backs off before a second validator attempt and resets the budget when the candidate changes", async () => {
+    let now = Date.now()
+    const executor = workflowWithValidator()
+    const validator = new FakeExecutor("agent")
+    const base = await setup({ execution: "workflow", executor, validator, validatorMaxAttempts: 2, now: () => now })
+    base.workspace.stateValue.headSHA = "1".repeat(40)
+    await base.engine.tick()
+    executor.state = { state: "completed", runID: executor.runID }
+    base.publisher.failure = { status: "failed", error: "GitHub unavailable after a retry" }
+    await base.engine.tick()
+    await base.engine.tick()
+    await base.engine.tick()
+    validator.state = { state: "completed", summary: JSON.stringify({ action: "retry", reason: "Publication recovered", evidence: [] }) }
+    await base.engine.tick()
+    const diagnosed = (await base.store.list())[0]!
+    expect(diagnosed.blockerValidation).toMatchObject({ attempts: 1, result: { action: "retry" } })
+    const nextAttemptAt = diagnosed.blockerValidation!.nextAttemptAt!
+    expect(nextAttemptAt).toBeGreaterThan(diagnosed.completion!.retryAt!)
+
+    now = diagnosed.completion!.retryAt!
+    await base.engine.tick()
+    expect((await base.store.list())[0]?.completion?.retryAt).toBeUndefined()
+    await base.engine.tick()
+    expect(validator.starts).toBe(1)
+    expect((await base.store.list())[0]?.blockerValidation).toMatchObject({ attempts: 1 })
+
+    now = nextAttemptAt
+    await base.engine.tick()
+    const second = (await base.store.list())[0]!
+    expect(second.blockerValidation).toMatchObject({ attempts: 2, headSHA: "1".repeat(40) })
+    expect(second.capacity?.state).toBe("active")
+    expect(validator.starts).toBe(2)
+
+    await base.engine.tick()
+    validator.state = { state: "completed", summary: JSON.stringify({ action: "retry", reason: "Publication recovered again", evidence: [] }) }
+    await base.engine.tick()
+    const secondDiagnosed = (await base.store.list())[0]!
+    expect(secondDiagnosed.blockerValidation).toMatchObject({ attempts: 2, result: { action: "retry" } })
+    now = secondDiagnosed.completion!.retryAt!
+    await base.engine.tick()
+    expect((await base.store.list())[0]?.completion?.retryAt).toBeUndefined()
+    expect(validator.starts).toBe(2)
+
+    base.workspace.stateValue.headSHA = "2".repeat(40)
+    await base.store.mutate(secondDiagnosed.jobID, (current) => ({
+      ...current,
+      completion: { ...current.completion!, headSHA: "2".repeat(40) },
+    }))
+    await base.engine.tick()
+    const reset = (await base.store.list())[0]!
+    expect(reset.blockerValidation).toMatchObject({ attempts: 1, headSHA: "2".repeat(40) })
+    expect(reset.capacity?.state).toBe("active")
+    expect(validator.starts).toBe(3)
+    expect(executor.starts).toBe(1)
+  })
+
+  it("does not start a validator while paused or while capacity is unavailable", async () => {
+    const executor = workflowWithValidator()
+    const validator = new FakeExecutor("agent")
+    const base = await setup({ execution: "workflow", executor, validator })
+    base.workspace.stateValue.headSHA = "1".repeat(40)
+    await base.engine.tick()
+    executor.state = { state: "completed", runID: executor.runID }
+    base.publisher.failure = { status: "failed", error: "GitHub unavailable after a retry" }
+    await base.engine.tick()
+
+    await base.engine.setPaused(true)
+    await base.engine.tick()
+    expect(validator.starts).toBe(0)
+    await base.engine.setPaused(false)
+    const held = await base.capacity.acquire({ projectKey: "project", jobID: "held-by-other-work" })
+    expect(held).toBeDefined()
+    await base.engine.tick()
+    expect(validator.starts).toBe(0)
+    await base.capacity.release(held!)
+    await base.engine.tick()
+    expect(validator.starts).toBe(1)
+    expect(executor.starts).toBe(1)
+  })
+
+  it("reconciles a pending validator after restart without duplicating its session or prompt", async () => {
+    const executor = workflowWithValidator()
+    const validator = new FakeExecutor("agent")
+    validator.sessionID = "sess_restart_validation"
+    const base = await setup({ execution: "workflow", executor, validator })
+    base.workspace.stateValue.headSHA = "1".repeat(40)
+    await base.engine.tick()
+    executor.state = { state: "completed", runID: executor.runID }
+    base.publisher.failure = { status: "failed", error: "GitHub unavailable after a retry" }
+    await base.engine.tick()
+    await base.engine.tick()
+    expect(validator.starts).toBe(1)
+    await base.engine.tick()
+    expect(validator.submits).toBe(1)
+
+    const restarted = await setup({
+      execution: "workflow", executor, validator, source: base.source, store: base.store,
+      publisher: base.publisher, capacity: base.capacity, workspace: base.workspace,
+    })
+    await restarted.engine.tick()
+    await restarted.engine.tick()
+    expect(validator.starts).toBe(1)
+    expect(validator.submits).toBe(1)
+    validator.state = { state: "completed", summary: JSON.stringify({ action: "retry", reason: "Recovered", evidence: [] }) }
+    await restarted.engine.tick()
+    expect((await base.store.list())[0]?.blockerValidation?.result?.action).toBe("retry")
+    expect(validator.starts).toBe(1)
+    expect(validator.submits).toBe(1)
+  })
+
   it("reconciles an externally merged PR during saved rework without executing or publishing again", async () => {
     const base = await setup({ execution: "workflow", publication: true })
     await base.engine.tick()
@@ -2150,6 +2739,25 @@ describe("scheduler and approval flows", () => {
     })
     expect(base.workspace.stateValue).toEqual(before)
     expect(base.publisher.publishes).toBe(0)
+  })
+
+  it("does not start the blocker validator for an interrupted provider run", async () => {
+    let now = Date.now()
+    const executor = workflowWithValidator()
+    const validator = new FakeExecutor("agent")
+    const base = await setup({ execution: "workflow", executor, validator, now: () => now })
+    await base.engine.tick()
+    base.executor.state = { state: "interrupted", summary: "Partial implementation preserved" }
+    await base.engine.tick()
+    expect(validator.starts).toBe(0)
+    expect(validator.submits).toBe(0)
+
+    base.executor.state = { state: "running" }
+    now += 1_001
+    await base.engine.tick()
+    expect(base.executor.starts).toBe(2)
+    expect(validator.starts).toBe(0)
+    expect((await base.store.list())[0]?.attempts).toBe(2)
   })
 
   it("repairs a partial job creation without admitting the same issue twice", async () => {
