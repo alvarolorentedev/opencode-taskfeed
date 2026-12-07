@@ -42,7 +42,12 @@ import { MemoryLogger } from "../helpers/memory.js"
 import { GitHubError } from "../../src/sources/github/client.js"
 import { stableHash } from "../../src/util/ids.js"
 
-const decisionTime = new Date(Date.now() + 5_000).toISOString()
+const fixtureTime = new Date().toISOString()
+
+function reviewTimestamps(gate: { createdAt: number }): { createdAt: string; updatedAt: string } {
+  const timestamp = new Date(gate.createdAt + 1_000).toISOString()
+  return { createdAt: timestamp, updatedAt: timestamp }
+}
 const dirs: string[] = []
 async function temp(): Promise<string> {
   const dir = await mkdtemp(path.join(os.tmpdir(), "taskfeed-engine-"))
@@ -150,7 +155,7 @@ class FakeSource implements WorkSource {
   async getComment(_repository: string, _issueNumber: number, commentID: number) {
     const published = this.comments.find((comment) => comment.id === commentID)
     if (published) {
-      return { id: published.id, author: "taskfeed", body: published.body, createdAt: decisionTime, updatedAt: decisionTime }
+      return { id: published.id, author: "taskfeed", body: published.body, createdAt: fixtureTime, updatedAt: fixtureTime }
     }
     return this.decisions.find((comment) => comment.id === commentID)
   }
@@ -351,7 +356,7 @@ function issue(): IssueTask {
     body: "Please fix it.",
     bodyHash: "hash",
     labels: ["agent-ready"],
-    updatedAt: decisionTime,
+    updatedAt: fixtureTime,
     enqueuedBy: "alice",
     enqueuedAt: Date.now(),
     comments: [],
@@ -737,8 +742,7 @@ describe("scheduler and approval flows", () => {
         id: 50,
         author: "alice",
         body: `${changesCommand(waiting.gate!.id, waiting.gate!.revision).split("\n")[0]}\n\nPlease add a test.`,
-        createdAt: decisionTime,
-        updatedAt: decisionTime,
+        ...reviewTimestamps(waiting.gate!),
       },
     ]
     await engine.tick()
@@ -776,8 +780,7 @@ describe("scheduler and approval flows", () => {
         id: 70,
         author: "alice",
         body: `${changesCommand(waiting.gate!.id, waiting.gate!.revision).split("\n")[0]}\n\nAdd a regression test.`,
-        createdAt: decisionTime,
-        updatedAt: decisionTime,
+        ...reviewTimestamps(waiting.gate!),
       },
     ]
     await engine.tick()
@@ -1841,8 +1844,7 @@ describe("scheduler and approval flows", () => {
         id: 95,
         author: "alice",
         body: approvalCommand(waiting.gate!.id, waiting.gate!.revision),
-        createdAt: decisionTime,
-        updatedAt: decisionTime,
+        ...reviewTimestamps(waiting.gate!),
       },
     ]
     executor.state = { state: "running", runID: executor.runID, runRevision: 3 }
@@ -2020,8 +2022,7 @@ describe("scheduler and approval flows", () => {
         id: 51,
         author: "alice",
         body: `${changesCommand(waiting.gate!.id, waiting.gate!.revision).split("\n")[0]}\n\nPlease continue the workflow's internal review path.`,
-        createdAt: decisionTime,
-        updatedAt: decisionTime,
+        ...reviewTimestamps(waiting.gate!),
       },
     ]
     await engine.tick()
@@ -2046,8 +2047,7 @@ describe("scheduler and approval flows", () => {
       id: 61,
       author: "alice",
       body: `${changesCommand(first.gate!.id, first.gate!.revision).split("\n")[0]}\n\nAdd the missing timeout test.`,
-      createdAt: decisionTime,
-      updatedAt: decisionTime,
+      ...reviewTimestamps(first.gate!),
     }]
     await engine.tick()
     const rework = (await engine.snapshot()).jobs[0]!
@@ -2091,8 +2091,7 @@ describe("scheduler and approval flows", () => {
       id: 62,
       author: "alice",
       body: approvalCommand(revised.gate!.id, revised.gate!.revision),
-      createdAt: decisionTime,
-      updatedAt: decisionTime,
+      ...reviewTimestamps(revised.gate!),
     })
     await engine.tick()
     const completed = (await engine.snapshot()).jobs[0]!
@@ -2366,8 +2365,7 @@ describe("scheduler and approval flows", () => {
       id: 75,
       author: "alice",
       body: approvalCommand(reviewed.gate!.id, reviewed.gate!.revision),
-      createdAt: decisionTime,
-      updatedAt: decisionTime,
+      ...reviewTimestamps(reviewed.gate!),
     }]
     await engine.tick()
     expect((await store.list())[0]?.status).toBe("completed")
@@ -2396,8 +2394,7 @@ describe("scheduler and approval flows", () => {
       id: 63,
       author: "alice",
       body: `${changesCommand(waiting.gate!.id, waiting.gate!.revision).split("\n")[0]}\n\nPlease revise this result.`,
-      createdAt: decisionTime,
-      updatedAt: decisionTime,
+      ...reviewTimestamps(waiting.gate!),
     }]
     executor.startError = new PreAdmissionError("worker rejected before admission")
     await engine.tick()
@@ -2426,8 +2423,7 @@ describe("scheduler and approval flows", () => {
       id: 64,
       author: "alice",
       body: `${changesCommand(waiting.gate!.id, waiting.gate!.revision).split("\n")[0]}\n\nHandle the edge case.`,
-      createdAt: decisionTime,
-      updatedAt: decisionTime,
+      ...reviewTimestamps(waiting.gate!),
     }]
     executor.startError = new Error("response lost after Flowgraph admitted the run")
     await engine.tick()
@@ -2522,8 +2518,7 @@ describe("scheduler and approval flows", () => {
         id: 80,
         author: "alice",
         body: approvalCommand(waiting.gate!.id, waiting.gate!.revision),
-        createdAt: decisionTime,
-        updatedAt: decisionTime,
+        ...reviewTimestamps(waiting.gate!),
       },
     ]
     await engine.tick()
@@ -2561,8 +2556,7 @@ describe("scheduler and approval flows", () => {
         id: 81,
         author: "alice",
         body: approvalCommand(waiting.gate!.id, waiting.gate!.revision),
-        createdAt: decisionTime,
-        updatedAt: decisionTime,
+        ...reviewTimestamps(waiting.gate!),
       },
     ]
     workspace.stateValue = { exists: true, clean: true, headSHA: "local-moved", dirtyFiles: [] }
@@ -2600,8 +2594,7 @@ describe("scheduler and approval flows", () => {
         id: 90,
         author: "alice",
         body: approvalCommand(waiting.gate!.id, waiting.gate!.revision),
-        createdAt: decisionTime,
-        updatedAt: decisionTime,
+        ...reviewTimestamps(waiting.gate!),
       },
     ]
     await engine.tick()
@@ -2634,8 +2627,7 @@ describe("scheduler and approval flows", () => {
         id: 92,
         author: "alice",
         body: `${changesCommand(waiting.gate!.id, waiting.gate!.revision).split("\n")[0]}\n\nClarify the rollout.`,
-        createdAt: decisionTime,
-        updatedAt: decisionTime,
+        ...reviewTimestamps(waiting.gate!),
       },
     ]
     await engine.tick()
@@ -2797,8 +2789,7 @@ describe("scheduler and approval flows", () => {
         id: 91,
         author: "alice",
         body: approvalCommand(waiting.gate!.id, waiting.gate!.revision),
-        createdAt: decisionTime,
-        updatedAt: decisionTime,
+        ...reviewTimestamps(waiting.gate!),
       },
     ]
     executor.state = { state: "running", runID: executor.runID, runRevision: 3 }
@@ -2866,8 +2857,7 @@ describe("scheduler and approval flows", () => {
         id: 82,
         author: "alice",
         body: approvalCommand(waiting.gate!.id, waiting.gate!.revision),
-        createdAt: decisionTime,
-        updatedAt: decisionTime,
+        ...reviewTimestamps(waiting.gate!),
       },
     ]
     executor.state = { state: "running", runID: executor.runID, runRevision: 3 }
@@ -2911,8 +2901,7 @@ describe("scheduler and approval flows", () => {
         id: 96,
         author: "alice",
         body: approvalCommand(waiting.gate!.id, waiting.gate!.revision),
-        createdAt: decisionTime,
-        updatedAt: decisionTime,
+        ...reviewTimestamps(waiting.gate!),
       },
     ]
     executor.state = { state: "running", runID: executor.runID, runRevision: 3 }
@@ -2980,8 +2969,7 @@ describe("scheduler and approval flows", () => {
       id: 60,
       author: "alice",
       body: approvalCommand(waiting.gate!.id, waiting.gate!.revision + 1),
-      createdAt: decisionTime,
-      updatedAt: decisionTime,
+      ...reviewTimestamps(waiting.gate!),
     }
     source.decisions = [stale]
     await engine.tick()
@@ -3234,8 +3222,7 @@ describe("scheduler and approval flows", () => {
       id: 82,
       author: "alice",
       body: approvalCommand(job.gate!.id, job.gate!.revision),
-      createdAt: decisionTime,
-      updatedAt: decisionTime,
+      ...reviewTimestamps(job.gate!),
     }]
     await base.engine.tick()
     const completed = (await base.store.get(job.jobID))!
@@ -3270,8 +3257,7 @@ describe("scheduler and approval flows", () => {
       id: 71,
       author: "alice",
       body: `${changesCommand(gate.id, gate.revision).split("\n")[0]}\n\nAdd the missing timeout test.`,
-      createdAt: decisionTime,
-      updatedAt: decisionTime,
+      ...reviewTimestamps(gate),
     }]
     await base.engine.tick()
     const rework = (await base.store.list())[0]!
@@ -3331,8 +3317,7 @@ describe("scheduler and approval flows", () => {
       id: 72,
       author: "alice",
       body: `${changesCommand(waiting.gate!.id, waiting.gate!.revision).split("\n")[0]}\n\nPlease revise this result.`,
-      createdAt: decisionTime,
-      updatedAt: decisionTime,
+      ...reviewTimestamps(waiting.gate!),
     }]
     base.executor.startError = new PreAdmissionError("worker rejected before admission")
     await base.engine.tick()
