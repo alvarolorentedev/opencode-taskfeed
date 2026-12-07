@@ -11,6 +11,7 @@ import type {
   DecisionReadPurpose,
   DependencyIssueSnapshot,
   Executor,
+  ExecutionInspectionInput,
   ExecutionStart,
   OrphanRecoveryEvidence,
   PublicationInput,
@@ -234,6 +235,11 @@ class FakeExecutor implements Executor {
   submitInputs: Array<{ prompt?: string }> = []
   responds: Array<{ kind: string; feedback: string }> = []
   cancels = 0
+  pauses = 0
+  resumes = 0
+  resumeError?: Error
+  resumeNextState?: ExecutionObservation
+  lastResume?: { runID?: string; interruptedRevision?: number }
   inspectedRunIDs: Array<string | undefined> = []
   cancelConfirmed = true
   context?: import("../../src/core/types.js").ExecutionContext
@@ -271,6 +277,20 @@ class FakeExecutor implements Executor {
   async inspect(input?: { runID?: string }) {
     this.inspectedRunIDs.push(input?.runID)
     return this.state
+  }
+  async pause(_input: ExecutionInspectionInput) {
+    this.pauses++
+    this.state = { state: "paused", runID: this.runID, resumable: true, pauseReason: "user" }
+  }
+  async resume(input: ExecutionInspectionInput & {
+    interruptedRevision?: number
+    verifyAdmission?: () => Promise<void>
+  }) {
+    this.resumes++
+    this.lastResume = { runID: input.runID, interruptedRevision: input.interruptedRevision }
+    await input.verifyAdmission?.()
+    if (this.resumeError) throw this.resumeError
+    this.state = this.resumeNextState ?? { state: "running", runID: this.runID, runRevision: 2 }
   }
   async respond(input: { decision: { kind: string; feedback: string } }) {
     this.responds.push({ kind: input.decision.kind, feedback: input.decision.feedback })
@@ -561,6 +581,21 @@ function fakeWorkspace(): Workspace {
     strategy: "fake",
     createdAt: 100_000,
   }
+}
+
+async function injectPausedWorkflow(store: ProjectStore, config: LoadedConfig, patch: Partial<Job> = {}): Promise<Job> {
+  return await injectJob(store, config, {
+    patch: {
+      status: "paused",
+      attempts: 1,
+      workspace: fakeWorkspace(),
+      executionRef: {
+        mode: "workflow", runID: "run_1", rootSessionID: "sess_1", runRevision: 1, startedAt: 100_000,
+      },
+      capacity: null,
+      ...patch,
+    },
+  })
 }
 
 function workflowWithValidator(): FakeExecutor {
@@ -4403,6 +4438,241 @@ describe("adaptive GitHub polling", () => {
     now = 400_000
     await engine.tick()
     expect(src.listReadyCalls).toBe(2)
+  })
+
+  it("resumes the same workflow after a manual pause without spending another attempt", async () => {
+    const source = new FakeSource(issue())
+    source.issues = []
+    const { engine, store, config, capacity, executor } = await setup({
+      execution: "workflow", publication: false, source,
+    })
+    await engine.tick()
+    let job = await injectPausedWorkflow(store, config, { status: "running" })
+    const slot = await capacity.acquire({ projectKey: "project", jobID: job.jobID })
+    expect(slot).toBeDefined()
+    job = await store.mutate(job.jobID, (current) => ({
+      ...current,
+      capacity: { token: slot!.token, generation: slot!.generation, state: slot!.state },
+    }))
+
+    await engine.pauseWorkflow(job.jobID)
+    expect(executor.pauses).toBe(1)
+    await engine.tick()
+    job = (await store.get(job.jobID))!
+    expect(job).toMatchObject({ status: "paused", capacity: null, attempts: 1 })
+
+    await engine.resumeWorkflow(job.jobID)
+    job = (await store.get(job.jobID))!
+    expect(job).toMatchObject({
+      status: "running", attempts: 1,
+      blocker: { code: "workflow_resume_pending" },
+      executionRef: { runID: "run_1" },
+    })
+    expect(job.capacity).not.toBeNull()
+    expect(executor.resumes).toBe(1)
+    expect(executor.lastResume).toEqual({ runID: "run_1", interruptedRevision: undefined })
+    expect(executor.inspectedRunIDs).toHaveLength(2)
+
+    await engine.tick()
+    expect(await store.get(job.jobID)).toMatchObject({ status: "running", attempts: 1, blocker: null })
+    expect(executor.starts).toBe(0)
+  })
+
+  it("passively observes a paused job after restart without capacity and reacquires it only when active", async () => {
+    let now = 100_000
+    const source = new FakeSource(issue())
+    source.issues = []
+    const base = await setup({ execution: "workflow", publication: false, source, now: () => now })
+    await base.engine.tick()
+    const job = await injectPausedWorkflow(base.store, base.config)
+    base.executor.state = { state: "paused", runID: "run_1", resumable: true, pauseReason: "user" }
+    const restarted = await setup({
+      execution: "workflow", publication: false, source, store: base.store, capacity: base.capacity,
+      executor: base.executor, now: () => now,
+    })
+
+    await restarted.engine.tick()
+    expect(base.executor.inspectedRunIDs).toEqual(["run_1"])
+    expect((await base.store.get(job.jobID))?.status).toBe("paused")
+    expect((await base.capacity.snapshot()).used).toBe(0)
+
+    base.executor.state = { state: "running", runID: "run_1", runRevision: 2 }
+    now += 59_999
+    await restarted.engine.tick()
+    expect(base.executor.inspectedRunIDs).toHaveLength(1)
+    now += 1
+    await restarted.engine.tick()
+    expect(await base.store.get(job.jobID)).toMatchObject({ status: "running", attempts: 1, capacity: { state: "active" } })
+    expect((await base.capacity.snapshot()).used).toBe(1)
+    expect(base.executor.starts).toBe(0)
+  })
+
+  it("reconciles an externally resumed workflow instead of issuing another resume", async () => {
+    const source = new FakeSource(issue())
+    source.issues = []
+    const { engine, store, config, executor, capacity } = await setup({ execution: "workflow", source })
+    await engine.tick()
+    const job = await injectPausedWorkflow(store, config)
+    executor.state = { state: "running", runID: "run_1", runRevision: 4 }
+
+    await engine.resumeWorkflow(job.jobID)
+
+    expect(await store.get(job.jobID)).toMatchObject({ status: "running", attempts: 1, executionRef: { runRevision: 4 } })
+    expect(executor.resumes).toBe(0)
+    expect((await capacity.snapshot()).used).toBe(1)
+  })
+
+  it("reconciles a completed workflow without resuming or incrementing attempts", async () => {
+    const source = new FakeSource(issue())
+    source.issues = []
+    const { engine, store, config, executor } = await setup({ execution: "workflow", publication: false, source })
+    await engine.tick()
+    const job = await injectPausedWorkflow(store, config)
+    executor.state = { state: "completed", runID: "run_1", summary: "Already completed", evidence: [] }
+
+    await engine.resumeWorkflow(job.jobID)
+
+    expect(await store.get(job.jobID)).toMatchObject({ status: "completed", attempts: 1 })
+    expect(executor.resumes).toBe(0)
+  })
+
+  it("reconciles an existing human gate instead of resuming past it", async () => {
+    const source = new FakeSource(issue())
+    source.issues = []
+    const { engine, store, config, executor } = await setup({ execution: "workflow", source })
+    await engine.tick()
+    const job = await injectPausedWorkflow(store, config)
+    const content = "Review the existing implementation"
+    executor.state = {
+      state: "awaiting_approval", runID: "run_1", runRevision: 3,
+      gate: {
+        kind: "workflow_human", providerRevision: 3, nodeID: "review",
+        outcomes: ["approved", "changes_requested"], summary: "Review the implementation", evidence: [],
+        artifact: { type: "content", content, contentHash: stableHash(content, 64) },
+      },
+    }
+
+    await engine.resumeWorkflow(job.jobID)
+
+    expect(await store.get(job.jobID)).toMatchObject({ status: "awaiting_approval", attempts: 1, gate: { kind: "workflow_human" } })
+    expect(executor.resumes).toBe(0)
+  })
+
+  it("reconciles a human gate and preserves pending feedback instead of bypassing it", async () => {
+    const source = new FakeSource(issue())
+    source.issues = []
+    const { engine, store, config, executor } = await setup({ execution: "workflow", source })
+    const job = await injectPausedWorkflow(store, config)
+    const decision = {
+      kind: "changes_requested" as const, feedback: "Keep the existing implementation.", gateID: "gate_1",
+      gateRevision: 2, commentID: 47, receivedAt: 100_000,
+    }
+    await store.mutate(job.jobID, (current) => ({ ...current, pendingDecision: decision }))
+
+    await expect(engine.resumeWorkflow(job.jobID)).rejects.toThrow(/Review feedback is pending/u)
+    expect((await store.get(job.jobID))?.pendingDecision).toEqual(decision)
+    expect(executor.resumes).toBe(0)
+  })
+
+  it("releases newly acquired capacity after a definitive pre-admission resume rejection", async () => {
+    const source = new FakeSource(issue())
+    source.issues = []
+    const { engine, store, config, executor, capacity } = await setup({ execution: "workflow", source })
+    await engine.tick()
+    const job = await injectPausedWorkflow(store, config)
+    executor.state = { state: "paused", runID: "run_1", resumable: true, pauseReason: "user" }
+    executor.resumeError = new PreAdmissionError("Flowgraph rejected the checkpoint")
+
+    await expect(engine.resumeWorkflow(job.jobID)).rejects.toThrow(/Flowgraph rejected the checkpoint/u)
+
+    expect(await store.get(job.jobID)).toMatchObject({ status: "paused", attempts: 1, capacity: null })
+    expect((await capacity.snapshot()).used).toBe(0)
+  })
+
+  it("keeps capacity while an accepted resume is not yet visible and reconciles it later", async () => {
+    let now = 100_000
+    const source = new FakeSource(issue())
+    source.issues = []
+    const { engine, store, config, executor, capacity } = await setup({ execution: "workflow", source, now: () => now })
+    await engine.tick()
+    const job = await injectPausedWorkflow(store, config)
+    executor.state = { state: "paused", runID: "run_1", resumable: true, pauseReason: "user" }
+    executor.resumeNextState = { state: "paused", runID: "run_1", resumable: true, pauseReason: "user" }
+
+    await engine.resumeWorkflow(job.jobID)
+    expect(await store.get(job.jobID)).toMatchObject({ status: "running", capacity: { state: "active" }, blocker: { code: "workflow_resume_pending" } })
+    await engine.tick()
+    expect(await store.get(job.jobID)).toMatchObject({ status: "running", capacity: { state: "active" } })
+
+    executor.state = { state: "running", runID: "run_1", runRevision: 4 }
+    now += 10_000
+    await engine.tick()
+    expect(await store.get(job.jobID)).toMatchObject({ status: "running", attempts: 1, blocker: null })
+    expect((await capacity.snapshot()).used).toBe(1)
+    expect(executor.resumes).toBe(1)
+  })
+
+  it("retains uncertain resume capacity through async progress and reconciles without replay", async () => {
+    let now = 100_000
+    const source = new FakeSource(issue())
+    source.issues = []
+    const { engine, store, config, executor, capacity } = await setup({ execution: "workflow", source, now: () => now })
+    await engine.tick()
+    const job = await injectPausedWorkflow(store, config)
+    executor.state = { state: "paused", runID: "run_1", resumable: true }
+    executor.resumeError = new Error("resume response lost")
+
+    await expect(engine.resumeWorkflow(job.jobID)).rejects.toThrow(/resume response lost/u)
+    expect(await store.get(job.jobID)).toMatchObject({
+      status: "blocked", attempts: 1, capacity: { state: "ambiguous" }, blocker: { code: "workflow_resume_pending" },
+    })
+    expect((await capacity.snapshot()).ambiguous).toBe(1)
+
+    executor.resumeError = undefined
+    executor.state = { state: "paused", runID: "run_1", resumable: true }
+    await engine.tick()
+    expect(await store.get(job.jobID)).toMatchObject({ status: "blocked", capacity: { state: "ambiguous" } })
+
+    executor.state = { state: "running", runID: "run_1", runRevision: 5 }
+    now += 10_000
+    await engine.tick()
+    expect(await store.get(job.jobID)).toMatchObject({ status: "running", attempts: 1, capacity: { state: "active" }, blocker: null })
+    expect((await capacity.snapshot()).ambiguous).toBe(0)
+    expect(executor.starts).toBe(0)
+    expect(executor.resumes).toBe(1)
+  })
+
+  it("maps route pauses to a blocked outcome with no workflow resume action", async () => {
+    const source = new FakeSource(issue())
+    source.issues = []
+    const { engine, store, config, executor, capacity } = await setup({ execution: "workflow", source })
+    await engine.tick()
+    const job = await injectPausedWorkflow(store, config)
+    executor.state = {
+      state: "blocked", runID: "run_1", resumable: false,
+      error: { code: "workflow_route", message: "Flowgraph ended at a route pause", action: "Inspect the route outcome." },
+    }
+
+    await expect(engine.resumeWorkflow(job.jobID)).rejects.toThrow(/route pause/u)
+
+    expect(await store.get(job.jobID)).toMatchObject({ status: "blocked", attempts: 1, capacity: null, blocker: { code: "workflow_route" } })
+    expect(executor.resumes).toBe(0)
+    expect((await capacity.snapshot()).used).toBe(0)
+  })
+
+  it("leaves an unreserved paused job unchanged when Flowgraph is temporarily unavailable", async () => {
+    const source = new FakeSource(issue())
+    source.issues = []
+    const { engine, store, config, executor, capacity } = await setup({ execution: "workflow", source })
+    await engine.tick()
+    const job = await injectPausedWorkflow(store, config)
+    executor.state = { state: "blocked", runID: "run_1", error: { code: "flowgraph_unavailable", message: "RPC unavailable" } }
+
+    await expect(engine.resumeWorkflow(job.jobID)).rejects.toThrow(/temporarily unavailable/u)
+
+    expect(await store.get(job.jobID)).toMatchObject({ status: "paused", attempts: 1, capacity: null })
+    expect((await capacity.snapshot()).used).toBe(0)
+    expect(executor.resumes).toBe(0)
   })
 
   it("does not accelerate discovery after a transition into failed", async () => {

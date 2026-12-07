@@ -222,7 +222,10 @@ export interface Executor {
     attempt: number
   }): Promise<OrphanRecoveryEvidence>
   pause?(input: ExecutionInspectionInput): Promise<void>
-  resume?(input: ExecutionInspectionInput & { interruptedRevision?: number }): Promise<void>
+  resume?(input: ExecutionInspectionInput & {
+    interruptedRevision?: number
+    verifyAdmission?: () => Promise<void>
+  }): Promise<void>
 }
 
 export interface PublicationInput {

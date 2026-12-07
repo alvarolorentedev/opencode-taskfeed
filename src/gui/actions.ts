@@ -178,11 +178,14 @@ export class TaskfeedDesktopActions {
   }
 
   workflow(job: JobView): Promise<void> {
-    return this.apply(job.status === "paused" ? "Resume workflow" : "Pause workflow", () =>
-      job.status === "paused"
-        ? this.rpc().resumeWorkflow({ jobID: job.jobID }, this.location())
-        : this.rpc().pauseWorkflow({ jobID: job.jobID }, this.location()),
-    )
+    if (job.execution.type !== "workflow") return Promise.resolve()
+    if (job.status === "paused") {
+      return this.apply("Resume workflow", () => this.rpc().resumeWorkflow({ jobID: job.jobID }, this.location()))
+    }
+    if (job.status === "running") {
+      return this.apply("Pause workflow", () => this.rpc().pauseWorkflow({ jobID: job.jobID }, this.location()))
+    }
+    return Promise.resolve()
   }
 
   async enqueue(): Promise<void> {

@@ -708,6 +708,7 @@ export interface ExecutionObservation {
   readonly promptObserved?: boolean
   readonly resumable?: boolean
   readonly interruptedRevision?: number
+  readonly pauseReason?: "user" | "route" | "no_progress"
   readonly pendingPermission?: { requestID: string; action: string; resources: readonly string[] }
   readonly usage?: {
     input?: number

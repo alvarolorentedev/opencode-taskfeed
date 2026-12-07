@@ -26,6 +26,10 @@ const RunSummary = z
     revision: z.number(),
     runSessionID: z.string().nullable().optional(),
     currentNode: z.string().nullable().optional(),
+    pause: z.object({
+      reason: z.enum(["user", "route", "no_progress"]),
+      requestedAt: z.number().int().nonnegative(),
+    }).nullable().optional(),
     blocker: z.any().nullable().optional(),
     failure: z.any().nullable().optional(),
     usage: z.any().optional(),

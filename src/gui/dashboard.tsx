@@ -494,7 +494,7 @@ function JobDetails(props: {
       <Show when={job().branch}><div class="tf-muted">Branch: {job().branch}</div></Show>
       <Show when={job().commitSHA}><div class="tf-muted">Commit: {job().commitSHA}</div></Show>
       <Show when={job().workspaceDirectory}><div class="tf-muted">Worktree: {job().workspaceDirectory}</div></Show>
-      <Show when={job().blocker}><div class="tf-warning">Blocker {job().blocker?.code}: {job().blocker?.message}</div></Show>
+      <Show when={job().blocker}><div class="tf-warning">Blocker {job().blocker?.code}: {job().blocker?.message}</div><Show when={job().blocker?.action}><div class="tf-muted">{job().blocker?.action}</div></Show></Show>
       <Show when={job().lastError}><div class="tf-error">{job().lastError}</div></Show>
       <div class="tf-heading">Actions</div>
       <div class="tf-actions">
@@ -506,9 +506,9 @@ function JobDetails(props: {
           <ctx.ui.Button size="small" disabled={props.disabled} onClick={() => void props.actions?.cancel(job())}>Cancel</ctx.ui.Button>
         </Show>
         <ctx.ui.Button size="small" disabled={props.disabled} onClick={() => void props.actions?.retry(job())}>Retry</ctx.ui.Button>
-        <Show when={job().status === "blocked"}><ctx.ui.Button size="small" disabled={props.disabled} onClick={() => void props.actions?.recover(job())}>Recover</ctx.ui.Button><ctx.ui.Button size="small" disabled={props.disabled} onClick={() => void props.actions?.recoverOrphan(job())}>Accept orphan recovery</ctx.ui.Button></Show>
+        <Show when={job().status === "blocked" && job().blocker?.code !== "workflow_route"}><ctx.ui.Button size="small" disabled={props.disabled} onClick={() => void props.actions?.recover(job())}>Recover</ctx.ui.Button><ctx.ui.Button size="small" disabled={props.disabled} onClick={() => void props.actions?.recoverOrphan(job())}>Accept orphan recovery</ctx.ui.Button></Show>
         <Show when={job().workspaceDirectory}><ctx.ui.Button size="small" disabled={props.disabled} onClick={() => void props.actions?.cleanupWorkspace(job())}>Clean worktree</ctx.ui.Button></Show>
-        <Show when={job().execution.type === "workflow"}><ctx.ui.Button size="small" disabled={props.disabled} onClick={() => void props.actions?.workflow(job())}>{job().status === "paused" ? "Resume workflow" : "Pause workflow"}</ctx.ui.Button></Show>
+        <Show when={job().execution.type === "workflow" && (job().status === "running" || job().status === "paused")}><ctx.ui.Button size="small" disabled={props.disabled} onClick={() => void props.actions?.workflow(job())}>{job().status === "paused" ? "Resume workflow" : "Pause workflow"}</ctx.ui.Button></Show>
         <ctx.ui.Button size="small" disabled={props.disabled} variant="danger" onClick={() => void props.actions?.deleteJob(job())}>Delete job</ctx.ui.Button>
       </div>
     </div>

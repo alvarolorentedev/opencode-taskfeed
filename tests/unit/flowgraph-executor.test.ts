@@ -40,6 +40,7 @@ function client(input: { hash?: string; sessionDirectory?: string; workflowID?: 
   const calls: string[] = []
   const starts: unknown[] = []
   const responses: unknown[] = []
+  const resumeRequests: unknown[] = []
   const detail = {
     run: {
       runID: "run_1",
@@ -55,6 +56,7 @@ function client(input: { hash?: string; sessionDirectory?: string; workflowID?: 
     calls,
     starts,
     responses,
+    resumeRequests,
     async capabilities() {
       return { plugin: { name: "flowgraph", version: "1" }, rpc: { id: "flowgraph", version: 1 } }
     },
@@ -85,8 +87,9 @@ function client(input: { hash?: string; sessionDirectory?: string; workflowID?: 
       calls.push("pauseRun")
       return { run: detail.run }
     },
-    async resumeRun() {
+    async resumeRun(request: unknown) {
       calls.push("resumeRun")
+      resumeRequests.push(request)
       return { run: detail.run }
     },
     async cancelRun() {
@@ -100,8 +103,8 @@ function client(input: { hash?: string; sessionDirectory?: string; workflowID?: 
 async function executor(input: {
   client: ReturnType<typeof client>
   snapshot?: (directory: string) => Promise<TrustedContextSnapshot>
-  configSnapshot?: (directory: string) => Promise<string>
-  getSession?: () => Promise<undefined>
+  configSnapshot?: (directory: string, expected?: string) => Promise<string>
+  getSession?: () => Promise<{ id: string; location: { directory: string }; time: { idle?: number }; outcome?: "succeeded" | "failed" | "interrupted" } | undefined>
   ensureLocation?: () => Promise<void>
   canonicalObservation?: boolean
 }) {
@@ -124,8 +127,8 @@ async function executor(input: {
         if (input.snapshot) return await input.snapshot(directory)
         return trusted
       },
-      async configSnapshot(directory) {
-        return input.configSnapshot ? await input.configSnapshot(directory) : "config"
+      async configSnapshot(directory, expected) {
+        return input.configSnapshot ? await input.configSnapshot(directory, expected) : expected ?? "config"
       },
     },
     logger: new MemoryLogger(),
@@ -218,6 +221,94 @@ describe("Flowgraph trusted execution context", () => {
     await isolation.validate({ name: "wf", canonicalDirectory: canonical })
     await expect(start(isolation)).rejects.toThrow(/outside the Taskfeed worktree/)
     expect(outside.calls).toContain("cancelRun")
+  })
+
+  it("maps route pauses to non-resumable outcomes and never sends resume", async () => {
+    const fake = client()
+    fake.getRun = async () => ({
+      run: {
+        runID: "run_1", requestID: "tf:job_1:1", project: { directory: worktree, canonical },
+        workflowID: "wf", status: "paused", revision: 9, runSessionID: "sess_1", steps: [
+          { stepID: "route", sessionID: "sess_1", status: "completed", outcome: "needs_review" },
+        ], pause: { reason: "route", requestedAt: 10 },
+      },
+      currentSteps: [], pendingPermissions: [], resumable: false,
+    })
+    const instance = await executor({ client: fake })
+    await instance.validate({ name: "wf", canonicalDirectory: canonical })
+
+    const observation = await instance.inspect({ jobID: "job_1", attempt: 1, runID: "run_1", workspaceDirectory: worktree })
+    expect(observation).toMatchObject({
+      state: "blocked",
+      error: { code: "workflow_route", message: expect.stringContaining("needs_review"), action: expect.stringContaining("no continuation") },
+    })
+    await expect(instance.resume({ jobID: "job_1", attempt: 1, runID: "run_1", workspaceDirectory: worktree }))
+      .rejects.toBeInstanceOf(PreAdmissionError)
+    expect(fake.calls).not.toContain("resumeRun")
+  })
+
+  it("resumes a user pause and accepts compatible runtime and harmless config upgrades", async () => {
+    const fake = client()
+    fake.getRun = async () => ({
+      run: {
+        runID: "run_1", requestID: "tf:job_1:1", project: { directory: worktree, canonical },
+        workflowID: "wf", status: "paused", revision: 8, runSessionID: "sess_1", steps: [],
+        pause: { reason: "user", requestedAt: 10 },
+      },
+      currentSteps: [], pendingPermissions: [], resumable: true,
+    })
+    const upgraded: TrustedContextSnapshot = {
+      ...trusted,
+      configHash: "config-v2",
+      legacyConfigHash: "config",
+      plugins: { taskfeed: "taskfeed-v2", flowgraph: "flowgraph-v2" },
+      pluginAliases: { taskfeed: ["plugin-v1"], flowgraph: ["flowgraph-plugin"] },
+    }
+    const instance = await executor({
+      client: fake,
+      snapshot: async () => upgraded,
+      configSnapshot: async (_directory, expected) => expected === "config" ? "config" : "config-v2",
+    })
+    await instance.validate({ name: "wf", canonicalDirectory: canonical })
+    const pinned = instance.forContext({
+      agents: trusted.agents, plugins: trusted.plugins, configHash: trusted.configHash, workflowHash: "workflow",
+    }, "wf")
+    let verifiedAdmission = 0
+
+    await pinned.resume({
+      jobID: "job_1", attempt: 1, runID: "run_1", rootSessionID: "sess_1", workspaceDirectory: worktree,
+      verifyAdmission: async () => { verifiedAdmission++ },
+    })
+
+    expect(verifiedAdmission).toBe(1)
+    expect(fake.resumeRequests).toEqual([expect.objectContaining({ runID: "run_1", expectedRevision: 8, confirmRetry: false })])
+  })
+
+  it("allows retry only for a verified interrupted checkpoint", async () => {
+    const fake = client()
+    fake.getRun = async () => ({
+      run: {
+        runID: "run_1", requestID: "tf:job_1:1", project: { directory: worktree, canonical },
+        workflowID: "wf", status: "blocked", revision: 4, runSessionID: "sess_1", steps: [],
+      },
+      currentSteps: [{ stepID: "step_1", sessionID: "sess_2", nodeID: "build", status: "interrupted" }],
+      blockers: [{ type: "node_interrupted", message: "Build session stopped", nodeID: "build" }],
+      pendingPermissions: [], resumable: true,
+    })
+    const instance = await executor({
+      client: fake,
+      getSession: async () => ({
+        id: "sess_2", location: { directory: worktree }, time: { idle: 42 }, outcome: "interrupted",
+      }),
+    })
+    await instance.validate({ name: "wf", canonicalDirectory: canonical })
+    const observation = await instance.inspect({ jobID: "job_1", attempt: 1, runID: "run_1", workspaceDirectory: worktree })
+    expect(observation).toMatchObject({ state: "blocked", interruptedRevision: 4, resumable: true })
+
+    await instance.resume({
+      jobID: "job_1", attempt: 1, runID: "run_1", workspaceDirectory: worktree, interruptedRevision: 4,
+    })
+    expect(fake.resumeRequests).toEqual([expect.objectContaining({ expectedRevision: 4, confirmRetry: true })])
   })
 
   it("maps a provider-exposed content artifact into the external gate contract", async () => {

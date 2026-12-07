@@ -79,6 +79,19 @@ function runQuiescent(detail: FlowgraphRunDetail): boolean {
   return "activeStep" in detail.run && detail.run.activeStep === null
 }
 
+const PRE_ADMISSION_RESUME_ERRORS = new Set([
+  "ambiguous_requires_confirmation",
+  "idempotency_conflict",
+  "invalid_input",
+  "invalid_state",
+  "not_found",
+  "not_owner",
+  "not_resumable",
+  "permission_pending",
+  "project_busy",
+  "stale_revision",
+])
+
 export class FlowgraphExecutor implements Executor {
   readonly mode = "workflow" as const
   private readonly client: FlowgraphClient
@@ -345,7 +358,28 @@ export class FlowgraphExecutor implements Executor {
         },
       }
     }
-    if (run.status === "paused") return { state: "paused", runID: run.runID, runRevision: run.revision, usage, resumable: detail.resumable }
+    if (run.status === "paused" && run.pause?.reason === "route") {
+      const outcome = run.steps.at(-1)?.outcome
+      return {
+        state: "blocked",
+        runID: run.runID,
+        runRevision: run.revision,
+        usage,
+        resumable: false,
+        error: {
+          code: "workflow_route",
+          message: `Flowgraph ended at a route pause${outcome ? ` (${outcome})` : ""}`,
+          action: "Inspect the workflow route outcome. This run has no continuation; retry only after confirming the route is safe to repeat.",
+        },
+      }
+    }
+    if (run.status === "paused") {
+      return {
+        state: "paused", runID: run.runID, runRevision: run.revision, usage,
+        resumable: detail.resumable,
+        ...(run.pause?.reason === undefined ? {} : { pauseReason: run.pause.reason }),
+      }
+    }
     if (run.status === "completed" || run.status === "failed" || run.status === "cancelled") {
       if (!runInactive(detail)) {
         return {
@@ -534,27 +568,48 @@ export class FlowgraphExecutor implements Executor {
       session.time.idle !== undefined && session.outcome === "interrupted")
   }
 
-  async resume(input: ExecutionInspectionInput & { interruptedRevision?: number }): Promise<void> {
+  async resume(input: ExecutionInspectionInput & {
+    interruptedRevision?: number
+    verifyAdmission?: () => Promise<void>
+  }): Promise<void> {
     if (!input.runID || !input.workspaceDirectory) throw new Error("Flowgraph run reference is missing")
-    await this.ensureTrustedLocation(input.workspaceDirectory)
-    const detail = await this.detail(input.runID, input.workspaceDirectory)
-    if (await this.verifyRun(detail, input, false) !== "verified") {
-      throw new PreAdmissionError("The workflow checkpoint does not match the recorded Taskfeed run")
+    let detail: FlowgraphRunDetail
+    try {
+      await this.ensureTrustedLocation(input.workspaceDirectory)
+      detail = await this.detail(input.runID, input.workspaceDirectory)
+      if (await this.verifyRun(detail, input, false) !== "verified") {
+        throw new PreAdmissionError("The workflow checkpoint does not match the recorded Taskfeed run")
+      }
+      const confirmRetry = input.interruptedRevision !== undefined
+      if (confirmRetry && (input.interruptedRevision !== detail.run.revision ||
+          !(await this.confirmInterruptedNodes(detail, input.workspaceDirectory)))) {
+        throw new PreAdmissionError("The interrupted Flowgraph checkpoint changed or its sessions could not be verified")
+      }
+      if (detail.run.status === "paused" && (detail.run.pause?.reason === "route" || detail.resumable === false)) {
+        throw new PreAdmissionError("Flowgraph reports that this paused run cannot be resumed")
+      }
+      if (detail.run.status !== "paused" && !confirmRetry) return
+    } catch (error) {
+      if (error instanceof PreAdmissionError) throw error
+      throw new PreAdmissionError(`Workflow resume was not admitted: ${errorText(error)}`, { cause: error })
     }
-    const confirmRetry = input.interruptedRevision !== undefined
-    if (confirmRetry && (input.interruptedRevision !== detail.run.revision ||
-        !(await this.confirmInterruptedNodes(detail, input.workspaceDirectory)))) {
-      throw new PreAdmissionError("The interrupted Flowgraph checkpoint changed or its sessions could not be verified")
+    await input.verifyAdmission?.()
+    try {
+      await this.client.resumeRun(
+        {
+          runID: input.runID,
+          requestID: `tf:${input.jobID}:0:resume:${stableHash(`${detail.run.revision}`, 24)}`,
+          expectedRevision: detail.run.revision,
+          confirmRetry: input.interruptedRevision !== undefined,
+        },
+        callOptions(input.workspaceDirectory),
+      )
+    } catch (error) {
+      if (isRpcError(error) && PRE_ADMISSION_RESUME_ERRORS.has(error.type)) {
+        throw new PreAdmissionError(`Flowgraph refused resume before execution admission: ${error.message}`, { cause: error })
+      }
+      throw error
     }
-    await this.client.resumeRun(
-      {
-        runID: input.runID,
-        requestID: `tf:${input.jobID}:0:resume:${stableHash(`${detail.run.revision}`, 24)}`,
-        expectedRevision: detail.run.revision,
-        confirmRetry,
-      },
-      callOptions(input.workspaceDirectory),
-    )
   }
 
   private async detail(runID: string, directory: string) {

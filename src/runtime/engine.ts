@@ -72,6 +72,8 @@ import { redact } from "../util/redact.js"
 import { stableHash, uuid } from "../util/ids.js"
 
 const DEFAULT_DECISION_POLL_MS = 60_000
+const PASSIVE_PAUSE_OBSERVATION_MS = 60_000
+const RESUME_ACCEPTANCE_GRACE_MS = 60_000
 const ACTIVE = new Set<JobStatus>(["starting", "running", "paused", "blocked"])
 const DISPATCH_TIMEOUT_MS = 120_000
 const CANCEL_RETRY_MS = 60_000
@@ -135,6 +137,7 @@ export class TaskfeedEngine {
   private readonly decisionPollAt = new Map<string, number>()
   private readonly approvalReadsThisTick = new Set<string>()
   private readonly externalPollAt = new Map<string, number>()
+  private readonly passivePausePollAt = new Map<string, number>()
   private readonly decisionPollMs: number
   private preparedHash: string | undefined
   private prepared = false
@@ -1075,6 +1078,7 @@ export class TaskfeedEngine {
     await this.requireLeader("recover a job")
     let job = await this.options.store.get(jobID)
     if (!job) throw new Refusal("Taskfeed job not found")
+    if (job.blocker?.code === "workflow_route") throw new Refusal(job.blocker.action ?? "This workflow route has no continuation")
     if (validationPending(job)) throw new Refusal("The independent validator is still being reconciled")
     if (!["failed", "blocked", "starting", "running"].includes(job.status)) {
       throw new Refusal(`Issue #${job.task.issueNumber} cannot be recovered from ${job.status}`)
@@ -1612,16 +1616,39 @@ export class TaskfeedEngine {
     if (job?.execution.type !== "workflow" || !job.executionRef || !["paused", "blocked"].includes(job.status)) {
       throw new Refusal("The job has no paused or blocked Flowgraph execution")
     }
+    if (job.pendingDecision) throw new Refusal("Review feedback is pending; Taskfeed will preserve and reconcile that decision before resuming")
+    if (job.blocker?.code === "workflow_route") {
+      throw new Refusal(job.blocker.action ?? "This workflow route has no continuation")
+    }
     const backend = this.backend
     if (!backend || job.task.repository !== backend.config.repository) throw new Refusal("Restore the configured repository to resume this job")
     const executor = this.executorFor(backend, job)
     if (!executor.resume) throw new Refusal("This job does not support workflow resume")
     const reference = { jobID, attempt: job.attempts, rootSessionID: job.executionRef.rootSessionID, runID: job.executionRef.runID, workspaceDirectory: job.workspace?.directory }
     const before = await withTimeout(executor.inspect(reference), PROVIDER_TIMEOUT_MS, "Workflow inspection")
-    if (before.state !== "paused" && !before.resumable) {
-      throw new Refusal(before.error?.message ?? `Workflow is ${before.state} and cannot safely resume`)
+    const resumablePause = before.state === "paused" && before.resumable !== false
+    const resumableInterruption = before.state === "blocked" && before.resumable === true && before.interruptedRevision !== undefined
+    if (!resumablePause && !resumableInterruption) {
+      if (before.state === "blocked" && before.error?.code === "flowgraph_unavailable") {
+        throw new Refusal("Flowgraph is temporarily unavailable; the paused job remains unchanged")
+      }
+      if (before.state === "paused" && before.resumable === false) {
+        const message = before.error?.message ?? "Flowgraph reports that this paused run cannot be resumed"
+        await this.settle(job, "blocked", message, {
+          blocker: { code: "workflow_not_resumable", message, at: this.now(), action: "Inspect the Flowgraph run and use its supported recovery path." },
+          lastError: message,
+        })
+      } else {
+        await this.handleObservation(job, before, backend)
+      }
+      if (["starting", "running", "awaiting_approval", "completed", "failed", "cancelled"].includes(before.state)) return
+      throw new Refusal(before.error?.message ?? `Flowgraph is ${before.state} and cannot safely resume`)
     }
-    if (automaticRevision !== undefined && before.interruptedRevision !== automaticRevision) return
+    if (automaticRevision !== undefined && before.interruptedRevision !== automaticRevision) {
+      await this.handleObservation(job, before, backend)
+      return
+    }
+    const hadCapacity = job.capacity !== null
     if (!job.capacity) {
       const active = (await this.options.store.list()).filter((item) => item.capacity && !isTerminal(item.status)).length
       if (active >= backend.config.config.scheduler.concurrency || !(await this.acquire(job, "active"))) {
@@ -1632,18 +1659,70 @@ export class TaskfeedEngine {
     if (!(await this.options.leader.isLeader())) throw new Refusal("The scheduler lease changed before workflow resume")
     try {
       await withTimeout(executor.resume({
-        ...reference, interruptedRevision: before.interruptedRevision,
+        ...reference,
+        ...(before.interruptedRevision === undefined ? {} : { interruptedRevision: before.interruptedRevision }),
+        verifyAdmission: async () => {
+          await this.requireLeader("resume a workflow")
+          const current = await this.options.store.get(jobID)
+          const capacity = job.capacity
+          if (!current || !capacity || !["paused", "blocked"].includes(current.status) ||
+              current.attempts !== job.attempts || current.executionRef?.runID !== reference.runID ||
+              current.workspace?.directory !== reference.workspaceDirectory || current.cancellation ||
+              current.pendingDecision || current.capacity?.token !== capacity.token ||
+              current.capacity.generation !== capacity.generation) {
+            throw new PreAdmissionError("Workflow resume no longer matches the live Taskfeed job, review decision or capacity reservation")
+          }
+          const owned = await this.options.capacity.heartbeat({
+            projectKey: this.options.projectKey,
+            jobID,
+            token: capacity.token,
+            generation: capacity.generation,
+          })
+          if (!owned || !(await this.options.leader.isLeader())) {
+            throw new PreAdmissionError("Scheduler ownership or execution capacity changed before workflow resume")
+          }
+        },
       }), PROVIDER_TIMEOUT_MS, "Workflow resume")
     } catch (error) {
-      await this.markAmbiguous(job)
+      const current = (await this.options.store.get(jobID)) ?? job
+      if (error instanceof PreAdmissionError) {
+        const latest = await withTimeout(executor.inspect(reference), PROVIDER_TIMEOUT_MS, "Workflow resume reconciliation").catch(() => undefined)
+        if (latest) {
+          await this.handleObservation(current, latest, backend)
+          if (["starting", "running", "awaiting_approval", "completed", "failed", "cancelled"].includes(latest.state)) return
+        } else if (current.capacity) {
+          await this.markAmbiguous(current)
+        }
+        if (!hadCapacity && latest?.state === "paused") {
+          const refreshed = (await this.options.store.get(jobID)) ?? current
+          await this.releaseCapacity(refreshed)
+        }
+        throw new Refusal(error.message)
+      }
+      await this.markAmbiguous(current)
+      await this.options.store.mutate(jobID, (value) => {
+        if (!value.capacity || value.attempts !== job.attempts || value.executionRef?.runID !== reference.runID) return value
+        const message = "Flowgraph resume response is uncertain; Taskfeed is reconciling the existing run and retaining capacity"
+        const blocker = { code: "workflow_resume_pending", message, at: this.now(), action: "Wait for Flowgraph status to reconcile. Taskfeed will not start another attempt." }
+        return value.status === "blocked"
+          ? { ...value, capacity: { ...value.capacity, state: "ambiguous" }, blocker, lastError: message, updatedAt: this.now() }
+          : transition(value, "blocked", message, this.now(), {
+              capacity: { ...value.capacity, state: "ambiguous" }, blocker, lastError: message,
+            })
+      })
       throw error
     }
-    const after = await withTimeout(executor.inspect(reference), PROVIDER_TIMEOUT_MS, "Workflow resume verification")
-    if (after.state === "paused" || after.state === "blocked" || after.state === "unknown") {
-      await this.handleObservation(job, after, backend)
-      throw new Refusal(after.error?.message ?? `Flowgraph has not confirmed resume (${after.state})`)
-    }
-    await this.handleObservation(job, after, backend)
+    await this.options.store.mutate(jobID, (current) => {
+      if (!current.capacity || !job.capacity || current.capacity.token !== job.capacity.token ||
+          current.capacity.generation !== job.capacity.generation || current.attempts !== job.attempts ||
+          current.executionRef?.runID !== reference.runID || !["paused", "blocked"].includes(current.status)) return current
+      const message = "Flowgraph accepted resume; waiting for provider progress"
+      return transition(current, "running", message, this.now(), {
+        executionRef: current.executionRef ? { ...current.executionRef, lastObservedAt: this.now() } : current.executionRef,
+        blocker: { code: "workflow_resume_pending", message, at: this.now(), action: "Taskfeed is reconciling the existing checkpoint; no new attempt was started." },
+        lastError: undefined,
+      })
+    })
   }
 
   private addWarning(message: string): void {
@@ -1768,7 +1847,10 @@ export class TaskfeedEngine {
       )
       return
     }
-    if (job.status === "paused" && !job.capacity && !job.cancellation) return
+    if (job.status === "paused" && !job.capacity && !job.cancellation) {
+      await this.observeUnreservedPaused(job, backend)
+      return
+    }
     if (!job.capacity) {
       const slot = await this.acquire(job, "active", true)
       if (!slot) {
@@ -1845,7 +1927,7 @@ export class TaskfeedEngine {
     const executor = this.executorFor(backend, job)
     const timeoutMs = backend.config.config.limits.execution_timeout_seconds * 1_000
     const timedOut = job.startedAt !== undefined && this.now() - job.startedAt > timeoutMs
-    if (!timedOut && !job.executionRef?.promptMessageID && executor.submit && job.executionRef && !job.cancellation && job.status !== "blocked") {
+    if (!timedOut && !job.executionRef?.promptMessageID && executor.mode === "agent" && executor.submit && job.executionRef && !job.cancellation && job.status !== "blocked") {
       const task = await this.loadTask(job, backend)
       if (!task) return
       if (!(await this.options.leader.isLeader())) return
@@ -1970,6 +2052,45 @@ export class TaskfeedEngine {
       return
     }
     await this.applyTimeoutCancellation(job, observation, backend)
+  }
+
+  private async observeUnreservedPaused(job: Job, backend: ReadyBackends): Promise<void> {
+    if (!job.executionRef) return
+    const now = this.now()
+    if (now < (this.passivePausePollAt.get(job.jobID) ?? 0)) return
+    this.passivePausePollAt.set(job.jobID, now + PASSIVE_PAUSE_OBSERVATION_MS)
+    const reference = {
+      jobID: job.jobID,
+      attempt: job.attempts,
+      rootSessionID: job.executionRef.rootSessionID,
+      sessionID: job.executionRef.sessionID,
+      runID: job.executionRef.runID,
+      workspaceDirectory: job.workspace?.directory,
+    }
+    const observation = await withTimeout(
+      this.executorFor(backend, job).inspect(reference), PROVIDER_TIMEOUT_MS, "Paused execution observation",
+    ).catch((error) => {
+      this.addWarning(`Could not observe paused execution for ${job.taskKey}: ${errorMessage(error)}`)
+      return undefined
+    })
+    if (!observation) return
+    if (observation.state === "blocked" && observation.error?.code === "flowgraph_unavailable") {
+      this.addWarning(`Flowgraph is temporarily unavailable for ${job.taskKey}; the paused run will be checked again`)
+      return
+    }
+    await this.handleObservation(job, observation, backend)
+  }
+
+  private async ensureObservationCapacity(job: Job, state: "active" | "ambiguous"): Promise<Job | undefined> {
+    if (state === "active" && job.capacity?.state === "active") return job
+    if (state === "active" && job.capacity?.state === "ambiguous" && job.blocker?.code !== "workflow_resume_pending") return job
+    if (state === "ambiguous" && job.capacity?.state === "ambiguous") return job
+    if (state === "ambiguous" && job.capacity?.state === "active") {
+      await this.markAmbiguous(job)
+      return (await this.options.store.get(job.jobID)) ?? job
+    }
+    const capacity = await this.acquire(job, state, true)
+    return capacity ? (await this.options.store.get(job.jobID)) ?? job : undefined
   }
 
   /**
@@ -3085,6 +3206,16 @@ export class TaskfeedEngine {
     switch (observation.state) {
       case "starting":
       case "running": {
+        const reserved = await this.ensureObservationCapacity(job, "active")
+        if (!reserved) {
+          await this.blockAmbiguous(job, {
+            code: "capacity_lost",
+            message: "The provider reports active execution but Taskfeed could not reserve its capacity",
+            action: "Inspect the existing execution and restore Taskfeed capacity ownership before continuing.",
+          })
+          return
+        }
+        job = reserved
         if (
           job.status === "starting" ||
           job.status === "blocked" ||
@@ -3092,30 +3223,51 @@ export class TaskfeedEngine {
           job.status === "awaiting_approval"
         ) {
           await this.options.store.mutate(job.jobID, (current) =>
-            transition(current, "running", "Execution is running", this.now(), withRef(current)),
+            transition(current, "running", "Execution is running", this.now(), {
+              ...withRef(current),
+              ...(current.blocker?.code === "workflow_resume_pending" ? { blocker: null, lastError: undefined } : {}),
+            }),
           )
         } else {
-          await this.options.store.mutate(job.jobID, (current) => withRef(current))
+          await this.options.store.mutate(job.jobID, (current) => ({
+            ...withRef(current),
+            ...(current.blocker?.code === "workflow_resume_pending" ? { blocker: null, lastError: undefined } : {}),
+          }))
         }
         return
       }
       case "paused": {
+        if (job.blocker?.code === "workflow_resume_pending" &&
+            this.now() - job.blocker.at < RESUME_ACCEPTANCE_GRACE_MS) {
+          await this.options.store.mutate(job.jobID, (current) =>
+            current.blocker?.code === "workflow_resume_pending" ? withRef(current) : current,
+          )
+          return
+        }
         if (job.status === "paused") {
           await this.releaseCapacity(job)
+          if (job.blocker?.code === "workflow_resume_pending") {
+            await this.options.store.mutate(job.jobID, (current) => current.blocker?.code === "workflow_resume_pending"
+              ? { ...current, blocker: null, lastError: undefined, updatedAt: this.now() }
+              : current)
+          }
           return
         }
         await this.settle(job, "paused", "Execution provider paused", (current) => ({
           ...withRef(current),
           blocker: null,
+          lastError: undefined,
         }))
         return
       }
       case "awaiting_approval": {
         if (!observation.gate) {
-          await this.blockAmbiguous(job, {
+          const reserved = await this.ensureObservationCapacity(job, "ambiguous")
+          await this.blockAmbiguous(reserved ?? job, {
             code: "approval_gate_missing",
             message: "Execution reported an approval gate without gate metadata",
           })
+          if (!reserved) this.addWarning(`Could not reserve capacity for unverifiable approval gate on ${job.taskKey}`)
           return
         }
         if (job.execution.type === "workflow") {
@@ -3164,7 +3316,26 @@ export class TaskfeedEngine {
       case "blocked": {
         const code = observation.error?.code ?? "execution_blocked"
         const message = observation.error?.message ?? "Execution is blocked"
+        if (code === "workflow_route") {
+          await this.settle(job, "blocked", message, (current) => ({
+            ...withRef(current),
+            blocker: {
+              code,
+              message,
+              at: this.now(),
+              action: observation.error?.action ?? "Inspect the workflow route outcome; this run has no continuation.",
+            },
+            lastError: message,
+          }))
+          return
+        }
         if (code === "permission_pending") {
+          const reserved = await this.ensureObservationCapacity(job, "active")
+          if (!reserved) {
+            await this.blockAmbiguous(job, { code: "capacity_lost", message: "A native permission is pending but execution capacity could not be reserved" })
+            return
+          }
+          job = reserved
           await this.options.store.mutate(job.jobID, (current) =>
             current.status === "blocked"
               ? { ...withRef(current), blocker: { code, message, at: this.now(), action: observation.error?.action }, updatedAt: this.now() }
@@ -3177,6 +3348,9 @@ export class TaskfeedEngine {
           return
         }
         if (code === "session_missing" || code === "run_missing" || code === "workspace_isolation_failed") {
+          const reserved = await this.ensureObservationCapacity(job, "ambiguous")
+          if (reserved) job = reserved
+          else this.addWarning(`Could not reserve capacity for unverified execution ${job.taskKey}`)
           await this.markAmbiguous(job)
           await this.options.store.mutate(job.jobID, (current) =>
             transition(current, "blocked", message, this.now(), {
@@ -3193,10 +3367,15 @@ export class TaskfeedEngine {
           )
           return
         }
+        const reserved = await this.ensureObservationCapacity(job, "ambiguous")
+        if (!reserved) this.addWarning(`Could not reserve ambiguous execution capacity for ${job.taskKey}`)
+        else job = reserved
         await this.blockAmbiguous(job, { code, message, action: observation.error?.action })
         return
       }
       case "unknown": {
+        const reserved = await this.ensureObservationCapacity(job, "ambiguous")
+        if (reserved) job = reserved
         await this.blockAmbiguous(job, {
           code: "outcome_unknown",
           message: "Execution outcome cannot be proven",
