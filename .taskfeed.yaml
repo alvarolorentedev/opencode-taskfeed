@@ -1,4 +1,4 @@
-# Shared server capacity is configured as globalConcurrency=4 in opencode.jsonc.
+
 version: 1
 
 source:
@@ -24,10 +24,11 @@ scheduler:
 workspace:
   isolation: worktree
   base_branch: main
+  local_only: false
 
 limits:
-  max_attempts: 2
-  max_feedback_iterations: 3
+  max_attempts: 3
+  max_feedback_iterations: 5
   execution_timeout_seconds: 14400
   retry_backoff_seconds: 30
 
