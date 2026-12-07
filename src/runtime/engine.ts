@@ -1,5 +1,5 @@
 import { PreAdmissionError, WorkspacePreparationError } from "../core/ports.js"
-import { validationOutcome, validationPending, validationPrompt } from "./blocker-validation.js"
+import { isCurrentValidationAttempt, validationFence, validationOutcome, validationPending, validationPrompt, validationSupport, validationTask, type ValidationFence } from "./blocker-validation.js"
 import { GitHubError } from "../sources/github/client.js"
 import type {
   CapacityPort,
@@ -2373,18 +2373,22 @@ export class TaskfeedEngine {
   }
 
   private async markAmbiguous(job: Job): Promise<void> {
-    if (!job.capacity) return
+    const capacity = job.capacity
+    if (!capacity) return
     await this.options.capacity.markAmbiguous({
       projectKey: this.options.projectKey,
       jobID: job.jobID,
-      token: job.capacity.token,
-      generation: job.capacity.generation,
+      token: capacity.token,
+      generation: capacity.generation,
     }).catch(() => undefined)
-    await this.options.store.mutate(job.jobID, (current) => ({
-      ...current,
-      capacity: current.capacity ? { ...current.capacity, state: "ambiguous" } : null,
-      updatedAt: this.now(),
-    })).catch(() => undefined)
+    await this.options.store.mutate(job.jobID, (current) => {
+      const stored = current.capacity
+      // A replacement reservation must not inherit an ambiguous marker from a
+      // stale observation of the previous attempt.
+      return stored?.token === capacity.token && stored.generation === capacity.generation
+        ? { ...current, capacity: { ...stored, state: "ambiguous" }, updatedAt: this.now() }
+        : current
+    }).catch(() => undefined)
   }
 
   private async blockAmbiguous(
@@ -3205,7 +3209,7 @@ export class TaskfeedEngine {
         code: "workspace_unavailable",
         message: `Taskfeed could not validate the completed worktree: ${errorMessage(error)}`,
         action: "Restore access to the assigned worktree and branch, then retry publication.",
-      }, { status: "failed", branch: job.workspace.branch }, backend)
+      }, { status: "failed", branch: job.workspace.branch, retryable: true }, backend)
       return
     }
     if (!state.exists || !state.headSHA) {
@@ -3786,36 +3790,79 @@ export class TaskfeedEngine {
   private async startBlockerValidation(job: Job, backend: ReadyBackends): Promise<void> {
     const config = backend.config.config.blocker_validation
     const workspace = job.workspace
-    const headSHA = job.completion?.headSHA
     const prior = job.blockerValidation
-    if (job.completion?.retryAt !== undefined || !config || !workspace || !headSHA || !/^[0-9a-f]{40}$/u.test(headSHA) ||
-        !job.executionContext?.agents[config.agent] || (job.execution.type === "agent" && job.execution.name === config.agent) ||
-        job.capacity || job.pendingDecision || job.cancellation || job.launch === "admitting" ||
-        job.blocker?.code !== "publication_failed" || prior?.result?.action === "human_required" ||
-        /probable secret|protected path|generated artifact/iu.test(job.blocker.message) ||
-        (prior?.attempts ?? 0) >= config.max_attempts) return
+    if (!config || !workspace || job.status !== "blocked" || job.completion?.retryAt !== undefined ||
+        job.capacity || job.pendingDecision || job.cancellation || job.launch === "admitting") return
+    if (prior?.result?.action === "human_required" &&
+        (job.completion?.headSHA === undefined || prior.headSHA === job.completion.headSHA)) return
+    const support = validationSupport(job)
+    if (support.kind === "permanent") {
+      await this.annotateBlockerValidation(job,
+        `Independent validation was refused: ${support.reason}`)
+      return
+    }
+    if (support.kind !== "eligible") return
+    const executor = job.executionContext && backend.executors.agent.forContext?.(job.executionContext, config.agent)
+    if (!job.executionContext?.agents[config.agent] || !executor?.submit ||
+        (job.execution.type === "agent" && job.execution.name === config.agent)) {
+      await this.annotateBlockerValidation(job,
+        "Independent validation is unavailable: the configured validator agent is not usable in the pinned execution context.")
+      return
+    }
     const jobs = await this.options.store.list()
     if (jobs.filter((item) => item.capacity && !isTerminal(item.status)).length >= backend.config.config.scheduler.concurrency) return
-    const state = await backend.workspace.state(workspace)
-    if (!state.clean || state.headSHA !== headSHA) return
-    const task = await this.loadTask(job, backend)
-    const executor = backend.executors.agent.forContext?.(job.executionContext, config.agent)
-    if (!task || !executor?.submit || !(await this.options.leader.isLeader())) return
+    let state: Awaited<ReturnType<WorkspaceProvider["state"]>>
+    try {
+      state = await backend.workspace.state(workspace)
+    } catch {
+      // Deterministic retry owns temporary worktree failures; no session starts without a verified candidate.
+      return
+    }
+    if (!state.exists || !state.clean || !state.headSHA || !/^[0-9a-f]{40}$/u.test(state.headSHA)) return
+    const recorded = job.completion?.headSHA
+    if (recorded !== undefined && !/^[0-9a-f]{40}$/u.test(recorded)) {
+      await this.annotateBlockerValidation(job,
+        "Independent validation was refused because the saved candidate is not a full commit SHA.")
+      return
+    }
+    if (recorded !== undefined && recorded !== state.headSHA) {
+      await this.annotateBlockerValidation(job,
+        "Independent validation was refused because the worktree HEAD no longer matches the saved candidate.")
+      return
+    }
+    const headSHA = recorded ?? state.headSHA
+    if (recorded === undefined) {
+      job = await this.options.store.mutate(job.jobID, (value) => value.completion
+        ? { ...value, completion: { ...value.completion, headSHA }, updatedAt: this.now() }
+        : value)
+    }
+    const sameCandidate = prior?.headSHA === headSHA
+    const attempts = sameCandidate ? prior.attempts : 0
+    if (sameCandidate && prior.nextAttemptAt !== undefined && this.now() < prior.nextAttemptAt) return
+    if (attempts >= config.max_attempts) {
+      await this.annotateBlockerValidation(job,
+        `Independent validation budget is exhausted after ${attempts} of ${config.max_attempts} attempts.`)
+      return
+    }
+    if (!(await this.options.leader.isLeader())) return
     if (!(await this.acquire(job, "active"))) return
     const startedAt = this.now()
     const validation = {
-      agent: config.agent, headSHA, attempts: (prior?.attempts ?? 0) + 1,
-      startedAt, deadlineAt: startedAt + config.timeout_seconds * 1_000, originalAction: job.blocker.action,
+      agent: config.agent, headSHA, attempts: attempts + 1,
+      startedAt, deadlineAt: startedAt + config.timeout_seconds * 1_000, originalAction: job.blocker?.action,
     }
     const current = await this.options.store.mutate(job.jobID, (value) => ({
       ...value,
       blockerValidation: validation,
-      blocker: value.blocker ? { ...value.blocker, action: "Independent validation is running in the assigned worktree." } : null,
+      blocker: value.blocker ? {
+        ...value.blocker,
+        action: `Independent validation (${support.stage}) is running attempt ${validation.attempts} of ${config.max_attempts}; capacity is reserved.`,
+      } : null,
     }))
     const jobID = `${job.jobID}-validator`
     try {
       const session = await withTimeout(executor.start({
-        jobID, task, workspace, prompt: "", idempotencyKey: jobID,
+        jobID, task: validationTask(current), workspace, prompt: "", idempotencyKey: jobID,
         attempt: validation.attempts, execution: { type: "agent", name: validation.agent },
         verifyAdmission: () => this.verifyAdmission(current),
       }), PROVIDER_TIMEOUT_MS, "Blocker validator session creation")
@@ -3827,15 +3874,34 @@ export class TaskfeedEngine {
         await this.markAmbiguous(current)
         return
       }
-      await this.finishBlockerValidation(current, {
+      const fence = validationFence(current)
+      if (!fence) return
+      await this.finishBlockerValidation(fence, {
         action: "human_required", reason: `Validator admission failed. ${redact(errorMessage(error)).slice(0, 800)}`, evidence: [],
       })
     }
   }
 
+  private async annotateBlockerValidation(job: Job, annotation: string): Promise<void> {
+    const current = await this.options.store.get(job.jobID)
+    if (!current?.blocker) return
+    const baseAction = current.blocker.action ?? ""
+    // Stable blocked states are re-checked every scheduler tick; skip the durable
+    // write once the annotation is present. The callback covers a lost race.
+    if (baseAction.includes(annotation)) return
+    const action = `${baseAction} ${annotation}`.trim()
+    await this.options.store.mutate(job.jobID, (value) => {
+      if (!value.blocker) return value
+      if ((value.blocker.action ?? "").includes(annotation)) return value
+      return { ...value, blocker: { ...value.blocker, action }, updatedAt: this.now() }
+    })
+  }
+
   private async observeBlockerValidation(job: Job, backend: ReadyBackends, cancel = false): Promise<void> {
     const validation = job.blockerValidation
     if (!validation || validation.result || !job.workspace || !job.executionContext) return
+    const fence = validationFence(job)
+    if (!fence) return
     const executor = backend.executors.agent.forContext?.(job.executionContext, validation.agent)
     if (!executor?.submit) return
     const workspace = job.workspace
@@ -3848,76 +3914,143 @@ export class TaskfeedEngine {
     const sessionID = validation.sessionID ?? recovered?.sessionID
     if (!sessionID) {
       if ((this.now() >= validation.deadlineAt || cancel) && job.capacity?.state !== "ambiguous") {
-        await this.blockAmbiguous(job, {
-          code: job.blocker?.code ?? "publication_failed",
-          message: job.blocker?.message ?? "The validator could not be reconciled",
-          action: "The validator session could not be verified using its saved job and attempt. Inspect OpenCode before retrying. Capacity is retained.",
-        })
+        const latest = await this.options.store.get(job.jobID)
+        if (latest && isCurrentValidationAttempt(latest, fence) && latest.capacity?.state !== "ambiguous") {
+          await this.blockAmbiguous(latest, {
+            code: latest.blocker?.code ?? "publication_failed",
+            message: latest.blocker?.message ?? "The validator could not be reconciled",
+            action: "The validator session could not be verified using its saved job and attempt. Inspect OpenCode before retrying. Capacity is retained.",
+          })
+        }
       }
       return
     }
     let promptMessageID = validation.promptMessageID ?? recovered?.promptMessageID
     if (!promptMessageID && !cancel && this.now() < validation.deadlineAt) {
-      const task = await this.loadTask(job, backend)
-      if (!task) return
+      // The provider prompt is a side effect: only the attempt still owning the
+      // job at this instant may send it.
+      if (!isCurrentValidationAttempt(await this.options.store.get(job.jobID), fence)) return
+      const task = validationTask(job)
       const requestID = this.nativeRequestID(jobID, attempt, "diagnosis")
       const admitted = await withTimeout(executor.submit({
         jobID, task, workspace, sessionID, prompt: validationPrompt(job, validation), attempt,
         requestID, verifyAdmission: () => this.verifyAdmission(job),
       }), PROVIDER_TIMEOUT_MS, "Blocker validator prompt").catch(() => undefined)
       if (!admitted?.promptMessageID) {
-        await this.markAmbiguous(job)
+        const latest = await this.options.store.get(job.jobID)
+        if (latest && isCurrentValidationAttempt(latest, fence)) await this.markAmbiguous(latest)
         return
       }
       promptMessageID = admitted.promptMessageID
     }
-    const current = await this.options.store.mutate(job.jobID, (value) => ({
-      ...value, blockerValidation: { ...validation, sessionID, promptMessageID },
-    }))
-    const reference = { jobID, sessionID, workspaceDirectory: workspace.directory }
-    const overdue = cancel || this.now() >= validation.deadlineAt
-    if (overdue && (cancel || (validation.stopAttempts ?? 0) < 2) &&
-        (validation.stopRequestedAt === undefined || this.now() - validation.stopRequestedAt >= 15_000)) {
-      if (!(await this.options.leader.isLeader())) return
-      await this.options.store.mutate(job.jobID, (value) => ({
+    const current = await this.options.store.mutate(job.jobID, (value) => {
+      if (!isCurrentValidationAttempt(value, fence)) return value
+      const stored = value.blockerValidation!
+      return {
         ...value,
         blockerValidation: {
-          ...value.blockerValidation!, stopRequestedAt: this.now(), stopAttempts: (validation.stopAttempts ?? 0) + 1,
+          ...stored,
+          sessionID: stored.sessionID ?? sessionID,
+          promptMessageID: stored.promptMessageID ?? promptMessageID,
         },
-        blocker: value.blocker ? {
-          ...value.blocker,
-          action: "Taskfeed requested validator interruption and is waiting for authoritative confirmation. Capacity is retained.",
-        } : null,
-      }))
+      }
+    })
+    if (!isCurrentValidationAttempt(current, fence)) return
+    const stored = current.blockerValidation!
+    const reference = { jobID, sessionID: stored.sessionID ?? sessionID, workspaceDirectory: workspace.directory }
+    const overdue = cancel || this.now() >= validation.deadlineAt
+    if (overdue && (cancel || (stored.stopAttempts ?? 0) < 2) &&
+        (stored.stopRequestedAt === undefined || this.now() - stored.stopRequestedAt >= 15_000)) {
+      if (!(await this.options.leader.isLeader())) return
+      const stopped = await this.options.store.mutate(job.jobID, (value) => {
+        if (!isCurrentValidationAttempt(value, fence)) return value
+        const stopping = value.blockerValidation!
+        return {
+          ...value,
+          blockerValidation: {
+            ...stopping, stopRequestedAt: this.now(), stopAttempts: (stopping.stopAttempts ?? 0) + 1,
+          },
+          blocker: value.blocker ? {
+            ...value.blocker,
+            action: "Taskfeed requested validator interruption and is waiting for authoritative confirmation. Capacity is retained.",
+          } : null,
+        }
+      })
+      if (!isCurrentValidationAttempt(stopped, fence)) return
       await withTimeout(executor.cancel(reference), PROVIDER_TIMEOUT_MS, "Blocker validator interruption").catch(() => undefined)
     }
-    const observation = await withTimeout(executor.inspect({ ...reference, promptMessageID }), PROVIDER_TIMEOUT_MS, "Blocker validator inspection")
+    const observation = await withTimeout(executor.inspect({
+      ...reference,
+      promptMessageID: stored.promptMessageID ?? promptMessageID,
+    }), PROVIDER_TIMEOUT_MS, "Blocker validator inspection")
       .catch(() => undefined)
+    const latest = await this.options.store.get(job.jobID)
+    if (!latest || !isCurrentValidationAttempt(latest, fence)) return
     if (!observation || !this.provesInactive(observation)) {
-      if (overdue && current.capacity?.state !== "ambiguous") await this.markAmbiguous(current)
+      if (overdue && latest.capacity?.state !== "ambiguous") await this.markAmbiguous(latest)
       return
     }
     const outcome = observation.state === "completed" && !cancel
       ? validationOutcome(observation.summary)
       : { action: "human_required" as const, reason: "The validator stopped before delivering a diagnosis.", evidence: [] }
-    await this.finishBlockerValidation(current, outcome)
+    await this.finishBlockerValidation(fence, outcome)
   }
 
-  private async finishBlockerValidation(job: Job, result: ReturnType<typeof validationOutcome>): Promise<void> {
-    if (!(await this.releaseCapacity(job))) return
-    await this.options.store.mutate(job.jobID, (current) => ({
-      ...current,
-      blockerValidation: { ...current.blockerValidation!, result },
-      completion: current.completion && result.action === "retry"
-        ? { ...current.completion, retryAt: this.now() + 5_000 }
-        : current.completion,
-      blocker: current.blocker ? {
-        ...current.blocker,
-        action: result.action === "retry"
-          ? `Independent validation scheduled a retry of the same commit. ${result.reason}`
-          : `Independent validation requires maintainer action. ${result.reason} ${current.blockerValidation?.originalAction ?? ""}`.trim(),
-      } : null,
-    }))
+  private async finishBlockerValidation(fence: ValidationFence, result: ReturnType<typeof validationOutcome>): Promise<void> {
+    const latest = await this.options.store.get(fence.jobID)
+    if (!latest || !isCurrentValidationAttempt(latest, fence)) return
+    const refusal = this.validationRetryRefusal(latest)
+    const outcome = result.action === "retry" && refusal
+      ? {
+          action: "human_required" as const,
+          reason: redact(`Recovery was refused: ${refusal}`),
+          evidence: result.evidence,
+        }
+      : result
+    if (!(await this.releaseCapacity(latest))) return
+    const nextAttemptAt = outcome.action === "retry"
+      ? this.validationBackoffAt(fence.jobID, fence.attempts)
+      : undefined
+    await this.options.store.mutate(fence.jobID, (value) => {
+      const validation = value.blockerValidation
+      // Only the observed attempt may record its result; a delayed completion
+      // must not consume a newer attempt's reservation.
+      if (!validation || validation.result || validation.attempts !== fence.attempts ||
+          validation.headSHA !== fence.headSHA) return value
+      if (value.capacity !== null) return value
+      return {
+        ...value,
+        blockerValidation: { ...validation, result: outcome, nextAttemptAt },
+        completion: value.completion && outcome.action === "retry" && validation.headSHA === value.completion.headSHA
+          ? { ...value.completion, retryAt: this.now() + 5_000 }
+          : value.completion,
+        blocker: value.blocker ? {
+          ...value.blocker,
+          action: outcome.action === "retry" && nextAttemptAt !== undefined
+            ? `Independent validation requested a retry of the saved candidate. ${outcome.reason}`
+            : `Independent validation requires maintainer action. ${outcome.reason} ${validation.originalAction ?? ""}`.trim(),
+        } : null,
+      }
+    })
+  }
+
+  private validationRetryRefusal(job: Job): string | undefined {
+    if (job.status !== "blocked") return "The job is no longer blocked."
+    if (job.cancellation) return "Cancellation was requested."
+    if (job.pendingDecision) return "A review decision is pending."
+    if (job.launch === "admitting") return "Execution admission is in progress."
+    if (job.capacity?.state === "ambiguous") return "Capacity is ambiguous."
+    if (!job.completion?.headSHA || job.blockerValidation?.headSHA !== job.completion.headSHA) return "The saved candidate changed."
+    const support = validationSupport(job)
+    if (support.kind === "permanent") return support.reason
+    if (support.kind !== "eligible") return "This blocker is no longer eligible for independent validation."
+    return undefined
+  }
+
+  private validationBackoffAt(jobID: string, attempt: number): number {
+    const base = Math.min(5_000 * 2 ** Math.max(0, attempt - 1), 60_000)
+    const jitter = Number.parseInt(stableHash(`${jobID}:validation:${attempt}`, 6), 16) % 999 + 1
+    return this.now() + base + jitter
   }
 
   private deliveryRetryAt(jobID: string, failures: number, retryable: boolean): number | undefined {

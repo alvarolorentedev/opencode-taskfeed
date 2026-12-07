@@ -326,6 +326,8 @@ export const JobSchema = z.object({
     promptMessageID: z.string().min(1).optional(),
     stopRequestedAt: z.number().int().nonnegative().optional(),
     stopAttempts: z.number().int().nonnegative().optional(),
+    /** Earliest time the next bounded validator attempt may start after a retry. */
+    nextAttemptAt: z.number().int().nonnegative().optional(),
     result: z.object({
       action: z.enum(["retry", "human_required"]),
       reason: z.string().min(1).max(1000),

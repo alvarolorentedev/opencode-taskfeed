@@ -253,7 +253,10 @@ export class ProjectStore {
     return await this.withLock(async () => {
       const current = await this.get(jobID)
       if (!current) throw new Error(`Taskfeed job ${jobID} not found`)
-      const next = JobSchema.parse(mutation(current))
+      const mutated = mutation(current)
+      // Callers return the unchanged record to signal a lost race or a no-op.
+      if (mutated === current) return current
+      const next = JobSchema.parse(mutated)
       await this.saveUnlocked(next)
       return next
     })

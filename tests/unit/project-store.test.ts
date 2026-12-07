@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest"
 import { ControlRequestSchema } from "../../src/core/types.js"
+import { createJob } from "../../src/core/state.js"
 import { ProjectStore, StateCorruptionError, type KVPort } from "../../src/storage/jobs.js"
 import { MemoryKV } from "../helpers/memory.js"
 import type { FileMutex } from "../../src/storage/locks.js"
@@ -41,6 +42,47 @@ describe("ProjectStore", () => {
     await kv.set("project-corruption/control/100", { id: "malformed" } as never)
 
     await expect(store.controls()).rejects.toBeInstanceOf(StateCorruptionError)
+  })
+
+  it("does not rewrite a job when a mutation returns the unchanged record", async () => {
+    let writes = 0
+    class CountingKV extends MemoryKV {
+      override async set(key: string, value: Parameters<KVPort["set"]>[1]): Promise<void> {
+        writes++
+        await super.set(key, value)
+      }
+    }
+    const kv = new CountingKV()
+    const store = new ProjectStore({ kv, projectKey: "project-noop" })
+    const job = createJob({
+      projectKey: "project-noop",
+      issue: {
+        repository: "owner/repo",
+        number: 12,
+        title: "Fix timeout",
+        url: "https://github.com/owner/repo/issues/12",
+        body: "",
+        labels: ["agent-ready"],
+        updatedAt: new Date(1).toISOString(),
+        comments: [],
+        linkedPullRequests: [],
+        bodyHash: "hash",
+        enqueuedBy: "alice",
+        enqueuedAt: 1,
+      },
+      execution: { type: "agent", name: "build" },
+      idempotencyKey: "github:owner/repo#12",
+      statusLabels: { running: "agent-running", review: "agent-review", blocked: "agent-blocked", completed: "agent-completed" },
+      now: 1,
+      jobID: "job_noop",
+    })
+    await store.create(job)
+    const before = writes
+
+    const unchanged = await store.mutate(job.jobID, (current) => current)
+
+    expect(unchanged.jobID).toBe(job.jobID)
+    expect(writes).toBe(before)
   })
 
   it("releases a storage lock after a write throws", async () => {

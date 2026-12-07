@@ -72,8 +72,8 @@ publication:
 | `limits.max_feedback_iterations` | `3` | Bounded native-agent rework decisions. Flowgraph applies limits from its configured workflow. |
 | `limits.execution_timeout_seconds` | `14400` | Cancels overrunning execution. |
 | `limits.retry_backoff_seconds` | `30` | Retry backoff. |
-| `blocker_validation.agent` | unset | Optional independent native OpenCode agent for diagnosing publication failures on a completed candidate. Configure the agent’s tools and permissions in OpenCode. |
-| `blocker_validation.max_attempts` | `1` | Maximum diagnostic attempts per job, from 1 to 3. |
+| `blocker_validation.agent` | unset | Optional independent native OpenCode agent for diagnosing eligible blockers on a completed saved candidate: publication failures, pre-publication GitHub state failures and worktree verification failures. Configure the agent’s tools and permissions in OpenCode; it must exist in the pinned execution context. |
+| `blocker_validation.max_attempts` | `1` | Maximum bounded diagnostic attempts per saved candidate, from 1 to 3. |
 | `blocker_validation.timeout_seconds` | `90` | Diagnostic session timeout, from 10 to 600 seconds. |
 | `approvals.authorized_users` | `[]` | Required for native approval; a GitHub account allowlist. |
 | `approvals.enqueue_users` | authorized users | Who may apply the ready label. |
@@ -87,6 +87,12 @@ publication:
 | `publication.max_file_bytes` | `1048576` | Per-file publication size limit. |
 
 Unknown keys and unsupported modes are rejected. Configuration is read only from the canonical checkout; edits made by an agent inside a worktree cannot change scheduler permissions or trusted configuration.
+
+### Independent blocker validation
+
+`blocker_validation` is opt-in; leaving it unset disables independent validation, while deterministic bounded retries for temporary publication and worktree-verification failures still apply. When configured, the named existing native agent may diagnose only a saved-candidate `publication_failed`, `external_state_unavailable` or `workspace_unavailable` blocker, and only when the assigned worktree is clean at the saved commit, one capacity slot is free, and no deterministic retry is pending. A retry reuses the exact saved candidate: it does not rerun implementation, create a worktree or consume an implementation attempt.
+
+Exact-artifact and history blockers never reach the validator: probable secrets, protected or generated paths, oversized/symlink/submodule objects, annotated tags, unsafe paths, non-fast-forward/diverged/behind branches and merge conflicts. Review/approval changes, permissions, capacity ambiguity, attempt limits, preparation failures and interrupted execution also stay with their existing controls. The validator receives redacted stage evidence and durable job/worktree identity, never issue bodies or comments, and cannot grant approvals, change permissions, push, merge or choose a different commit. Only `retry` or `human_required` is accepted; invalid output, an unavailable agent, an exhausted budget or a changed candidate fails closed with one redacted diagnostic. The budget resets when the saved candidate changes.
 
 Dispatch priority labels are also fixed: `priority-high`, `priority-normal` (the default when absent) and `priority-low`. They are not part of `.taskfeed.yaml`; Taskfeed does not create or remove them. See the user guide for ordering and conflict behavior.
 
@@ -187,4 +193,4 @@ Missing, non-regular or oversized files, symlinks, invalid YAML, unknown keys, i
 Flowgraph execution additionally requires the effective worktree agent/plugin context to match the canonical snapshot. Taskfeed compares that context but leaves agent resolution and execution to Flowgraph and OpenCode. The native-agent executor may apply the canonical agent transform in its own worktree. An upgraded installation keeps its explicit `draft_pull_request` value; omitted settings now mean regular pull requests.
 
 
-When enabled, the validator runs after deterministic publication retries finish. It uses the assigned worktree, the saved execution policy and normal capacity and permission controls. Its structured response can request a retry of the same candidate or give the maintainer a reason to intervene. Secret and protected-path diagnostics require direct inspection. A validator that cannot be confirmed stopped retains capacity.
+When enabled, the validator runs only when no deterministic retry is pending and the blocker is still eligible. It uses the assigned worktree, the saved execution policy and normal capacity and permission controls. Its structured response can request a retry of the same candidate or give the maintainer a reason to intervene. Secret and protected-path diagnostics require direct inspection. A validator that cannot be confirmed stopped retains capacity.
