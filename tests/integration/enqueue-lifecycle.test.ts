@@ -113,11 +113,13 @@ async function setup(input: {
   executor?: FakeExecutor
   store?: ProjectStore
   capacity?: CapacityManager
+  now?: () => number
 }) {
   const source = new GitHubSource({
     client: new GitHubClient({ runner: input.github, cwd: "/tmp" }),
     repository: "owner/repo",
     logger: new MemoryLogger(),
+    ...(input.now ? { now: input.now } : {}),
   })
   const executor = input.executor ?? new FakeExecutor()
   const workspace = new FakeWorkspace()
@@ -153,6 +155,7 @@ async function setup(input: {
     provider,
     logger: new MemoryLogger(),
     decisionPollMs: 0,
+    ...(input.now ? { now: input.now } : {}),
   })
   return { engine, source, executor, store, capacity, github: input.github }
 }
@@ -193,6 +196,7 @@ describe("enqueue authorization lifecycle", () => {
   })
 
   it("resumes changes-requested work and restart recovery without the consumed ready label", async () => {
+    let now = Date.now()
     const github = new StatefulGitHub()
     github.label("alice")
     github.pulls.push({
@@ -203,7 +207,7 @@ describe("enqueue authorization lifecycle", () => {
       head: { ref: "taskfeed/issue-1", sha: "a".repeat(40) },
       base: { ref: "main" },
     })
-    const context = await setup({ github })
+    const context = await setup({ github, now: () => now })
     await context.engine.tick()
     expect(github.issue.labels.some((label) => label.name === "agent-ready")).toBe(false)
     context.executor.state = { state: "completed", sessionID: "sess_1", summary: "done", evidence: [] }
@@ -218,6 +222,7 @@ describe("enqueue authorization lifecycle", () => {
       created_at: at,
       updated_at: at,
     })
+    now += 6_000
     await context.engine.tick()
     expect(context.executor.responds.at(-1)).toBe("changes_requested")
     expect((await context.engine.snapshot()).jobs[0]?.status).toBe("running")
@@ -226,6 +231,7 @@ describe("enqueue authorization lifecycle", () => {
     restartedExecutor.starts = 1
     const restarted = await setup({
       github,
+      now: () => now,
       executor: restartedExecutor,
       store: context.store,
       capacity: context.capacity,
@@ -237,6 +243,7 @@ describe("enqueue authorization lifecycle", () => {
   })
 
   it("keeps approval bound to the exact comment after label consumption", async () => {
+    let now = Date.now()
     const github = new StatefulGitHub()
     github.label("alice")
     github.pulls.push({
@@ -247,7 +254,7 @@ describe("enqueue authorization lifecycle", () => {
       head: { ref: "taskfeed/issue-1", sha: "a".repeat(40) },
       base: { ref: "main" },
     })
-    const context = await setup({ github })
+    const context = await setup({ github, now: () => now })
     await context.engine.tick()
     context.executor.state = { state: "completed", sessionID: "sess_1", summary: "done", evidence: [] }
     await context.engine.tick()
@@ -260,6 +267,7 @@ describe("enqueue authorization lifecycle", () => {
       created_at: at,
       updated_at: at,
     })
+    now += 6_000
     await context.engine.tick()
     expect((await context.engine.snapshot()).jobs[0]?.status).toBe("completed")
   })

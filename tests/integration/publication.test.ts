@@ -23,6 +23,7 @@ async function git(cwd: string, ...args: string[]): Promise<string> {
 class FakeGitHubClient {
   readonly pulls: Array<{ number: number; html_url: string; state: string; draft: boolean; head: { ref: string; sha: string }; base: { ref: string }; body?: string }> = []
   readonly creates: Array<Record<string, unknown>> = []
+  async assertAvailable() {}
   async api(endpoint: string, options?: { method?: string; body?: Record<string, unknown> }) {
     if (endpoint.includes("/pulls?state=open")) return this.pulls
     if (endpoint.match(/\/pulls\/\d+$/) && (!options?.method || options.method === "GET")) return this.pulls[0]

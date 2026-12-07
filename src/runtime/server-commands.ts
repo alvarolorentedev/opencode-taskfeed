@@ -42,12 +42,44 @@ function jobStatus(job: JobView): string {
   ].filter(Boolean).join(" · ")
 }
 
+function githubStatus(snapshot: TaskfeedSnapshot): string | undefined {
+  const remote = snapshot.scheduler.remote
+  const repository = snapshot.config.repository
+  if (!remote || !repository) return undefined
+  const operations = Object.entries(remote.diagnostics.repositories[repository] ?? {})
+  const counts = operations.reduce((total, [, value]) => ({
+    cli: total.cli + value.cliInvocations,
+    known: total.known + value.knownRequests,
+    estimated: total.estimated + value.estimatedRequests,
+    unmeasured: total.unmeasured + value.unmeasuredApiInvocations,
+  }), { cli: 0, known: 0, estimated: 0, unmeasured: 0 })
+  const top = operations
+    .sort((left, right) => right[1].knownRequests - left[1].knownRequests)
+    .slice(0, 3)
+    .map(([name, value]) => `${name}: ${value.knownRequests} known`)
+  const resource = (name: "core" | "graphql") => {
+    const item = remote.diagnostics.resources[name]
+    if (!item) return `${name} unknown`
+    const allowance = item.remaining === undefined ? "unknown" : `${item.remaining}/${item.limit ?? "?"}`
+    return `${name} ${allowance}${item.resetAt === undefined ? "" : ` reset ${new Date(item.resetAt).toISOString()}`}`
+  }
+  const deferred = Object.values(remote.diagnostics.resources).reduce((sum, item) => sum + item.deferredOperations, 0)
+  const cooldown = remote.retryAt === undefined ? "available" : `deferred until ${new Date(remote.retryAt).toISOString()}`
+  return [
+    `GitHub ${repository}: ${cooldown} · ${counts.known} known requests, ${counts.estimated} estimated, ${counts.unmeasured} unmeasured API invocations across ${counts.cli} CLI calls`,
+    `GitHub allowance: ${resource("core")} · ${resource("graphql")} · ${deferred} deferred attempts`,
+    top.length === 0 ? undefined : `GitHub top operations: ${top.join(" · ")}`,
+    remote.diagnostics.recentFailures.length === 0 ? undefined : `Recent GitHub failures: ${remote.diagnostics.recentFailures.slice(-3).map((failure) => `${failure.kind} ${failure.resource} until ${new Date(failure.retryAt).toISOString()}`).join(" · ")}`,
+  ].filter(Boolean).join("\n")
+}
+
 function projectStatus(snapshot: TaskfeedSnapshot): string {
   const scheduler = snapshot.scheduler
   return [
     `Taskfeed ${snapshot.plugin.version} · ${snapshot.config.repository ?? snapshot.project.canonical}`,
     `Automation ${scheduler.enabled ? "enabled" : "disabled"}${scheduler.paused ? ", paused" : ""} · Scheduler ${scheduler.leader ? "owner" : "standby"}`,
     `Capacity ${scheduler.running}/${scheduler.concurrency} · Global ${scheduler.globalUsed}/${scheduler.globalLimit}`,
+    githubStatus(snapshot),
     snapshot.config.error ?? scheduler.lastError,
     ...snapshot.warnings.slice(-5),
     ...snapshot.jobs.slice(0, 20).map(jobStatus),

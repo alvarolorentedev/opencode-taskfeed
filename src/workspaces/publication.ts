@@ -95,6 +95,7 @@ export class GitHubPublisher implements Publisher {
       return { status: "failed", branch: input.branch, error: "Candidate commit SHA is invalid" }
     }
     try {
+      await this.options.client.assertAvailable()
       const baseBranch = await this.resolveBaseBranch(input.baseBranch)
       if (input.repository !== this.options.repository ||
           !input.branch.startsWith(this.options.branchPrefix) || input.branch === baseBranch ||
@@ -130,6 +131,7 @@ export class GitHubPublisher implements Publisher {
 
       const existing = await this.existingPullRequest(input, candidate, baseBranch)
       await this.requireLeader()
+      await this.options.client.assertAvailable()
       if (remoteHead !== candidate) await this.push(input, candidate)
       const remoteSHA = await this.remoteSHA(input.branch)
       if (remoteSHA !== candidate) {
@@ -165,6 +167,7 @@ export class GitHubPublisher implements Publisher {
         retryable: error instanceof GitHubError ? error.retryable : error instanceof CommandFailure &&
           /timed out|timeout|connection reset|could not resolve host|temporary failure|remote end hung up|early EOF|HTTP (?:408|429|50[0234])/iu
             .test(error.message),
+        ...(error instanceof GitHubError && error.retryAt !== undefined ? { retryAt: error.retryAt } : {}),
       }
     }
   }

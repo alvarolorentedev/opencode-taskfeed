@@ -38,16 +38,17 @@ Only the canonical checkout can acquire the lease or run a tick. Worktree observ
 
 Supported boundary: one local OpenCode server/user on one machine. Cross-host exactly-once execution is not supported. Local state is source of truth for execution ownership; GitHub is source of truth for requirements and decisions.
 
-## Adaptive discovery polling
+## GitHub synchronization and rate limits
 
-GitHub discovery adapts `scheduler.poll_interval_seconds` (the configured maximum) deterministically:
+The local scheduler still ticks every second for execution monitoring, capacity and local controls. Routine GitHub reads follow `scheduler.poll_interval_seconds`: discovery, issue/PR reconciliation, priority and dependency refresh, and comment-command discovery. A queued or running job, or an approval gate, does not speed up unrelated repository discovery. Approval decisions are checked every 60 seconds when the routine interval is longer. Repository comment snapshots are shared between approval and command readers; old terminal jobs use that shared feed instead of one request per job. Ready-label reconsideration remains part of routine issue discovery.
 
-- 15 seconds while an external review gate is open awaiting approval.
-- 30 seconds while work is queued, starting or running. Paused work is not treated as active.
-- 60 seconds for five minutes after genuine activity (admission, a job state transition, or an accepted review decision).
-- the configured maximum when idle.
+`/taskfeed-refresh` requests an immediate coordinated synchronization. It clears local snapshots and moves the normal discovery deadline forward, but the client still enforces the host's shared cooldown. A one-second local tick never bypasses that cooldown.
 
-Intervals are clamped to a 5-second minimum and never exceed the configured maximum. Empty polls, unchanged job states, routine timestamp updates, terminal jobs and indefinitely paused work do not keep polling fast. Genuine transitions into completed, failed, blocked or cancelled states count once as activity. Each tick reads approval decisions at most once per awaiting job, even if the tick takes longer than the approval throttle; remote-control comment reads use a separate purpose tag and count against their own throttle. Discovery failures retain exponential backoff and are not bypassed by activity changes; a successful discovery resets backoff. Manual refresh resets the discovery deadline. The one-second reconciliation tick is unchanged. Pausing or disabling automation stops automatic discovery and dispatch.
+The GitHub client reads REST rate-limit headers and coordinates request spacing and cooldown state through local shared storage across Taskfeed projects and OpenCode processes on the same host. Core and GraphQL primary budgets remain distinct. A `Retry-After` or transient host failure blocks all resources; primary exhaustion blocks the affected resource. Secondary limits, HTTP 429, network errors and transient server errors receive the provider retry time or bounded exponential backoff with jitter. Permission-related 403 responses are not treated as rate limits. Taskfeed resumes remote work automatically when the cooldown expires and does not query the rate-limit endpoint.
+
+Status and the existing dashboard show known requests by repository/operation, estimated CLI mutations, unmeasured API invocations, REST/GraphQL allowance where available, cooldown/reset time, deferred operations and recent failures. Known request counts are measured `gh api` calls; a CLI invocation is not presented as one request when the number of underlying requests is unknown.
+
+When publication is interrupted by GitHub rate limiting, Taskfeed retains the completed candidate and retries the saved publication stage after the cooldown. It does not rerun implementation or start the optional blocker validator for a temporary outage. Approval comments and remote commands are still checked against the exact live comment before they are accepted or executed.
 
 ## Dispatch order and priority
 
@@ -233,5 +234,5 @@ The suite refuses the production Taskfeed repository, requires an exact allowlis
 - **Flowgraph unavailable:** ensure Flowgraph is configured and visible in the worktree, not only the canonical checkout.
 - **Flowgraph worker inactive:** commit plugin config/workflow files and/or install plugins globally. Taskfeed fails closed.
 - **Publication blocked:** check remote credentials, branch fast-forward state, clean worktree, protected paths/secrets and PR head SHA.
-- **Queued issue waits on dependencies:** read `queueReason` in the TUI or status output. Verify each prerequisite is closed as completed (or explicitly closed non-code). When its Taskfeed job recorded an implementation pull request, that pull request must be freshly verified merged in the configured repository; when none was recorded, associated timeline pull requests must include a merged same-repository one. Merged incidental cross-references cannot override an unmerged recorded pull request. Correct any invalid `Depends on:` syntax. Taskfeed retries within 30 seconds; the `/taskfeed-refresh` server command forces an immediate dependency re-read, while TUI `/taskfeed refresh` only requests a scheduler refresh.
+- **Queued issue waits on dependencies:** read `queueReason` in the TUI or status output. Verify each prerequisite is closed as completed (or explicitly closed non-code). When its Taskfeed job recorded an implementation pull request, that pull request must be freshly verified merged in the configured repository; when none was recorded, associated timeline pull requests must include a merged same-repository one. Merged incidental cross-references cannot override an unmerged recorded pull request. Correct any invalid `Depends on:` syntax. Taskfeed retries on the configured routine synchronization interval; the `/taskfeed-refresh` server command forces an immediate coordinated dependency re-read, while TUI `/taskfeed refresh` only requests a scheduler refresh.
 - **No jobs:** automation disabled, config invalid, GitHub auth/permission failure, no ready label, or ready label applied by an unauthorized account.

@@ -4,7 +4,7 @@ import type { DependencyIssueSnapshot, DependencySource } from "../core/ports.js
 import type { DependencyBlocker, DependencyState, Job, LinkedPullRequest } from "../core/types.js"
 import { errorMessage } from "./provider-utils.js"
 
-const DEPENDENCY_POLL_MS = 30_000
+const DEFAULT_DEPENDENCY_POLL_MS = 30_000
 const MAX_GRAPH_NODES = 50
 const MAX_GRAPH_DEPTH = 8
 const MAX_REASON_LENGTH = 500
@@ -25,8 +25,12 @@ export interface DependencyEvaluationInput {
 }
 
 /** True while persisted evidence is fresh enough for scheduler dispatch. */
-export function dependencyEvidenceFresh(state: DependencyState | undefined, now: number): boolean {
-  return state !== undefined && now >= state.checkedAt && now - state.checkedAt < DEPENDENCY_POLL_MS
+export function dependencyEvidenceFresh(
+  state: DependencyState | undefined,
+  now: number,
+  pollIntervalMs = DEFAULT_DEPENDENCY_POLL_MS,
+): boolean {
+  return state !== undefined && now >= state.checkedAt && now - state.checkedAt < pollIntervalMs
 }
 
 /** The user-facing waiting reason; blockers are data, never instructions. */

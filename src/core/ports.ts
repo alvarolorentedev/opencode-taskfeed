@@ -12,6 +12,7 @@ import type {
   IssueTask,
   LinkedPullRequest,
   PublicationResult,
+  RemoteSourceStatus,
   PublishedComment,
   PullRequestInfo,
   Workspace,
@@ -83,6 +84,8 @@ export interface DependencySource {
 
 export interface WorkSource extends DependencySource {
   readonly repository: string
+  remoteStatus?(): Promise<RemoteSourceStatus>
+  refreshRemoteSnapshots?(): void
   validate(signal?: AbortSignal): Promise<SourceValidation>
   ensureLabels(labels: readonly string[], signal?: AbortSignal): Promise<void>
   listReady(input: { triggerLabels: readonly string[]; enqueueUsers: readonly string[]; signal?: AbortSignal }): Promise<ReadyListing>

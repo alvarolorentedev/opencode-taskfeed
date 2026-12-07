@@ -12,6 +12,7 @@ import { FlowgraphRpc } from "../executors/flowgraph/rpc.js"
 import type { KVPort } from "../storage/jobs.js"
 import { GitHubClient } from "../sources/github/client.js"
 import { GitHubSource } from "../sources/github/source.js"
+import { GitHubRateLimitStore, githubRateLimitPath } from "../storage/github-rate-limit.js"
 import { GitHubPublisher } from "../workspaces/publication.js"
 import { NativeWorkspaceProvider } from "../workspaces/native.js"
 
@@ -67,14 +68,20 @@ export class ServerBackendsProvider implements BackendsProvider {
 
   private async build(state: Extract<ConfigState, { status: "valid" }>): Promise<ReadyBackends> {
     const config = state.config
+    const githubHost = "github.com"
+    const rateLimit = new GitHubRateLimitStore(githubHost, await githubRateLimitPath(githubHost))
     const client = new GitHubClient({
       runner: this.options.runner,
       cwd: this.options.canonicalDirectory,
+      repository: state.repository,
+      logger: this.options.logger,
+      rateLimit,
     })
     const source = new GitHubSource({
       client,
       repository: state.repository,
       logger: this.options.logger,
+      snapshotCacheMs: config.scheduler.poll_interval_seconds * 1_000,
     })
     const workspace = new NativeWorkspaceProvider({
       worktree: this.options.ctx.worktree,

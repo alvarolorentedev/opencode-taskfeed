@@ -12,8 +12,9 @@ import type {
   PublishedComment,
   PullRequestInfo,
 } from "../../core/types.js"
-import type { DependencyIssueSnapshot, ReadyListing, SourceValidation, WorkSource } from "../../core/ports.js"
+import type { DecisionReadPurpose, DependencyIssueSnapshot, ReadyListing, SourceValidation, WorkSource } from "../../core/ports.js"
 import { GitHubClient, GitHubError, issuePath, repositoryPath } from "./client.js"
+import { z } from "zod"
 
 interface GhLabel {
   readonly name: string
@@ -42,13 +43,23 @@ interface GhPullRequest {
 
 interface GhComment {
   readonly id: number
-  readonly user?: { readonly login?: string }
+  readonly user?: { readonly login?: string } | null
   readonly body?: string | null
   readonly issue_url?: string
   readonly html_url?: string
   readonly created_at: string
   readonly updated_at: string
 }
+
+const GhCommentSnapshotSchema = z.object({
+  id: z.number().int().positive(),
+  user: z.object({ login: z.string().optional() }).nullable().optional(),
+  body: z.string().nullable().optional(),
+  issue_url: z.string().url(),
+  html_url: z.string().url().optional(),
+  created_at: z.string(),
+  updated_at: z.string(),
+}).passthrough()
 
 interface TimelineEvent {
   readonly id?: number | string
@@ -152,6 +163,8 @@ export interface GitHubSourceOptions {
   readonly repository: string
   readonly logger: Logger
   readonly maxPages?: number
+  readonly snapshotCacheMs?: number
+  readonly now?: () => number
 }
 
 export class GitHubSource implements WorkSource {
@@ -159,6 +172,12 @@ export class GitHubSource implements WorkSource {
   private readonly client: GitHubClient
   private readonly logger: Logger
   private readonly maxPages: number
+  private readonly snapshotCacheMs: number
+  private readonly now: () => number
+  private readonly timelines = new Map<number, { updatedAt: string; labels: string; at: number; value: TimelineEvent[] }>()
+  private readonly dependencies = new Map<number, { at: number; value: DependencyIssueSnapshot }>()
+  private readonly commentSnapshots = new Map<number, { at: number; latestUpdatedAt: string; value: GhComment[] }>()
+  private decisionComments?: { fetchedAt: number; cursorAt: number; startAt: number; value: GhComment[] }
   private publisherLogin?: string
 
   constructor(options: GitHubSourceOptions) {
@@ -166,6 +185,8 @@ export class GitHubSource implements WorkSource {
     this.repository = options.repository
     this.logger = options.logger
     this.maxPages = options.maxPages ?? 10
+    this.snapshotCacheMs = options.snapshotCacheMs ?? 0
+    this.now = options.now ?? Date.now
   }
 
   async validate(): Promise<SourceValidation> {
@@ -241,7 +262,7 @@ export class GitHubSource implements WorkSource {
         const labels = issue.labels.map((label) => (typeof label === "string" ? label : label.name))
         let timeline: TimelineEvent[]
         try {
-          timeline = await this.timeline(issue.number)
+          timeline = await this.discoveryTimeline(issue.number, issue.updated_at, labels)
         } catch (error) {
           if (error instanceof GitHubError && (error.code === "rate_limit" || error.code === "auth")) throw error
           skipped.push({ number: issue.number, reason: error instanceof Error ? error.message : String(error) })
@@ -322,7 +343,7 @@ export class GitHubSource implements WorkSource {
       throw new GitHubError(`issue #${summary.number} context identity changed`, "unknown")
     }
     const labels = issue.labels.map((label) => (typeof label === "string" ? label : label.name))
-    const timeline = await this.timeline(summary.number)
+    const timeline = await this.discoveryTimeline(summary.number, issue.updated_at, labels)
     const comments = await this.comments(summary.number)
     const body = issue.body ?? ""
     return {
@@ -375,29 +396,47 @@ export class GitHubSource implements WorkSource {
     if (repository !== this.repository || !Number.isSafeInteger(issueNumber) || issueNumber <= 0) {
       return invalid("invalid")
     }
+    const cached = this.dependencies.get(issueNumber)
+    if (cached && this.snapshotCacheMs > 0 && this.now() - cached.at < this.snapshotCacheMs) return cached.value
     try {
       const issue = await this.client.api<GhIssue>(issuePath(repository, issueNumber))
       const expectedURL = `https://github.com/${repository}/issues/${issueNumber}`.toLowerCase()
       if (issue.pull_request || issue.number !== issueNumber ||
           typeof issue.html_url !== "string" || issue.html_url.toLowerCase() !== expectedURL ||
           (issue.state !== "open" && issue.state !== "closed")) {
-        return invalid("invalid")
+        const snapshot = invalid("invalid")
+        this.dependencies.set(issueNumber, { at: this.now(), value: snapshot })
+        return snapshot
       }
-      return {
+      const snapshot = {
         repository,
         number: issueNumber,
-        state: issue.state,
+        state: issue.state === "closed" ? "closed" as const : "open" as const,
         stateReason: stateReason(issue.state, issue.state_reason),
         body: (issue.body ?? "").slice(0, 32_000),
       }
+      this.dependencies.set(issueNumber, { at: this.now(), value: snapshot })
+      return snapshot
     } catch (error) {
-      if (error instanceof GitHubError && error.code === "not_found") return invalid("missing")
+      if (error instanceof GitHubError && error.code === "not_found") {
+        const snapshot = invalid("missing")
+        this.dependencies.set(issueNumber, { at: this.now(), value: snapshot })
+        return snapshot
+      }
       throw error
     }
   }
 
-  async readDecisions(job: { task: { repository: string; issueNumber: number } }): Promise<readonly DecisionComment[]> {
-    const comments = await this.comments(job.task.issueNumber)
+  async readDecisions(
+    job: { task: { repository: string; issueNumber: number }; gate?: { createdAt?: number } },
+    purpose?: DecisionReadPurpose,
+  ): Promise<readonly DecisionComment[]> {
+    if (job.task.repository !== this.repository) throw new Error("comment repository does not match the configured source")
+    const snapshot = await this.recentDecisionComments(
+      job.gate?.createdAt,
+      purpose === "approval" ? 5_000 : Math.max(5_000, this.snapshotCacheMs),
+    )
+    const comments = snapshot.filter((comment) => issueNumberFromComment(comment, this.repository) === job.task.issueNumber)
     return comments.slice(-100).map((comment) => ({
       id: comment.id,
       author: comment.user?.login ?? "unknown",
@@ -466,12 +505,14 @@ export class GitHubSource implements WorkSource {
         `${repositoryPath(input.repository)}/issues/comments/${previous.id}`,
         { method: "PATCH", body: { body } },
       )
+      this.commentSnapshots.delete(input.issueNumber)
       return { commentID: result.id, ...(result.html_url === undefined ? {} : { url: result.html_url }) }
     }
     const result = await this.client.api<{ id: number; html_url?: string }>(
       `${issuePath(input.repository, input.issueNumber)}/comments`,
       { method: "POST", body: { body } },
     )
+    this.commentSnapshots.delete(input.issueNumber)
     return { commentID: result.id, ...(result.html_url === undefined ? {} : { url: result.html_url }) }
   }
 
@@ -520,6 +561,47 @@ export class GitHubSource implements WorkSource {
     return this.publisherLogin
   }
 
+  async remoteStatus() {
+    const diagnostics = await this.client.diagnostics()
+    const retryAt = Math.max(0, ...Object.values(diagnostics.resources).map((resource) => resource.cooldownUntil ?? 0))
+    const activeRetryAt = retryAt > this.now() ? retryAt : undefined
+    return {
+      available: activeRetryAt === undefined,
+      ...(activeRetryAt === undefined ? {} : { retryAt: activeRetryAt }),
+      ...(activeRetryAt === undefined ? {} : {
+        reason: Object.values(diagnostics.resources).some((resource) => resource.cooldownUntil === activeRetryAt && resource.cooldownReason === "rate_limit")
+          ? "rate_limit" as const
+          : "transient" as const,
+      }),
+      diagnostics,
+    }
+  }
+
+  async assertRemoteAvailable(): Promise<void> {
+    await this.client.assertAvailable()
+  }
+
+  refreshRemoteSnapshots(): void {
+    this.timelines.clear()
+    this.dependencies.clear()
+    this.commentSnapshots.clear()
+    this.decisionComments = undefined
+  }
+
+  private async discoveryTimeline(
+    issueNumber: number,
+    updatedAt: string,
+    labels: readonly string[],
+  ): Promise<TimelineEvent[]> {
+    const labelKey = [...labels].sort().join("\0")
+    const cached = this.timelines.get(issueNumber)
+    if (cached && this.snapshotCacheMs > 0 && cached.updatedAt === updatedAt && cached.labels === labelKey &&
+        this.now() - cached.at < this.snapshotCacheMs) return cached.value
+    const value = await this.timeline(issueNumber)
+    this.timelines.set(issueNumber, { updatedAt, labels: labelKey, at: this.now(), value })
+    return value
+  }
+
   private async timeline(issueNumber: number): Promise<TimelineEvent[]> {
     const events: TimelineEvent[] = []
     for (let page = 1; page <= 10; page++) {
@@ -533,15 +615,53 @@ export class GitHubSource implements WorkSource {
   }
 
   private async comments(issueNumber: number): Promise<GhComment[]> {
-    const comments: GhComment[] = []
+    const cached = this.commentSnapshots.get(issueNumber)
+    if (cached && this.now() - cached.at < 5_000) return cached.value
+    const comments = new Map<number, GhComment>((cached?.value ?? []).map((comment) => [comment.id, comment]))
+    const since = cached?.latestUpdatedAt
+      ? new Date(Math.max(0, Date.parse(cached.latestUpdatedAt) - 1_000)).toISOString()
+      : undefined
     for (let page = 1; page <= this.maxPages; page++) {
+      const query = new URLSearchParams({ per_page: "100", page: String(page), ...(since ? { since } : {}) })
       const batch = await this.client.api<GhComment[]>(
-        `${issuePath(this.repository, issueNumber)}/comments?per_page=100&page=${page}`,
+        `${issuePath(this.repository, issueNumber)}/comments?${query.toString()}`,
       )
-      comments.push(...batch)
+      for (const comment of batch) comments.set(comment.id, comment)
       if (batch.length < 100) break
     }
-    return comments
+    const value = [...comments.values()].sort((left, right) => left.id - right.id)
+    const latestUpdatedAt = value.reduce((latest, comment) => comment.updated_at > latest ? comment.updated_at : latest, "")
+    this.commentSnapshots.set(issueNumber, { at: this.now(), latestUpdatedAt, value })
+    return value
+  }
+
+  private async recentDecisionComments(requiredSince?: number, maxAgeMs = 5_000): Promise<GhComment[]> {
+    const now = this.now()
+    const cached = this.decisionComments
+    if (cached && now - cached.fetchedAt < maxAgeMs &&
+        (requiredSince === undefined || requiredSince >= cached.startAt)) return cached.value
+
+    const initialSince = Math.max(0, Math.min(now - 7 * 86_400_000, requiredSince ?? Number.POSITIVE_INFINITY))
+    let sinceAt = cached ? Math.max(0, cached.cursorAt - 1_000) : initialSince
+    if (cached && requiredSince !== undefined && requiredSince < cached.startAt) sinceAt = requiredSince
+    const query = new URLSearchParams({ since: new Date(sinceAt).toISOString(), sort: "updated", direction: "asc" })
+    const updated = await this.client.apiPages<GhComment>(`${repositoryPath(this.repository)}/issues/comments?${query}`, Math.max(100, this.maxPages))
+    const comments = new Map<number, GhComment>((cached?.value ?? []).map((comment) => [comment.id, comment]))
+    for (const value of updated) {
+      const parsed = GhCommentSnapshotSchema.safeParse(value)
+      if (!parsed.success || !Number.isFinite(Date.parse(parsed.data.created_at)) || !Number.isFinite(Date.parse(parsed.data.updated_at))) {
+        throw new GitHubError("GitHub returned invalid issue comment data", "unknown")
+      }
+      comments.set(parsed.data.id, parsed.data)
+    }
+    const cutoff = now - 7 * 86_400_000
+    const value = [...comments.values()]
+      .filter((comment) => Date.parse(comment.updated_at) >= cutoff || isApprovalComment(comment.body ?? ""))
+      .sort((left, right) => left.id - right.id)
+      .slice(-10_000)
+    const startAt = Math.min(cached?.startAt ?? initialSince, requiredSince ?? Number.POSITIVE_INFINITY)
+    this.decisionComments = { fetchedAt: now, cursorAt: now, startAt, value }
+    return value
   }
 
   private relevantComments(comments: readonly GhComment[]): IssueComment[] {
@@ -594,6 +714,25 @@ function stateReason(
     return reason
   }
   return reason ? "unknown" : null
+}
+
+function issueNumberFromComment(comment: GhComment, repository: string): number | undefined {
+  if (!comment.issue_url) return undefined
+  try {
+    const url = new URL(comment.issue_url)
+    const prefix = `/${repositoryPath(repository)}/issues/`.toLowerCase()
+    if (url.protocol !== "https:" || url.username || url.password || !url.pathname.toLowerCase().startsWith(prefix)) return undefined
+    const suffix = url.pathname.slice(prefix.length)
+    if (!/^[1-9]\d*$/u.test(suffix)) return undefined
+    const issueNumber = Number(suffix)
+    return Number.isSafeInteger(issueNumber) ? issueNumber : undefined
+  } catch {
+    return undefined
+  }
+}
+
+function isApprovalComment(body: string): boolean {
+  return /^\/taskfeed\s+(?:approve|request-changes|outcome)\b/iu.test(body.trim())
 }
 
 export function bodyHash(body: string): string {

@@ -16,9 +16,11 @@ function result(command: string, args: readonly string[], stdout: unknown, exitC
 
 class FixtureRunner implements CommandRunner {
   readonly calls: string[][] = []
+  readonly apiRequests: Array<{ endpoint: string; method: string; resource: "REST" | "GraphQL" }> = []
   labeledBy = "alice"
   issueLabels = ["agent-ready"]
   dependencyIssue?: Record<string, unknown>
+  repositoryComments?: Array<Record<string, unknown>>
   dependencyTimeline: Array<Record<string, unknown>> = []
   missingDependency = false
   timeline: Array<Record<string, unknown>> = [
@@ -38,6 +40,13 @@ class FixtureRunner implements CommandRunner {
   async run(command: string, args: readonly string[], _options?: CommandOptions): Promise<CommandResult> {
     this.calls.push([command, ...args])
     const endpoint = args.find((arg) => arg.startsWith("repos/")) ?? ""
+    if (command === "gh" && args[0] === "api") {
+      this.apiRequests.push({
+        endpoint,
+        method: args.includes("--method") ? args[args.indexOf("--method") + 1]! : "GET",
+        resource: args.includes("graphql") ? "GraphQL" : "REST",
+      })
+    }
     if (args.includes("user")) return result(command, args, { login: "taskfeed" })
     if (args.includes("auth")) return result(command, args, "authenticated")
     if (args.includes("label") && args.includes("list")) return result(command, args, [{ name: "agent-ready" }, { name: "agent-review" }])
@@ -59,8 +68,21 @@ class FixtureRunner implements CommandRunner {
           body: "Please add a test",
           created_at: "2026-01-01T00:00:00Z",
           updated_at: "2026-01-01T00:00:00Z",
+          issue_url: "https://api.github.com/repos/owner/repo/issues/1",
         },
       ])
+    }
+    if (endpoint.startsWith("repos/owner/repo/issues/comments?")) {
+      const page = Number(new URLSearchParams(endpoint.split("?", 2)[1]).get("page") ?? "1")
+      const items = this.repositoryComments ?? [{
+        id: 5,
+        user: { login: "alice" },
+        body: "Please add a test",
+        created_at: "2026-01-01T00:00:00Z",
+        updated_at: "2026-01-01T00:00:00Z",
+        issue_url: "https://api.github.com/repos/owner/repo/issues/1",
+      }]
+      return result(command, args, items.slice((page - 1) * 100, page * 100))
     }
     if (endpoint.endsWith("/issues/2/timeline?per_page=100&page=1")) {
       return result(command, args, this.dependencyTimeline)
@@ -154,6 +176,69 @@ describe("GitHub source", () => {
       remove: ["agent-ready"],
     })
     expect(runner.calls.some((call) => call.includes("--add-label") && call.includes("agent-running"))).toBe(true)
+    // The pre-change fixture measured 14 API requests. Snapshot reuse now lets
+    // the publisher share the unchanged comments response with context loading.
+    expect(runner.apiRequests).toHaveLength(13)
+  })
+
+  it("shares paginated repository comment snapshots between approval and control readers", async () => {
+    let now = Date.parse("2026-01-02T00:00:00Z")
+    const runner = new FixtureRunner()
+    runner.repositoryComments = Array.from({ length: 101 }, (_, index) => ({
+      id: index + 1,
+      user: { login: "alice" },
+      body: `Comment ${index + 1}`,
+      created_at: "2026-01-01T00:00:00Z",
+      updated_at: "2026-01-01T00:00:00Z",
+      issue_url: `https://api.github.com/repos/owner/repo/issues/${index < 100 ? 1 : 2}`,
+    }))
+    const source = new GitHubSource({
+      client: new GitHubClient({ runner, cwd: "/tmp" }),
+      repository: "owner/repo",
+      logger: new MemoryLogger(),
+      snapshotCacheMs: 30_000,
+      now: () => now,
+    })
+    const job = {
+      task: { repository: "owner/repo", issueNumber: 1 },
+      gate: { createdAt: now - 60_000 },
+    }
+
+    const control = await source.readDecisions(job, "control")
+    const approval = await source.readDecisions(job, "approval")
+    expect(control).toEqual(approval)
+    expect(control.map((comment) => comment.id)).toEqual(Array.from({ length: 100 }, (_, index) => index + 1))
+    expect(runner.apiRequests.filter((request) => request.endpoint.startsWith("repos/owner/repo/issues/comments?")).length).toBe(2)
+
+    for (let issueNumber = 3; issueNumber <= 102; issueNumber++) {
+      await source.readDecisions({ task: { repository: "owner/repo", issueNumber } }, "control")
+    }
+    expect(runner.apiRequests.filter((request) => request.endpoint.startsWith("repos/owner/repo/issues/comments?")).length).toBe(2)
+
+    source.refreshRemoteSnapshots()
+    await source.readDecisions(job, "control")
+    expect(runner.apiRequests.filter((request) => request.endpoint.startsWith("repos/owner/repo/issues/comments?")).length).toBe(4)
+
+    now += 6_000
+    await source.readDecisions(job, "approval")
+    expect(runner.apiRequests.filter((request) => request.endpoint.startsWith("repos/owner/repo/issues/comments?")).length).toBe(6)
+  })
+
+  it("reuses unchanged discovery timelines but keeps admission authorization fresh", async () => {
+    const runner = new FixtureRunner()
+    const source = new GitHubSource({
+      client: new GitHubClient({ runner, cwd: "/tmp" }),
+      repository: "owner/repo",
+      logger: new MemoryLogger(),
+      snapshotCacheMs: 30_000,
+    })
+    const policy = { triggerLabels: ["agent-ready"], enqueueUsers: ["alice"] }
+    const first = await source.listReady(policy)
+    await source.listReady(policy)
+    expect(runner.apiRequests.filter((request) => request.endpoint.includes("/issues/1/timeline")).length).toBe(1)
+
+    await source.authorizeAdmission(first.issues[0]!, policy)
+    expect(runner.apiRequests.filter((request) => request.endpoint.includes("/issues/1/timeline")).length).toBe(2)
   })
 
   it("returns current issue state with labels for priority refresh", async () => {
@@ -305,6 +390,37 @@ describe("GitHub source", () => {
       logger: new MemoryLogger(),
     })
     expect((await source.getDependencyIssue("owner/repo", 2)).state).toBe("invalid")
+  })
+
+  it("shares missing dependency snapshots until the configured cache expires", async () => {
+    let now = 0
+    const runner = new FixtureRunner()
+    runner.missingDependency = true
+    runner.dependencyIssue = {
+      number: 2,
+      title: "Prerequisite",
+      html_url: "https://github.com/owner/repo/issues/2",
+      body: "",
+      state: "open",
+      updated_at: "2026-01-01T00:00:00Z",
+      labels: [],
+    }
+    const source = new GitHubSource({
+      client: new GitHubClient({ runner, cwd: "/tmp" }),
+      repository: "owner/repo",
+      logger: new MemoryLogger(),
+      snapshotCacheMs: 30_000,
+      now: () => now,
+    })
+
+    expect((await source.getDependencyIssue("owner/repo", 2)).state).toBe("missing")
+    runner.missingDependency = false
+    expect((await source.getDependencyIssue("owner/repo", 2)).state).toBe("missing")
+    expect(runner.apiRequests.filter((request) => request.endpoint === "repos/owner/repo/issues/2")).toHaveLength(1)
+
+    now = 30_000
+    expect((await source.getDependencyIssue("owner/repo", 2)).state).toBe("open")
+    expect(runner.apiRequests.filter((request) => request.endpoint === "repos/owner/repo/issues/2")).toHaveLength(2)
   })
 
   it("ignores cross-repository pull-request links when associating implementation", async () => {

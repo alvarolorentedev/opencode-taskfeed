@@ -65,6 +65,8 @@ class FakeSource implements WorkSource {
   links: LinkedPullRequest[] = []
   comments: Array<{ marker: string; body: string; id: number }> = []
   labels: Array<{ add: string[]; remove: string[] }> = []
+  applyLabelsCalls = 0
+  applyLabelsError?: Error
   loadContextError?: Error
   listReadyError?: Error
   listReadyCalls = 0
@@ -182,6 +184,8 @@ class FakeSource implements WorkSource {
     return this.decisions
   }
   async applyLabels(input: { issueNumber: number; add: readonly string[]; remove: readonly string[] }) {
+    this.applyLabelsCalls++
+    if (this.applyLabelsError) throw this.applyLabelsError
     this.labels.push({ add: [...input.add], remove: [...input.remove] })
     const issue = this.issues.find((item) => item.number === input.issueNumber) as (IssueTask & { labels: string[] }) | undefined
     if (!issue) return
@@ -3210,7 +3214,8 @@ describe("scheduler and approval flows", () => {
   })
 
   it("stops retrying a completed job's result comment once its issue is confirmed missing", async () => {
-    const base = await setup({ execution: "agent", publication: true })
+    let now = 100_000
+    const base = await setup({ execution: "agent", publication: true, now: () => now })
     await base.engine.tick()
     base.executor.state = { state: "completed", sessionID: base.executor.sessionID, summary: "done", evidence: [] }
     await base.engine.tick()
@@ -3233,6 +3238,7 @@ describe("scheduler and approval flows", () => {
     base.source.issueState = "missing"
     base.source.upsertError = new Error("Not Found")
     const attempts = base.source.upserts
+    now += 6_000
     await base.engine.tick()
     const missing = (await base.store.get(job.jobID))!
     expect(missing.externalOutcome).toMatchObject({ kind: "missing" })
@@ -3480,21 +3486,21 @@ describe("adaptive GitHub polling", () => {
     expect(src.listReadyCalls).toBe(2)
   })
 
-  it("polls queued or running work at exactly 30 seconds", async () => {
+  it("does not accelerate routine discovery for queued or running work", async () => {
     let now = 100_000
     const source = new FakeSource(issue())
     const { engine, source: src } = await setup({ execution: "agent", source, now: () => now, pollIntervalSeconds: 300 })
     await engine.tick()
     expect(src.listReadyCalls).toBe(1)
-    now = 129_999
+    now = 399_999
     await engine.tick()
     expect(src.listReadyCalls).toBe(1)
-    now = 130_000
+    now = 400_000
     await engine.tick()
     expect(src.listReadyCalls).toBe(2)
   })
 
-  it("polls an open review gate at exactly 15 seconds", async () => {
+  it("does not accelerate unrelated discovery for an open review gate", async () => {
     let now = 100_000
     const source = new FakeSource(issue())
     const { engine, source: src, executor } = await setup({ execution: "agent", source, now: () => now, pollIntervalSeconds: 300 })
@@ -3502,10 +3508,10 @@ describe("adaptive GitHub polling", () => {
     executor.state = { state: "completed", sessionID: executor.sessionID, summary: "done", evidence: [] }
     await engine.tick()
     expect((await engine.snapshot()).jobs[0]?.status).toBe("awaiting_approval")
-    now = 114_999
+    now = 399_999
     await engine.tick()
     expect(src.listReadyCalls).toBe(1)
-    now = 115_000
+    now = 400_000
     await engine.tick()
     expect(src.listReadyCalls).toBe(2)
   })
@@ -3526,7 +3532,7 @@ describe("adaptive GitHub polling", () => {
     expect(src.listReadyCalls).toBe(2)
   })
 
-  it("shortens an idle deadline when queued work appears", async () => {
+  it("keeps the configured routine deadline when queued work appears", async () => {
     let now = 100_000
     const source = new FakeSource(issue())
     source.issues = []
@@ -3537,15 +3543,15 @@ describe("adaptive GitHub polling", () => {
     now = 101_000
     await base.engine.tick()
     expect(source.listReadyCalls).toBe(1)
-    now = 130_999
+    now = 399_999
     await base.engine.tick()
     expect(source.listReadyCalls).toBe(1)
-    now = 131_000
+    now = 400_000
     await base.engine.tick()
     expect(source.listReadyCalls).toBe(2)
   })
 
-  it("counts a transition into blocked while idle as 60-second activity", async () => {
+  it("does not accelerate discovery after a transition into blocked", async () => {
     let now = 100_000
     const source = new FakeSource(issue())
     source.issues = []
@@ -3556,15 +3562,15 @@ describe("adaptive GitHub polling", () => {
     now = 110_000
     await engine.tick()
     expect((await engine.snapshot()).jobs[0]?.status).toBe("blocked")
-    now = 169_999
+    now = 399_999
     await engine.tick()
     expect(src.listReadyCalls).toBe(1)
-    now = 170_000
+    now = 400_000
     await engine.tick()
     expect(src.listReadyCalls).toBe(2)
   })
 
-  it("counts a transition into completed while idle as 60-second activity", async () => {
+  it("does not accelerate discovery after a transition into completed", async () => {
     let now = 100_000
     const source = new FakeSource(issue())
     source.issues = []
@@ -3583,15 +3589,15 @@ describe("adaptive GitHub polling", () => {
     now = 110_000
     await engine.tick()
     expect((await engine.snapshot()).jobs[0]?.status).toBe("completed")
-    now = 169_999
+    now = 399_999
     await engine.tick()
     expect(src.listReadyCalls).toBe(1)
-    now = 170_000
+    now = 400_000
     await engine.tick()
     expect(src.listReadyCalls).toBe(2)
   })
 
-  it("counts a transition into cancelled while idle as 60-second activity", async () => {
+  it("does not accelerate discovery after a transition into cancelled", async () => {
     let now = 100_000
     const source = new FakeSource(issue())
     source.issues = []
@@ -3603,15 +3609,15 @@ describe("adaptive GitHub polling", () => {
     now = 110_000
     await engine.tick()
     expect((await engine.snapshot()).jobs[0]?.status).toBe("cancelled")
-    now = 169_999
+    now = 399_999
     await engine.tick()
     expect(src.listReadyCalls).toBe(1)
-    now = 170_000
+    now = 400_000
     await engine.tick()
     expect(src.listReadyCalls).toBe(2)
   })
 
-  it("counts a transition into provider-paused while idle as 60-second activity", async () => {
+  it("does not accelerate discovery after a transition into provider-paused", async () => {
     let now = 100_000
     const source = new FakeSource(issue())
     source.issues = []
@@ -3629,15 +3635,15 @@ describe("adaptive GitHub polling", () => {
     now = 110_000
     await engine.tick()
     expect((await engine.snapshot()).jobs[0]?.status).toBe("paused")
-    now = 169_999
+    now = 399_999
     await engine.tick()
     expect(src.listReadyCalls).toBe(1)
-    now = 170_000
+    now = 400_000
     await engine.tick()
     expect(src.listReadyCalls).toBe(2)
   })
 
-  it("counts a transition into failed while idle as 60-second activity", async () => {
+  it("does not accelerate discovery after a transition into failed", async () => {
     const executor = new FakeExecutor("agent")
     executor.startError = new PreAdmissionError("invalid agent configuration")
     let now = 100_000
@@ -3650,17 +3656,16 @@ describe("adaptive GitHub polling", () => {
     now = 110_000
     await engine.tick()
     expect((await engine.snapshot()).jobs[0]?.status).toBe("failed")
-    now = 139_999
+    now = 399_999
     await engine.tick()
     expect(src.listReadyCalls).toBe(1)
-    now = 140_000
+    now = 400_000
     await engine.tick()
     expect(src.listReadyCalls).toBe(2)
-    // The failed transition keeps activity alive, so the next deadline is 60s.
-    now = 199_999
+    now = 699_999
     await engine.tick()
     expect(src.listReadyCalls).toBe(2)
-    now = 200_000
+    now = 700_000
     await engine.tick()
     expect(src.listReadyCalls).toBe(3)
   })
@@ -3713,7 +3718,7 @@ describe("adaptive GitHub polling", () => {
     expect(src.listReadyCalls).toBe(2)
   })
 
-  it("returns to the idle interval five minutes after activity without a forced refresh", async () => {
+  it("keeps routine discovery at five minutes while local monitoring continues", async () => {
     let now = 100_000
     const source = new FakeSource(issue())
     source.issues = []
@@ -3726,44 +3731,40 @@ describe("adaptive GitHub polling", () => {
     expect((await engine.snapshot()).jobs[0]?.status).toBe("blocked")
     expect(src.listReadyCalls).toBe(1)
 
-    for (const at of [170_000, 230_000, 290_000, 350_000]) {
+    for (const at of [170_000, 230_000, 290_000, 350_000, 399_999]) {
       now = at
       await engine.tick()
     }
-    expect(src.listReadyCalls).toBe(5)
+    expect(src.listReadyCalls).toBe(1)
 
-    now = 410_000
+    now = 400_000
     await store.mutate(job.jobID, (current) => ({
       ...current,
       updatedAt: now,
       task: { ...current.task, updatedAt: new Date(now).toISOString() },
     }))
     await engine.tick()
-    expect(src.listReadyCalls).toBe(6)
+    expect(src.listReadyCalls).toBe(2)
 
-    now = 709_999
+    now = 699_999
     await store.mutate(job.jobID, (current) => ({
       ...current,
       updatedAt: now,
       task: { ...current.task, updatedAt: new Date(now).toISOString() },
     }))
     await engine.tick()
-    expect(src.listReadyCalls).toBe(6)
+    expect(src.listReadyCalls).toBe(2)
 
-    now = 710_000
+    now = 700_000
     await engine.tick()
-    expect(src.listReadyCalls).toBe(7)
+    expect(src.listReadyCalls).toBe(3)
 
-    // A timestamp-only observation must not have restarted a 60s window.
-    now = 769_999
+    now = 999_999
     await engine.tick()
-    expect(src.listReadyCalls).toBe(7)
-    now = 1_009_999
+    expect(src.listReadyCalls).toBe(3)
+    now = 1_000_000
     await engine.tick()
-    expect(src.listReadyCalls).toBe(7)
-    now = 1_010_000
-    await engine.tick()
-    expect(src.listReadyCalls).toBe(8)
+    expect(src.listReadyCalls).toBe(4)
   })
 
   it("keeps the exact failure deadline when activity occurs during backoff", async () => {
@@ -3791,7 +3792,7 @@ describe("adaptive GitHub polling", () => {
     expect(src.listReadyCalls).toBe(2)
     expect((await engine.snapshot()).scheduler.lastError).toContain("GitHub poll failed")
 
-    // Recovery restores the adaptive (active) interval, not the failure delay.
+    // Recovery returns to the configured routine interval.
     source.listReadyError = undefined
     await injectJob(store, config, { issueNumber: 13, patch: { status: "queued" } })
     now = 1_899_999
@@ -3801,10 +3802,10 @@ describe("adaptive GitHub polling", () => {
     await engine.tick()
     expect(src.listReadyCalls).toBe(3)
     expect((await engine.snapshot()).scheduler.lastError).toBeNull()
-    now = 1_929_999
+    now = 2_199_999
     await engine.tick()
     expect(src.listReadyCalls).toBe(3)
-    now = 1_930_000
+    now = 2_200_000
     await engine.tick()
     expect(src.listReadyCalls).toBe(4)
   })
@@ -3873,8 +3874,32 @@ describe("approval polling", () => {
     now = 110_000
     await engine.tick()
     expect(src.approvalReads).toBe(approvalReads + 1)
-    expect(src.controlReads).toBe(controlReads + 1)
+    expect(src.controlReads).toBe(controlReads)
     expect(src.listReadyCalls).toBe(discoveries)
+  })
+
+  it("uses a 60-second default approval interval when routine sync is longer", async () => {
+    let now = 100_000
+    const source = new FakeSource(issue())
+    const { engine, source: src, executor } = await setup({
+      execution: "agent",
+      source,
+      now: () => now,
+      pollIntervalSeconds: 300,
+      decisionPollMs: 60_000,
+    })
+    await engine.tick()
+    executor.state = { state: "completed", sessionID: executor.sessionID, summary: "done", evidence: [] }
+    await engine.tick()
+    expect((await engine.snapshot()).jobs[0]?.status).toBe("awaiting_approval")
+    const before = src.approvalReads
+    now = 159_999
+    await engine.tick()
+    expect(src.approvalReads).toBe(before)
+    now = 160_000
+    await engine.tick()
+    expect(src.approvalReads).toBe(before + 1)
+    expect(src.listReadyCalls).toBe(1)
   })
 
   it("does not repeat an approval read when a slow tick outlives the throttle", async () => {
@@ -3969,7 +3994,7 @@ describe("adaptive polling extras", () => {
     const { engine, source: src } = await setup({ execution: "workflow", source, now: () => now, pollIntervalSeconds: 300 })
     await engine.tick()
     expect(src.listReadyCalls).toBe(1)
-    now += 30_000
+    now += 300_000
     await engine.tick()
     expect(src.listReadyCalls).toBe(2)
   })
@@ -3981,9 +4006,76 @@ describe("adaptive polling extras", () => {
     await engine.tick()
     expect(src.listReadyCalls).toBe(1)
     expect(executor.starts).toBe(1)
-    now += 30_000
+    now += 300_000
     await engine.tick()
     expect(src.listReadyCalls).toBe(2)
+  })
+
+  it("does not retry a failed label mutation on each scheduler tick", async () => {
+    let now = 100_000
+    const source = new FakeSource(issue())
+    source.applyLabelsError = new Error("temporary GitHub failure")
+    const { engine, source: src } = await setup({ execution: "agent", source, now: () => now, pollIntervalSeconds: 300 })
+
+    await engine.tick()
+    expect(src.applyLabelsCalls).toBe(1)
+    now += 1_000
+    await engine.tick()
+    expect(src.applyLabelsCalls).toBe(1)
+  })
+
+  it("backs off a failed blocker comment instead of retrying every second", async () => {
+    let now = 100_000
+    const source = new FakeSource(issue())
+    source.issues = []
+    source.upsertError = new Error("temporary GitHub failure")
+    const base = await setup({ execution: "agent", source, now: () => now, pollIntervalSeconds: 300 })
+    await injectJob(base.store, base.config, { patch: { status: "blocked", blocker: {
+      code: "workspace_conflict", message: "Worktree needs attention", at: now, action: "Inspect the assigned worktree",
+    } } })
+
+    await base.engine.tick()
+    expect(source.upserts).toBe(1)
+    now += 1_000
+    await base.engine.tick()
+    expect(source.upserts).toBe(1)
+  })
+
+  it("retains a completed candidate through rate limiting and resumes publication without rerunning", async () => {
+    let now = 100_000
+    const validator = new FakeExecutor("agent")
+    const base = await setup({ execution: "workflow", validator, now: () => now, pollIntervalSeconds: 300 })
+    await base.engine.tick()
+    const original = (await base.store.list())[0]!
+    base.executor.state = { state: "completed", summary: "Saved implementation" }
+    const retryAt = now + 60_000
+    base.source.issueStateError = new GitHubError("GitHub HTTP 429", "rate_limit", true, retryAt)
+
+    await base.engine.tick()
+    const deferred = (await base.store.get(original.jobID))!
+    expect(deferred).toMatchObject({
+      status: "blocked",
+      attempts: 1,
+      feedbackIterations: 0,
+      completion: { summary: "Saved implementation", retryAt },
+      blocker: { code: "external_state_deferred" },
+    })
+    expect(base.executor.starts).toBe(1)
+    expect(validator.starts).toBe(0)
+    expect(base.publisher.publishes).toBe(0)
+
+    const issueReads = base.source.issueStateCalls
+    now = retryAt - 1
+    await base.engine.tick()
+    expect(base.source.issueStateCalls).toBe(issueReads)
+    expect(base.publisher.publishes).toBe(0)
+
+    now = retryAt
+    base.source.issueStateError = undefined
+    await base.engine.tick()
+    expect(base.publisher.publishes).toBe(1)
+    expect(base.executor.starts).toBe(1)
+    expect(validator.starts).toBe(0)
   })
 })
 

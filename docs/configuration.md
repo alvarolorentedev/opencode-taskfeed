@@ -63,7 +63,7 @@ publication:
 | `execution.type` | required | `agent` or `workflow`. No fallback. |
 | `execution.name` | required | Existing native agent or Flowgraph workflow ID. |
 | `scheduler.enabled` | `false` | Durable TUI override can change at runtime. |
-| `scheduler.poll_interval_seconds` | `60` | Minimum 5. Maximum normal GitHub discovery interval (idle backlog). |
+| `scheduler.poll_interval_seconds` | `60` | Minimum 5. Routine GitHub synchronization interval; approval decisions use up to 60 seconds when this value is longer. |
 | `scheduler.concurrency` | `1` | Project cap; global cap also applies. |
 | `workspace.isolation` | `worktree` | Only worktree isolation is supported. |
 | `workspace.base_branch` | remote default | Starting branch for new worktrees. Taskfeed fetches this exact branch on the configured publication remote immediately before creating a task worktree. With `local_only: true` it defaults to the canonical checkout's current branch. |
@@ -122,9 +122,15 @@ The configured execution is validated at prepare time. Jobs pin their execution 
 
 Awaiting-approval jobs do not consume execution capacity. Pending native permissions and ambiguous executions retain capacity until resolved.
 
-## Adaptive GitHub polling
+## GitHub synchronization and rate limits
 
-`scheduler.poll_interval_seconds` is the maximum normal discovery interval. Taskfeed shortens it deterministically based on current state: 15 seconds while an external review gate is open awaiting approval, 30 seconds while work is queued, starting or running (paused work is not treated as active), 60 seconds for five minutes after genuine activity (admission, a job state transition, or an accepted review decision), and the configured interval when idle. Intervals are clamped to a 5-second minimum and never exceed the configured maximum. Empty polls, unchanged job states, routine timestamp updates and indefinitely paused work do not keep polling fast; genuine transitions into completed, failed, blocked or cancelled states count once as activity. Discovery failures keep exponential backoff and are not bypassed by activity changes; a successful discovery resets backoff. Approval comments keep their separate throttle and are read at most once per awaiting job per scheduler tick.
+The local scheduler keeps its one-second tick for execution monitoring, capacity and local controls. That tick does not imply a GitHub request. `scheduler.poll_interval_seconds` is the routine remote synchronization interval for issue discovery, issue/PR reconciliation, priority and dependency refresh, and remote command discovery. Queued or running jobs and an approval gate do not accelerate discovery in unrelated repositories.
+
+Open approval gates check for a decision every 60 seconds when the configured routine interval is longer. A manual refresh requests immediate synchronization. Both use the same shared rate-limit coordinator and wait through an active cooldown.
+
+The authenticated `gh` CLI remains the transport. Taskfeed records response rate-limit headers in local shared state, coordinates request spacing and cooldowns across projects and OpenCode processes for the same host, and resumes automatically after the retry/reset time. REST resource budgets remain separate where GitHub reports them; retry-after and transient host failures defer all resources. Permission-related HTTP 403 responses remain errors rather than cooldowns. Publication completion evidence is retained and its saved stage retries after the shared cooldown; implementation attempts and feedback iterations are not spent on a temporary GitHub outage.
+
+The existing project status and dashboard expose known and estimated requests grouped by repository and operation, REST/GraphQL allowance when available, the shared retry time, deferred operations and recent failures. Counts marked known are observed `gh api` requests; CLI mutations are estimated and invocations with unobservable request counts are reported separately.
 
 ## Approvals and enqueue authorization
 

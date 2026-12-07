@@ -138,6 +138,12 @@ export class StatefulGitHub implements CommandRunner {
       return result(this.issue)
     }
     if (endpoint.startsWith("repos/owner/repo/issues/1/timeline")) return result(this.timeline)
+    if (endpoint.startsWith("repos/owner/repo/issues/comments?")) {
+      return result(this.comments.map((comment) => ({
+        ...comment,
+        issue_url: `https://api.github.com/repos/owner/repo/issues/${this.issue.number}`,
+      })))
+    }
     if (endpoint === "repos/owner/repo/issues/1/comments" || endpoint.startsWith("repos/owner/repo/issues/1/comments?")) {
       if (method === "POST") {
         const body = JSON.parse(options?.stdin ?? "{}") as { body: string }

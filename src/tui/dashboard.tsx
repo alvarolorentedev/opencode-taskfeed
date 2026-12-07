@@ -34,6 +34,25 @@ function attentionProjectName(job: AttentionJob): string {
   return `${job.project.id} · ${job.project.canonical}`
 }
 
+function githubSummary(summary: import("../ui/view-model.js").ProjectSummary): string {
+  const remote = summary.overview?.scheduler.remote
+  const repository = summary.overview?.config.repository
+  if (!remote || !repository) return ""
+  const operations = Object.values(remote.diagnostics.repositories[repository] ?? {})
+  const known = operations.reduce((total, item) => total + item.knownRequests, 0)
+  const estimated = operations.reduce((total, item) => total + item.estimatedRequests, 0)
+  const unmeasured = operations.reduce((total, item) => total + item.unmeasuredApiInvocations, 0)
+  const core = remote.diagnostics.resources.core
+  const graphql = remote.diagnostics.resources.graphql
+  const allowance = [
+    core?.remaining === undefined ? undefined : `core ${core.remaining} remaining`,
+    graphql?.remaining === undefined ? undefined : `GraphQL ${graphql.remaining} remaining`,
+  ].filter(Boolean).join(" · ") || "allowance unknown"
+  return remote.available
+    ? ` · GitHub ${known} known${estimated > 0 ? `, ${estimated} estimated` : ""}${unmeasured > 0 ? `, ${unmeasured} unmeasured` : ""} API requests · ${allowance}`
+    : ` · GitHub deferred until ${new Date(remote.retryAt!).toISOString()} · ${allowance}`
+}
+
 export function TaskfeedDashboardPage() {
   const context = usePlugin()
   const anchorDirectory = () => (context.location ?? context.data.location.default()).directory
@@ -193,6 +212,7 @@ export function TaskfeedDashboardPage() {
               {active ? "›" : " "} {terminalText(entry.name)} · {terminalText(summary.overview?.config.repository ?? entry.inspection?.repository ?? entry.project.canonical)} · {projectState(entry)}
               {summary.overview ? ` · Q ${summary.counts.queued ?? 0} · R ${summary.counts.running ?? 0} · Review ${summary.counts.review ?? 0} · Blocked ${summary.counts.intervention ?? 0}` : ""}
               {summary.overview ? ` · Scheduler ${summary.overview.scheduler.leader ? "owner" : "standby"}` : ""}
+              {githubSummary(summary)}
               {summary.error ? ` · ${terminalText(summary.error)}` : ""}
             </text>
           )

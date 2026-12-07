@@ -31,6 +31,7 @@ import type {
   LinkedPullRequest,
   MaintenanceReport,
   PublicationResult,
+  RemoteSourceStatus,
   ResetReport,
   Settings,
   Workspace,
@@ -70,7 +71,7 @@ import { PLUGIN_VERSION } from "../version.js"
 import { redact } from "../util/redact.js"
 import { stableHash, uuid } from "../util/ids.js"
 
-const DEFAULT_DECISION_POLL_MS = 10_000
+const DEFAULT_DECISION_POLL_MS = 60_000
 const ACTIVE = new Set<JobStatus>(["starting", "running", "paused", "blocked"])
 const DISPATCH_TIMEOUT_MS = 120_000
 const CANCEL_RETRY_MS = 60_000
@@ -138,6 +139,10 @@ export class TaskfeedEngine {
   private preparedHash: string | undefined
   private prepared = false
   private prepareRetryAt = 0
+  private remoteRetryAt = 0
+  private readonly labelRetry = new Map<string, { failures: number; retryAt: number }>()
+  private readonly blockerRetry = new Map<string, { failures: number; retryAt: number }>()
+  private readonly resultRetry = new Map<string, { failures: number; retryAt: number }>()
   private dispatchCapacityAvailable = false
   private tickPromise: Promise<void> | undefined
   private exclusiveTail: Promise<void> = Promise.resolve()
@@ -177,19 +182,46 @@ export class TaskfeedEngine {
     return false
   }
 
-  private computePollIntervalMs(now: number, jobs: readonly Job[], maxSeconds: number): number {
-    const maxMs = maxSeconds * 1_000
-    let desired: number
-    if (jobs.some((job) => job.status === "awaiting_approval" && job.gate?.status === "open")) {
-      desired = 15_000
-    } else if (jobs.some((job) => ["queued", "starting", "running"].includes(job.status))) {
-      desired = 30_000
-    } else if (this.lastMeaningfulActivityAt !== null && now - this.lastMeaningfulActivityAt < 300_000) {
-      desired = 60_000
-    } else {
-      desired = maxMs
+  private computePollIntervalMs(maxSeconds: number): number {
+    return maxSeconds * 1_000
+  }
+
+  private remoteAvailable(): boolean {
+    return this.now() >= this.remoteRetryAt
+  }
+
+  private async refreshRemoteStatus(backend: ReadyBackends): Promise<void> {
+    const status = await backend.source.remoteStatus?.().catch(() => undefined)
+    if (status?.available) this.remoteRetryAt = 0
+    else if (status?.retryAt !== undefined) this.remoteRetryAt = Math.max(this.remoteRetryAt, status.retryAt)
+  }
+
+  private rememberRemoteDeferral(error: unknown): void {
+    if (error instanceof GitHubError && error.retryable && error.retryAt !== undefined) {
+      this.remoteRetryAt = Math.max(this.remoteRetryAt, error.retryAt)
     }
-    return Math.max(5_000, Math.min(desired, maxMs))
+  }
+
+  private retryAllowed(retries: Map<string, { failures: number; retryAt: number }>, key: string): boolean {
+    return (retries.get(key)?.retryAt ?? 0) <= this.now()
+  }
+
+  private recordRetry(retries: Map<string, { failures: number; retryAt: number }>, key: string, error: unknown): number {
+    const failures = Math.min((retries.get(key)?.failures ?? 0) + 1, 16)
+    const fallback = this.now() + Math.min(300_000, 5_000 * 2 ** (failures - 1)) +
+      Number.parseInt(stableHash(`${key}:${failures}`, 6), 16) % 1_000
+    const retryAt = error instanceof GitHubError && error.retryAt !== undefined
+      ? Math.max(this.now() + 1_000, error.retryAt)
+      : fallback
+    retries.set(key, { failures, retryAt })
+    this.rememberRemoteDeferral(error)
+    return retryAt
+  }
+
+  private assertRemoteAvailable(): void {
+    if (!this.remoteAvailable()) {
+      throw new GitHubError(`GitHub operations are deferred until ${new Date(this.remoteRetryAt).toISOString()}`, "rate_limit", true, this.remoteRetryAt)
+    }
   }
 
   async tick(): Promise<void> {
@@ -232,17 +264,18 @@ export class TaskfeedEngine {
         return
       }
       this.backend = loaded.backends
+      await this.refreshRemoteStatus(loaded.backends)
       if (this.prepared) this.lastError = null
       const settings = await this.options.store.settings()
       const config = loaded.backends.config.config
       const enabled = settings.enabledOverride ?? config.scheduler.enabled
       const now = this.now()
       const controls = await this.options.store.controls()
-      if (enabled || controls.some((control) => control.status === "pending")) await this.prepare(loaded.backends)
+      if (this.remoteAvailable() && (enabled || controls.some((control) => control.status === "pending"))) await this.prepare(loaded.backends)
       const preProcessJobs = await this.options.store.list()
       if (!this.prepared && !enabled &&
           preProcessJobs.some((job) => !isTerminal(job.status) && (job.executionRef || job.pendingDecision))) {
-        await this.prepare(loaded.backends)
+        if (this.remoteAvailable()) await this.prepare(loaded.backends)
       }
       await this.processControls()
       await this.reconcileRemovals()
@@ -266,15 +299,28 @@ export class TaskfeedEngine {
           }
           if (isTerminal(job.status)) {
             await this.releaseCapacity(job)
-            if ((job.status === "completed" || (job.externalOutcome !== undefined && job.externalOutcome.kind !== "missing")) && job.resultCommentID === undefined) {
+            if (this.remoteAvailable() && (job.status === "completed" || (job.externalOutcome !== undefined && job.externalOutcome.kind !== "missing")) && job.resultCommentID === undefined) {
               await this.publishResult(job, loaded.backends, job.externalOutcome?.message ?? job.gate?.summary ?? job.completion?.summary ?? "Execution completed", job.gate?.evidence ?? job.completion?.evidence ?? [])
             }
             return
           }
-          if (now >= (this.externalPollAt.get(job.jobID) ?? 0)) {
-            this.externalPollAt.set(job.jobID, now + 30_000)
+          if (this.remoteAvailable() && now >= (this.externalPollAt.get(job.jobID) ?? 0)) {
+            const interval = job.status === "awaiting_approval"
+              ? Math.min(60_000, config.scheduler.poll_interval_seconds * 1_000)
+              : config.scheduler.poll_interval_seconds * 1_000
+            this.externalPollAt.set(job.jobID, now + interval)
             let external = false
-            await this.isolateJob(job, async () => { external = await this.reconcileExternalState(job, loaded.backends) })
+            await this.isolateJob(job, async () => {
+              try {
+                external = await this.reconcileExternalState(job, loaded.backends)
+              } catch (error) {
+                if (error instanceof GitHubError && error.retryable) {
+                  this.externalPollAt.delete(job.jobID)
+                  this.rememberRemoteDeferral(error)
+                }
+                throw error
+              }
+            })
             if (external) return
           }
           if (job.status === "awaiting_approval") {
@@ -288,9 +334,9 @@ export class TaskfeedEngine {
             !job.pendingDecision
           ) {
             await this.recheckWorkflowArtifact(job, loaded.backends)
-          } else if (job.pendingDecision) {
+          } else if (job.pendingDecision && this.remoteAvailable()) {
             await this.resumePendingDecision(job, loaded.backends)
-          } else if (job.completion) {
+          } else if (job.completion && this.remoteAvailable()) {
             if (job.status !== "blocked" || job.blocker?.code === "capacity_release_unconfirmed" ||
                 (job.completion.retryAt !== undefined && job.completion.retryAt <= now)) {
               await this.handleSuccessfulCompletion(job, { state: "completed", ...job.completion }, loaded.backends)
@@ -301,7 +347,7 @@ export class TaskfeedEngine {
             await this.reconcileActive(job, loaded.backends, enabled && !settings.paused)
           } else if (job.status === "failed" && enabled && !settings.paused && job.retryAt !== undefined && job.retryAt <= now && job.attempts < config.limits.max_attempts + job.extraAttemptsUsed) {
             await this.retry(job.jobID, false, false, false)
-          } else if (job.status === "queued" && enabled && !settings.paused && this.prepared) {
+          } else if (job.status === "queued" && enabled && !settings.paused && this.prepared && this.remoteAvailable()) {
             // Refresh queued dependency evidence even when project capacity is
             // full, so the queue reason names the actual prerequisite.
             await this.refreshDependencies(job, loaded.backends, forceDependencyRefresh)
@@ -310,32 +356,31 @@ export class TaskfeedEngine {
       }
       jobs = await this.options.store.list()
       if (this.hasMeaningfulTransition(initialJobStates, jobs)) this.lastMeaningfulActivityAt = now
-      for (const job of jobs) {
-        if (pendingRemoval.has(job.jobID)) continue
-        if (job.task.repository !== loaded.backends.config.repository) continue
-        await this.isolateJob(job, () => this.githubControls.discoverRemoteComments(job, loaded.backends))
-        await this.isolateJob(job, () => this.publishBlocker(job, loaded.backends))
-        try {
-          await this.syncLabels(job, loaded.backends)
-        } catch (error) {
-          this.addWarning(`Label check failed for #${job.task.issueNumber}: ${errorMessage(error)}`)
+      if (this.remoteAvailable()) {
+        for (const job of jobs) {
+          if (pendingRemoval.has(job.jobID)) continue
+          if (job.task.repository !== loaded.backends.config.repository) continue
+          await this.isolateJob(job, () => this.githubControls.discoverRemoteComments(
+            job,
+            loaded.backends,
+            config.scheduler.poll_interval_seconds * 1_000,
+          ))
+          await this.isolateJob(job, () => this.publishBlocker(job, loaded.backends))
+          try {
+            await this.syncLabels(job, loaded.backends)
+          } catch (error) {
+            this.addWarning(`Label check failed for #${job.task.issueNumber}: ${errorMessage(error)}`)
+          }
         }
       }
       if (enabled && !settings.paused && this.prepared) {
-        if (this.pollFailures === 0 && this.nextPollAt > 0) {
-          const intervalMs = this.computePollIntervalMs(now, jobs, config.scheduler.poll_interval_seconds)
-          const candidate = now + intervalMs
-          if (candidate < this.nextPollAt) {
-            this.nextPollAt = candidate
-          }
-        }
         const beforePollStates = jobs.map((job) => ({ jobID: job.jobID, status: job.status }))
-        if (now >= this.nextPollAt) await this.poll(loaded.backends, jobs)
-        await this.githubControls.processRemoteControls(loaded.backends)
+        if (this.remoteAvailable() && now >= this.nextPollAt) await this.poll(loaded.backends, jobs)
+        if (this.remoteAvailable()) await this.githubControls.processRemoteControls(loaded.backends)
         jobs = await this.options.store.list()
         if (this.hasMeaningfulTransition(beforePollStates, jobs)) this.lastMeaningfulActivityAt = now
         const beforeDispatchStates = jobs.map((job) => ({ jobID: job.jobID, status: job.status }))
-        await this.dispatchQueued(loaded.backends, jobs, pendingRemoval)
+        if (this.remoteAvailable()) await this.dispatchQueued(loaded.backends, jobs, pendingRemoval)
         jobs = await this.options.store.list()
         if (this.hasMeaningfulTransition(beforeDispatchStates, jobs)) this.lastMeaningfulActivityAt = now
       } else {
@@ -345,15 +390,16 @@ export class TaskfeedEngine {
       const beforeDecisionStates = jobs.map((job) => ({ jobID: job.jobID, status: job.status }))
       for (const job of jobs) {
         if (pendingRemoval.has(job.jobID)) continue
-        if (job.task.repository === loaded.backends.config.repository && job.status === "awaiting_approval" && job.gate?.status === "open") {
+        if (this.remoteAvailable() && job.task.repository === loaded.backends.config.repository && job.status === "awaiting_approval" && job.gate?.status === "open") {
           await this.isolateJob(job, () => this.pollDecisions(job, loaded.backends))
         }
       }
-      if (!enabled || settings.paused || !this.prepared) await this.githubControls.processRemoteControls(loaded.backends)
+      if ((!enabled || settings.paused || !this.prepared) && this.remoteAvailable()) await this.githubControls.processRemoteControls(loaded.backends)
       jobs = await this.options.store.list()
       if (this.hasMeaningfulTransition(beforeDecisionStates, jobs)) this.lastMeaningfulActivityAt = now
       await this.options.store.pruneControls(now - CONTROL_OUTCOME_TTL_MS).catch(() => undefined)
     } catch (error) {
+      this.rememberRemoteDeferral(error)
       this.lastError = errorMessage(error)
       this.addWarning(`Tick failed: ${this.lastError}`)
       this.options.logger.error("scheduler tick failed", { error: this.lastError })
@@ -410,6 +456,9 @@ export class TaskfeedEngine {
     const capacityView = capacity ?? { limit: this.backend?.config.config.scheduler.concurrency ?? 1, used: 0, ambiguous: 0, slots: [] }
     const running = jobs.filter((job) => job.capacity !== null && !isTerminal(job.status)).length
     const enabled = settings.enabledOverride ?? config?.scheduler.enabled ?? false
+    const remote: RemoteSourceStatus | undefined = this.backend?.source.remoteStatus
+      ? await this.backend.source.remoteStatus().catch(() => undefined)
+      : undefined
     const queueReasonsByJob = queueReasons({
       projectKey: this.options.projectKey,
       jobs,
@@ -472,6 +521,7 @@ export class TaskfeedEngine {
         lastPollAt: this.lastPollAt,
         lastSuccessfulPollAt: this.lastSuccessfulPollAt,
         lastError: this.pollError ?? this.lastError,
+        ...(remote === undefined ? {} : { remote }),
       },
       jobs: jobs.map((job) => toJobView(job, queueReasonsByJob.get(job.jobID) ?? null)),
       controls: controlViews,
@@ -498,6 +548,7 @@ export class TaskfeedEngine {
 
   async refresh(): Promise<void> {
     this.assertSchedulerOwner("refresh automation")
+    this.backend?.source.refreshRemoteSnapshots?.()
     this.nextPollAt = 0
   }
 
@@ -508,6 +559,7 @@ export class TaskfeedEngine {
       this.nextPollAt = 0
       this.githubControls.refresh()
       this.externalPollAt.clear()
+      this.backend?.source.refreshRemoteSnapshots?.()
       await this.runTick(true)
     })
   }
@@ -2505,15 +2557,17 @@ export class TaskfeedEngine {
       this.pollError = null
       if (admittedAny) this.lastMeaningfulActivityAt = now
       const postJobs = await this.options.store.list()
-      const interval = this.computePollIntervalMs(now, postJobs, backend.config.config.scheduler.poll_interval_seconds)
-      this.nextPollAt = now + interval
+      this.nextPollAt = now + this.computePollIntervalMs(backend.config.config.scheduler.poll_interval_seconds)
     } catch (error) {
+      this.rememberRemoteDeferral(error)
       this.pollFailures = Math.min(this.pollFailures + 1, 4)
       const delaySeconds = Math.min(
         3_600,
         backend.config.config.scheduler.poll_interval_seconds * 2 ** this.pollFailures,
       )
-      this.nextPollAt = now + delaySeconds * 1_000
+      this.nextPollAt = error instanceof GitHubError && error.retryAt !== undefined
+        ? error.retryAt
+        : now + delaySeconds * 1_000
       this.pollError = `GitHub poll failed: ${errorMessage(error)}`
       this.addWarning(this.pollError)
       this.options.logger.warn("GitHub poll failed", { error: errorMessage(error) })
@@ -2525,6 +2579,7 @@ export class TaskfeedEngine {
     jobs: readonly Job[],
     pendingRemoval: ReadonlySet<string> = new Set(),
   ): Promise<void> {
+    if (!this.remoteAvailable()) return
     const config = backend.config.config
     let active = jobs.filter((job) => job.capacity && !isTerminal(job.status)).length
     const eligible = (job: Job) =>
@@ -2571,7 +2626,12 @@ export class TaskfeedEngine {
    */
   private async refreshDependencies(job: Job, backend: ReadyBackends, force: boolean): Promise<Job> {
     if (job.status !== "queued" || job.task.repository !== backend.config.repository) return job
-    if (!force && dependencyEvidenceFresh(job.dependencies, this.now())) return job
+    if (!this.remoteAvailable()) return job
+    if (!force && dependencyEvidenceFresh(
+      job.dependencies,
+      this.now(),
+      backend.config.config.scheduler.poll_interval_seconds * 1_000,
+    )) return job
     const now = this.now()
     let dependencies: DependencyState
     try {
@@ -2601,6 +2661,7 @@ export class TaskfeedEngine {
 
   private async dispatchOne(job: Job, backend: ReadyBackends): Promise<boolean> {
     if (!(await this.options.leader.isLeader())) return false
+    this.assertRemoteAvailable()
     // A job pending deletion must never dispatch or reacquire capacity.
     if (await this.options.store.removalForJob(job.jobID)) return false
     if (await this.reconcileExternalState(job, backend)) return false
@@ -2902,7 +2963,7 @@ export class TaskfeedEngine {
   }
 
   private async syncLabels(job: Job | undefined, backend: ReadyBackends): Promise<void> {
-    if (!job) return
+    if (!job || !this.remoteAvailable() || !this.retryAllowed(this.labelRetry, job.jobID)) return
     // Do not touch labels on a confirmed missing/deleted issue.
     if (job.externalOutcome?.kind === "missing") return
     let ready = job.labels.ready
@@ -2914,7 +2975,12 @@ export class TaskfeedEngine {
         if (!live) {
           await this.options.store.mutate(job.jobID, (current) => ({ ...current, labels: { ...current.labels, ready: [] } }))
         }
-      } catch {
+      } catch (error) {
+        this.rememberRemoteDeferral(error)
+        if (error instanceof GitHubError && error.retryable) {
+          this.recordRetry(this.labelRetry, job.jobID, error)
+          return
+        }
         ready = []
       }
     }
@@ -2946,7 +3012,9 @@ export class TaskfeedEngine {
           updatedAt: this.now(),
         }
       })
+      this.labelRetry.delete(job.jobID)
     } catch (error) {
+      this.recordRetry(this.labelRetry, job.jobID, error)
       this.addWarning(`Label synchronization failed for #${job.task.issueNumber}: ${errorMessage(error)}`)
       this.options.logger.warn("label sync failed", { jobID: job.jobID, error: errorMessage(error) })
     }
@@ -3106,11 +3174,15 @@ export class TaskfeedEngine {
     try {
       if (await this.reconcileExternalState(job, backend)) return
     } catch (error) {
+      this.rememberRemoteDeferral(error)
+      const deferredUntil = error instanceof GitHubError && error.retryable ? error.retryAt : undefined
       await this.blockForPublication(job, {
-        code: "external_state_unavailable",
-        message: `GitHub state could not be verified before publication: ${errorMessage(error)}`,
-        action: "Restore GitHub access and retry publication from the saved completion.",
-      }, { status: "failed", error: errorMessage(error), retryable: error instanceof GitHubError && error.retryable }, backend)
+        code: deferredUntil === undefined ? "external_state_unavailable" : "external_state_deferred",
+        message: deferredUntil === undefined
+          ? `GitHub state could not be verified before publication: ${errorMessage(error)}`
+          : `GitHub verification is temporarily deferred until ${new Date(deferredUntil).toISOString()}. The completed work is saved.`,
+        action: "Taskfeed will resume GitHub verification and publication automatically after the shared cooldown.",
+      }, { status: "failed", error: errorMessage(error), retryable: error instanceof GitHubError && error.retryable }, backend, deferredUntil)
       return
     }
     if (job.execution.type === "workflow" && !backend.publisher.enabled && (!job.publication || job.gate?.kind === "workflow_human")) {
@@ -3246,6 +3318,7 @@ export class TaskfeedEngine {
         },
         publication,
         backend,
+        publication.retryAt,
       )
       return
     }
@@ -3858,18 +3931,22 @@ export class TaskfeedEngine {
     blocker: { code: string; message: string; action?: string },
     publication: PublicationResult,
     backend: ReadyBackends,
+    deferredUntil?: number,
   ): Promise<void> {
-    const failures = (job.completion?.failures ?? 0) + 1
+    deferredUntil ??= publication.retryAt
+    const failures = (job.completion?.failures ?? 0) + Number(deferredUntil === undefined)
     const temporary = publication.retryable === true
     const completion = job.completion ? {
       ...job.completion,
       failures,
-      retryAt: this.deliveryRetryAt(job.jobID, failures, temporary),
+      retryAt: deferredUntil ?? this.deliveryRetryAt(job.jobID, failures, temporary),
     } : undefined
     blocker = {
       ...blocker,
       action: completion?.retryAt !== undefined
-        ? `Automatic publication retry ${failures} of 5 scheduled for ${new Date(completion.retryAt).toISOString()}.`
+        ? deferredUntil !== undefined
+          ? `GitHub-dependent work is deferred until ${new Date(completion.retryAt).toISOString()}; Taskfeed will retry the saved completion automatically.`
+          : `Automatic publication retry ${failures} of 5 scheduled for ${new Date(completion.retryAt).toISOString()}.`
         : temporary
           ? `Automatic publication retries exhausted after ${failures} failures. ${blocker.action ?? "Inspect GitHub and retry publication."}`
           : blocker.action,
@@ -3912,7 +3989,7 @@ export class TaskfeedEngine {
   }
 
   private async publishGate(job: Job, backend: ReadyBackends, force = false): Promise<void> {
-    if (!(await this.options.leader.isLeader())) return
+    if (!this.remoteAvailable() || !(await this.options.leader.isLeader())) return
     let gate = job.gate
     if (!gate || gate.status !== "open") return
     const failure = gate.noticeFailure
@@ -3965,9 +4042,12 @@ export class TaskfeedEngine {
         updatedAt: this.now(),
       }))
     } catch (error) {
+      this.rememberRemoteDeferral(error)
       const attempts = (failure?.attempts ?? 0) + 1
       const message = redact(errorMessage(error))
-      const retryAt = this.deliveryRetryAt(job.jobID, attempts, error instanceof GitHubError && error.retryable)
+      const retryAt = error instanceof GitHubError && error.retryAt !== undefined
+        ? error.retryAt
+        : this.deliveryRetryAt(job.jobID, attempts, error instanceof GitHubError && error.retryable)
       await this.options.store.mutate(job.jobID, (current) => ({
         ...current,
         gate: current.gate?.id === gateID && current.gate.revision === revision
@@ -3980,7 +4060,7 @@ export class TaskfeedEngine {
   }
 
   private async pollDecisions(job: Job, backend: ReadyBackends): Promise<void> {
-    if (!(await this.options.leader.isLeader())) return
+    if (!this.remoteAvailable() || !(await this.options.leader.isLeader())) return
     const gate = job.gate
     if (!gate || gate.status !== "open" || gate.commentID === undefined) return
     // Reconcile and the final loop both poll open gates. One approval read per
@@ -3988,7 +4068,12 @@ export class TaskfeedEngine {
     if (this.approvalReadsThisTick.has(job.jobID)) return
     const now = this.now()
     const last = this.decisionPollAt.get(job.jobID) ?? 0
-    if (now - last < this.decisionPollMs) return
+    const pollIntervalMs = Math.min(
+      this.decisionPollMs,
+      60_000,
+      backend.config.config.scheduler.poll_interval_seconds * 1_000,
+    )
+    if (now - last < pollIntervalMs) return
     this.decisionPollAt.set(job.jobID, now)
     this.approvalReadsThisTick.add(job.jobID)
     let artifact: ArtifactState
@@ -4622,6 +4707,7 @@ export class TaskfeedEngine {
   }
 
   private async reconcileExternalState(job: Job, backend: ReadyBackends): Promise<boolean> {
+    this.assertRemoteAvailable()
     const issue = await backend.source.getIssueState(job.task)
     // A missing issue has no durable GitHub target. Settle locally before any
     // pull-request lookup so a deleted issue is never reported as merged.
@@ -4686,18 +4772,24 @@ export class TaskfeedEngine {
   }
 
   private async publishBlocker(job: Job, backend: ReadyBackends): Promise<void> {
-    if (job.externalOutcome?.kind === "missing" || validationPending(job) || job.completion?.retryAt !== undefined) return
+    if (!this.remoteAvailable() || !this.retryAllowed(this.blockerRetry, job.jobID) || job.externalOutcome?.kind === "missing" || validationPending(job) || job.completion?.retryAt !== undefined) return
     if (job.status !== "blocked" && job.status !== "failed" && !job.blocker) return
     const body = redact(blockerComment(job))
     const hash = stableHash(body, 64)
     if (job.blockerCommentHash === hash || !(await this.options.leader.isLeader())) return
-    await backend.source.upsertComment({
-      repository: job.task.repository,
-      issueNumber: job.task.issueNumber,
-      marker: `<!-- taskfeed:blocker:${job.jobID} -->`,
-      body,
-    })
-    await this.options.store.mutate(job.jobID, (current) => ({ ...current, blockerCommentHash: hash }))
+    try {
+      await backend.source.upsertComment({
+        repository: job.task.repository,
+        issueNumber: job.task.issueNumber,
+        marker: `<!-- taskfeed:blocker:${job.jobID} -->`,
+        body,
+      })
+      this.blockerRetry.delete(job.jobID)
+      await this.options.store.mutate(job.jobID, (current) => ({ ...current, blockerCommentHash: hash }))
+    } catch (error) {
+      this.recordRetry(this.blockerRetry, job.jobID, error)
+      this.addWarning(`Could not publish blocker for #${job.task.issueNumber}: ${errorMessage(error)}`)
+    }
   }
 
   private async publishResult(
@@ -4706,7 +4798,7 @@ export class TaskfeedEngine {
     summary: string,
     evidence: readonly ExecutionEvidence[],
   ): Promise<void> {
-    if (job.resultCommentID !== undefined) return
+    if (job.resultCommentID !== undefined || !this.remoteAvailable() || !this.retryAllowed(this.resultRetry, job.jobID)) return
     // A confirmed missing/deleted issue has no durable GitHub target for a result
     // comment. Keep the local external outcome and status instead of retrying.
     if (job.externalOutcome?.kind === "missing") return
@@ -4717,13 +4809,16 @@ export class TaskfeedEngine {
         marker: resultMarker(job.jobID),
         body: resultComment({ job, summary, evidence }),
       })
+      this.resultRetry.delete(job.jobID)
       await this.options.store.mutate(job.jobID, (current) => ({
         ...current,
         resultCommentID: published.commentID,
         updatedAt: this.now(),
       }))
     } catch (error) {
+      this.recordRetry(this.resultRetry, job.jobID, error)
       this.addWarning(`Could not publish result for #${job.task.issueNumber}: ${errorMessage(error)}`)
+      if (error instanceof GitHubError && error.retryable) return
       // Only a definitive not-found suppresses the result comment; transient,
       // auth or rate-limit failures keep retrying at the normal terminal cadence.
       let state: "open" | "closed" | "missing"

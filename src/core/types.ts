@@ -182,6 +182,7 @@ export const PublicationSchema = z.object({
   headSHA: z.string().optional(),
   error: z.string().optional(),
   retryable: z.boolean().optional(),
+  retryAt: z.number().int().nonnegative().optional(),
   baseAdvanced: z.literal(true).optional(),
 })
 export type Publication = z.infer<typeof PublicationSchema>
@@ -509,6 +510,46 @@ export const ResetReportSchema = z.object({
 })
 export type ResetReport = z.infer<typeof ResetReportSchema>
 
+const RemoteResourceStatusSchema = z.object({
+  limit: z.number().int().nonnegative().optional(),
+  remaining: z.number().int().nonnegative().optional(),
+  used: z.number().int().nonnegative().optional(),
+  resetAt: z.number().int().nonnegative().optional(),
+  cooldownUntil: z.number().int().nonnegative().optional(),
+  cooldownReason: z.enum(["rate_limit", "transient"]).optional(),
+  knownRequests: z.number().int().nonnegative(),
+  deferredOperations: z.number().int().nonnegative(),
+}).strict()
+
+const RemoteOperationCountsSchema = z.object({
+  cliInvocations: z.number().int().nonnegative(),
+  knownRequests: z.number().int().nonnegative(),
+  estimatedRequests: z.number().int().nonnegative(),
+  unmeasuredApiInvocations: z.number().int().nonnegative(),
+}).strict()
+
+export const RemoteSourceStatusSchema = z.object({
+  available: z.boolean(),
+  retryAt: z.number().int().nonnegative().optional(),
+  reason: z.enum(["rate_limit", "transient"]).optional(),
+  diagnostics: z.object({
+    host: z.string(),
+    cliInvocations: z.number().int().nonnegative(),
+    knownApiRequests: z.number().int().nonnegative(),
+    estimatedApiRequests: z.number().int().nonnegative(),
+    unmeasuredApiInvocations: z.number().int().nonnegative(),
+    resources: z.record(z.string(), RemoteResourceStatusSchema),
+    repositories: z.record(z.string(), z.record(z.string(), RemoteOperationCountsSchema)),
+    recentFailures: z.array(z.object({
+      at: z.number().int().nonnegative(),
+      resource: z.string(),
+      retryAt: z.number().int().nonnegative(),
+      kind: z.enum(["rate_limit", "transient"]),
+    }).strict()).max(10),
+  }).strict(),
+}).strict()
+export type RemoteSourceStatus = z.infer<typeof RemoteSourceStatusSchema>
+
 
 export const SchedulerViewSchema = z.object({
   enabled: z.boolean(),
@@ -525,6 +566,7 @@ export const SchedulerViewSchema = z.object({
   lastPollAt: z.number().int().nonnegative().nullable(),
   lastSuccessfulPollAt: z.number().int().nonnegative().nullable(),
   lastError: z.string().nullable(),
+  remote: RemoteSourceStatusSchema.optional(),
 })
 export type SchedulerView = z.infer<typeof SchedulerViewSchema>
 
@@ -681,5 +723,6 @@ export interface PublicationResult {
   readonly headSHA?: string
   readonly error?: string
   readonly retryable?: boolean
+  readonly retryAt?: number
   readonly baseAdvanced?: true
 }

@@ -18,7 +18,7 @@ execution:
 
 scheduler:
   enabled: true
-  poll_interval_seconds: 300
+  poll_interval_seconds: 900
   concurrency: 2
 
 workspace:

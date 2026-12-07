@@ -161,7 +161,7 @@ Depends on: #12, #14
 - Self-dependencies and cycles among reachable open declarations are reported. Traversal is bounded and stays within the configured repository.
 - Issues without a declaration are scheduled exactly as before.
 
-Taskfeed refreshes dependency evidence at most every 30 seconds per queued job. The `/taskfeed-refresh` server command forces an immediate re-read; the TUI `/taskfeed refresh` only asks the scheduler to poll sooner. A temporary GitHub failure keeps the job waiting; it never counts as completion. A prerequisite satisfies a dependency only when it is closed and one of these completion rules holds. "Closed successfully" means closed as completed or legacy closed without a state reason:
+Taskfeed refreshes dependency evidence on the configured routine GitHub synchronization interval and reuses same-repository dependency snapshots across jobs. The `/taskfeed-refresh` server command forces an immediate coordinated re-read; the TUI `/taskfeed refresh` only asks the scheduler to poll sooner. A temporary GitHub failure keeps the job waiting; it never counts as completion. A prerequisite satisfies a dependency only when it is closed and one of these completion rules holds. "Closed successfully" means closed as completed or legacy closed without a state reason:
 
 | Prerequisite state | Satisfies? |
 |---|---|
@@ -340,7 +340,9 @@ Both native interfaces control Taskfeed through the typed RPC. A worktree interf
 
 The scheduler is server-side and does not require the TUI to be open.
 
-`scheduler.poll_interval_seconds` is the maximum normal GitHub discovery interval; Taskfeed adapts it to 15s (open review gate), 30s (queued/starting/running work), 60s (five minutes after genuine activity such as admission, a job state transition, or an accepted review decision), or the configured interval when idle, clamped to a 5s minimum. Paused work is not treated as active; genuine transitions into completed, failed, blocked or cancelled states count once. Empty polls, unchanged states and routine timestamp updates do not keep polling fast. Failures keep exponential backoff, and approval comments are read at most once per awaiting job per tick.
+The one-second scheduler tick monitors local execution and capacity without automatically contacting GitHub. `scheduler.poll_interval_seconds` sets the routine GitHub synchronization interval for issue discovery, issue/PR reconciliation, priorities, dependencies and remote command discovery. Open approval gates are checked every 60 seconds when that interval is longer. Jobs in one repository do not accelerate discovery in another. Manual refresh requests immediate synchronization, subject to the shared cooldown. Taskfeed shares comment snapshots across approval and command readers, and historical terminal jobs do not each trigger a separate comment request.
+
+Taskfeed coordinates GitHub request spacing and rate-limit cooldowns across projects and OpenCode processes on the same machine. It uses the authenticated `gh` CLI, respects GitHub reset and `Retry-After` information, and retries transient failures automatically. The project status and dashboard show known and estimated request counts by repository and operation, REST/GraphQL allowance when available, deferred operations and recent failures. Completed implementation evidence remains saved while publication waits for GitHub; resumption does not rerun implementation.
 
 1. Set a durable location lifetime in project/global OpenCode config:
 
