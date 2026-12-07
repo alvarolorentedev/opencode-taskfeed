@@ -109,11 +109,13 @@ export class ServerBackendsProvider implements BackendsProvider {
         // Only the canonical checkout may publish executable policy. A worktree
         // snapshot is compared, never adopted as the trusted source.
         if (
-          config.execution.type === "agent" &&
           snapshot.agentDefinitions &&
           path.resolve(directory) === path.resolve(this.options.canonicalDirectory)
         ) {
-          await this.options.kv.set(trustedAgentsKey(this.options.projectKey), snapshot.agentDefinitions as never)
+          await this.options.kv.set(trustedAgentsKey(this.options.projectKey, snapshot), snapshot.agentDefinitions as never)
+          if (config.execution.type === "agent") {
+            await this.options.kv.set(trustedAgentsKey(this.options.projectKey), snapshot.agentDefinitions as never)
+          }
         }
         return snapshot
       },

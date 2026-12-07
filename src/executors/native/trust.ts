@@ -1,12 +1,14 @@
 import { lstat, readdir, readFile } from "node:fs/promises"
 import path from "node:path"
+import type { ExecutionContext } from "../../core/types.js"
 import { stableHash } from "../../util/ids.js"
 
-export interface TrustedContextSnapshot {
-  readonly agents: Readonly<Record<string, string>>
-  readonly plugins: Readonly<Record<string, string>>
-  readonly configHash: string
+export interface TrustedContextSnapshot extends Omit<ExecutionContext, "workflowHash"> {
   readonly agentDefinitions?: Readonly<Record<string, unknown>>
+}
+
+export function contextDigests(snapshot: TrustedContextSnapshot): Omit<ExecutionContext, "workflowHash"> {
+  return { agents: snapshot.agents, plugins: snapshot.plugins, configHash: snapshot.configHash }
 }
 
 export interface TrustedContextProvider {
@@ -22,8 +24,9 @@ export function changedKeys(
   return [...keys].filter((key) => expected[key] !== actual[key])
 }
 
-export function trustedAgentsKey(projectKey: string): string {
-  return `${projectKey}/trusted-agents`
+export function trustedAgentsKey(projectKey: string, context?: ExecutionContext): string {
+  const digest = context ? `/${stableHash(JSON.stringify(Object.entries(context.agents).sort()), 64)}` : ""
+  return `${projectKey}/trusted-agents${digest}`
 }
 
 /** Hashes project-controlled executable policy before a worktree location is activated. */

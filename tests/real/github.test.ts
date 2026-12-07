@@ -121,7 +121,20 @@ describe.skipIf(!enabled)("real GitHub disposable repository", () => {
         createdAt: Date.now(),
       }
       const runner = new NodeCommandRunner()
-      const client = new GitHubClient({ runner, cwd: clone })
+      let rejectedReviewNotice = false
+      const client = new GitHubClient({
+        cwd: clone,
+        runner: {
+          async run(command, args, options) {
+            if (!rejectedReviewNotice && command === "gh" && args.includes("POST") &&
+                options?.stdin?.includes("<!-- taskfeed:gate:")) {
+              rejectedReviewNotice = true
+              return { command, args, exitCode: 1, stdout: "", stderr: "gh: HTTP 502" }
+            }
+            return await runner.run(command, args, options)
+          },
+        },
+      })
       const source = new GitHubSource({ client, repository: repository!, logger: new MemoryLogger() })
       const executor = new FakeExecutor(worktree)
       const config = TaskfeedConfigSchema.parse({
@@ -221,6 +234,11 @@ describe.skipIf(!enabled)("real GitHub disposable repository", () => {
       executor.state = { state: "completed", sessionID: retried.sessionID!, summary: "Implementation committed", evidence: [] }
       await engine.tick()
       expect((await engine.snapshot()).jobs[0]?.blocker?.code).toBe("publication_failed")
+      const originalCandidate = await git(worktree, "rev-parse", "HEAD")
+      await writeFile(path.join(worktree, "maintainer-repair.txt"), "legitimate maintainer repair\n")
+      await git(worktree, "add", "maintainer-repair.txt")
+      await git(worktree, "commit", "-qm", "repair completed publication candidate")
+      const repaired = await git(worktree, "rev-parse", "HEAD")
       const command = async (body: string) => await gh(
         "api", `repos/${repository}/issues/${issueNumber}/comments`, "--method", "POST", "-f", `body=${body}`,
       )
@@ -233,13 +251,28 @@ describe.skipIf(!enabled)("real GitHub disposable repository", () => {
         if (afterRetry.jobs[0]?.status !== "awaiting_approval") await new Promise((resolve) => setTimeout(resolve, 750))
       }
       expect(executor.starts).toBe(2)
+      const pendingReview = afterRetry.jobs[0]!
+      expect(pendingReview.status, JSON.stringify({ job: pendingReview, controls: afterRetry.controls, warnings: afterRetry.warnings })).toBe("awaiting_approval")
+      expect(rejectedReviewNotice).toBe(true)
+      expect(pendingReview.gate?.noticeFailure).toMatchObject({ attempts: 1, retryAt: expect.any(Number) })
+      // Give the scheduled notice retry time to mature while the PR and gate stay saved.
+      for (let attempt = 0; attempt < 12 && !afterRetry.jobs[0]?.gate?.commentID; attempt++) {
+        await new Promise((resolve) => setTimeout(resolve, 750))
+        await engine.tick()
+        afterRetry = await engine.snapshot()
+      }
       const waiting = afterRetry.jobs[0]!
-      expect(waiting.status, JSON.stringify({ job: waiting, controls: afterRetry.controls, warnings: afterRetry.warnings })).toBe("awaiting_approval")
+      expect(waiting.gate).toMatchObject({
+        id: pendingReview.gate!.id, revision: pendingReview.gate!.revision, commentID: expect.any(Number),
+      })
       pullNumber = waiting.gate?.pullRequestNumber
       expect(pullNumber).toBeDefined()
       const pull = JSON.parse(await gh("pr", "view", String(pullNumber), "--repo", repository!, "--json", "isDraft,headRefOid")) as { isDraft: boolean; headRefOid: string }
       expect(pull.isDraft).toBe(false)
-      expect(pull.headRefOid).toBe(waiting.commitSHA)
+      expect(pull.headRefOid).toBe(repaired)
+      expect(waiting.commitSHA).toBe(repaired)
+      const storedReview = await engineOptions.store.get(waiting.jobID)
+      expect(storedReview?.candidateHistory?.[0]?.completion.headSHA).toBe(originalCandidate)
 
       const reused = await publisher.publish({
         jobID: waiting.jobID,
@@ -265,6 +298,10 @@ describe.skipIf(!enabled)("real GitHub disposable repository", () => {
       expect(reworked.status).toBe("awaiting_approval")
       expect(reworked.sessionID).toBe(waiting.sessionID)
       expect(reworked.commitSHA).not.toBe(waiting.commitSHA)
+
+      await command(approvalCommand(waiting.gate!.id, waiting.gate!.revision))
+      await engine.tick()
+      expect((await engine.snapshot()).jobs[0]?.status).toBe("awaiting_approval")
 
       const approval = approvalCommand(reworked.gate!.id, reworked.gate!.revision)
       await command(approval)

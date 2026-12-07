@@ -3,6 +3,7 @@ import type { RpcClient } from "@opencode/client/promise"
 import type { NativeBridge } from "../native/bridge.js"
 import { PreAdmissionError, type ExecutionInspectionInput, type Executor } from "../../core/ports.js"
 import type {
+  ExecutionContext,
   ExecutionEvidence,
   ExecutionObservation,
   ExecutionMode,
@@ -12,7 +13,7 @@ import type {
 } from "../../core/types.js"
 import type { Logger } from "../../util/logger.js"
 import { stableHash } from "../../util/ids.js"
-import { changedKeys, type TrustedContextProvider, type TrustedContextSnapshot } from "../native/trust.js"
+import { changedKeys, contextDigests, type TrustedContextProvider, type TrustedContextSnapshot } from "../native/trust.js"
 import type { FlowgraphRpcDefinition, FlowgraphRun, FlowgraphRunDetail, FlowgraphStep } from "./rpc.js"
 import { workflowObjective } from "./objective.js"
 
@@ -110,13 +111,29 @@ export class FlowgraphExecutor implements Executor {
           `Flowgraph workflow "${input.name}" is invalid: ${workflow.errors.map((item) => item.message).join("; ")}`,
         )
       }
-      if (workflow.hash) this.validatedWorkflowHashes.set(input.name, workflow.hash)
+      if (!workflow.hash) throw new FlowgraphUnavailableError(`Flowgraph workflow "${input.name}" did not expose a content hash`)
+      this.validatedWorkflowHashes.set(input.name, workflow.hash)
     } catch (error) {
       if (error instanceof FlowgraphUnavailableError) throw error
       throw new FlowgraphUnavailableError(
         `Flowgraph is unavailable: ${errorText(error)}`,
       )
     }
+  }
+
+  captureContext(name: string): ExecutionContext | undefined {
+    const workflowHash = this.validatedWorkflowHashes.get(name)
+    return this.trusted && workflowHash ? { ...contextDigests(this.trusted), workflowHash } : undefined
+  }
+
+  forContext(context: ExecutionContext, name: string): FlowgraphExecutor {
+    const executor = new FlowgraphExecutor({
+      client: this.client, sessions: this.sessions, trust: this.trust,
+      logger: this.logger, verificationTimeoutMs: this.verificationTimeoutMs,
+    })
+    executor.trusted = context
+    if (context.workflowHash) executor.validatedWorkflowHashes.set(name, context.workflowHash)
+    return executor
   }
 
   async start(input: {
@@ -248,7 +265,7 @@ export class FlowgraphExecutor implements Executor {
         error: {
           code: "trusted_context_changed",
           message: errorText(error),
-          action: "Restore the canonical agent and plugin definitions before resuming this workflow.",
+          action: "Restore the worktree's authorized agent and plugin versions before resuming this workflow.",
         },
       }
     }
@@ -397,12 +414,14 @@ export class FlowgraphExecutor implements Executor {
         }
       }
       const blocker = blockers[0] ?? run.blocker
+      const interrupted = await this.confirmInterruptedNodes(detail, input.workspaceDirectory)
       return {
         state: "blocked",
         runID: run.runID,
         runRevision: run.revision,
         usage,
         resumable: detail.resumable === true && !detail.readOnly,
+        ...(interrupted ? { interruptedRevision: run.revision } : {}),
         error: {
           code: blocker?.type ?? "flowgraph_blocked",
           message: blocker?.message ?? "Flowgraph run is blocked",
@@ -482,15 +501,33 @@ export class FlowgraphExecutor implements Executor {
     )
   }
 
-  async resume(input: ExecutionInspectionInput): Promise<void> {
+  private async confirmInterruptedNodes(detail: FlowgraphRunDetail, directory: string): Promise<boolean> {
+    const { blockers, currentSteps, run } = detail
+    if (run.status !== "blocked" || detail.readOnly || !detail.resumable || detail.pendingPermissions.length ||
+        !blockers?.length || !currentSteps?.length ||
+        blockers.some((blocker) => blocker.type !== "node_interrupted") ||
+        currentSteps.some((step) => !blockers.some((blocker) => blocker.nodeID === step.nodeID) ||
+          step.status !== "interrupted" || typeof step.sessionID !== "string")) return false
+    const sessions = await Promise.all(currentSteps.map((step) => this.sessions.getSession(step.sessionID).catch(() => undefined)))
+    return sessions.every((session) => session?.location.directory === directory &&
+      session.time.idle !== undefined && session.outcome === "interrupted")
+  }
+
+  async resume(input: ExecutionInspectionInput & { interruptedRevision?: number }): Promise<void> {
     if (!input.runID || !input.workspaceDirectory) throw new Error("Flowgraph run reference is missing")
+    await this.ensureTrustedLocation(input.workspaceDirectory)
     const detail = await this.detail(input.runID, input.workspaceDirectory)
+    const confirmRetry = input.interruptedRevision !== undefined
+    if (confirmRetry && (input.interruptedRevision !== detail.run.revision ||
+        !(await this.confirmInterruptedNodes(detail, input.workspaceDirectory)))) {
+      throw new PreAdmissionError("The interrupted Flowgraph checkpoint changed or its sessions could not be verified")
+    }
     await this.client.resumeRun(
       {
         runID: input.runID,
         requestID: `tf:${input.jobID}:0:resume:${stableHash(`${detail.run.revision}`, 24)}`,
         expectedRevision: detail.run.revision,
-        confirmRetry: false,
+        confirmRetry,
       },
       callOptions(input.workspaceDirectory),
     )
@@ -539,18 +576,18 @@ export class FlowgraphExecutor implements Executor {
     const agentDiff = changedKeys(this.trusted.agents, current.agents).sort()
     if (agentDiff.length > 0) {
       throw new FlowgraphIsolationError(
-        `Agent definitions at the worktree location do not match the canonical trusted definitions (${agentDiff.slice(0, 10).join(", ")})`,
+        `Agent definitions at the worktree location do not match the authorized definitions (${agentDiff.slice(0, 10).join(", ")})`,
       )
     }
     if (current.configHash !== this.trusted.configHash) {
       throw new FlowgraphIsolationError(
-        "Worktree executable policy no longer matches the canonical trusted configuration",
+        "Worktree executable policy no longer matches the authorized configuration",
       )
     }
     const pluginDiff = changedKeys(this.trusted.plugins, current.plugins).sort()
     if (pluginDiff.length > 0) {
       throw new FlowgraphIsolationError(
-        `Plugin configuration at the worktree location does not match the canonical trusted configuration (${pluginDiff.slice(0, 10).join(", ")})`,
+        `Plugin configuration at the worktree location does not match the authorized configuration (${pluginDiff.slice(0, 10).join(", ")})`,
       )
     }
   }
@@ -559,7 +596,7 @@ export class FlowgraphExecutor implements Executor {
     if (!this.trusted) throw new FlowgraphIsolationError("Taskfeed has no canonical trusted execution snapshot")
     if (await this.trust.configSnapshot(directory) !== this.trusted.configHash) {
       throw new FlowgraphIsolationError(
-        "Worktree executable policy differs from the canonical checkout before location activation. Compare opencode.json(c) and .opencode with canonical, then update the existing worktree without discarding changes.",
+        "Worktree executable policy differs from the authorized snapshot before location activation. Inspect opencode.json(c) and .opencode in the assigned worktree.",
       )
     }
     await this.sessions.ensureLocation(directory)

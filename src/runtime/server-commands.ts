@@ -33,7 +33,11 @@ function jobStatus(job: JobView): string {
     `#${job.task.issueNumber} ${job.status} (attempt ${job.attempts}) · priority ${job.priority}`,
     ...blockerDetails(job, Boolean(job.sessionID || job.runID)),
     job.externalOutcome?.message,
+    job.gate?.noticeFailure && (job.gate.noticeFailure.retryAt
+      ? `Review notice retry at ${new Date(job.gate.noticeFailure.retryAt).toISOString()}`
+      : `Review notice requires retry after ${job.gate.noticeFailure.attempts} attempt(s): ${job.gate.noticeFailure.error}`),
     job.queueReason,
+    job.publication?.baseAdvanced && "The remote base advanced beyond this candidate. The original task branch was preserved.",
     job.pullRequestURL,
   ].filter(Boolean).join(" · ")
 }

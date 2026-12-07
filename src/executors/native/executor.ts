@@ -5,6 +5,7 @@ import {
   type OrphanRecoveryEvidence,
 } from "../../core/ports.js"
 import type {
+  ExecutionContext,
   ExecutionEvidence,
   ExecutionObservation,
   ExecutionMode,
@@ -14,7 +15,7 @@ import type {
 import type { Logger } from "../../util/logger.js"
 import type { NativeBridge, NativeMessage, NativeSession } from "./bridge.js"
 import { buildNativePrompt } from "./prompt.js"
-import { changedKeys, type TrustedContextProvider, type TrustedContextSnapshot } from "./trust.js"
+import { changedKeys, contextDigests, type TrustedContextProvider, type TrustedContextSnapshot } from "./trust.js"
 
 const AGENT_READY_TIMEOUT_MS = 10_000
 
@@ -49,6 +50,16 @@ export class NativeExecutor implements Executor {
       }
       this.trusted = snapshot
     }
+  }
+
+  captureContext(): ExecutionContext | undefined {
+    return this.trusted && contextDigests(this.trusted)
+  }
+
+  forContext(context: ExecutionContext): NativeExecutor {
+    const executor = new NativeExecutor(this.bridge, this.logger, this.trust)
+    executor.trusted = context
+    return executor
   }
 
   async start(input: {
@@ -108,6 +119,9 @@ export class NativeExecutor implements Executor {
     if (!input.prompt.trim()) throw new Error("native execution prompt is empty")
     if (!input.sessionID) throw new Error("native session reference is missing")
     if (!input.requestID) throw new Error("native execution request ID is missing")
+    if (this.trust && this.trusted) {
+      await this.waitForTrustedContext(input.workspace.directory, this.trusted)
+    }
     await input.verifyAdmission?.()
     const admitted = await this.bridge.prompt({
       sessionID: input.sessionID,
@@ -130,7 +144,7 @@ export class NativeExecutor implements Executor {
       if (differences.length === 0) return
       if (Date.now() >= deadline) {
         throw new Error(
-          `Native worktree execution context no longer matches the canonical trusted snapshot (${differences.slice(0, 8).join(", ")})`,
+          `Native worktree execution context no longer matches its authorized snapshot (${differences.slice(0, 8).join(", ")})`,
         )
       }
       await new Promise((resolve) => setTimeout(resolve, 100))
@@ -270,7 +284,7 @@ export class NativeExecutor implements Executor {
     if (!feedback) throw new Error("native changes request requires feedback")
     const prompt = buildNativePrompt(input.task, { feedback, attempt: input.attempt })
     if (this.trust) {
-      if (!this.trusted) throw new Error("Native rework requires the trusted canonical execution context")
+      if (!this.trusted) throw new Error("Native rework requires an authorized execution context")
       await this.waitForTrustedContext(input.workspaceDirectory, this.trusted)
     }
     await input.verifyAdmission?.()

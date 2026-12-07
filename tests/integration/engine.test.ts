@@ -39,9 +39,15 @@ import { ProjectStore } from "../../src/storage/jobs.js"
 import { MemoryKV } from "../helpers/memory.js"
 import { FileMutex } from "../../src/storage/locks.js"
 import { MemoryLogger } from "../helpers/memory.js"
+import { GitHubError } from "../../src/sources/github/client.js"
 import { stableHash } from "../../src/util/ids.js"
 
-const decisionTime = new Date(Date.now() + 5_000).toISOString()
+const fixtureTime = new Date().toISOString()
+
+function reviewTimestamps(gate: { createdAt: number }): { createdAt: string; updatedAt: string } {
+  const timestamp = new Date(gate.createdAt + 1_000).toISOString()
+  return { createdAt: timestamp, updatedAt: timestamp }
+}
 const dirs: string[] = []
 async function temp(): Promise<string> {
   const dir = await mkdtemp(path.join(os.tmpdir(), "taskfeed-engine-"))
@@ -149,7 +155,7 @@ class FakeSource implements WorkSource {
   async getComment(_repository: string, _issueNumber: number, commentID: number) {
     const published = this.comments.find((comment) => comment.id === commentID)
     if (published) {
-      return { id: published.id, author: "taskfeed", body: published.body, createdAt: decisionTime, updatedAt: decisionTime }
+      return { id: published.id, author: "taskfeed", body: published.body, createdAt: fixtureTime, updatedAt: fixtureTime }
     }
     return this.decisions.find((comment) => comment.id === commentID)
   }
@@ -213,6 +219,9 @@ class FakeExecutor implements Executor {
   cancels = 0
   inspectedRunIDs: Array<string | undefined> = []
   cancelConfirmed = true
+  context?: import("../../src/core/types.js").ExecutionContext
+  captureContext() { return this.context }
+  forContext() { return this }
   startError?: Error
   submitError?: Error
   respondError?: Error
@@ -318,12 +327,14 @@ class FakePublisher implements Publisher {
   enabled: boolean
   publishes = 0
   inputs: PublicationInput[] = []
+  failure?: PublicationResult
   constructor(enabled: boolean) {
     this.enabled = enabled
   }
   async publish(input: PublicationInput): Promise<PublicationResult> {
     this.publishes++
     this.inputs.push(input)
+    if (this.failure) return this.failure
     if (!this.enabled) return { status: "disabled" as const, error: "disabled" }
     return {
       status: "published" as const,
@@ -345,7 +356,7 @@ function issue(): IssueTask {
     body: "Please fix it.",
     bodyHash: "hash",
     labels: ["agent-ready"],
-    updatedAt: decisionTime,
+    updatedAt: fixtureTime,
     enqueuedBy: "alice",
     enqueuedAt: Date.now(),
     comments: [],
@@ -383,6 +394,7 @@ function loaded(
   concurrency = 1,
   pollIntervalSeconds = 5,
   bases: { workspace?: string; publication?: string } = {},
+  validator = false,
 ): LoadedConfig {
   const config = TaskfeedConfigSchema.parse({
     version: 1,
@@ -392,6 +404,7 @@ function loaded(
     workspace: { isolation: "worktree", ...(bases.workspace ? { base_branch: bases.workspace } : {}) },
     limits: { max_attempts: 2, max_feedback_iterations: 2, execution_timeout_seconds: 3600, retry_backoff_seconds: 1 },
     approvals: { authorized_users: ["alice"], enqueue_users: ["alice"] },
+    ...(validator ? { blocker_validation: { agent: "diagnose", timeout_seconds: 10 } } : {}),
     publication: {
       enabled: publication,
       remote: "origin",
@@ -419,6 +432,7 @@ async function setup(input: {
   decisionPollMs?: number
   source?: FakeSource
   executor?: FakeExecutor
+  validator?: FakeExecutor
   store?: ProjectStore
   kv?: MemoryKV
   capacity?: CapacityPort
@@ -434,11 +448,11 @@ async function setup(input: {
   const executor = input.executor ?? new FakeExecutor(input.execution)
   const workspace = input.workspace ?? new FakeWorkspace()
   const publisher = input.publisher ?? new FakePublisher(input.publication ?? true)
-  const config = loaded(input.execution, input.publication ?? true, input.schedulerEnabled ?? true, input.concurrency ?? 1, input.pollIntervalSeconds ?? 5, input.bases)
+  const config = loaded(input.execution, input.publication ?? true, input.schedulerEnabled ?? true, input.concurrency ?? 1, input.pollIntervalSeconds ?? 5, input.bases, input.validator !== undefined)
   const backend: ReadyBackends = {
     config,
     source,
-    executors: { agent: executor, workflow: executor } as never,
+    executors: { agent: input.validator ?? executor, workflow: executor } as never,
     workspace,
     publisher,
   }
@@ -728,8 +742,7 @@ describe("scheduler and approval flows", () => {
         id: 50,
         author: "alice",
         body: `${changesCommand(waiting.gate!.id, waiting.gate!.revision).split("\n")[0]}\n\nPlease add a test.`,
-        createdAt: decisionTime,
-        updatedAt: decisionTime,
+        ...reviewTimestamps(waiting.gate!),
       },
     ]
     await engine.tick()
@@ -767,8 +780,7 @@ describe("scheduler and approval flows", () => {
         id: 70,
         author: "alice",
         body: `${changesCommand(waiting.gate!.id, waiting.gate!.revision).split("\n")[0]}\n\nAdd a regression test.`,
-        createdAt: decisionTime,
-        updatedAt: decisionTime,
+        ...reviewTimestamps(waiting.gate!),
       },
     ]
     await engine.tick()
@@ -1309,6 +1321,137 @@ describe("scheduler and approval flows", () => {
     expect(diagnostics[0]?.body).toContain("Next action:")
   })
 
+  it("validates a repaired candidate through full publication and preserves the original evidence", async () => {
+    const { engine, store, executor, publisher, workspace } = await setup({ execution: "agent" })
+    const previous = "1".repeat(40)
+    const replacement = "2".repeat(40)
+    workspace.stateValue.headSHA = previous
+    publisher.failure = { status: "local_only", error: "Candidate contains a probable secret" }
+    await engine.tick()
+    executor.state = { state: "completed", summary: "Old evidence", evidence: [{ kind: "note", value: "Only applies to the original commit" }] }
+    await engine.tick()
+    const blocked = (await store.list())[0]!
+    expect(blocked).toMatchObject({ status: "blocked", completion: { headSHA: previous }, capacity: null })
+
+    workspace.stateValue.headSHA = replacement
+    publisher.failure = undefined
+    await engine.retry(blocked.jobID)
+    const reviewed = (await store.list())[0]!
+    expect(reviewed).toMatchObject({
+      status: "awaiting_approval", attempts: 1, executionRef: blocked.executionRef,
+      gate: { remoteHeadSHA: replacement, evidence: [{ kind: "commit", value: replacement }] },
+      candidateHistory: [{ completion: { headSHA: previous, summary: "Old evidence" }, publication: blocked.publication }],
+    })
+    expect(publisher.inputs.at(-1)).toMatchObject({ headSHA: replacement, scanFromBase: true })
+    expect(executor.starts).toBe(1)
+  })
+
+  it("resumes a scheduled publication retry after restart without another implementation", async () => {
+    let now = Date.now()
+    const executor = new FakeExecutor("workflow")
+    executor.context = { agents: { diagnose: "a".repeat(64) }, plugins: {}, configHash: "b".repeat(64), workflowHash: "workflow" }
+    const validator = new FakeExecutor("agent")
+    const base = await setup({ execution: "workflow", executor, validator, now: () => now })
+    base.workspace.stateValue.headSHA = "1".repeat(40)
+    base.source.links = [{ number: 4, url: "https://github.com/owner/repo/pull/4", state: "open", headSHA: base.workspace.stateValue.headSHA }]
+    await base.engine.tick()
+    base.executor.state = { state: "completed", summary: "Candidate ready" }
+    base.publisher.failure = { status: "failed", error: "GitHub HTTP 502", retryable: true }
+    await base.engine.tick()
+    const blocked = (await base.store.list())[0]!
+    expect(blocked).toMatchObject({ status: "blocked", completion: { failures: 1, retryAt: expect.any(Number) }, capacity: null })
+
+    const restarted = await setup({
+      execution: "workflow", validator, now: () => now, source: base.source, store: base.store,
+      executor: base.executor, publisher: base.publisher, capacity: base.capacity, workspace: base.workspace,
+    })
+    base.publisher.failure = undefined
+    await restarted.engine.tick()
+    expect(base.publisher.publishes).toBe(1)
+    expect(validator.starts).toBe(0)
+    expect(await base.capacity.snapshot()).toMatchObject({ used: 0 })
+    now = blocked.completion!.retryAt!
+    await restarted.engine.tick()
+    expect((await base.store.list())[0]).toMatchObject({ status: "awaiting_approval", attempts: 1 })
+    expect(base.publisher.publishes).toBe(2)
+    expect(base.executor.starts).toBe(1)
+  })
+
+  it("retries a transient review notice without renewing the review or republishing the branch", async () => {
+    let now = Date.now()
+    const { engine, store, executor, publisher, source } = await setup({ execution: "agent", now: () => now })
+    await engine.tick()
+    source.upsertError = new GitHubError("GitHub HTTP 429", "rate_limit", true)
+    executor.state = { state: "completed" }
+    await engine.tick()
+    const pending = (await store.list())[0]!
+    expect(pending.gate?.noticeFailure).toMatchObject({ attempts: 1, retryAt: expect.any(Number) })
+    expect(pending.gate?.commentID).toBeUndefined()
+    source.upsertError = undefined
+    await engine.tick()
+    expect((await store.list())[0]?.gate?.commentID).toBeUndefined()
+    now = pending.gate!.noticeFailure!.retryAt!
+    await engine.tick()
+    expect((await store.list())[0]?.gate).toMatchObject({ id: pending.gate!.id, revision: pending.gate!.revision, commentID: expect.any(Number) })
+    expect(publisher.publishes).toBe(1)
+    expect(executor.starts).toBe(1)
+  })
+
+  it.each(["retry", "human_required", "invalid", "unconfirmed"])("handles the validator's %s outcome without rerunning implementation", async (action) => {
+    let now = Date.now()
+    const executor = new FakeExecutor("workflow")
+    executor.context = { agents: { diagnose: "a".repeat(64) }, plugins: {}, configHash: "b".repeat(64), workflowHash: "workflow" }
+    const validator = new FakeExecutor("agent")
+    validator.sessionID = "sess_diagnosis"
+    const base = await setup({ execution: "workflow", executor, validator, now: () => now })
+    base.workspace.stateValue.headSHA = "1".repeat(40)
+    await base.engine.tick()
+    base.publisher.failure = { status: "failed", error: "GitHub unavailable after a retry" }
+    executor.state = { state: "completed", runID: executor.runID }
+    await base.engine.tick()
+    await base.engine.tick()
+    const checking = (await base.store.list())[0]!
+    expect(checking.blockerValidation).toMatchObject({ sessionID: "sess_diagnosis", attempts: 1 })
+    expect(checking.capacity?.state).toBe("active")
+    await expect(base.engine.retry(checking.jobID)).rejects.toThrow("independent validator")
+    await base.engine.tick()
+    expect(validator.submits).toBe(1)
+
+    const restarted = await setup({
+      execution: "workflow", executor, validator, now: () => now, source: base.source, store: base.store,
+      publisher: base.publisher, capacity: base.capacity, workspace: base.workspace,
+    })
+    if (action === "unconfirmed") {
+      now += 11_000
+      await restarted.engine.tick()
+      await restarted.engine.tick()
+      expect(validator.cancels).toBe(1)
+      expect((await base.store.get(checking.jobID))?.capacity?.state).toBe("ambiguous")
+      expect(await base.capacity.snapshot()).toMatchObject({ used: 1, ambiguous: 1 })
+      await expect(restarted.engine.retry(checking.jobID)).rejects.toThrow("independent validator")
+      return
+    }
+    validator.state = {
+      state: "completed",
+      summary: action === "invalid" ? "Everything is fine" : JSON.stringify({ action, reason: "Publication recovered", evidence: [] }),
+    }
+    await restarted.engine.tick()
+    const diagnosed = (await base.store.list())[0]!
+    expect(diagnosed.capacity).toBeNull()
+    expect(diagnosed.blockerValidation?.result?.action).toBe(action === "retry" ? "retry" : "human_required")
+    expect(validator.starts).toBe(1)
+    expect(validator.submits).toBe(1)
+    expect(executor.starts).toBe(1)
+    if (action === "retry") {
+      now = diagnosed.completion!.retryAt!
+      base.source.links = [{ number: 4, url: "https://github.com/owner/repo/pull/4", state: "open", headSHA: base.workspace.stateValue.headSHA }]
+      base.publisher.failure = undefined
+      await restarted.engine.tick()
+      expect((await base.store.list())[0]).toMatchObject({ status: "awaiting_approval", blocker: null })
+      expect(executor.starts).toBe(1)
+    }
+  })
+
   it("reconciles an externally merged PR during saved rework without executing or publishing again", async () => {
     const base = await setup({ execution: "workflow", publication: true })
     await base.engine.tick()
@@ -1701,8 +1844,7 @@ describe("scheduler and approval flows", () => {
         id: 95,
         author: "alice",
         body: approvalCommand(waiting.gate!.id, waiting.gate!.revision),
-        createdAt: decisionTime,
-        updatedAt: decisionTime,
+        ...reviewTimestamps(waiting.gate!),
       },
     ]
     executor.state = { state: "running", runID: executor.runID, runRevision: 3 }
@@ -1880,8 +2022,7 @@ describe("scheduler and approval flows", () => {
         id: 51,
         author: "alice",
         body: `${changesCommand(waiting.gate!.id, waiting.gate!.revision).split("\n")[0]}\n\nPlease continue the workflow's internal review path.`,
-        createdAt: decisionTime,
-        updatedAt: decisionTime,
+        ...reviewTimestamps(waiting.gate!),
       },
     ]
     await engine.tick()
@@ -1906,8 +2047,7 @@ describe("scheduler and approval flows", () => {
       id: 61,
       author: "alice",
       body: `${changesCommand(first.gate!.id, first.gate!.revision).split("\n")[0]}\n\nAdd the missing timeout test.`,
-      createdAt: decisionTime,
-      updatedAt: decisionTime,
+      ...reviewTimestamps(first.gate!),
     }]
     await engine.tick()
     const rework = (await engine.snapshot()).jobs[0]!
@@ -1951,8 +2091,7 @@ describe("scheduler and approval flows", () => {
       id: 62,
       author: "alice",
       body: approvalCommand(revised.gate!.id, revised.gate!.revision),
-      createdAt: decisionTime,
-      updatedAt: decisionTime,
+      ...reviewTimestamps(revised.gate!),
     })
     await engine.tick()
     const completed = (await engine.snapshot()).jobs[0]!
@@ -2128,6 +2267,24 @@ describe("scheduler and approval flows", () => {
     expect(workspace.stateValue.dirtyFiles).toEqual(["untracked.txt"])
   })
 
+  it("resumes execution in the same worktree after a clean candidate repair", async () => {
+    const { engine, store, executor, workspace, publisher } = await setup({ execution: "agent" })
+    await engine.tick()
+    const original = (await store.list())[0]!
+    publisher.failure = { status: "failed", error: "GitHub unavailable" }
+    executor.state = { state: "completed" }
+    await engine.tick()
+    expect(await store.get(original.jobID)).toMatchObject({ completion: { headSHA: "abc123" } })
+
+    workspace.stateValue.headSHA = "2".repeat(40)
+    await engine.resumeJob(original.jobID)
+    expect(await store.get(original.jobID)).toMatchObject({
+      status: "queued", workspace: original.workspace, attempts: 1,
+    })
+    expect(workspace.stateValue.headSHA).toBe("2".repeat(40))
+    expect(publisher.publishes).toBe(1)
+  })
+
   it("reconsiders a fresh ready event once and refuses edited or unauthorized GitHub controls", async () => {
     let now = Date.now()
     const base = await setup({ execution: "agent", now: () => now })
@@ -2208,8 +2365,7 @@ describe("scheduler and approval flows", () => {
       id: 75,
       author: "alice",
       body: approvalCommand(reviewed.gate!.id, reviewed.gate!.revision),
-      createdAt: decisionTime,
-      updatedAt: decisionTime,
+      ...reviewTimestamps(reviewed.gate!),
     }]
     await engine.tick()
     expect((await store.list())[0]?.status).toBe("completed")
@@ -2238,8 +2394,7 @@ describe("scheduler and approval flows", () => {
       id: 63,
       author: "alice",
       body: `${changesCommand(waiting.gate!.id, waiting.gate!.revision).split("\n")[0]}\n\nPlease revise this result.`,
-      createdAt: decisionTime,
-      updatedAt: decisionTime,
+      ...reviewTimestamps(waiting.gate!),
     }]
     executor.startError = new PreAdmissionError("worker rejected before admission")
     await engine.tick()
@@ -2268,8 +2423,7 @@ describe("scheduler and approval flows", () => {
       id: 64,
       author: "alice",
       body: `${changesCommand(waiting.gate!.id, waiting.gate!.revision).split("\n")[0]}\n\nHandle the edge case.`,
-      createdAt: decisionTime,
-      updatedAt: decisionTime,
+      ...reviewTimestamps(waiting.gate!),
     }]
     executor.startError = new Error("response lost after Flowgraph admitted the run")
     await engine.tick()
@@ -2364,8 +2518,7 @@ describe("scheduler and approval flows", () => {
         id: 80,
         author: "alice",
         body: approvalCommand(waiting.gate!.id, waiting.gate!.revision),
-        createdAt: decisionTime,
-        updatedAt: decisionTime,
+        ...reviewTimestamps(waiting.gate!),
       },
     ]
     await engine.tick()
@@ -2403,8 +2556,7 @@ describe("scheduler and approval flows", () => {
         id: 81,
         author: "alice",
         body: approvalCommand(waiting.gate!.id, waiting.gate!.revision),
-        createdAt: decisionTime,
-        updatedAt: decisionTime,
+        ...reviewTimestamps(waiting.gate!),
       },
     ]
     workspace.stateValue = { exists: true, clean: true, headSHA: "local-moved", dirtyFiles: [] }
@@ -2442,8 +2594,7 @@ describe("scheduler and approval flows", () => {
         id: 90,
         author: "alice",
         body: approvalCommand(waiting.gate!.id, waiting.gate!.revision),
-        createdAt: decisionTime,
-        updatedAt: decisionTime,
+        ...reviewTimestamps(waiting.gate!),
       },
     ]
     await engine.tick()
@@ -2476,8 +2627,7 @@ describe("scheduler and approval flows", () => {
         id: 92,
         author: "alice",
         body: `${changesCommand(waiting.gate!.id, waiting.gate!.revision).split("\n")[0]}\n\nClarify the rollout.`,
-        createdAt: decisionTime,
-        updatedAt: decisionTime,
+        ...reviewTimestamps(waiting.gate!),
       },
     ]
     await engine.tick()
@@ -2639,8 +2789,7 @@ describe("scheduler and approval flows", () => {
         id: 91,
         author: "alice",
         body: approvalCommand(waiting.gate!.id, waiting.gate!.revision),
-        createdAt: decisionTime,
-        updatedAt: decisionTime,
+        ...reviewTimestamps(waiting.gate!),
       },
     ]
     executor.state = { state: "running", runID: executor.runID, runRevision: 3 }
@@ -2708,8 +2857,7 @@ describe("scheduler and approval flows", () => {
         id: 82,
         author: "alice",
         body: approvalCommand(waiting.gate!.id, waiting.gate!.revision),
-        createdAt: decisionTime,
-        updatedAt: decisionTime,
+        ...reviewTimestamps(waiting.gate!),
       },
     ]
     executor.state = { state: "running", runID: executor.runID, runRevision: 3 }
@@ -2753,8 +2901,7 @@ describe("scheduler and approval flows", () => {
         id: 96,
         author: "alice",
         body: approvalCommand(waiting.gate!.id, waiting.gate!.revision),
-        createdAt: decisionTime,
-        updatedAt: decisionTime,
+        ...reviewTimestamps(waiting.gate!),
       },
     ]
     executor.state = { state: "running", runID: executor.runID, runRevision: 3 }
@@ -2822,8 +2969,7 @@ describe("scheduler and approval flows", () => {
       id: 60,
       author: "alice",
       body: approvalCommand(waiting.gate!.id, waiting.gate!.revision + 1),
-      createdAt: decisionTime,
-      updatedAt: decisionTime,
+      ...reviewTimestamps(waiting.gate!),
     }
     source.decisions = [stale]
     await engine.tick()
@@ -3076,8 +3222,7 @@ describe("scheduler and approval flows", () => {
       id: 82,
       author: "alice",
       body: approvalCommand(job.gate!.id, job.gate!.revision),
-      createdAt: decisionTime,
-      updatedAt: decisionTime,
+      ...reviewTimestamps(job.gate!),
     }]
     await base.engine.tick()
     const completed = (await base.store.get(job.jobID))!
@@ -3112,8 +3257,7 @@ describe("scheduler and approval flows", () => {
       id: 71,
       author: "alice",
       body: `${changesCommand(gate.id, gate.revision).split("\n")[0]}\n\nAdd the missing timeout test.`,
-      createdAt: decisionTime,
-      updatedAt: decisionTime,
+      ...reviewTimestamps(gate),
     }]
     await base.engine.tick()
     const rework = (await base.store.list())[0]!
@@ -3173,8 +3317,7 @@ describe("scheduler and approval flows", () => {
       id: 72,
       author: "alice",
       body: `${changesCommand(waiting.gate!.id, waiting.gate!.revision).split("\n")[0]}\n\nPlease revise this result.`,
-      createdAt: decisionTime,
-      updatedAt: decisionTime,
+      ...reviewTimestamps(waiting.gate!),
     }]
     base.executor.startError = new PreAdmissionError("worker rejected before admission")
     await base.engine.tick()
