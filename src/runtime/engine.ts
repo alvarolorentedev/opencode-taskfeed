@@ -928,7 +928,10 @@ export class TaskfeedEngine {
           }
         })
       }
-      if (state?.clean || (!continueExistingWork && candidate)) {
+      const publishSaved = continueExistingWork
+        ? state?.clean && (!candidate || state.headSHA === candidate)
+        : candidate || state?.clean
+      if (publishSaved) {
         await this.handleSuccessfulCompletion(job, { state: "completed", ...job.completion }, backend)
         await this.requirePublicationOutcome(jobID)
         return
@@ -3712,7 +3715,7 @@ export class TaskfeedEngine {
     const workspace = job.workspace
     const headSHA = job.completion?.headSHA
     const prior = job.blockerValidation
-    if (!config || !workspace || !headSHA || !/^[0-9a-f]{40}$/u.test(headSHA) ||
+    if (job.completion?.retryAt !== undefined || !config || !workspace || !headSHA || !/^[0-9a-f]{40}$/u.test(headSHA) ||
         !job.executionContext?.agents[config.agent] || (job.execution.type === "agent" && job.execution.name === config.agent) ||
         job.capacity || job.pendingDecision || job.cancellation || job.launch === "admitting" ||
         job.blocker?.code !== "publication_failed" || prior?.result?.action === "human_required" ||

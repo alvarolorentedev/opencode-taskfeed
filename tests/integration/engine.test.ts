@@ -1345,7 +1345,12 @@ describe("scheduler and approval flows", () => {
 
   it("resumes a scheduled publication retry after restart without another implementation", async () => {
     let now = Date.now()
-    const base = await setup({ execution: "agent", now: () => now })
+    const executor = new FakeExecutor("workflow")
+    executor.context = { agents: { diagnose: "a".repeat(64) }, plugins: {}, configHash: "b".repeat(64), workflowHash: "workflow" }
+    const validator = new FakeExecutor("agent")
+    const base = await setup({ execution: "workflow", executor, validator, now: () => now })
+    base.workspace.stateValue.headSHA = "1".repeat(40)
+    base.source.links = [{ number: 4, url: "https://github.com/owner/repo/pull/4", state: "open", headSHA: base.workspace.stateValue.headSHA }]
     await base.engine.tick()
     base.executor.state = { state: "completed", summary: "Candidate ready" }
     base.publisher.failure = { status: "failed", error: "GitHub HTTP 502", retryable: true }
@@ -1354,12 +1359,14 @@ describe("scheduler and approval flows", () => {
     expect(blocked).toMatchObject({ status: "blocked", completion: { failures: 1, retryAt: expect.any(Number) }, capacity: null })
 
     const restarted = await setup({
-      execution: "agent", now: () => now, source: base.source, store: base.store,
+      execution: "workflow", validator, now: () => now, source: base.source, store: base.store,
       executor: base.executor, publisher: base.publisher, capacity: base.capacity, workspace: base.workspace,
     })
     base.publisher.failure = undefined
     await restarted.engine.tick()
     expect(base.publisher.publishes).toBe(1)
+    expect(validator.starts).toBe(0)
+    expect(await base.capacity.snapshot()).toMatchObject({ used: 0 })
     now = blocked.completion!.retryAt!
     await restarted.engine.tick()
     expect((await base.store.list())[0]).toMatchObject({ status: "awaiting_approval", attempts: 1 })
@@ -2259,6 +2266,24 @@ describe("scheduler and approval flows", () => {
     await engine.resumeJob(original.jobID)
     expect(await store.get(original.jobID)).toMatchObject({ status: "queued", workspace: original.workspace, attempts: 1 })
     expect(workspace.stateValue.dirtyFiles).toEqual(["untracked.txt"])
+  })
+
+  it("resumes execution in the same worktree after a clean candidate repair", async () => {
+    const { engine, store, executor, workspace, publisher } = await setup({ execution: "agent" })
+    await engine.tick()
+    const original = (await store.list())[0]!
+    publisher.failure = { status: "failed", error: "GitHub unavailable" }
+    executor.state = { state: "completed" }
+    await engine.tick()
+    expect(await store.get(original.jobID)).toMatchObject({ completion: { headSHA: "abc123" } })
+
+    workspace.stateValue.headSHA = "2".repeat(40)
+    await engine.resumeJob(original.jobID)
+    expect(await store.get(original.jobID)).toMatchObject({
+      status: "queued", workspace: original.workspace, attempts: 1,
+    })
+    expect(workspace.stateValue.headSHA).toBe("2".repeat(40))
+    expect(publisher.publishes).toBe(1)
   })
 
   it("reconsiders a fresh ready event once and refuses edited or unauthorized GitHub controls", async () => {
