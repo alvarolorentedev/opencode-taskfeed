@@ -16,7 +16,7 @@ import { schedulerGenerationKey } from "../../src/storage/jobs.js"
 import { CapacityManager } from "../../src/storage/capacity.js"
 import { MemoryLogger } from "../helpers/memory.js"
 import { createJob } from "../../src/core/state.js"
-import { JobSchema } from "../../src/core/types.js"
+import { JobSchema, type ExecutionContext } from "../../src/core/types.js"
 import { stableHash } from "../../src/util/ids.js"
 
 const projectKey = "project"
@@ -35,7 +35,7 @@ afterEach(async () => {
   await Promise.all(dirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true })))
 })
 
-async function setup(kv: MemoryKV, root: string) {
+async function setup(kv: MemoryKV, root: string, executionContext?: ExecutionContext) {
   const capacity = new CapacityManager(1, path.join(root, "capacity"))
   const slot = await capacity.acquire({ projectKey, jobID })
   const issue = {
@@ -65,6 +65,7 @@ async function setup(kv: MemoryKV, root: string) {
     ...base,
     status: "starting",
     attempts: 1,
+    ...(executionContext === undefined ? {} : { executionContext }),
     workspace: { directory, branch: "taskfeed/issue-1", baseSHA: "base", strategy: "git", createdAt: 1 },
     executionRef: { mode: "workflow", runID: "run_1", runRevision: 1, startedAt: Date.now() },
     capacity: { token: slot!.token, generation: slot!.generation, state: "active" },
@@ -193,6 +194,37 @@ describe("Flowgraph worker lifecycle", () => {
     expect((await kv.get(workerResponseKey(projectKey, directory, untrusted.id))) as { errorCode?: string }).toMatchObject({
       errorCode: "untrusted_context",
     })
+  })
+
+  it("accepts a legacy job request after only Taskfeed's plugin version changes", async () => {
+    const kv = new MemoryKV()
+    const calls: string[] = []
+    const root = await temp()
+    const previousContext: ExecutionContext = {
+      agents: { build: stableHash("a", 64) },
+      plugins: { taskfeed: stableHash("plugin-v1", 64) },
+      configHash: stableHash("config", 64),
+    }
+    const latestContext = {
+      agents: { build: previousContext.agents.build! },
+      plugins: { taskfeed: stableHash("plugin-v2", 64) },
+      configHash: previousContext.configHash,
+    }
+    const capacity = await setup(kv, root, previousContext)
+    await kv.set(schedulerGenerationKey(projectKey), "gen1" as never)
+    const queued = await request(kv, { id: "upgrade", trust: previousContext })
+    const instance = await worker({
+      kv,
+      calls,
+      claimRoot: root,
+      capacity,
+      trust: async () => latestContext,
+    })
+
+    await instance.tick()
+    expect(calls).toEqual(["startRun"])
+    expect((await kv.get(workerResponseKey(projectKey, directory, queued.id))) as { ok?: boolean }).toMatchObject({ ok: true })
+    await instance.stop()
   })
 
   it("processes a request queued before the worker restarted", async () => {

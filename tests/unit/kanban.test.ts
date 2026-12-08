@@ -133,6 +133,17 @@ describe("Taskfeed Kanban", () => {
     )
     const review = JobViewSchema.parse({ ...running, status: "awaiting_approval" })
     expect(progressSummary(review, now)).toBe("waiting for human review")
+    const integrating = JobViewSchema.parse({
+      ...review,
+      integrationStatus: "running",
+      progress: {
+        stage: "review_publication", activity: "delivery", attempt: 2, startedAt: 500_000,
+        lastProgressAt: 940_000, lastObservedAt: 985_000, stalledAt: null, thresholdSeconds: 900,
+      },
+    })
+    expect(progressSummary(integrating, now)).toBe(
+      "review/publication delivery attempt 2 · last progress 1m ago · last successful observation 15s ago",
+    )
     const retrying = JobViewSchema.parse({
       ...review,
       status: "blocked",

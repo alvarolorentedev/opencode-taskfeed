@@ -13,7 +13,7 @@ export class Refusal extends Error {
 export interface ControlActions {
   dispatch(jobID: string): Promise<void>
   cancel(jobID: string): Promise<void>
-  retry(jobID: string, authorizeExtraAttempt: boolean): Promise<void>
+  retry(jobID: string, authorizeExtraAttempt: boolean, refreshExecutionPolicy?: boolean): Promise<void>
   recover(jobID: string): Promise<void>
   recoverOrphan(jobID: string): Promise<void>
   cleanupWorkspace(jobID: string): Promise<void>
@@ -33,7 +33,7 @@ export function executeControl(control: ControlRequest, actions: ControlActions)
     case "cancel":
       return actions.cancel(requireJobID("cancel"))
     case "retry":
-      return actions.retry(requireJobID("retry"), control.authorizeExtraAttempt === true)
+      return actions.retry(requireJobID("retry"), control.authorizeExtraAttempt === true, !control.remote && control.refreshExecutionPolicy === true)
     case "recover":
       return actions.recover(requireJobID("recover"))
     case "recover_orphan":
@@ -52,25 +52,28 @@ export function executeControl(control: ControlRequest, actions: ControlActions)
 }
 
 export async function processJobControls(input: {
-  store: Pick<ProjectStore, "controls" | "completeControl">
+  store: Pick<ProjectStore, "controls">
   isLeader: () => Promise<boolean>
+  canAttempt: (control: ControlRequest) => boolean
   actions: ControlActions
   verify: (control: ControlRequest) => Promise<string>
   onFailure: (control: ControlRequest, outcome: "failed" | "refused", message: string) => void
+  recordOutcome: (control: ControlRequest, outcome: "succeeded" | "failed" | "refused", message: string) => Promise<void>
 }): Promise<void> {
   const controls = await input.store.controls()
   for (const control of controls) {
-    if (control.status !== "pending" || control.remote) continue
+    if (control.status !== "pending" || control.remote || !input.canAttempt(control)) continue
     if (!(await input.isLeader())) return
+    let outcome: "succeeded" | "failed" | "refused" = "succeeded"
+    let message: string
     try {
       await executeControl(control, input.actions)
-      const message = await input.verify(control)
-      await input.store.completeControl(control.id, "succeeded", message)
+      message = await input.verify(control)
     } catch (error) {
-      const message = errorMessage(error)
-      const outcome = error instanceof Refusal ? "refused" : "failed"
-      await input.store.completeControl(control.id, outcome, message).catch(() => undefined)
+      message = errorMessage(error)
+      outcome = error instanceof Refusal ? "refused" : "failed"
       input.onFailure(control, outcome, message)
     }
+    await input.recordOutcome(control, outcome, message)
   }
 }

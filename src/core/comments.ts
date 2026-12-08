@@ -229,13 +229,6 @@ export function blockerDetails(
 
 export function blockerComment(job: Job): string {
   const details = blockerDetails(job, job.executionRef !== null)
-  const validation = job.blockerValidation?.result
-  if (validation) {
-    details.push(`Independent validation: ${validation.action}. ${validation.reason}`)
-    if (validation.evidence.length > 0) {
-      details.push(`Validation evidence: ${validation.evidence.join(" | ")}`)
-    }
-  }
   const literal = (value: string) => value.slice(0, 2_000).replace(/[&<>@]/gu, (char) =>
     ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", "@": "&#64;" })[char]!,
   ).split(/\r?\n/u).join("\n> ")

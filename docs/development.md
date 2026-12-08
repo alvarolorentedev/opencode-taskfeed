@@ -238,6 +238,10 @@ The tag must match both versions exactly:
 | `0.5.2` | `latest` | Stable |
 | `0.7.0` | `latest` | Stable |
 | `0.7.1` | `latest` | Stable |
+| `0.7.2` | `latest` | Stable |
+| `0.7.3` | `latest` | Stable |
+| `0.7.4` | `latest` | Stable |
+| `0.7.5` | `latest` | Stable |
 
 A prerelease never moves the `latest` dist-tag. The release workflow reads
 `docs/releases/<tag>.md` and falls back to generated notes. It creates the

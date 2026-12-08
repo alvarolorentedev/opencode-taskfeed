@@ -29,7 +29,7 @@ workspace:
 limits:
   max_attempts: 3
   max_feedback_iterations: 5
-  execution_timeout_seconds: 14400
+  execution_timeout_seconds: 25200
   retry_backoff_seconds: 30
 
 approvals:
@@ -46,3 +46,19 @@ publication:
   base_branch: main
   draft_pull_request: false
   branch_prefix: taskfeed/
+  secret_exceptions:
+    - path: tests/unit/config.test.ts
+      blob_sha: 43de059d19c8566bce3b2dcae7c3c016b92e01fb
+      rule: "@secretlint/secretlint-rule-basicauth"
+      line: 248
+      reason: Synthetic credentials for remote URL parsing test
+    - path: tests/unit/config.test.ts
+      blob_sha: 9ac933397faf54215dc9348e769711058a042ee9
+      rule: "@secretlint/secretlint-rule-basicauth"
+      line: 260
+      reason: Synthetic credentials for remote URL parsing test
+    - path: tests/unit/config.test.ts
+      blob_sha: 022f40ca0a962e8ff560e7b58a32c8297c1ab955
+      rule: "@secretlint/secretlint-rule-basicauth"
+      line: 259
+      reason: Synthetic credentials for remote URL parsing test

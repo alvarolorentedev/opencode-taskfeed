@@ -15,6 +15,7 @@ export interface CommandOptions {
   readonly timeoutMs?: number
   readonly maxBytes?: number
   readonly stdin?: string
+  readonly onStdout?: (chunk: Buffer) => void
 }
 
 export interface CommandRunner {
@@ -81,7 +82,18 @@ export class NodeCommandRunner implements CommandRunner {
         total += chunk.byteLength
         if (total <= maxBytes) target.push(chunk)
       }
-      child.stdout?.on("data", (chunk: Buffer) => collect(stdout, chunk))
+      child.stdout?.on("data", (chunk: Buffer) => {
+        if (!options.onStdout) {
+          collect(stdout, chunk)
+          return
+        }
+        try {
+          options.onStdout(chunk)
+        } catch (error) {
+          child.kill("SIGKILL")
+          fail(error instanceof Error ? error : new Error(String(error)))
+        }
+      })
       child.stderr?.on("data", (chunk: Buffer) => collect(stderr, chunk))
       child.on("error", fail)
       child.on("close", (code) => {

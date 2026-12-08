@@ -31,11 +31,15 @@ export const ExecutionModeSchema = z.object({
 export type ExecutionMode = z.infer<typeof ExecutionModeSchema>
 
 const ContextDigest = z.string().regex(/^[0-9a-f]{64}$/u)
+const PolicyFilesSchema = z.record(z.string(), z.string().regex(/^100(?:644|755):[0-9a-f]{40}$/u))
+export type PolicyFiles = z.infer<typeof PolicyFilesSchema>
 export const ExecutionContextSchema = z.object({
   configHash: ContextDigest,
   agents: z.record(z.string(), ContextDigest),
   plugins: z.record(z.string(), ContextDigest),
   workflowHash: z.string().min(1).max(256).optional(),
+  policyFiles: PolicyFilesSchema.optional(),
+  policyVersion: z.literal(2).optional(),
 }).strict()
 export type ExecutionContext = z.infer<typeof ExecutionContextSchema>
 
@@ -173,8 +177,14 @@ export const PendingDecisionSchema = z.object({
 })
 export type PendingDecision = z.infer<typeof PendingDecisionSchema>
 
+export const PublicationIssueSchema = z.enum(["secret_finding", "scanner_unavailable", "candidate_changed", "artifact_policy"])
+
 export const PublicationSchema = z.object({
+  reason: PublicationIssueSchema.optional(),
   status: z.enum(["disabled", "pending", "published", "failed", "local_only"]),
+  baseBranch: z.string().optional(),
+  mergeCommitSHA: z.string().regex(/^[0-9a-f]{40}$/u).optional(),
+  mergedAt: z.number().int().nonnegative().optional(),
   branch: z.string().optional(),
   remote: z.string().optional(),
   pullRequestNumber: z.number().int().positive().optional(),
@@ -310,6 +320,7 @@ export const JobTaskSchema = z.object({
 export type JobTask = z.infer<typeof JobTaskSchema>
 
 const CompletionSchema = z.object({
+  workflowOutcome: z.literal("no_change").optional(),
   summary: z.string(),
   evidence: z.array(z.object({ kind: z.enum(["file", "command", "url", "note", "commit"]), value: z.string() })),
   headSHA: z.string().optional(),
@@ -317,7 +328,7 @@ const CompletionSchema = z.object({
   failures: z.number().int().nonnegative().optional(),
 })
 
-const JobRecordSchema = z.object({
+export const JobRecordSchema = z.object({
   schemaVersion: z.literal(1),
   jobID: z.string().min(1),
   projectKey: z.string().min(1),
@@ -342,6 +353,8 @@ const JobRecordSchema = z.object({
   /** Last meaningful provider-side progress for the active stage. */
   stageProgress: StageProgressSchema.optional(),
   launch: z.enum(["preparing", "admitting"]).optional(),
+  /** Optional on older records, whose attempt was already charged at launch. */
+  launchAttempt: z.number().int().positive().optional(),
   completion: CompletionSchema.optional(),
   candidateHistory: z.array(z.object({
     at: z.number().int().nonnegative(),
@@ -360,10 +373,6 @@ const JobRecordSchema = z.object({
     promptMessageID: z.string().min(1).optional(),
     stopRequestedAt: z.number().int().nonnegative().optional(),
     stopAttempts: z.number().int().nonnegative().optional(),
-    /** Stalled-execution or stalled-publication diagnosis is read-only and retains capacity. */
-    stage: z.enum(["publication", "publication_precheck", "worktree_verification", "stalled_execution", "stalled_publication"]).optional(),
-    /** Stall episode identity; a new episode resets the diagnostic budget. */
-    stallAt: z.number().int().nonnegative().optional(),
     /** Earliest time the next bounded validator attempt may start after a retry. */
     nextAttemptAt: z.number().int().nonnegative().optional(),
     result: z.object({
@@ -372,17 +381,24 @@ const JobRecordSchema = z.object({
       evidence: z.array(z.string().max(250)).max(4),
     }).strict().optional(),
   }).optional(),
-  interruptedRecovery: z.object({
-    runID: z.string().min(1),
-    revision: z.number().int().nonnegative(),
-    attempts: z.number().int().positive(),
-  }).optional(),
   recovery: z.object({ reason: z.string(), summary: z.string().optional() }).optional(),
   executionHistory: z.array(ExecutionRefSchema).default([]),
   extraAttemptsUsed: z.number().int().nonnegative().default(0),
   gate: GateSchema.nullable(),
   pendingDecision: PendingDecisionSchema.nullable(),
   publication: PublicationSchema.nullable(),
+  integrationReview: z.object({
+    headSHA: z.string().regex(/^[0-9a-f]{40}$/u),
+    reviewer: z.string().min(1),
+    requestID: z.string().min(1),
+    startedAt: z.number().int().nonnegative(),
+    status: z.enum(["admitting", "running", "approved", "changes_requested", "failed"]),
+    sessionID: z.string().optional(),
+    promptMessageID: z.string().optional(),
+    rationale: z.string().max(1000).optional(),
+    mergeRequestedAt: z.number().int().nonnegative().optional(),
+    baseUpdate: z.object({ sha: z.string().regex(/^[0-9a-f]{40}$/u), branch: z.string() }).optional(),
+  }).optional(),
   capacity: CapacityRefSchema.nullable(),
   cancellation: CancellationSchema.nullable().default(null),
   blocker: BlockerSchema.nullable(),
@@ -443,6 +459,7 @@ export const ControlRequestSchema = z.object({
   ]),
   jobID: z.string().optional(),
   authorizeExtraAttempt: z.boolean().optional(),
+  refreshExecutionPolicy: z.boolean().optional(),
   at: z.number().int().nonnegative(),
   requestedBy: z.string(),
   remote: z.discriminatedUnion("kind", [
@@ -501,6 +518,7 @@ export const JobViewSchema = z.object({
   capacity: CapacityRefSchema.nullable(),
   gate: GateSchema.nullable(),
   pendingDecision: PendingDecisionSchema.nullable(),
+  integrationStatus: z.enum(["admitting", "running", "approved", "changes_requested", "failed"]).optional(),
   blocker: BlockerSchema.nullable(),
   cancellation: CancellationSchema.nullable(),
   progress: z.object({
@@ -673,6 +691,9 @@ export interface LinkedPullRequest {
 }
 
 export interface PullRequestInfo extends LinkedPullRequest {
+  readonly baseRef?: string
+  readonly baseRepository?: string | null
+  readonly headRepository?: string | null
   readonly headSHA: string
   readonly headRef?: string
   readonly draft: boolean
@@ -759,13 +780,18 @@ export interface ExecutionObservation {
   readonly runRevision?: number
   readonly gate?: ExternalGate
   readonly summary?: string
+  readonly workflowOutcome?: "no_change"
+  readonly workflowExecution?: { elapsedMs: number; budgetMs: number }
   readonly evidence?: readonly ExecutionEvidence[]
   readonly error?: { code: string; message: string; action?: string }
   readonly promptObserved?: boolean
   /** Opaque, monotonic evidence of provider-side work; absent when unknown. */
   readonly progress?: string
   readonly resumable?: boolean
+  /** The provider verified that the blocked execution has no active work. */
+  readonly inactive?: true
   readonly interruptedRevision?: number
+  readonly pauseReason?: "user" | "route" | "no_progress"
   readonly pendingPermission?: { requestID: string; action: string; resources: readonly string[] }
   readonly usage?: {
     input?: number
@@ -777,6 +803,8 @@ export interface ExecutionObservation {
 }
 
 export interface PublicationResult {
+  readonly reason?: z.infer<typeof PublicationIssueSchema>
+  readonly baseBranch?: string
   readonly status: "published" | "disabled" | "failed" | "local_only"
   readonly branch?: string
   readonly remote?: string

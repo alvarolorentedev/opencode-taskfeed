@@ -29,7 +29,7 @@ flowchart LR
     E -->|Approved| F["Done"]
 ~~~
 
-*With publication enabled. The final merge is yours.*
+*With publication enabled. Manual merge is the default.*
 
 ## Remote recovery
 
@@ -41,7 +41,7 @@ In GitHub, reapply `agent-ready` from an authorized account or post `/taskfeed s
 - **Dependency-aware queues.** Queue work in advance with a `Depends on: #12` declaration; dependent jobs wait without consuming capacity until their prerequisites are verifiably complete.
 - **Your agents, your rules.** Run an existing OpenCode agent or an optional [Flowgraph](https://github.com/alvarolorentedev/opencode-flowgraph) multi-agent workflow. No prescribed development process.
 - **Parallel work without checkout conflicts.** Dedicated Git worktrees, project and server-wide concurrency limits, and recoverable job state.
-- **Review in GitHub.** Publish pull requests, approve an exact commit, or request changes directly on the issue. No automatic merge or deployment.
+- **Review in GitHub.** Publish pull requests, approve an exact commit, or request changes directly on the issue. Manual merge is the default. Autonomous merge is available for explicitly configured protected targets.
 - **Native Kanban in OpenCode.** See queued, running, review, needs-attention and completed work in the TUI and Desktop, including an all-projects dashboard.
 
 **No additional model API for orchestration.** Polling, scheduling, publication and approval validation use no model tokens. Agent execution uses your configured OpenCode provider and its normal usage limits.

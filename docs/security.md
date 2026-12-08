@@ -29,13 +29,7 @@ After admission, Taskfeed consumes the ready label and reloads context without r
 
 Only `authorized_users` can decide gates. Commands must match the current gate ID, revision, repository, issue, job and captured reviewed SHA. Stale, duplicate, malformed, pre-gate and edited/replayed decisions are rejected. Natural language is never an approval.
 
-Commit-based review requires Taskfeed to fetch the current pull request from GitHub and verify:
-
-1. the PR still exists and is open;
-2. the gate's recorded `commitSHA`, the current worktree HEAD and the current GitHub PR head SHA are identical;
-3. the gate's recorded local and remote SHAs are identical.
-
-The accepted decision records the exact reviewed PR head SHA. Immediately before forwarding an approval/continuation to an executor (or finalizing a native approval), Taskfeed re-fetches the PR and worktree state and repeats the comparison. Any difference invalidates the gate and blocks the job; a new review is required. Cached linked-PR data is not used for this check.
+Commit-based review uses a fresh GitHub read of the open PR, its repository, its assigned source branch and its exact reviewed head. Approval remains valid if the local checkout is dirty, missing or at a different commit. A decision that starts work requires an owned checkout at the reviewed commit. Where the original branch still points at that commit, final Flowgraph review can restore a clean missing checkout before starting rework.
 
 Content-based review instead publishes immutable text as a GitHub issue comment and binds approval to the gate, revision, run and exact content digest. The comment is re-read and hashed before acceptance and forwarding. No PR is required.
 
@@ -50,12 +44,12 @@ GitHub attributes comments to an account. If ChatGPT and the human share the sam
 - Publication is opt-in.
 - Only Taskfeed-owned branches are pushed.
 - Pushes never use force; non-fast-forward failures block publication.
-- Taskfeed-created pull requests are regular by default; set `publication.draft_pull_request: true` to create drafts. An existing PR is reused only when it is open and its head SHA matches the reviewed commit; its draft state is never changed. Otherwise publication blocks with an actionable error.
-- Before push, Taskfeed establishes the remote baseline, verifies fast-forward ancestry, enumerates all outgoing commits/newly reachable objects, and scans intermediate file versions, protected/generated paths, symlinks, submodules, sizes, file content and commit messages. Truncated or unsupported scanner output fails closed.
+- Taskfeed-created pull requests are regular by default; set `publication.draft_pull_request: true` to create drafts. An existing PR must be open on the expected branch and base, with a head at or behind the validated candidate. Its draft state stays under GitHub control.
+- Before push, Taskfeed verifies the Git remote against the authorized GitHub repository, checks fast-forward ancestry, and scans outgoing object and commit history for probable credentials and sensitive host files. The final candidate diff applies configured path and file-size restrictions and checks symlink targets. Truncated or unsupported scanner output fails closed.
 - The exact validated commit SHA is pushed. Symbolic `HEAD` is never pushed after validation.
 - An existing PR is checked for open/branch/base state before the remote branch is modified.
 - The internal scanner is a conservative denylist, not a replacement for a dedicated secret scanner. See [Known limitations](#known-limitations).
-- Approvals never merge or deploy.
+- Manual approval does not merge. Autonomous delivery makes a separate expected-head GitHub merge request under canonical policy.
 - Taskfeed does not auto-approve native permissions.
 
 ## Native permissions
@@ -74,7 +68,7 @@ Issue content is delimited and labeled untrusted, but prompt boundaries are not 
 - explicit enqueue/approval allowlists;
 - dependency declarations parsed as fixed-format data: they can only reference same-repository issues, never grant authorization, enqueue work or direct an agent;
 - isolated worktrees and session restrictions;
-- no automatic merge/deploy.
+- no deployment.
 
 ## Credentials
 
@@ -114,10 +108,17 @@ Taskfeed verifies leadership immediately before dispatch, prompt submission, app
 - Worktrees are not a sandbox. The agent runs with the host user's authority, and a malicious plugin loaded before Taskfeed cannot be revoked by later detection.
 - Flowgraph nodes are executed by Flowgraph. Taskfeed verifies policy before location activation and at start/respond/observation boundaries, but the public Flowgraph API has no per-node policy admission hook.
 - Flowgraph's current public `human_input` blocker does not expose typed content artifacts. Plan-only external review therefore remains blocked until the upstream contract is extended; Taskfeed does not infer artifacts from node names or prose.
-- The internal publication scanner covers common credential markers, private keys, certificates, protected/generated paths, symlinks, submodules and size limits. It does not replace gitleaks/trufflehog or a repository-specific policy.
+- The publication scanner covers common credential markers and private key material in Git blobs and commit messages. It scans compressed assets as stored and does not expand archives or inspect third-party submodule contents.
 - Package plugin integrity relies on the installed package version and plugin manifest; local plugin sources are content-hashed. A compromised package registry or already-running plugin code is outside this boundary.
 - Taskfeed-managed concurrency cannot constrain a developer who starts or resumes work directly in OpenCode outside Taskfeed. Such sessions are reconciled conservatively from provider state; use Taskfeed controls for managed execution.
 
 ## Reporting
 
 Do not include provider tokens, GitHub tokens, private issue bodies or local absolute paths in security reports. Redact logs before sharing.
+
+
+## Upgrading existing jobs
+
+Install the corrected Taskfeed package or point OpenCode at the corrected checkout, then restart the canonical OpenCode server using its existing project and Taskfeed storage. Keep the existing branches, worktrees, and job records. Taskfeed re-observes owned Flowgraph runs from the canonical checkout and reconciles verified completed runs through the normal delivery stage. Recovery requires a compatible Flowgraph RPC and a run record that identifies the job and assigned worktree. Historical session eviction does not prevent completion when the durable run record supplies that identity.
+
+New authorized attempts use current canonical OpenCode agent definitions. On Flowgraph 1.3.2, Taskfeed updates only unchanged managed workflow source files and refuses conflicts. Active executions retain their existing context.

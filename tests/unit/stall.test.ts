@@ -157,7 +157,7 @@ describe("stalled stage evaluation", () => {
   })
 })
 
-type DeliveryState = Pick<Job, "completion" | "publication" | "candidateHistory" | "gate">
+type DeliveryState = Pick<Job, "completion" | "publication" | "candidateHistory" | "gate" | "integrationReview">
 
 function delivery(patch: Partial<DeliveryState> = {}): DeliveryState {
   return {
@@ -165,6 +165,7 @@ function delivery(patch: Partial<DeliveryState> = {}): DeliveryState {
     publication: null,
     candidateHistory: undefined,
     gate: null,
+    integrationReview: undefined,
     ...patch,
   }
 }
@@ -228,5 +229,20 @@ describe("delivery checkpoints", () => {
     }))
     expect(retried).toBe(fingerprint)
     expect(deliveryFingerprint(delivery({ completion: undefined }))).toBeUndefined()
+  })
+
+  it("tracks the integration review identity, status and provider progress without timestamps", () => {
+    const plain = deliveryFingerprint(delivery())!
+    const review = {
+      headSHA: "1".repeat(40), reviewer: "review", requestID: "review_1",
+      startedAt: 10_000, status: "running" as const,
+    }
+    const running = deliveryFingerprint(delivery({ integrationReview: review }))!
+    expect(running).not.toBe(plain)
+    expect(deliveryFingerprint(delivery({ integrationReview: { ...review, startedAt: 999_999 } }))).toBe(running)
+    expect(deliveryFingerprint(delivery({ integrationReview: { ...review, status: "approved" } }))).not.toBe(running)
+    expect(deliveryFingerprint(delivery({ integrationReview: review }), "2:10:5")).not.toBe(running)
+    expect(deliveryFingerprint(delivery({ integrationReview: review }), "2:10:5"))
+      .toBe(deliveryFingerprint(delivery({ integrationReview: review }), "2:10:5"))
   })
 })

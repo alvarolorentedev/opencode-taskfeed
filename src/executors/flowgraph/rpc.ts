@@ -18,12 +18,18 @@ const Workflow = z
 
 const RunSummary = z
   .object({
-    runID: z.string(),
+    runID: z.string().min(1).max(64),
+    requestID: z.string().min(1).max(128).optional(),
+    project: z.object({ directory: z.string(), canonical: z.string() }).passthrough().optional(),
     workflowID: z.string(),
     status: z.string(),
     revision: z.number(),
     runSessionID: z.string().nullable().optional(),
     currentNode: z.string().nullable().optional(),
+    pause: z.object({
+      reason: z.enum(["user", "route", "no_progress"]),
+      requestedAt: z.number().int().nonnegative(),
+    }).nullable().optional(),
     blocker: z.any().nullable().optional(),
     failure: z.any().nullable().optional(),
     usage: z.any().optional(),
@@ -63,8 +69,11 @@ const RunDetail = z
     currentStep: z.any().nullable().optional(),
     currentSteps: z.array(Step).optional(),
     blockers: z.array(Blocker).optional(),
-    pendingPermissions: z.array(z.any()).default([]),
+    pendingPermissions: z.array(z.any()).optional(),
     resumable: z.boolean().optional(),
+    executionElapsedMs: z.number().int().nonnegative().optional(),
+    executionBudgetMs: z.number().int().nonnegative().optional(),
+    recoveryRequiresConfirmation: z.literal(true).optional(),
     readOnly: z.literal(true).optional(),
   })
   .passthrough()

@@ -10,7 +10,7 @@ import type {
 import { OpenCodeNativeBridge } from "../../src/executors/native/bridge.js"
 import { NativeExecutor } from "../../src/executors/native/executor.js"
 import { PreAdmissionError } from "../../src/core/ports.js"
-import type { IssueTask, Workspace } from "../../src/core/types.js"
+import type { ExecutionContext, IssueTask, Workspace } from "../../src/core/types.js"
 import { MemoryLogger } from "../helpers/memory.js"
 
 const task: IssueTask = {
@@ -374,6 +374,40 @@ describe("native executor idempotency", () => {
     })).rejects.toThrow(/execution context no longer matches/)
   })
 
+  it("resumes an existing native job when only Taskfeed's plugin version changed", async () => {
+    const bridge = new FakeBridge()
+    let taskfeedVersion = "plugin-v1"
+    const trust = {
+      snapshot: async () => ({
+        agents: { build: "agent" },
+        plugins: { taskfeed: taskfeedVersion, review: "review-plugin" },
+        configHash: "config",
+      }),
+      configSnapshot: async () => "config",
+    }
+    const runtime = new NativeExecutor(bridge, new MemoryLogger(), trust)
+    await runtime.validate({ name: "build", canonicalDirectory: "/tmp/canonical" })
+    const oldContext: ExecutionContext = {
+      agents: { build: "agent" },
+      plugins: { taskfeed: "plugin-v1", review: "review-plugin" },
+      configHash: "config",
+    }
+
+    taskfeedVersion = "plugin-v2"
+    const existingJob = runtime.forContext(oldContext)
+    const session = await existingJob.start({
+      jobID: "job1",
+      task,
+      workspace,
+      prompt: "continue the existing work",
+      idempotencyKey: "idem",
+      execution: { type: "agent", name: "build" },
+      attempt: 1,
+    })
+    expect(session.sessionID).toBe("sess_1")
+    expect(bridge.sessions).toHaveLength(1)
+  })
+
   it("activates the worktree and validates the agent there before creating a session", async () => {
     const bridge = new FakeBridge()
     const executor = new NativeExecutor(bridge, new MemoryLogger())
@@ -454,8 +488,22 @@ describe("native executor idempotency", () => {
     expect(observation.state).toBe("running")
   })
 
+  it("cancels the owned session without resolving current policy", async () => {
+    const bridge = new FakeBridge()
+    const session = await bridge.createSession()
+    const executor = new NativeExecutor(bridge, new MemoryLogger(), {
+      snapshot: async () => { throw new Error("policy changed") },
+      configSnapshot: async () => { throw new Error("policy changed") },
+    })
+    expect(await executor.cancel({ jobID: "different_job", sessionID: session.id, workspaceDirectory: workspace.directory }))
+      .toEqual({ confirmed: false })
+    expect(await executor.cancel({ jobID: "job1", sessionID: session.id, workspaceDirectory: workspace.directory }))
+      .toEqual({ confirmed: true })
+  })
+
   it("uses the stable decision request ID for native continuations", async () => {
     const bridge = new FakeBridge()
+    await bridge.createSession()
     const executor = new NativeExecutor(bridge, new MemoryLogger())
     const input = {
       jobID: "job1",

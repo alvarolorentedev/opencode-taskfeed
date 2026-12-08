@@ -98,6 +98,7 @@ describe("configuration", () => {
         projectKey: "test-project",
         canonicalDirectory: root,
         kv: new MemoryKV(),
+        capacity: {} as never,
       })
 
       await provider.get()
@@ -155,7 +156,6 @@ describe("configuration", () => {
     expect(parsed.publication.enabled).toBe(false)
     expect(parsed.limits.max_attempts).toBe(2)
     expect(parsed.limits.stall_seconds).toBe(3_600)
-    expect(parsed.workspace.isolation).toBe("worktree")
     expect(parsed.workspace.local_only).toBe(false)
   })
 
@@ -196,13 +196,14 @@ describe("configuration", () => {
     ).toThrow(/enqueue user/)
   })
 
-  it("requires an authorized approver for native agents", () => {
-    expect(() =>
-      TaskfeedConfigSchema.parse({
-        ...base,
-        approvals: { authorized_users: [], enqueue_users: ["alice"] },
-      }),
-    ).toThrow(/authorized approval user/)
+  it("requires an authorized approver for manual publication only", () => {
+    const config = { ...base, approvals: { authorized_users: [], enqueue_users: ["alice"] } }
+    expect(TaskfeedConfigSchema.safeParse(config).success).toBe(true)
+    expect(TaskfeedConfigSchema.safeParse({ ...config, publication: { enabled: true } }).success).toBe(false)
+    expect(TaskfeedConfigSchema.safeParse({ ...config, publication: { enabled: true },
+      delivery: { mode: "autonomous", reviewer: "review" } }).success).toBe(true)
+    expect(TaskfeedConfigSchema.safeParse({ ...config, publication: { enabled: true },
+      delivery: { mode: "autonomous", reviewer: "build" } }).success).toBe(false)
   })
 
   it("parses an explicit local-only workspace only without publication", () => {
@@ -247,11 +248,9 @@ describe("configuration", () => {
       TaskfeedConfigSchema.parse({ ...base, publication: { enabled: true, draft_pull_request: false } }).publication.draft_pull_request,
     ).toBe(false)
     const parsed = TaskfeedConfigSchema.parse(base)
-    expect(parsed.publication.protected_paths).toContain("**/.env")
-    expect(parsed.publication.protected_paths).toContain(".taskfeed.yaml")
-    expect(parsed.publication.protected_paths).toContain(".taskfeed/config.yaml")
-    expect(parsed.publication.generated_artifacts).toContain("**/dist/**")
-    expect(parsed.publication.max_file_bytes).toBe(1_048_576)
+    expect(parsed.publication.protected_paths).toEqual([])
+    expect(parsed.publication.generated_artifacts).toEqual([])
+    expect(parsed.publication.max_file_bytes).toBeUndefined()
   })
 
   it("parses only credential-free GitHub remotes", () => {

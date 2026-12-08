@@ -160,6 +160,9 @@ export async function loadConfig(input: {
 
   try {
     const document = YAML.parse(source, { schema: "core" })
+    const legacyValidator = document !== null && typeof document === "object" && !Array.isArray(document) &&
+      document.version === 1 && Object.hasOwn(document, "blocker_validation")
+    if (legacyValidator) delete document.blocker_validation
     const config = TaskfeedConfigSchema.parse(document)
     const repository = await discoverRepository(input.runner, input.canonicalDirectory, config.source.repository)
     return {
@@ -172,7 +175,7 @@ export async function loadConfig(input: {
       enqueueUsers: (config.approvals.enqueue_users ?? config.approvals.authorized_users).map((value) =>
         value.toLowerCase(),
       ),
-      ...warning,
+      ...(legacyValidator ? { migrationWarning: [migrationWarning, "blocker_validation was removed. Remove the obsolete setting from .taskfeed.yaml."].filter(Boolean).join(" ") } : warning),
     }
   } catch (error) {
     return {

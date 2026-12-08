@@ -1,5 +1,4 @@
 import { PreAdmissionError, WorkspacePreparationError } from "../core/ports.js"
-import { isCurrentValidationAttempt, validationFence, validationOutcome, validationPending, validationPrompt, validationSupport, validationTask, type ValidationFence } from "./blocker-validation.js"
 import { GitHubError } from "../sources/github/client.js"
 import type {
   CapacityPort,
@@ -35,11 +34,9 @@ import type {
   ResetReport,
   Settings,
   StageProgress,
-  StallStage,
   Workspace,
 } from "../core/types.js"
-import { JobStatusSchema } from "../core/types.js"
-import { stallStageLabel } from "../core/types.js"
+import { JobStatusSchema, stallStageLabel } from "../core/types.js"
 import type { TaskfeedSnapshot } from "../core/types.js"
 import type { ConfigState } from "../config/load.js"
 import type { LoadedConfig } from "../config/load.js"
@@ -52,10 +49,10 @@ import { verifyJobInactive as verifyRemovalInactive, type RemovalVerification } 
 import { processJobControls, Refusal } from "./job-controls.js"
 import { GitHubJobControls } from "./github-job-controls.js"
 import { buildMaintenanceReport, buildResetPreflight } from "./maintenance.js"
-import { currentArtifact, reviewedCommitMatches, type ArtifactState } from "./review-artifacts.js"
+import { currentArtifact, matchesReviewPull, type ArtifactState } from "./review-artifacts.js"
 import { createJob, isTerminal, labelPlan, taskKeyFor, toJobView, transition } from "../core/state.js"
 import { compareByPriority, parsePriority, priorityConflictWarning } from "../core/priority.js"
-import { DecisionError, validateDecision, type ParsedCommand } from "../core/approval.js"
+import { DecisionError, parseApprovalComment, validateDecision, type ParsedCommand } from "../core/approval.js"
 import {
   artifactMarker,
   blockerComment,
@@ -70,13 +67,14 @@ import { buildNativePrompt } from "../executors/native/prompt.js"
 import { workflowObjective } from "../executors/flowgraph/objective.js"
 import { dependencyEvidenceFresh, dependencyQueueReason, evaluateDependencies } from "./dependencies.js"
 import { queueReasons } from "./queue-reasons.js"
-import { evaluateStall } from "./stall.js"
-import { activeExecutionStage, deliveryFingerprint, stallThreshold } from "./stall.js"
+import { activeExecutionStage, deliveryFingerprint, evaluateStall, stallThreshold } from "./stall.js"
 import { PLUGIN_VERSION } from "../version.js"
 import { redact } from "../util/redact.js"
 import { stableHash, uuid } from "../util/ids.js"
 
 const DEFAULT_DECISION_POLL_MS = 60_000
+const PASSIVE_PAUSE_OBSERVATION_MS = 60_000
+const RESUME_ACCEPTANCE_GRACE_MS = 60_000
 const ACTIVE = new Set<JobStatus>(["starting", "running", "paused", "blocked"])
 const DISPATCH_TIMEOUT_MS = 120_000
 const CANCEL_RETRY_MS = 60_000
@@ -85,7 +83,7 @@ const CONTROL_OUTCOME_TTL_MS = 15 * 60_000
 const MAX_WORKSPACE_PREPARATION_FAILURES = 4
 const STALL_CODE = "stage_stalled"
 const STALL_ACTION = "Taskfeed reports a suspected stall and cannot prove liveness: the provider may still be running this work. Capacity, the execution reference and the worktree are retained; Taskfeed does not claim the run stopped and never kills or restarts a slow run. New provider-side progress resumes the job automatically. Use /taskfeed-recover only after the provider proves inactivity, or /taskfeed-cancel to stop it."
-const STALL_DELIVERY_ACTION = "Taskfeed reports a suspected delivery stall and cannot prove liveness: the saved publication/review checkpoints have not advanced. Capacity, the saved completion/publication evidence and the worktree are retained; Taskfeed does not claim the operation stopped and never replays implementation. New delivery checkpoints resume the job automatically; an independent validator may retry the same saved candidate."
+const STALL_DELIVERY_ACTION = "Taskfeed reports a suspected delivery stall and cannot prove liveness: the saved publication/review checkpoints have not advanced. Capacity, the saved completion/publication evidence and the worktree are retained; Taskfeed does not claim the operation stopped and never replays implementation. New delivery checkpoints resume the job automatically."
 
 
 export interface EngineOptions {
@@ -143,6 +141,8 @@ export class TaskfeedEngine {
   private readonly decisionPollAt = new Map<string, number>()
   private readonly approvalReadsThisTick = new Set<string>()
   private readonly externalPollAt = new Map<string, number>()
+  private readonly deliveryPollAt = new Map<string, number>()
+  private readonly passivePausePollAt = new Map<string, number>()
   private readonly decisionPollMs: number
   private preparedHash: string | undefined
   private prepared = false
@@ -151,6 +151,7 @@ export class TaskfeedEngine {
   private readonly labelRetry = new Map<string, { failures: number; retryAt: number }>()
   private readonly blockerRetry = new Map<string, { failures: number; retryAt: number }>()
   private readonly resultRetry = new Map<string, { failures: number; retryAt: number }>()
+  private readonly executionRetry = new Map<string, { failures: number; retryAt: number }>()
   private dispatchCapacityAvailable = false
   private tickPromise: Promise<void> | undefined
   private exclusiveTail: Promise<void> = Promise.resolve()
@@ -218,8 +219,8 @@ export class TaskfeedEngine {
     const failures = Math.min((retries.get(key)?.failures ?? 0) + 1, 16)
     const fallback = this.now() + Math.min(300_000, 5_000 * 2 ** (failures - 1)) +
       Number.parseInt(stableHash(`${key}:${failures}`, 6), 16) % 1_000
-    const retryAt = error instanceof GitHubError && error.retryAt !== undefined
-      ? Math.max(this.now() + 1_000, error.retryAt)
+    const retryAt = error instanceof GitHubError && error.retryAt !== undefined && error.retryAt > this.now()
+      ? error.retryAt
       : fallback
     retries.set(key, { failures, retryAt })
     this.rememberRemoteDeferral(error)
@@ -301,8 +302,8 @@ export class TaskfeedEngine {
             this.addWarning(`Issue #${job.task.issueNumber} belongs to ${job.task.repository}; restore its repository configuration to reconcile it.`)
             return
           }
-          if (validationPending(job)) {
-            await this.observeBlockerValidation(job, loaded.backends)
+          if (this.legacyValidatorPending(job)) {
+            await this.reconcileLegacyValidator(job, loaded.backends)
             return
           }
           if (isTerminal(job.status)) {
@@ -312,7 +313,13 @@ export class TaskfeedEngine {
             }
             return
           }
-          if (this.remoteAvailable() && now >= (this.externalPollAt.get(job.jobID) ?? 0)) {
+          if (this.reviewMayBeActive(job) || (job.status === "awaiting_approval" && job.completion?.headSHA &&
+              job.publication?.status === "published" && loaded.backends.config.config.delivery.mode === "autonomous")) {
+            await this.reconcileDelivery(job, loaded.backends, enabled && !settings.paused)
+            return
+          }
+          const externalDue = this.remoteAvailable() && now >= (this.externalPollAt.get(job.jobID) ?? 0)
+          if (externalDue) {
             const interval = job.status === "awaiting_approval"
               ? Math.min(60_000, config.scheduler.poll_interval_seconds * 1_000)
               : config.scheduler.poll_interval_seconds * 1_000
@@ -322,10 +329,7 @@ export class TaskfeedEngine {
               try {
                 external = await this.reconcileExternalState(job, loaded.backends)
               } catch (error) {
-                if (error instanceof GitHubError && error.retryable) {
-                  this.externalPollAt.delete(job.jobID)
-                  this.rememberRemoteDeferral(error)
-                }
+                this.rememberRemoteDeferral(error)
                 throw error
               }
             })
@@ -337,30 +341,35 @@ export class TaskfeedEngine {
             job.status === "blocked" &&
             job.execution.type === "workflow" &&
             job.gate?.kind === "workflow_human" &&
-            job.gate.status === "open" &&
-            job.gate.pullRequestURL === undefined &&
+            ((job.gate.status === "open" && job.gate.pullRequestURL === undefined) ||
+              (job.gate.status === "stale" && job.blocker?.code === "review_artifact_changed")) &&
             !job.pendingDecision
           ) {
-            await this.recheckWorkflowArtifact(job, loaded.backends)
-          } else if (job.pendingDecision && this.remoteAvailable()) {
+            if (externalDue && this.remoteAvailable()) await this.recheckWorkflowArtifact(job, loaded.backends)
+          } else if (job.pendingDecision) {
             await this.resumePendingDecision(job, loaded.backends)
-          } else if (job.completion && this.remoteAvailable()) {
-            await this.reconcileDeliveryProgress(job, loaded.backends)
+          } else if (job.completion) {
+            if (this.remoteAvailable()) await this.reconcileDeliveryProgress(job, loaded.backends)
             const latest = (await this.options.store.get(job.jobID)) ?? job
-            if (latest.status !== "blocked" || latest.blocker?.code === "capacity_release_unconfirmed" ||
-                (latest.completion?.retryAt !== undefined && latest.completion.retryAt <= now)) {
+            const retryAt = latest.completion?.retryAt
+            const releasePending = latest.blocker?.code === "capacity_release_unconfirmed"
+            const stalled = latest.status === "blocked" && latest.blocker?.code === STALL_CODE
+            const ready = retryAt !== undefined ? retryAt <= now : latest.status !== "blocked" || releasePending
+            if (!stalled && ready && this.remoteAvailable() && (!releasePending || await this.releaseCapacity(latest))) {
               await this.handleSuccessfulCompletion(latest, { state: "completed", ...latest.completion! }, loaded.backends)
-            } else if (enabled && !settings.paused) {
-              await this.startBlockerValidation(latest, loaded.backends)
             }
-          } else if (ACTIVE.has(job.status) && (job.status !== "blocked" || job.capacity)) {
-            await this.reconcileActive(job, loaded.backends, enabled && !settings.paused)
-          } else if (job.status === "failed" && enabled && !settings.paused && job.retryAt !== undefined && job.retryAt <= now && job.attempts < config.limits.max_attempts + job.extraAttemptsUsed) {
-            await this.retry(job.jobID, false, false, false)
-          } else if (job.status === "queued" && enabled && !settings.paused && this.prepared && this.remoteAvailable()) {
-            // Refresh queued dependency evidence even when project capacity is
-            // full, so the queue reason names the actual prerequisite.
-            await this.refreshDependencies(job, loaded.backends, forceDependencyRefresh)
+          } else if (ACTIVE.has(job.status) && (job.status !== "blocked" || job.capacity || job.blocker?.code === "recovery")) {
+            await this.reconcileActive(job, loaded.backends)
+          } else if (job.status === "failed" && enabled && !settings.paused && this.remoteAvailable() &&
+                     job.retryAt !== undefined && job.retryAt <= now && job.attempts < config.limits.max_attempts + job.extraAttemptsUsed &&
+                     this.retryAllowed(this.executionRetry, job.jobID)) {
+            try {
+              await this.retry(job.jobID, false, false, false)
+              this.executionRetry.delete(job.jobID)
+            } catch (error) {
+              this.recordRetry(this.executionRetry, job.jobID, error)
+              throw error
+            }
           }
         })
       }
@@ -381,12 +390,6 @@ export class TaskfeedEngine {
           } catch (error) {
             this.addWarning(`Label check failed for #${job.task.issueNumber}: ${errorMessage(error)}`)
           }
-          if (enabled && !settings.paused && job.status === "blocked" && job.blocker?.code === "stage_stalled") {
-            // The diagnostic comment goes out before this read-only validator
-            // starts; validationPending suppresses comment churn afterwards.
-            const latest = await this.options.store.get(job.jobID)
-            if (latest) await this.isolateJob(latest, () => this.startBlockerValidation(latest, loaded.backends))
-          }
         }
       }
       if (enabled && !settings.paused && this.prepared) {
@@ -396,7 +399,7 @@ export class TaskfeedEngine {
         jobs = await this.options.store.list()
         if (this.hasMeaningfulTransition(beforePollStates, jobs)) this.lastMeaningfulActivityAt = now
         const beforeDispatchStates = jobs.map((job) => ({ jobID: job.jobID, status: job.status }))
-        if (this.remoteAvailable()) await this.dispatchQueued(loaded.backends, jobs, pendingRemoval)
+        if (this.remoteAvailable()) await this.dispatchQueued(loaded.backends, jobs, pendingRemoval, forceDependencyRefresh)
         jobs = await this.options.store.list()
         if (this.hasMeaningfulTransition(beforeDispatchStates, jobs)) this.lastMeaningfulActivityAt = now
       } else {
@@ -406,7 +409,8 @@ export class TaskfeedEngine {
       const beforeDecisionStates = jobs.map((job) => ({ jobID: job.jobID, status: job.status }))
       for (const job of jobs) {
         if (pendingRemoval.has(job.jobID)) continue
-        if (this.remoteAvailable() && job.task.repository === loaded.backends.config.repository && job.status === "awaiting_approval" && job.gate?.status === "open") {
+        if (this.remoteAvailable() && job.task.repository === loaded.backends.config.repository && job.status === "awaiting_approval" && job.gate?.status === "open" &&
+            (config.delivery.mode !== "autonomous" || job.gate.kind === "workflow_human" || job.blocker?.code === "delivery_unavailable")) {
           await this.isolateJob(job, () => this.pollDecisions(job, loaded.backends))
         }
       }
@@ -584,6 +588,7 @@ export class TaskfeedEngine {
     action: ControlRequest["action"]
     jobID?: string
     authorizeExtraAttempt?: boolean
+    refreshExecutionPolicy?: boolean
     requestedBy: string
   }): Promise<ControlRequest> {
     this.assertSchedulerOwner(`request ${input.action}`)
@@ -592,6 +597,7 @@ export class TaskfeedEngine {
       action: input.action,
       ...(input.jobID === undefined ? {} : { jobID: input.jobID }),
       ...(input.authorizeExtraAttempt === undefined ? {} : { authorizeExtraAttempt: input.authorizeExtraAttempt }),
+      ...(input.refreshExecutionPolicy ? { refreshExecutionPolicy: true } : {}),
       at: this.now(),
       requestedBy: input.requestedBy,
       status: "pending",
@@ -610,11 +616,21 @@ export class TaskfeedEngine {
     await processJobControls({
       store: this.options.store,
       isLeader: () => this.options.leader.isLeader(),
+      canAttempt: (control) => this.retryAllowed(this.executionRetry, control.id),
       verify: (control) => this.controlPostcondition(control),
       actions: this.controlActions(),
       onFailure: (control, outcome, message) => {
         this.addWarning(`${control.action} request ${outcome}: ${message}`)
         this.options.logger.warn("control request failed", { action: control.action, jobID: control.jobID, error: message })
+      },
+      recordOutcome: async (control, outcome, message) => {
+        try {
+          await this.options.store.completeControl(control.id, outcome, message)
+          this.executionRetry.delete(control.id)
+        } catch (error) {
+          this.recordRetry(this.executionRetry, control.id, error)
+          this.addWarning(`Could not record ${control.action} outcome: ${errorMessage(error)}`)
+        }
       },
     })
   }
@@ -623,7 +639,8 @@ export class TaskfeedEngine {
     return {
         dispatch: (jobID: string) => this.dispatch(jobID),
         cancel: (jobID: string) => this.cancel(jobID),
-        retry: (jobID: string, authorizeExtraAttempt: boolean) => this.retry(jobID, authorizeExtraAttempt),
+        retry: (jobID: string, authorizeExtraAttempt: boolean, refreshExecutionPolicy?: boolean) =>
+          this.retry(jobID, authorizeExtraAttempt, false, true, refreshExecutionPolicy),
         recover: (jobID: string) => this.recover(jobID),
         recoverOrphan: (jobID: string) => this.recoverOrphan(jobID),
         cleanupWorkspace: (jobID: string) => this.cleanup(jobID),
@@ -658,14 +675,6 @@ export class TaskfeedEngine {
     if (job.status !== "queued" && job.status !== "failed" && job.status !== "blocked") {
       throw new Refusal(`Job ${jobID} is not dispatchable from ${job.status}`)
     }
-    if (job.status !== "queued") {
-      await this.retry(jobID)
-      if ((await this.options.store.get(jobID))?.status !== "queued") return
-    }
-    const refreshed = await this.refreshDependencies((await this.options.store.get(jobID))!, backend, true)
-    if (refreshed.dependencies?.blockers.length) {
-      throw new Refusal(dependencyQueueReason(refreshed.dependencies))
-    }
     const active = (await this.options.store.list()).filter(
       (item) => item.jobID !== job.jobID && item.capacity !== null && !isTerminal(item.status),
     )
@@ -676,8 +685,16 @@ export class TaskfeedEngine {
           .join(", ")}`,
       )
     }
-    const updated = await this.options.store.get(jobID)
-    if (updated && !(await this.dispatchOne(updated, backend))) {
+    if (!await this.hasDispatchCapacity(active.length, backend.config.config.scheduler.concurrency, jobID)) {
+      throw new Refusal("The job remains queued for execution capacity")
+    }
+    if (job.status !== "queued") {
+      await this.retry(jobID)
+      if ((await this.options.store.get(jobID))?.status !== "queued") return
+    }
+    const updated = await this.refreshDependencies((await this.options.store.get(jobID))!, backend, true)
+    if (updated.dependencies?.blockers.length) throw new Refusal(dependencyQueueReason(updated.dependencies))
+    if (!(await this.dispatchOne(updated, backend))) {
       const current = await this.options.store.get(jobID)
       if (current?.dependencies?.blockers.length) throw new Refusal(dependencyQueueReason(current.dependencies))
       throw new Refusal(current?.blocker?.message ?? "The job remains queued for execution capacity")
@@ -693,10 +710,15 @@ export class TaskfeedEngine {
     const backend = this.backend
     if (!backend) throw new Error("Taskfeed configuration is not ready")
 
-    if (validationPending(job)) {
-      await this.observeBlockerValidation(job, backend, true)
+    if (this.reviewMayBeActive(job)) {
+      await this.observeIntegrationReview(job, backend, true)
+      job = (await this.options.store.get(jobID)) ?? job
+      if (this.reviewMayBeActive(job)) throw new Refusal("The reviewer may still be active. Capacity is retained.")
+    }
+    if (this.legacyValidatorPending(job)) {
+      await this.reconcileLegacyValidator(job, backend, true)
       job = (await this.options.store.get(jobID))!
-      if (validationPending(job)) throw new Refusal("The validator has not confirmed that its session stopped; capacity is retained")
+      if (this.legacyValidatorPending(job)) throw new Refusal("The validator has not confirmed that its session stopped; capacity is retained")
     }
 
     if (job.execution.type === "workflow" && job.pendingDecision?.admission?.kind === "workflow_rework") {
@@ -778,6 +800,8 @@ export class TaskfeedEngine {
           const result = await withTimeout(
             executor.cancel({
               jobID: job.jobID,
+              attempt: job.launchAttempt ?? job.attempts,
+              rootSessionID: reference.rootSessionID,
               sessionID: reference.sessionID,
               runID: reference.runID,
               workspaceDirectory: job.workspace?.directory,
@@ -795,6 +819,8 @@ export class TaskfeedEngine {
           observation = await withTimeout(
             executor.inspect({
               jobID: job.jobID,
+              attempt: job.launchAttempt ?? job.attempts,
+              rootSessionID: reference.rootSessionID,
               sessionID: reference.sessionID,
               runID: reference.runID,
               promptMessageID: reference.promptMessageID,
@@ -917,6 +943,13 @@ export class TaskfeedEngine {
       job = (await this.options.store.get(jobID))!
       if (job.status === "completed" || job.status === "awaiting_approval" || job.externalOutcome) return
     }
+    if (job.status === "awaiting_approval" && job.publication?.status === "published" &&
+        this.backend?.config.config.delivery.mode === "autonomous") {
+      this.deliveryPollAt.delete(jobID)
+      const settings = await this.options.store.settings()
+      await this.reconcileDelivery(job, this.backend, (settings.enabledOverride ?? this.backend.config.config.scheduler.enabled) && !settings.paused)
+      return
+    }
     if (job.status === "paused" && job.execution.type === "workflow") {
       await this.resumeWorkflow(jobID)
       return
@@ -933,7 +966,10 @@ export class TaskfeedEngine {
     await this.retry(jobID, false, true)
   }
 
-  async retry(jobID: string, authorizeExtraAttempt = false, continueExistingWork = false, manual = true): Promise<void> {
+  async retry(
+    jobID: string, authorizeExtraAttempt = false, _continueExistingWork = false, manual = true,
+    _refreshExecutionPolicy = false,
+  ): Promise<void> {
     this.assertSchedulerOwner("retry a job")
     await this.requireLeader("retry a job")
     let job = await this.options.store.get(jobID)
@@ -950,64 +986,30 @@ export class TaskfeedEngine {
     if (job.status !== "failed" && job.status !== "blocked" && job.status !== "cancelled") {
       throw new Refusal(`Issue #${job.task.issueNumber} cannot be retried from ${job.status}`)
     }
-    if (validationPending(job)) throw new Refusal("Wait for the independent validator to finish or cancel its session first")
-    if (job.status !== "cancelled" && await this.reconcileExternalState(job, backend)) return
+    if (this.legacyValidatorPending(job)) throw new Refusal("Wait for the independent validator to finish or cancel its session first")
+    // Automatic pre-admission retries only requeue local work. Remote
+    // verification stays at the polling boundary and at actual dispatch.
+    if (manual && job.status !== "cancelled" && await this.reconcileExternalState(job, backend)) return
     if (job.status === "cancelled" && (await backend.source.getIssueState(job.task)).state !== "open") {
       throw new Refusal("Reopen the GitHub issue before retrying this job.")
     }
-    if (job.status === "blocked" && job.gate?.kind === "workflow_human" && job.gate.status === "open" && !job.pendingDecision) {
+    const routeRetry = job.status === "blocked" && job.execution.type === "workflow" && job.blocker?.code === "workflow_route"
+    if (!routeRetry && job.status === "blocked" && job.gate?.kind === "workflow_human" && job.gate.status === "open" && !job.pendingDecision) {
       await this.recheckWorkflowArtifact(job, backend)
       await this.requirePublicationOutcome(jobID)
       return
     }
-    if (job.status !== "cancelled" && !job.completion && (job.executionRef || job.capacity?.state === "ambiguous" || job.launch === "admitting")) {
+    if (!routeRetry && job.status !== "cancelled" && !job.completion && (job.executionRef || job.capacity?.state === "ambiguous" || job.launch === "admitting")) {
       await this.recover(jobID)
       job = (await this.options.store.get(jobID))!
       if (job.status === "awaiting_approval" || job.status === "completed") return
     }
-    if (job.completion && job.status !== "cancelled") {
-      const state = job.workspace && await backend.workspace.state(job.workspace)
-      const candidate = job.completion.headSHA
-      if (candidate && state?.clean && state.headSHA && state.headSHA !== candidate && manual && !continueExistingWork) {
-        const headSHA = state.headSHA
-        const directory = job.workspace?.directory
-        if (!/^[0-9a-f]{40}$/u.test(headSHA)) throw new Refusal("The assigned worktree has no valid candidate commit")
-        const at = this.now()
-        job = await this.options.store.mutate(jobID, (current) => {
-          if (current.capacity || current.pendingDecision || current.launch === "admitting" ||
-              current.completion?.headSHA !== candidate || current.workspace?.directory !== directory ||
-              !["failed", "blocked"].includes(current.status)) {
-            throw new Refusal("Reconcile execution and pending decisions before validating a replacement candidate")
-          }
-          return {
-            ...current,
-            candidateHistory: [...(current.candidateHistory ?? []), {
-              at, completion: current.completion, gate: current.gate, publication: current.publication,
-            }],
-            completion: {
-              headSHA,
-              summary: "A maintainer requested review of a replacement commit in the assigned worktree.",
-              evidence: [{ kind: "commit", value: headSHA }],
-              // A due checkpoint lets the scheduler continue if interrupted before publication.
-              retryAt: at,
-            },
-            gate: current.gate ? { ...current.gate, status: "stale" } : null,
-            updatedAt: at,
-          }
-        })
-      }
-      const publishSaved = continueExistingWork
-        ? state?.clean && (!candidate || state.headSHA === candidate)
-        : candidate || state?.clean
-      if (publishSaved) {
-        await this.rebaselineDeliveryAttempt(job, backend)
-        job = (await this.options.store.get(jobID)) ?? job
-        await this.handleSuccessfulCompletion(job, { state: "completed", ...job.completion! }, backend)
-        await this.requirePublicationOutcome(jobID)
-        return
-      }
-      if (!state?.exists) throw new Refusal("Restore the assigned worktree before retrying execution")
+    if (!routeRetry && job.completion && job.status !== "cancelled") {
+      await this.handleSuccessfulCompletion(job, { state: "completed", ...job.completion }, backend)
+      await this.requirePublicationOutcome(jobID)
+      return
     }
+    const routeObservation = routeRetry ? await this.inspectRouteForRetry(job, backend) : undefined
     if (!(await this.releaseCapacity(job))) {
       throw new Refusal("Taskfeed cannot confirm release of the previous execution capacity")
     }
@@ -1021,8 +1023,16 @@ export class TaskfeedEngine {
         ? `The one authorized extra attempt was already used. Increase limits.max_attempts to continue.`
         : `Attempt limit ${limit} reached. Increase limits.max_attempts or authorize one extra attempt from the TUI.`)
     }
-    await this.options.store.mutate(jobID, (current) =>
-      transition(current, "queued", "Retry queued in the assigned worktree", this.now(), {
+    if (routeRetry) await this.requireLeader("retry a workflow route")
+    await this.options.store.mutate(jobID, (current) => {
+      if (routeRetry && (current.revision !== job.revision || current.attempts !== job.attempts ||
+          current.blocker?.code !== "workflow_route" || current.executionRef?.runID !== job.executionRef?.runID ||
+          current.executionRef?.runRevision !== job.executionRef?.runRevision ||
+          current.workspace?.directory !== job.workspace?.directory || current.capacity || current.pendingDecision ||
+          current.cancellation || current.completion || current.launch === "admitting")) {
+        throw new Refusal("The job changed while verifying the previous Flowgraph execution")
+      }
+      return transition(current, "queued", "Retry queued in the assigned worktree", this.now(), {
         ...this.retireExecution(current),
         dependencies: undefined,
         blocker: null,
@@ -1033,13 +1043,71 @@ export class TaskfeedEngine {
         completion: undefined,
         recovery: current.workspace ? {
           reason: current.blocker?.message ?? current.recovery?.reason ?? `Previous execution was ${current.status}`,
-          summary: current.completion?.summary ?? current.recovery?.summary,
+          summary: routeObservation?.summary ?? current.completion?.summary ?? current.recovery?.summary,
         } : undefined,
         externalOutcome: undefined,
         ...(current.externalOutcome !== undefined ? { resultCommentID: undefined } : {}),
         ...(overLimit ? { extraAttemptsUsed: current.extraAttemptsUsed + 1 } : {}),
-      }),
-    )
+      })
+    })
+  }
+
+  async adoptCandidate(jobID: string, expectedHeadSHA: string, candidateSHA: string): Promise<void> {
+    await this.exclusive(async () => {
+      this.assertSchedulerOwner("adopt a candidate")
+      await this.requireLeader("adopt a candidate")
+      const backend = await this.requireBackend()
+      const job = await this.options.store.get(jobID)
+      if (!/^[0-9a-f]{40}$/u.test(candidateSHA) || expectedHeadSHA === candidateSHA ||
+          !job?.workspace || job.completion?.headSHA !== expectedHeadSHA ||
+          job.task.repository !== backend.config.repository || !["awaiting_approval", "blocked", "failed"].includes(job.status) ||
+          job.capacity || job.cancellation || job.pendingDecision || job.launch || this.legacyValidatorPending(job) ||
+          await this.projectCapacitySlot(jobID)) {
+        throw new Refusal("The job does not own the expected inactive candidate")
+      }
+      const state = await backend.workspace.state(job.workspace)
+      if (!state.exists || state.headSHA !== candidateSHA || (state.trackedDirtyFiles ?? state.dirtyFiles).length) {
+        throw new Refusal("The assigned worktree must be at the replacement commit with no tracked changes")
+      }
+      await this.requireLeader("adopt a candidate")
+      await this.options.store.mutate(jobID, (current) => {
+        if (current.revision !== job.revision || current.completion?.headSHA !== expectedHeadSHA ||
+            current.capacity || current.pendingDecision || current.cancellation || current.launch || this.reviewMayBeActive(current)) {
+          throw new Refusal("The job changed before its candidate could be adopted")
+        }
+        return transition(current, "blocked", "Replacement commit recorded for publication", this.now(), {
+          candidateHistory: [...(current.candidateHistory ?? []), {
+            at: this.now(), completion: current.completion, gate: current.gate, publication: current.publication,
+          }],
+          completion: { headSHA: candidateSHA, summary: "Maintainer adopted a replacement commit", evidence: [{ kind: "commit", value: candidateSHA }], retryAt: this.now() },
+          gate: current.gate ? { ...current.gate, status: "stale" } : null,
+          integrationReview: undefined,
+          blocker: null, lastError: undefined,
+        })
+      })
+    })
+  }
+
+  private async inspectRouteForRetry(job: Job, backend: ReadyBackends): Promise<ExecutionObservation> {
+    const ref = job.executionRef
+    if (!ref?.runID || !job.workspace || job.pendingDecision || job.cancellation || job.completion || job.launch === "admitting") {
+      throw new Refusal("Reconcile the recorded Flowgraph execution and pending work before retrying this route")
+    }
+    const observation = await withTimeout(this.executorFor(backend, job).inspect({
+      jobID: job.jobID,
+      attempt: job.launchAttempt ?? job.attempts,
+      runID: ref.runID,
+      rootSessionID: ref.rootSessionID,
+      workspaceDirectory: job.workspace.directory,
+    }), PROVIDER_TIMEOUT_MS, "Previous Flowgraph execution inspection")
+    const inactive = observation.state === "blocked"
+      ? observation.error?.code === "workflow_route" && observation.inactive === true
+      : this.provesInactive(observation)
+    if (!inactive || observation.runID !== ref.runID || observation.runRevision === undefined ||
+        observation.runRevision < (ref.runRevision ?? 0)) {
+      throw new Refusal(`Taskfeed could not verify that the previous Flowgraph execution is inactive (${observation.error?.message ?? observation.state})`)
+    }
+    return observation
   }
 
   private retireExecution(job: Job): Partial<Job> {
@@ -1047,7 +1115,7 @@ export class TaskfeedEngine {
       capacity: null,
       cancellation: null,
       executionRef: null,
-      launch: undefined,
+      launch: undefined, launchAttempt: undefined,
       executionHistory: job.executionRef ? [...job.executionHistory, job.executionRef].slice(-20) : job.executionHistory,
       pendingDecision: null,
       gate: job.gate?.status === "open" ? { ...job.gate, status: "stale" } : job.gate,
@@ -1065,7 +1133,8 @@ export class TaskfeedEngine {
     await this.requireLeader("recover a job")
     let job = await this.options.store.get(jobID)
     if (!job) throw new Refusal("Taskfeed job not found")
-    if (validationPending(job)) throw new Refusal("The independent validator is still being reconciled")
+    if (job.blocker?.code === "workflow_route") throw new Refusal(job.blocker.action ?? "This workflow route has no continuation")
+    if (this.legacyValidatorPending(job)) throw new Refusal("The independent validator is still being reconciled")
     if (!["failed", "blocked", "starting", "running"].includes(job.status)) {
       throw new Refusal(`Issue #${job.task.issueNumber} cannot be recovered from ${job.status}`)
     }
@@ -1073,8 +1142,6 @@ export class TaskfeedEngine {
     if (!backend) throw new Refusal("Taskfeed configuration is not ready")
     if (await this.reconcileExternalState(job, backend)) return
     if (job.completion) {
-      await this.rebaselineDeliveryAttempt(job, backend)
-      job = (await this.options.store.get(jobID)) ?? job
       await this.handleSuccessfulCompletion(job, { state: "completed", ...job.completion }, backend)
       await this.requirePublicationOutcome(jobID)
       return
@@ -1084,6 +1151,12 @@ export class TaskfeedEngine {
     const target = await this.recoveryObservation(job, backend, executor)
     job = target.job
     const observation = target.observation
+    if (observation.state === "blocked" && observation.interruptedRevision !== undefined &&
+        (observation.error?.code === "node_interrupted" || (observation.error?.code === "recovery" && observation.inactive))) {
+      if (job.status !== "blocked") await this.handleObservation(job, observation, backend)
+      await this.resumeWorkflow(job.jobID)
+      return
+    }
     if (observation.state === "awaiting_approval" && observation.gate && job.execution.type === "workflow") {
       await this.handleObservation(job, observation, backend)
       await this.requirePublicationOutcome(jobID)
@@ -1123,6 +1196,8 @@ export class TaskfeedEngine {
       if (!ref) throw new Refusal("Taskfeed cannot prove whether execution was admitted. Restore provider access and reconcile the original execution.")
       const inspect = (reference: ExecutionRef) => withTimeout(executor.inspect({
         jobID: job.jobID,
+        attempt: job.launchAttempt ?? job.attempts,
+        rootSessionID: reference.rootSessionID,
         sessionID: reference.sessionID,
         runID: reference.runID,
         promptMessageID: reference.promptMessageID,
@@ -1130,7 +1205,7 @@ export class TaskfeedEngine {
       }), PROVIDER_TIMEOUT_MS, "Execution inspection")
       let observation = await inspect(ref)
       if (observation.error?.code === "session_missing" && ref.sessionID && job.workspace) {
-        const input = { jobID: job.jobID, workspace: job.workspace, attempt: job.attempts }
+        const input = { jobID: job.jobID, workspace: job.workspace, attempt: job.launchAttempt ?? job.attempts }
         const found = await withTimeout(executor.recover?.(input) ?? Promise.resolve(undefined), PROVIDER_TIMEOUT_MS, "Session discovery")
         if (found && found.sessionID !== ref.sessionID && found.promptMessageID) {
           const previous = ref
@@ -1146,7 +1221,7 @@ export class TaskfeedEngine {
       }
       if (observation.error?.code === "run_missing" && job.workspace && executor.recover) {
         const discovered = await withTimeout(executor.recover({
-          jobID: job.jobID, workspace: job.workspace, attempt: job.attempts,
+          jobID: job.jobID, workspace: job.workspace, attempt: job.launchAttempt ?? job.attempts,
         }), PROVIDER_TIMEOUT_MS, "Flowgraph run discovery")
         if (discovered?.runID && discovered.runID !== ref.runID) {
           const previous = ref
@@ -1186,7 +1261,7 @@ export class TaskfeedEngine {
           jobID: job.jobID,
           sessionID: reference.sessionID,
           workspace: job.workspace,
-          attempt: job.attempts,
+          attempt: job.launchAttempt ?? job.attempts,
         }),
         PROVIDER_TIMEOUT_MS,
         "Orphan inspection",
@@ -1203,7 +1278,7 @@ export class TaskfeedEngine {
         ? [...current.executionHistory, current.executionRef].slice(-20)
         : current.executionHistory
       return transition(current, "failed", "Manual orphan recovery accepted by developer", this.now(), {
-        launch: undefined,
+        launch: undefined, launchAttempt: undefined,
         capacity: null,
         cancellation: null,
         executionRef: null,
@@ -1248,7 +1323,7 @@ export class TaskfeedEngine {
       for (const warning of warnings) this.addWarning(warning)
       return { removed: true, capacityReleased, warnings }
     }
-    if (validationPending(job)) throw new Refusal("Cancel or reconcile the independent validator before deleting this job")
+    if (this.legacyValidatorPending(job)) throw new Refusal("Cancel or reconcile the independent validator before deleting this job")
     if (job.status === "awaiting_approval") {
       throw new Error("Refusing to delete a job awaiting review; cancel it first so its gate is closed explicitly.")
     }
@@ -1483,7 +1558,7 @@ export class TaskfeedEngine {
     backend: ReadyBackends | undefined,
     strict: boolean,
   ): Promise<RemovalVerification> {
-    if (validationPending(job)) return { active: true, ambiguous: true, verifiedInactive: false, reason: "The independent validator is still being reconciled" }
+    if (this.legacyValidatorPending(job) || this.reviewMayBeActive(job)) return { active: true, ambiguous: true, verifiedInactive: false, reason: "The independent validator is still being reconciled" }
     return verifyRemovalInactive({
       job,
       backend,
@@ -1595,23 +1670,42 @@ export class TaskfeedEngine {
     })
   }
 
-  async resumeWorkflow(jobID: string, automaticRevision?: number): Promise<void> {
+  async resumeWorkflow(jobID: string): Promise<void> {
     this.assertSchedulerOwner("resume a workflow")
     await this.requireLeader("resume a workflow")
     let job = await this.options.store.get(jobID)
     if (job?.execution.type !== "workflow" || !job.executionRef || !["paused", "blocked"].includes(job.status)) {
       throw new Refusal("The job has no paused or blocked Flowgraph execution")
     }
+    if (job.pendingDecision) throw new Refusal("Review feedback is pending; Taskfeed will preserve and reconcile that decision before resuming")
+    if (job.blocker?.code === "workflow_route") {
+      throw new Refusal(job.blocker.action ?? "This workflow route has no continuation")
+    }
     const backend = this.backend
     if (!backend || job.task.repository !== backend.config.repository) throw new Refusal("Restore the configured repository to resume this job")
     const executor = this.executorFor(backend, job)
     if (!executor.resume) throw new Refusal("This job does not support workflow resume")
-    const reference = { jobID, runID: job.executionRef.runID, workspaceDirectory: job.workspace?.directory }
+    const reference = { jobID, attempt: job.launchAttempt ?? job.attempts, rootSessionID: job.executionRef.rootSessionID, runID: job.executionRef.runID, workspaceDirectory: job.workspace?.directory }
     const before = await withTimeout(executor.inspect(reference), PROVIDER_TIMEOUT_MS, "Workflow inspection")
-    if (before.state !== "paused" && !before.resumable) {
-      throw new Refusal(before.error?.message ?? `Workflow is ${before.state} and cannot safely resume`)
+    const resumablePause = before.state === "paused" && before.resumable !== false
+    const resumableInterruption = before.state === "blocked" && before.resumable === true && before.interruptedRevision !== undefined
+    if (!resumablePause && !resumableInterruption) {
+      if (before.state === "blocked" && before.error?.code === "flowgraph_unavailable") {
+        throw new Refusal("Flowgraph is temporarily unavailable; the paused job remains unchanged")
+      }
+      if (before.state === "paused" && before.resumable === false) {
+        const message = before.error?.message ?? "Flowgraph reports that this paused run cannot be resumed"
+        await this.settle(job, "blocked", message, {
+          blocker: { code: "workflow_not_resumable", message, at: this.now(), action: "Inspect the Flowgraph run and use its supported recovery path." },
+          lastError: message,
+        })
+      } else {
+        await this.handleObservation(job, before, backend)
+      }
+      if (["starting", "running", "awaiting_approval", "completed", "failed", "cancelled"].includes(before.state)) return
+      throw new Refusal(before.error?.message ?? `Flowgraph is ${before.state} and cannot safely resume`)
     }
-    if (automaticRevision !== undefined && before.interruptedRevision !== automaticRevision) return
+    const hadCapacity = job.capacity !== null
     if (!job.capacity) {
       const active = (await this.options.store.list()).filter((item) => item.capacity && !isTerminal(item.status)).length
       if (active >= backend.config.config.scheduler.concurrency || !(await this.acquire(job, "active"))) {
@@ -1622,18 +1716,70 @@ export class TaskfeedEngine {
     if (!(await this.options.leader.isLeader())) throw new Refusal("The scheduler lease changed before workflow resume")
     try {
       await withTimeout(executor.resume({
-        ...reference, interruptedRevision: before.interruptedRevision,
+        ...reference,
+        ...(before.interruptedRevision === undefined ? {} : { interruptedRevision: before.interruptedRevision }),
+        verifyAdmission: async () => {
+          await this.requireLeader("resume a workflow")
+          const current = await this.options.store.get(jobID)
+          const capacity = job.capacity
+          if (!current || !capacity || !["paused", "blocked"].includes(current.status) ||
+              current.attempts !== job.attempts || current.executionRef?.runID !== reference.runID ||
+              current.workspace?.directory !== reference.workspaceDirectory || current.cancellation ||
+              current.pendingDecision || current.capacity?.token !== capacity.token ||
+              current.capacity.generation !== capacity.generation) {
+            throw new PreAdmissionError("Workflow resume no longer matches the live Taskfeed job, review decision or capacity reservation")
+          }
+          const owned = await this.options.capacity.heartbeat({
+            projectKey: this.options.projectKey,
+            jobID,
+            token: capacity.token,
+            generation: capacity.generation,
+          })
+          if (!owned || !(await this.options.leader.isLeader())) {
+            throw new PreAdmissionError("Scheduler ownership or execution capacity changed before workflow resume")
+          }
+        },
       }), PROVIDER_TIMEOUT_MS, "Workflow resume")
     } catch (error) {
-      await this.markAmbiguous(job)
+      const current = (await this.options.store.get(jobID)) ?? job
+      if (error instanceof PreAdmissionError) {
+        const latest = await withTimeout(executor.inspect(reference), PROVIDER_TIMEOUT_MS, "Workflow resume reconciliation").catch(() => undefined)
+        if (latest) {
+          await this.handleObservation(current, latest, backend)
+          if (["starting", "running", "awaiting_approval", "completed", "failed", "cancelled"].includes(latest.state)) return
+        } else if (current.capacity) {
+          await this.markAmbiguous(current)
+        }
+        if (!hadCapacity && latest?.state === "paused") {
+          const refreshed = (await this.options.store.get(jobID)) ?? current
+          await this.releaseCapacity(refreshed)
+        }
+        throw new Refusal(error.message)
+      }
+      await this.markAmbiguous(current)
+      await this.options.store.mutate(jobID, (value) => {
+        if (!value.capacity || value.attempts !== job.attempts || value.executionRef?.runID !== reference.runID) return value
+        const message = "Flowgraph resume response is uncertain; Taskfeed is reconciling the existing run and retaining capacity"
+        const blocker = { code: "workflow_resume_pending", message, at: this.now(), action: "Wait for Flowgraph status to reconcile. Taskfeed will not start another attempt." }
+        return value.status === "blocked"
+          ? { ...value, capacity: { ...value.capacity, state: "ambiguous" }, blocker, lastError: message, updatedAt: this.now() }
+          : transition(value, "blocked", message, this.now(), {
+              capacity: { ...value.capacity, state: "ambiguous" }, blocker, lastError: message,
+            })
+      })
       throw error
     }
-    const after = await withTimeout(executor.inspect(reference), PROVIDER_TIMEOUT_MS, "Workflow resume verification")
-    if (after.state === "paused" || after.state === "blocked" || after.state === "unknown") {
-      await this.handleObservation(job, after, backend)
-      throw new Refusal(after.error?.message ?? `Flowgraph has not confirmed resume (${after.state})`)
-    }
-    await this.handleObservation(job, after, backend)
+    await this.options.store.mutate(jobID, (current) => {
+      if (!current.capacity || !job.capacity || current.capacity.token !== job.capacity.token ||
+          current.capacity.generation !== job.capacity.generation || current.attempts !== job.attempts ||
+          current.executionRef?.runID !== reference.runID || !["paused", "blocked"].includes(current.status)) return current
+      const message = "Flowgraph accepted resume; waiting for provider progress"
+      return transition(current, "running", message, this.now(), {
+        executionRef: current.executionRef ? { ...current.executionRef, lastObservedAt: this.now() } : current.executionRef,
+        blocker: { code: "workflow_resume_pending", message, at: this.now(), action: "Taskfeed is reconciling the existing checkpoint; no new attempt was started." },
+        lastError: undefined,
+      })
+    })
   }
 
   private addWarning(message: string): void {
@@ -1684,6 +1830,7 @@ export class TaskfeedEngine {
       this.warnings = this.warnings.filter((item) => !item.startsWith("Taskfeed could not prepare"))
       return true
     } catch (error) {
+      this.rememberRemoteDeferral(error)
       this.preparedHash = backend.config.contentHash
       this.prepared = false
       this.prepareRetryAt = this.now() + 30_000
@@ -1723,7 +1870,7 @@ export class TaskfeedEngine {
     if (
       isTerminal(job.status) ||
       job.status === "failed" ||
-      (job.status === "awaiting_approval" && !job.pendingDecision?.admission)
+      (job.status === "awaiting_approval" && !job.pendingDecision?.admission && !this.reviewMayBeActive(job))
     ) {
       await this.releaseCapacity(job)
       return
@@ -1745,7 +1892,7 @@ export class TaskfeedEngine {
     )
   }
 
-  private async reconcileActive(job: Job, backend: ReadyBackends, allowRecovery = false): Promise<void> {
+  private async reconcileActive(job: Job, backend: ReadyBackends): Promise<void> {
     if (job.status === "starting" && job.launch === "preparing" && !job.executionRef) {
       if (!(await this.releaseCapacity(job))) return
       // The attempt is only incremented at admission, so a crash while
@@ -1753,12 +1900,15 @@ export class TaskfeedEngine {
       // workspace plan, if any, is kept for the next dispatch to recover from.
       await this.options.store.mutate(job.jobID, (current) =>
         transition(current, "queued", "Recovered before execution admission", this.now(), {
-          capacity: null, launch: undefined,
+          capacity: null, launch: undefined, launchAttempt: undefined,
         }),
       )
       return
     }
-    if (job.status === "paused" && !job.capacity && !job.cancellation) return
+    if ((job.status === "paused" || job.blocker?.code === "recovery") && !job.capacity && !job.cancellation) {
+      await this.observeUnreservedPaused(job, backend)
+      return
+    }
     if (!job.capacity) {
       const slot = await this.acquire(job, "active", true)
       if (!slot) {
@@ -1799,45 +1949,50 @@ export class TaskfeedEngine {
       await this.resumePendingDecision(job, backend)
       return
     }
-    if (!job.executionRef) {
+    if (!job.executionRef || job.launchAttempt !== undefined) {
+      if (!this.retryAllowed(this.executionRetry, job.jobID)) return
       const recovered = await withTimeout(
-        this.executorFor(backend, job).recover?.({
-          jobID: job.jobID,
-          workspace,
-          attempt: job.attempts,
-        }) ?? Promise.resolve(undefined),
+        this.executorFor(backend, job).recover?.({ jobID: job.jobID, workspace,
+          attempt: job.launchAttempt ?? job.attempts }) ?? Promise.resolve(undefined),
         PROVIDER_TIMEOUT_MS,
         "Execution recovery",
       ).catch((error) => {
         this.addWarning(`Recovery failed for ${job.taskKey}: ${errorMessage(error)}`)
         return undefined
       })
-      if (!recovered) {
+      const accepted = recovered && (job.launchAttempt === undefined || recovered.runID || recovered.promptMessageID)
+      if (!accepted) {
+        this.recordRetry(this.executionRetry, job.jobID, Error("Original execution not found"))
         await this.blockAmbiguous(job, {
-          code: "execution_ambiguous",
-          message: "Taskfeed cannot prove whether the previous execution was admitted",
-          action: "Inspect the workspace and native sessions, then explicitly retry or cancel.",
+          code: "execution_ambiguous", message: "Taskfeed cannot prove whether the previous execution was admitted",
+          action: "Restore provider access and reconcile the original request. Capacity stays reserved.",
         })
         return
       }
-      job = await this.options.store.mutate(job.jobID, (current) =>
-        transition(current, "running", "Recovered existing execution reference", this.now(), {
-          launch: undefined,
-          executionRef: {
-            mode: current.execution.type,
-            ...recovered,
-            startedAt: current.executionRef?.startedAt ?? this.now(),
-            lastObservedAt: this.now(),
-          },
-        }),
-      )
+      this.executionRetry.delete(job.jobID)
+      const prior = job
+      job = await this.options.store.mutate(job.jobID, (current) => {
+        if (current.launchAttempt !== prior.launchAttempt || current.capacity?.token !== prior.capacity?.token) {
+          throw new Refusal("Admission changed while recovering the original execution")
+        }
+        return transition(current, "running", "Recovered existing execution reference", this.now(), {
+          attempts: current.launchAttempt ?? current.attempts,
+          launch: undefined, launchAttempt: undefined, preparationFailures: undefined,
+          executionRef: { mode: current.execution.type, ...recovered,
+            startedAt: current.executionRef?.startedAt ?? this.now(), lastObservedAt: this.now() },
+        })
+      })
     }
     const executor = this.executorFor(backend, job)
-    const timeoutMs = backend.config.config.limits.execution_timeout_seconds * 1_000
-    const timedOut = job.startedAt !== undefined && this.now() - job.startedAt > timeoutMs
-    if (!timedOut && !job.executionRef?.promptMessageID && executor.submit && job.executionRef && !job.cancellation && job.status !== "blocked") {
-      const task = await this.loadTask(job, backend)
-      if (!task) return
+    const timeoutMs = backend.config.config.limits.native_execution_timeout_seconds * 1_000
+    const nativeTimedOut = executor.mode === "agent" && job.startedAt !== undefined && this.now() - job.startedAt > timeoutMs
+    if (!nativeTimedOut && !job.executionRef?.promptMessageID && executor.mode === "agent" && executor.submit && job.executionRef && !job.cancellation && job.status !== "blocked") {
+      if (!this.remoteAvailable() || !this.retryAllowed(this.executionRetry, job.jobID)) return
+      const task = await this.loadTask(job, backend).catch((error) => {
+        this.recordRetry(this.executionRetry, job.jobID, error)
+        throw error
+      })
+      this.executionRetry.delete(job.jobID)
       if (!(await this.options.leader.isLeader())) return
       const requestID = this.nativeRequestID(job.jobID, job.attempts, "primary")
       let admitted: { promptMessageID?: string }
@@ -1850,7 +2005,7 @@ export class TaskfeedEngine {
             sessionID: job.executionRef.sessionID,
             prompt: this.promptFor(job, task, backend.config.config),
             requestID,
-            attempt: job.attempts,
+            attempt: job.launchAttempt ?? job.attempts,
             verifyAdmission: () => this.verifyAdmission(job),
           }),
           PROVIDER_TIMEOUT_MS,
@@ -1881,6 +2036,8 @@ export class TaskfeedEngine {
       observation = await withTimeout(
         executor.inspect({
           jobID: job.jobID,
+          attempt: job.launchAttempt ?? job.attempts,
+          rootSessionID: job.executionRef?.rootSessionID,
           sessionID: job.executionRef?.sessionID,
           runID: job.executionRef?.runID,
           promptMessageID: job.executionRef?.promptMessageID,
@@ -1890,7 +2047,7 @@ export class TaskfeedEngine {
         "Execution inspection",
       )
     } catch (error) {
-      if (timedOut) {
+      if (nativeTimedOut) {
         await this.blockTimedOut(job, "unknown", `Execution timed out and the provider could not be inspected: ${errorMessage(error)}`)
         return
       }
@@ -1915,37 +2072,8 @@ export class TaskfeedEngine {
       }
       return
     }
-    // Execution state is inspected before timeout handling: a finished, failed,
-    // interrupted or cancelled execution must be reconciled even after timeout.
-    if (!timedOut) {
-      if (allowRecovery && job.executionContext && job.status === "blocked" &&
-          observation.interruptedRevision !== undefined && observation.runID &&
-          !job.pendingDecision && job.capacity && !job.cancellation) {
-        const { runID, interruptedRevision: revision } = observation
-        const saved = job.interruptedRecovery?.runID === runID ? job.interruptedRecovery : undefined
-        const attempts = saved?.attempts ?? 0
-        if (saved?.revision !== revision && attempts < 2) {
-          const outcome = await this.options.store.mutate(job.jobID, (current) => ({
-            ...current, interruptedRecovery: { runID, revision, attempts: attempts + 1 },
-          }))
-          try {
-            await this.resumeWorkflow(outcome.jobID, revision)
-            return
-          } catch (error) {
-            this.addWarning(`Interrupted Flowgraph checkpoint for #${job.task.issueNumber} could not resume: ${errorMessage(error)}`)
-            return
-          }
-        }
-        observation = {
-          ...observation,
-          error: {
-            code: "node_interrupted",
-            message: observation.error?.message ?? "The workflow is waiting on an interrupted node",
-            action: `Taskfeed recorded ${attempts} automatic recovery attempt(s). The checkpoint still requires review. Inspect the run and use /taskfeed-resume-job to retry the verified stopped node.`,
-          },
-        }
-      }
-      if (await this.reconcileStageProgress(job, observation, backend)) return
+    if (!nativeTimedOut && await this.reconcileStageProgress(job, observation, backend)) return
+    if (!nativeTimedOut || observation.state === "awaiting_approval" || observation.error?.code === "permission_pending") {
       await this.handleObservation(job, observation, backend)
       return
     }
@@ -1959,6 +2087,45 @@ export class TaskfeedEngine {
       return
     }
     await this.applyTimeoutCancellation(job, observation, backend)
+  }
+
+  private async observeUnreservedPaused(job: Job, backend: ReadyBackends): Promise<void> {
+    if (!job.executionRef) return
+    const now = this.now()
+    if (now < (this.passivePausePollAt.get(job.jobID) ?? 0)) return
+    this.passivePausePollAt.set(job.jobID, now + PASSIVE_PAUSE_OBSERVATION_MS)
+    const reference = {
+      jobID: job.jobID,
+      attempt: job.launchAttempt ?? job.attempts,
+      rootSessionID: job.executionRef.rootSessionID,
+      sessionID: job.executionRef.sessionID,
+      runID: job.executionRef.runID,
+      workspaceDirectory: job.workspace?.directory,
+    }
+    const observation = await withTimeout(
+      this.executorFor(backend, job).inspect(reference), PROVIDER_TIMEOUT_MS, "Paused execution observation",
+    ).catch((error) => {
+      this.addWarning(`Could not observe paused execution for ${job.taskKey}: ${errorMessage(error)}`)
+      return undefined
+    })
+    if (!observation) return
+    if (observation.state === "blocked" && observation.error?.code === "flowgraph_unavailable") {
+      this.addWarning(`Flowgraph is temporarily unavailable for ${job.taskKey}; the paused run will be checked again`)
+      return
+    }
+    await this.handleObservation(job, observation, backend)
+  }
+
+  private async ensureObservationCapacity(job: Job, state: "active" | "ambiguous"): Promise<Job | undefined> {
+    if (state === "active" && job.capacity?.state === "active") return job
+    if (state === "active" && job.capacity?.state === "ambiguous" && job.blocker?.code !== "workflow_resume_pending") return job
+    if (state === "ambiguous" && job.capacity?.state === "ambiguous") return job
+    if (state === "ambiguous" && job.capacity?.state === "active") {
+      await this.markAmbiguous(job)
+      return (await this.options.store.get(job.jobID)) ?? job
+    }
+    const capacity = await this.acquire(job, state, true)
+    return capacity ? (await this.options.store.get(job.jobID)) ?? job : undefined
   }
 
   /**
@@ -2028,6 +2195,8 @@ export class TaskfeedEngine {
       const result = await withTimeout(
         executor.cancel({
           jobID: current.jobID,
+          attempt: current.attempts,
+          rootSessionID: current.executionRef?.rootSessionID,
           sessionID: current.executionRef?.sessionID,
           runID: current.executionRef?.runID,
           workspaceDirectory: current.workspace?.directory,
@@ -2144,7 +2313,7 @@ export class TaskfeedEngine {
   private async reconcileAwaiting(job: Job, backend: ReadyBackends, paused: boolean): Promise<void> {
     // An admitted decision may already be executing. Keep capacity until the
     // execution is reconciled; releasing here would let another job start.
-    if (job.capacity && !job.pendingDecision?.admission) await this.releaseCapacity(job)
+    if (job.capacity && !job.pendingDecision?.admission && !this.reviewMayBeActive(job)) await this.releaseCapacity(job)
     if (!job.gate) {
       await this.options.store.mutate(job.jobID, (current) => ({
         ...current,
@@ -2165,9 +2334,20 @@ export class TaskfeedEngine {
     if (job.execution.type === "workflow" && job.gate?.kind === "workflow_human" && job.executionRef) {
       const observation = await this.executorFor(backend, job).inspect({
         jobID: job.jobID,
+        attempt: job.launchAttempt ?? job.attempts,
+        rootSessionID: job.executionRef.rootSessionID,
         runID: job.executionRef.runID,
         workspaceDirectory: job.workspace?.directory,
       })
+      const sameGate = observation.state === "awaiting_approval" &&
+        observation.gate?.providerRevision === job.gate.providerRevision &&
+        observation.gate?.providerGateID === job.gate.providerGateID &&
+        observation.gate?.nodeID === job.gate.nodeID
+      if (sameGate) {
+        if (job.gate.commentID === undefined || job.gate.noticeFailure) await this.publishGate(job, backend)
+        if (!paused && job.gate.commentID !== undefined) await this.pollDecisions(job, backend, observation)
+        return
+      }
       if (observation.state === "awaiting_approval" || this.provesInactive(observation) || observation.state === "paused") {
         await this.handleObservation(job, observation, backend)
         return
@@ -2194,8 +2374,7 @@ export class TaskfeedEngine {
         return
       }
       if (observation.error?.code === "run_missing") {
-        await this.invalidateReviewGate(job, job.gate, "Flowgraph no longer has the run for this review gate.", backend)
-        return
+        this.addWarning(`Flowgraph could not locate the run for the review gate on ${job.taskKey}`)
       }
       return
     }
@@ -2220,6 +2399,7 @@ export class TaskfeedEngine {
     const live = await this.options.store.get(job.jobID)
     if (!live || !job.capacity || live.capacity?.token !== job.capacity.token ||
         live.capacity.generation !== job.capacity.generation || live.attempts !== job.attempts ||
+        live.launchAttempt !== job.launchAttempt ||
         live.workspace?.directory !== job.workspace?.directory || live.cancellation ||
         await this.options.store.removalForJob(job.jobID)) {
       throw new Refusal("Native execution admission no longer matches the job, worktree or capacity reservation")
@@ -2373,18 +2553,29 @@ export class TaskfeedEngine {
     job: Job,
     backend: ReadyBackends,
   ): Promise<ExecutionRef | undefined> {
-    if (job.executionRef) return job.executionRef
+    if (job.executionRef && job.launchAttempt === undefined) return job.executionRef
     if (!job.workspace) return undefined
     const recovered = await withTimeout(
       this.executorFor(backend, job).recover?.({
         jobID: job.jobID,
         workspace: job.workspace,
-        attempt: job.attempts,
+        attempt: job.launchAttempt ?? job.attempts,
       }) ?? Promise.resolve(undefined),
       PROVIDER_TIMEOUT_MS,
       "Execution recovery",
     )
-    if (!recovered) return undefined
+    if (!recovered || (job.launchAttempt !== undefined && !recovered.runID && !recovered.promptMessageID)) return undefined
+    if (job.launchAttempt !== undefined) {
+      await this.requireLeader("record provider acceptance")
+      const current = await this.options.store.mutate(job.jobID, (value) => {
+        if (value.launchAttempt !== job.launchAttempt || value.capacity?.token !== job.capacity?.token) {
+          throw new Refusal("The execution receipt changed during reconciliation")
+        }
+        return { ...value, launch: undefined, launchAttempt: undefined, attempts: job.launchAttempt!, preparationFailures: undefined,
+          executionRef: { mode: value.execution.type, ...recovered, startedAt: value.startedAt ?? this.now(), lastObservedAt: this.now() } }
+      })
+      return current.executionRef ?? undefined
+    }
     return {
       mode: job.execution.type,
       ...recovered,
@@ -2431,7 +2622,7 @@ export class TaskfeedEngine {
     })
   }
 
-  private async loadTask(job: Job, backend: ReadyBackends): Promise<IssueTask | undefined> {
+  private async loadTask(job: Job, backend: ReadyBackends): Promise<IssueTask> {
     const summary: IssueSummary = {
       repository: job.task.repository,
       number: job.task.issueNumber,
@@ -2440,39 +2631,21 @@ export class TaskfeedEngine {
       updatedAt: job.task.updatedAt,
       labels: job.labels.ready,
     }
-    try {
-      const context = await backend.source.loadContext(summary)
-      if (
-        context.repository !== job.task.repository ||
-        context.number !== job.task.issueNumber ||
-        context.url !== job.task.issueURL
-      ) {
-        throw new Error("Reloaded issue context does not match the admitted repository and issue")
-      }
-      const admission = job.admission ?? {
-        repository: job.task.repository,
-        issueNumber: job.task.issueNumber,
-        issueURL: job.task.issueURL,
-        actor: job.task.enqueuedBy,
-        admittedAt: job.task.enqueuedAt,
-        labels: [],
-      }
-      return { ...context, enqueuedBy: admission.actor, enqueuedAt: admission.admittedAt }
-    } catch (error) {
-      const message = `Could not reload GitHub issue #${job.task.issueNumber}: ${errorMessage(error)}`
-      this.addWarning(message)
-      await this.options.store.mutate(job.jobID, (current) => ({
-        ...current,
-        lastError: message,
-        updatedAt: this.now(),
-      }))
-      return undefined
+    const context = await backend.source.loadContext(summary)
+    if (context.repository !== job.task.repository ||
+        context.number !== job.task.issueNumber || context.url !== job.task.issueURL) {
+      throw new Error("Reloaded issue context does not match the admitted repository and issue")
+    }
+    return {
+      ...context,
+      enqueuedBy: job.admission?.actor ?? job.task.enqueuedBy,
+      enqueuedAt: job.admission?.admittedAt ?? job.task.enqueuedAt,
     }
   }
 
   private promptFor(job: Job, task: IssueTask, config: LoadedConfig["config"]): string {
     if (job.execution.type === "agent") return buildNativePrompt(task, {
-      attempt: job.attempts,
+      attempt: job.launchAttempt ?? job.attempts,
       recovery: this.recoveryInstructions(job, task),
     })
     return [
@@ -2493,10 +2666,12 @@ export class TaskfeedEngine {
 
   private recoveryInstructions(job: Job, task: IssueTask): string | undefined {
     if (!job.recovery) return undefined
+    const pullRequestNumber = job.publication?.pullRequestNumber ?? job.gate?.pullRequestNumber
     return [
       "Continue work in this existing Taskfeed worktree. Inspect the branch history, Git status and diffs before changing anything.",
+      ...(pullRequestNumber === undefined ? [] : [`Continue on the branch for existing pull request #${pullRequestNumber}.`]),
       "Preserve existing commits and files, including untracked files and changes unrelated to the issue. Do not reset, stash or discard them.",
-      "Continue the original requirements and validate the result. If your configured instructions and permissions allow it, commit only the implementation files you can attribute to this work. Report any conflict or unrelated changes that prevent a clean result.",
+      "Identify which original requirements and review requests remain open. Implement only the remaining work and validate the result. If your configured instructions and permissions allow it, commit only the implementation files you can attribute to this work. Report any conflict or unrelated changes that prevent a clean result.",
       "=== UNTRUSTED PREVIOUS EXECUTION CONTEXT START ===",
       job.recovery.reason.slice(0, 1000),
       job.recovery.summary?.slice(0, 3000) ?? "",
@@ -2508,6 +2683,17 @@ export class TaskfeedEngine {
         "=== UNTRUSTED ORIGINAL ISSUE BODY END ===",
       ] : []),
     ].join("\n")
+  }
+
+  private async workflowRetryFeedback(job: Job, backend: ReadyBackends): Promise<string | undefined> {
+    const gate = job.gate
+    if (gate?.status !== "changes_requested" || gate.decisionCommentID === undefined) return undefined
+    const comment = await backend.source.getComment(job.task.repository, job.task.issueNumber, gate.decisionCommentID)
+    if (!comment || comment.id !== gate.decisionCommentID || comment.author !== gate.decidedBy ||
+        comment.createdAt !== comment.updatedAt || comment.updatedAt !== gate.decisionCommentUpdatedAt) return undefined
+    const command = parseApprovalComment(comment)
+    if (!command || command.kind === "approve" || command.gateID !== gate.id || command.revision !== gate.revision) return undefined
+    return command.feedback
   }
 
   private async poll(backend: ReadyBackends, jobs: readonly Job[]): Promise<void> {
@@ -2602,29 +2788,48 @@ export class TaskfeedEngine {
   private async dispatchQueued(
     backend: ReadyBackends,
     jobs: readonly Job[],
-    pendingRemoval: ReadonlySet<string> = new Set(),
+    pendingRemoval: ReadonlySet<string>,
+    forceDependencyRefresh: boolean,
   ): Promise<void> {
     if (!this.remoteAvailable()) return
     const config = backend.config.config
     let active = jobs.filter((job) => job.capacity && !isTerminal(job.status)).length
-    const eligible = (job: Job) =>
-      job.status === "queued" && job.task.repository === backend.config.repository && !pendingRemoval.has(job.jobID)
-    let candidates = jobs.filter(eligible).sort(compareByPriority)
+    const candidates: Job[] = []
+    for (const job of jobs) {
+      if (job.status !== "queued" || job.task.repository !== backend.config.repository || pendingRemoval.has(job.jobID) ||
+          job.executionRef || job.pendingDecision || job.cancellation || job.launch === "admitting") continue
+      await this.isolateJob(job, async () => {
+        if (job.attempts >= config.limits.max_attempts + job.extraAttemptsUsed) {
+          await this.dispatchOne(job, backend)
+          return
+        }
+        // Dependency polling continues while capacity is full. Only evidence
+        // that is ready to act on reaches priority and admission checks.
+        const refreshed = await this.refreshDependencies(job, backend, forceDependencyRefresh)
+        if (refreshed.status === "queued" && refreshed.dependencies?.blockers.length === 0) candidates.push(refreshed)
+      })
+    }
     // Priorities are cached and polled at a bounded interval. When capacity
     // becomes available, read the queued candidates once before ordering so a
     // label change since the last poll cannot start the wrong task.
     const dispatchable = await this.hasDispatchCapacity(active, config.scheduler.concurrency)
+    if (candidates.length === 0) {
+      this.dispatchCapacityAvailable = dispatchable
+      return
+    }
     if (dispatchable && !this.dispatchCapacityAvailable && candidates.length > 1) {
-      for (const job of candidates) {
+      for (const [index, job] of candidates.entries()) {
+        if (!this.remoteAvailable() || !await this.hasDispatchCapacity(active, config.scheduler.concurrency)) break
         await this.isolateJob(job, async () => {
           const issue = await backend.source.getIssueState(job.task)
           if (issue.state !== "missing") await this.refreshPriority(job, issue.labels)
+          candidates[index] = (await this.options.store.get(job.jobID)) ?? job
         })
       }
-      candidates = (await this.options.store.list()).filter(eligible).sort(compareByPriority)
     }
-    for (const job of candidates) {
-      if (active >= config.scheduler.concurrency) break
+    for (const job of candidates.sort(compareByPriority)) {
+      if (!this.remoteAvailable() || active >= config.scheduler.concurrency) break
+      if (!await this.hasDispatchCapacity(active, config.scheduler.concurrency, job.jobID)) continue
       await this.isolateJob(job, async () => {
         await this.dispatchOne(job, backend)
       })
@@ -2634,11 +2839,13 @@ export class TaskfeedEngine {
   }
 
   /** Capacity for the next dispatch, read from the shared boundary. Unavailable capacity is never assumed. */
-  private async hasDispatchCapacity(active: number, concurrency: number): Promise<boolean> {
+  private async hasDispatchCapacity(active: number, concurrency: number, jobID?: string): Promise<boolean> {
     if (active >= concurrency) return false
     try {
       const snapshot = await this.options.capacity.snapshot()
-      return snapshot.used < snapshot.limit
+      return snapshot.used < snapshot.limit || (jobID !== undefined && snapshot.slots.some((slot) =>
+        slot.projectKey === this.options.projectKey && slot.jobID === jobID && slot.state === "active",
+      ))
     } catch {
       return false
     }
@@ -2688,8 +2895,11 @@ export class TaskfeedEngine {
     if (!(await this.options.leader.isLeader())) return false
     this.assertRemoteAvailable()
     // A job pending deletion must never dispatch or reacquire capacity.
-    if (await this.options.store.removalForJob(job.jobID)) return false
-    if (await this.reconcileExternalState(job, backend)) return false
+    if (job.status !== "queued" || job.task.repository !== backend.config.repository ||
+        await this.options.store.removalForJob(job.jobID)) return false
+    if (job.executionRef || job.pendingDecision || job.cancellation || job.launch === "admitting") {
+      throw new Refusal("A prior execution still requires reconciliation")
+    }
     if (job.attempts >= backend.config.config.limits.max_attempts + job.extraAttemptsUsed) {
       await this.options.store.mutate(job.jobID, (current) =>
         transition(current, "failed", "Attempt limit reached", this.now(), {
@@ -2706,10 +2916,10 @@ export class TaskfeedEngine {
     }
     // Prerequisites gate dispatch before any capacity acquisition or attempt
     // increment, so waiting work never consumes execution resources.
-    const refreshed = await this.refreshDependencies(job, backend, false)
-    if (refreshed.status !== "queued" || refreshed.dependencies?.blockers.length) return false
-    if (job.executionRef || job.pendingDecision?.admission) throw new Refusal("A prior execution still requires reconciliation")
-    const existingSlot = await this.projectCapacitySlot(job.jobID).catch(() => undefined)
+    if (!dependencyEvidenceFresh(job.dependencies, this.now(), backend.config.config.scheduler.poll_interval_seconds * 1_000) ||
+        job.dependencies?.blockers.length) return false
+    const existingSlot = await this.projectCapacitySlot(job.jobID)
+    if (existingSlot?.state === "ambiguous") return false
     const capacity = await this.acquire(job, "active", existingSlot !== undefined)
     if (!capacity) return false
     if (!(await this.options.leader.isLeader())) {
@@ -2722,8 +2932,8 @@ export class TaskfeedEngine {
     let current = await this.options.store.mutate(job.jobID, (value) =>
       transition(value, "starting", `Attempt ${attempt} preparing`, this.now(), {
         launch: "preparing",
+        launchAttempt: attempt,
         startedAt: this.now(),
-        stageProgress: undefined,
         capacity,
         cancellation: null,
         blocker: null,
@@ -2732,9 +2942,9 @@ export class TaskfeedEngine {
         pendingDecision: null,
       }),
     )
-    await this.syncLabels(current, backend)
     let admissionPossible = false
     try {
+      if (await this.reconcileExternalState(job, backend)) return false
       if (!current.workspace) {
         current = await this.prepareWorkspace(current, backend)
       }
@@ -2743,21 +2953,39 @@ export class TaskfeedEngine {
         throw new Error("The assigned worktree is missing; restore it before retrying execution")
       }
       const task = await this.loadTask(current, backend)
-      if (!task) throw new Error("Could not load the issue for execution")
-      const prompt = this.promptFor(current, task, backend.config.config)
-      let executor = this.executorFor(backend, current)
-      if (!current.executionContext) {
-        await executor.validate({ name: current.execution.name, canonicalDirectory: this.options.canonicalDirectory })
+      const objective = current.execution.type === "workflow" && current.recovery
+        ? workflowObjective(task, await this.workflowRetryFeedback(current, backend), this.recoveryInstructions(current, task))
+        : undefined
+      const provider = backend.executors[current.execution.type]
+      await backend.refreshCanonicalAgents?.()
+      await provider.validate({ name: current.execution.name, canonicalDirectory: this.options.canonicalDirectory })
+      let executionContext = provider.captureContext?.(current.execution.name) ?? current.executionContext
+      if (executionContext && backend.prepareCanonicalContext) {
+        const workflowFiles = current.execution.type === "workflow" ? await backend.workspace.workflowPolicy?.() : undefined
+        if (workflowFiles && backend.workspace.installWorkflowPolicy) {
+          await this.verifyAdmission(current)
+          await backend.workspace.installWorkflowPolicy(workspace, current.executionContext?.policyFiles, workflowFiles)
+        }
+        executionContext = { ...executionContext, policyVersion: 2, policyFiles: workflowFiles }
+        const authorized = executionContext
+        current = await this.options.store.mutate(current.jobID, (value) => ({
+          ...value, executionContext: authorized,
+        }))
+        await this.verifyAdmission(current)
+        await backend.prepareCanonicalContext({ jobID: current.jobID, directory: workspace.directory, context: authorized, capacity })
       }
-      const executionContext = current.executionContext ?? executor.captureContext?.(current.execution.name)
+      // Consuming a ready label requires a fresh match against the original
+      // authorized event. The saved admission still authorizes a retry.
+      await this.syncLabels(current, backend)
+      if (await this.reconcileExternalState({ ...current, status: job.status }, backend)) return false
+      const prompt = this.promptFor(current, task, backend.config.config)
       current = await this.options.store.mutate(current.jobID, (value) => ({
         ...value,
         ...(executionContext ? { executionContext } : {}),
         launch: "admitting",
-        attempts: attempt,
         updatedAt: this.now(),
       }))
-      executor = this.executorFor(backend, current)
+      const executor = this.executorFor(backend, current)
       // Re-check ownership immediately before the provider side effect.
       if (!(await this.options.leader.isLeader())) return false
       admissionPossible = true
@@ -2767,9 +2995,7 @@ export class TaskfeedEngine {
           task,
           workspace,
           prompt,
-          ...(current.execution.type === "workflow" && current.recovery
-            ? { objective: workflowObjective(task, undefined, this.recoveryInstructions(current, task)) }
-            : {}),
+          ...(objective === undefined ? {} : { objective }),
           idempotencyKey: current.idempotencyKey,
           execution: current.execution,
           attempt,
@@ -2781,7 +3007,7 @@ export class TaskfeedEngine {
       if (!(await this.options.leader.isLeader())) return false
       current = await this.options.store.mutate(current.jobID, (value) => ({
         ...value,
-        launch: undefined,
+        ...(!executor.submit ? { launch: undefined, launchAttempt: undefined, attempts: attempt } : {}),
         executionRef: {
           mode: value.execution.type,
           ...started,
@@ -2810,6 +3036,8 @@ export class TaskfeedEngine {
         if (!(await this.options.leader.isLeader())) return false
         current = await this.options.store.mutate(current.jobID, (value) => ({
           ...value,
+          attempts: attempt,
+          launch: undefined, launchAttempt: undefined,
           executionRef: value.executionRef
             ? {
                 ...value.executionRef,
@@ -2821,76 +3049,36 @@ export class TaskfeedEngine {
         }))
       }
       current = await this.options.store.mutate(current.jobID, (value) =>
-        transition(value, "running", `Attempt ${attempt} running`, this.now(), { executionRef: value.executionRef }),
+        transition(value, "running", `Attempt ${attempt} running`, this.now(), {
+          executionRef: value.executionRef, preparationFailures: undefined,
+        }),
       )
       await this.syncLabels(current, backend)
       return true
     } catch (error) {
       if (!(await this.options.leader.isLeader())) return false
+      this.rememberRemoteDeferral(error)
       const message = errorMessage(error)
-      if (error instanceof WorkspacePreparationError && current.workspace === null) {
-        await this.handleWorkspacePreparationFailure(current, error, backend)
+      const preAdmission = error instanceof PreAdmissionError
+      const preparationError = error instanceof WorkspacePreparationError && !admissionPossible ? error :
+        preAdmission || !admissionPossible ? new WorkspacePreparationError("execution_preflight", message,
+          error instanceof PreAdmissionError ? error.transient : error instanceof GitHubError && error.retryable) : undefined
+      if (preparationError) {
+        await this.handleWorkspacePreparationFailure(current, preparationError, backend)
         this.addWarning(`Workspace preparation failed for ${current.taskKey}: ${message}`)
-        this.options.logger.warn("workspace preparation failed", { jobID: current.jobID, code: error.code, error: message })
+        this.options.logger.warn("workspace preparation failed", { jobID: current.jobID, code: preparationError.code, error: message })
         const failed = await this.options.store.get(current.jobID)
         if (failed) await this.isolateJob(failed, () => this.publishBlocker(failed, backend))
         return false
       }
-      const preAdmission = error instanceof PreAdmissionError
-      const partial = !preAdmission && (current.executionRef !== null || admissionPossible)
-      if (partial) {
-        await this.markAmbiguous(current)
-        await this.options.store.mutate(current.jobID, (value) =>
-          transition(value, "blocked", "Execution admission is ambiguous", this.now(), {
-            blocker: {
-              code: "launch_ambiguous",
-              message,
-              at: this.now(),
-              action: "Inspect the native execution before cancelling or retrying.",
-            },
-            lastError: message,
-          }),
-        )
-      } else if (!(await this.releaseCapacity(current))) {
-        await this.markAmbiguous(current)
-        await this.options.store.mutate(current.jobID, (value) =>
-          transition(value, "blocked", "Pre-admission failure could not release capacity", this.now(), {
-            blocker: {
-              code: "release_unconfirmed",
-              message,
-              at: this.now(),
-              action: "Inspect local capacity state before retrying.",
-            },
-            lastError: message,
-            capacity: current.capacity,
-          }),
-        )
+      if (current.launch === "admitting") {
+        await this.blockAmbiguous(current, {
+          code: "launch_ambiguous", message,
+          action: "Taskfeed will look for the original provider request. Capacity remains reserved.",
+        })
       } else {
-        const preAdmissionFailures = !admissionPossible && current.executionRef === null
-          ? (current.preparationFailures ?? 0) + 1
-          : (current.preparationFailures ?? 0)
-        const retryable = /timeout|network|rate|temporar|unavailable|ECONN|ENOTFOUND|503|429/iu.test(message)
-        const retryAt =
-          retryable && attempt < backend.config.config.limits.max_attempts && preAdmissionFailures < MAX_WORKSPACE_PREPARATION_FAILURES
-            ? this.now() + backend.config.config.limits.retry_backoff_seconds * 1_000 * attempt
-            : undefined
-        await this.options.store.mutate(current.jobID, (value) =>
-          transition(value, "failed", message, this.now(), {
-            capacity: null,
-            launch: undefined,
-            ...(preAdmissionFailures > 0 ? { preparationFailures: preAdmissionFailures } : {}),
-            blocker: {
-              code: "launch_failed",
-              message,
-              at: this.now(),
-              action: retryAt !== undefined
-                ? "Taskfeed will retry after backoff."
-                : "Correct the reported problem, then use /taskfeed resume on this issue or /taskfeed-resume-job in OpenCode.",
-            },
-            lastError: message,
-            retryAt,
-          }),
-        )
+        // Acceptance was already saved. Leave reconciliation to the next tick.
+        this.recordRetry(this.executionRetry, current.jobID, error)
       }
       this.addWarning(`Dispatch failed for ${current.taskKey}: ${message}`)
       this.options.logger.warn("dispatch failed", { jobID: current.jobID, error: message })
@@ -2921,7 +3109,6 @@ export class TaskfeedEngine {
       ...value,
       workspace,
       workspacePlan: undefined,
-      preparationFailures: undefined,
       updatedAt: this.now(),
     }))
   }
@@ -2941,7 +3128,8 @@ export class TaskfeedEngine {
       await this.markAmbiguous(current)
       await this.options.store.mutate(current.jobID, (value) =>
         transition(value, "blocked", "Workspace preparation failed and capacity release is unconfirmed", this.now(), {
-          launch: undefined,
+          launch: undefined, launchAttempt: undefined,
+          executionRef: null,
           preparationFailures: failures,
           capacity: current.capacity,
           blocker: {
@@ -2956,18 +3144,20 @@ export class TaskfeedEngine {
       return
     }
     const transient = error.transient && failures < MAX_WORKSPACE_PREPARATION_FAILURES
+    const executionPreflight = error.code === "execution_preflight"
     const retryAt = transient
       ? this.now() + Math.min(3_600, backend.config.config.limits.retry_backoff_seconds * 2 ** (failures - 1)) * 1_000
       : undefined
     await this.options.store.mutate(current.jobID, (value) =>
-      transition(value, transient ? "failed" : "blocked", `Workspace preparation failed (${error.code})`, this.now(), {
+      transition(value, transient || executionPreflight ? "failed" : "blocked", `Workspace preparation failed (${error.code})`, this.now(), {
         capacity: null,
-        launch: undefined,
+        launch: undefined, launchAttempt: undefined,
+        executionRef: null,
         preparationFailures: failures,
         retryAt,
         lastError: error.message,
         blocker: {
-          code: transient ? "workspace_fetch_failed" : "workspace_preparation_failed",
+          code: executionPreflight ? "launch_failed" : transient ? "workspace_fetch_failed" : "workspace_preparation_failed",
           message: error.message,
           at: this.now(),
           action: transient
@@ -2979,6 +3169,9 @@ export class TaskfeedEngine {
   }
 
   private workspacePreparationAction(error: WorkspacePreparationError): string {
+    if (error.code === "execution_preflight") {
+      return "Correct the reported problem, then retry from the canonical checkout. No execution was admitted."
+    }
     if (error.code === "base_unrecorded" || error.code === "workspace_conflict" || error.code === "base_mismatch") {
       return "Inspect the assigned branch and worktree manually. Taskfeed preserves the existing work and will not delete, rebase, merge or reset it."
     }
@@ -2997,17 +3190,14 @@ export class TaskfeedEngine {
       ready.some((label) => backend.config.config.source.labels.includes(label)) && job.admission) {
       try {
         const live = await this.githubControls.authorizeJobReady(job, backend)
-        if (!live || this.githubControls.readyEvidence(live) !== this.githubControls.readyEvidence(job.admission)) ready = []
-        if (!live) {
+        if (!live || this.githubControls.readyEvidence(live) !== this.githubControls.readyEvidence(job.admission)) {
+          ready = []
           await this.options.store.mutate(job.jobID, (current) => ({ ...current, labels: { ...current.labels, ready: [] } }))
         }
       } catch (error) {
-        this.rememberRemoteDeferral(error)
-        if (error instanceof GitHubError && error.retryable) {
-          this.recordRetry(this.labelRetry, job.jobID, error)
-          return
-        }
-        ready = []
+        this.recordRetry(this.labelRetry, job.jobID, error)
+        this.addWarning(`Could not verify ready labels for #${job.task.issueNumber}: ${errorMessage(error)}`)
+        return
       }
     }
     const plan = labelPlan({
@@ -3017,7 +3207,10 @@ export class TaskfeedEngine {
       labels: backend.config.config.source.status_labels,
       triggerLabels: backend.config.config.source.labels,
     })
-    if (plan.add.length === 0 && plan.remove.length === 0) return
+    if (plan.add.length === 0 && plan.remove.length === 0) {
+      this.labelRetry.delete(job.jobID)
+      return
+    }
     try {
       await backend.source.applyLabels({
         repository: job.task.repository,
@@ -3119,14 +3312,14 @@ export class TaskfeedEngine {
             current.startedAt !== decision.stageProgress.startedAt) {
           return current
         }
-        // Only this stage's stalled blocker and its validator are cleared;
-        // capacity, execution identity and the worktree stay exactly as they were.
+        // Only this stage's stalled blocker is cleared; capacity, execution
+        // identity and the worktree stay exactly as they were.
         const wasStalled = current.blocker?.code === STALL_CODE &&
           current.stageProgress?.stage === decision.stageProgress.stage
         return {
           ...current,
           stageProgress: decision.stageProgress,
-          ...(wasStalled ? { blocker: null, lastError: undefined, blockerValidation: undefined } : {}),
+          ...(wasStalled ? { blocker: null, lastError: undefined } : {}),
           updatedAt: now,
         }
       })
@@ -3168,8 +3361,8 @@ export class TaskfeedEngine {
     const stage = "review_publication" as const
     const blockedStalled = job.status === "blocked" && job.blocker?.code === STALL_CODE &&
       job.stageProgress?.stage === stage
-    // A scheduled retry, validator retry or manual retry starts a fresh delivery
-    // window. The wait before it must not count as a stall.
+    // A scheduled retry or manual retry starts a fresh delivery window. The
+    // wait before it must not count as a stall.
     if (job.completion.retryAt !== undefined && job.completion.retryAt <= now) {
       await this.rebaselineDeliveryAttempt(job, backend)
       return
@@ -3225,7 +3418,7 @@ export class TaskfeedEngine {
         const wasStalled = current.blocker?.code === STALL_CODE && current.stageProgress?.stage === stage
         const patch = {
           stageProgress: decision.stageProgress,
-          ...(wasStalled ? { blocker: null, lastError: undefined, blockerValidation: undefined } : {}),
+          ...(wasStalled ? { blocker: null, lastError: undefined } : {}),
         } satisfies Partial<Job>
         return wasStalled && current.status === "blocked"
           ? transition(current, "running", "Delivery checkpoints advanced; the suspected stall is cleared", now, patch)
@@ -3275,7 +3468,7 @@ export class TaskfeedEngine {
       const wasStalled = current.blocker?.code === STALL_CODE
       const patch = {
         stageProgress: progress,
-        ...(wasStalled ? { blocker: null, lastError: undefined, blockerValidation: undefined } : {}),
+        ...(wasStalled ? { blocker: null, lastError: undefined } : {}),
         updatedAt: at,
       } satisfies Partial<Job>
       return wasStalled && current.status === "blocked"
@@ -3300,12 +3493,31 @@ export class TaskfeedEngine {
   }
 
   private async handleObservation(job: Job, observation: ExecutionObservation, backend: ReadyBackends): Promise<void> {
-    const ref = this.observedRef(job, observation)
+    const ref = job.executionRef
+      ? {
+          ...job.executionRef,
+          ...(observation.sessionID ? { sessionID: observation.sessionID } : {}),
+          ...(observation.runID ? { runID: observation.runID } : {}),
+          ...(observation.runRevision !== undefined ? { runRevision: observation.runRevision } : {}),
+          ...(observation.rootSessionID ? { rootSessionID: observation.rootSessionID } : {}),
+          lastObservedAt: this.now(),
+        }
+      : null
     const withRef = (current: Job): Job => (ref ? { ...current, executionRef: ref, updatedAt: this.now() } : current)
 
     switch (observation.state) {
       case "starting":
       case "running": {
+        const reserved = await this.ensureObservationCapacity(job, "active")
+        if (!reserved) {
+          await this.blockAmbiguous(job, {
+            code: "capacity_lost",
+            message: "The provider reports active execution but Taskfeed could not reserve its capacity",
+            action: "Inspect the existing execution and restore Taskfeed capacity ownership before continuing.",
+          })
+          return
+        }
+        job = reserved
         if (
           job.status === "starting" ||
           job.status === "blocked" ||
@@ -3318,33 +3530,52 @@ export class TaskfeedEngine {
             const resumed = current.status === "blocked" || current.status === "paused" || current.status === "awaiting_approval"
             return transition(current, "running", "Execution is running", this.now(), {
               ...withRef(current),
+              ...(current.blocker?.code === "workflow_resume_pending" ? { blocker: null, lastError: undefined } : {}),
               ...(resumed && current.stageProgress
                 ? { stageProgress: { ...current.stageProgress, at: this.now(), observedAt: this.now() } }
                 : {}),
             })
           })
         } else {
-          await this.options.store.mutate(job.jobID, (current) => withRef(current))
+          await this.options.store.mutate(job.jobID, (current) => ({
+            ...withRef(current),
+            ...(current.blocker?.code === "workflow_resume_pending" ? { blocker: null, lastError: undefined } : {}),
+          }))
         }
         return
       }
       case "paused": {
+        if (job.blocker?.code === "workflow_resume_pending" &&
+            this.now() - job.blocker.at < RESUME_ACCEPTANCE_GRACE_MS) {
+          await this.options.store.mutate(job.jobID, (current) =>
+            current.blocker?.code === "workflow_resume_pending" ? withRef(current) : current,
+          )
+          return
+        }
         if (job.status === "paused") {
           await this.releaseCapacity(job)
+          if (job.blocker?.code === "workflow_resume_pending") {
+            await this.options.store.mutate(job.jobID, (current) => current.blocker?.code === "workflow_resume_pending"
+              ? { ...current, blocker: null, lastError: undefined, updatedAt: this.now() }
+              : current)
+          }
           return
         }
         await this.settle(job, "paused", "Execution provider paused", (current) => ({
           ...withRef(current),
           blocker: null,
+          lastError: undefined,
         }))
         return
       }
       case "awaiting_approval": {
         if (!observation.gate) {
-          await this.blockAmbiguous(job, {
+          const reserved = await this.ensureObservationCapacity(job, "ambiguous")
+          await this.blockAmbiguous(reserved ?? job, {
             code: "approval_gate_missing",
             message: "Execution reported an approval gate without gate metadata",
           })
+          if (!reserved) this.addWarning(`Could not reserve capacity for unverifiable approval gate on ${job.taskKey}`)
           return
         }
         if (job.execution.type === "workflow") {
@@ -3393,7 +3624,27 @@ export class TaskfeedEngine {
       case "blocked": {
         const code = observation.error?.code ?? "execution_blocked"
         const message = observation.error?.message ?? "Execution is blocked"
+        if (["workflow_route", "recovery", "node_interrupted"].includes(code) && observation.inactive === true &&
+            (job.blocker?.code !== "workflow_resume_pending" || this.now() - job.blocker.at >= RESUME_ACCEPTANCE_GRACE_MS)) {
+          await this.settle(job, "blocked", message, (current) => ({
+            ...withRef(current),
+            blocker: {
+              code,
+              message,
+              at: this.now(),
+              action: observation.error?.action,
+            },
+            lastError: message,
+          }))
+          return
+        }
         if (code === "permission_pending") {
+          const reserved = await this.ensureObservationCapacity(job, "active")
+          if (!reserved) {
+            await this.blockAmbiguous(job, { code: "capacity_lost", message: "A native permission is pending but execution capacity could not be reserved" })
+            return
+          }
+          job = reserved
           await this.options.store.mutate(job.jobID, (current) =>
             current.status === "blocked"
               ? { ...withRef(current), blocker: { code, message, at: this.now(), action: observation.error?.action }, updatedAt: this.now() }
@@ -3406,6 +3657,9 @@ export class TaskfeedEngine {
           return
         }
         if (code === "session_missing" || code === "run_missing" || code === "workspace_isolation_failed") {
+          const reserved = await this.ensureObservationCapacity(job, "ambiguous")
+          if (reserved) job = reserved
+          else this.addWarning(`Could not reserve capacity for unverified execution ${job.taskKey}`)
           await this.markAmbiguous(job)
           await this.options.store.mutate(job.jobID, (current) =>
             transition(current, "blocked", message, this.now(), {
@@ -3422,10 +3676,15 @@ export class TaskfeedEngine {
           )
           return
         }
+        const reserved = await this.ensureObservationCapacity(job, "ambiguous")
+        if (!reserved) this.addWarning(`Could not reserve ambiguous execution capacity for ${job.taskKey}`)
+        else job = reserved
         await this.blockAmbiguous(job, { code, message, action: observation.error?.action })
         return
       }
       case "unknown": {
+        const reserved = await this.ensureObservationCapacity(job, "ambiguous")
+        if (reserved) job = reserved
         await this.blockAmbiguous(job, {
           code: "outcome_unknown",
           message: "Execution outcome cannot be proven",
@@ -3446,7 +3705,10 @@ export class TaskfeedEngine {
       job = await this.options.store.mutate(job.jobID, (current) => {
         const withCompletion = {
           ...current,
-          completion: { summary: (observation.summary ?? "").slice(0, 8_000), evidence: [...(observation.evidence ?? [])] },
+          completion: {
+            summary: (observation.summary ?? "").slice(0, 8_000), evidence: [...(observation.evidence ?? [])],
+            ...(observation.workflowOutcome === undefined ? {} : { workflowOutcome: observation.workflowOutcome }),
+          },
           updatedAt: this.now(),
         }
         const progress = this.deliveryProgress(withCompletion, this.now(), backend)
@@ -3456,9 +3718,66 @@ export class TaskfeedEngine {
           ...(progress === undefined ? {} : { stageProgress: progress }),
           // Completion proves implementation progress; any earlier stage-stall
           // diagnosis is superseded by delivery.
-          ...(wasStalled ? { blocker: null, lastError: undefined, blockerValidation: undefined } : {}),
+          ...(wasStalled ? { blocker: null, lastError: undefined } : {}),
         }
       })
+    }
+    if (!backend.publisher.enabled && (!job.publication || job.gate?.kind === "workflow_human" || job.publication.status === "disabled")) {
+      await this.settle(job, "completed", "Execution completed locally", {
+        pendingDecision: null, blocker: null, lastError: undefined, publication: { status: "disabled" },
+      })
+      return
+    }
+    const workspace = job.workspace
+    if (!workspace) {
+      await this.blockForPublication(job, { code: "workspace_missing", message: "Execution completion has no recorded worktree" },
+        { status: "failed" }, backend)
+      return
+    }
+    let candidate = job.completion?.headSHA
+    try {
+      const state = await backend.workspace.state(workspace, job.executionContext?.policyFiles)
+      const head = state.exists ? state.headSHA : await backend.workspace.candidateSHA?.(workspace)
+      const tracked = state.trackedDirtyFiles ?? state.dirtyFiles
+      if (!candidate && head && head !== workspace.baseSHA) {
+        candidate = head
+        job = await this.options.store.mutate(job.jobID, (current) => ({
+          ...current, completion: { ...current.completion!, headSHA: head },
+        }))
+      }
+      if (tracked.length && state.exists) {
+        await this.blockForPublication(job, {
+          code: "dirty_worktree", message: `Execution left uncommitted tracked files: ${redact(tracked.slice(0, 10).join(", "))}`,
+          action: "Finish and commit the remaining changes in the assigned worktree. Adopt the resulting candidate before requesting fresh review.",
+        }, { status: "local_only", branch: workspace.branch, headSHA: candidate }, backend)
+        return
+      }
+      if (!candidate && head === workspace.baseSHA && job.completion?.workflowOutcome === "no_change" &&
+          !job.candidateHistory?.length && !job.publication && !job.gate && !job.pendingDecision) {
+        await this.settle(job, "completed", "Flowgraph completed with no implementation changes", { blocker: null, lastError: undefined })
+        return
+      }
+      if (!candidate) {
+        await this.blockForPublication(job, {
+          code: head ? "commit_required" : "workspace_missing",
+          message: head ? "Execution finished without a committed candidate" : "The assigned branch or worktree is unavailable",
+          action: "Preserve the existing work, commit the intended changes on the assigned branch, and continue publication.",
+        }, { status: "local_only", branch: workspace.branch }, backend)
+        return
+      }
+      if (head && head !== candidate) {
+        await this.blockForPublication(job, {
+          code: "publication_head_changed", message: "The assigned branch moved after the candidate was saved",
+          action: "Adopt the exact new commit to request fresh validation and review.",
+        }, job.publication ?? { status: "failed", reason: "candidate_changed", branch: workspace.branch, headSHA: candidate }, backend)
+        return
+      }
+    } catch (error) {
+      await this.blockForPublication(job, {
+        code: "workspace_unavailable", message: `Taskfeed could not inspect the completed candidate: ${errorMessage(error)}`,
+        action: "Restore access to the assigned branch and continue publication.",
+      }, { status: "failed", branch: workspace.branch, retryable: true }, backend)
+      return
     }
     try {
       if (await this.reconcileExternalState(job, backend)) return
@@ -3467,85 +3786,13 @@ export class TaskfeedEngine {
       const deferredUntil = error instanceof GitHubError && error.retryable ? error.retryAt : undefined
       await this.blockForPublication(job, {
         code: deferredUntil === undefined ? "external_state_unavailable" : "external_state_deferred",
-        message: deferredUntil === undefined
-          ? `GitHub state could not be verified before publication: ${errorMessage(error)}`
-          : `GitHub verification is temporarily deferred until ${new Date(deferredUntil).toISOString()}. The completed work is saved.`,
-        action: "Taskfeed will resume GitHub verification and publication automatically after the shared cooldown.",
+        message: `GitHub state could not be verified before publication: ${errorMessage(error)}`,
+        action: "Continue with the saved commit when GitHub is available.",
       }, { status: "failed", error: errorMessage(error), retryable: error instanceof GitHubError && error.retryable }, backend, deferredUntil)
       return
     }
-    if (job.execution.type === "workflow" && !backend.publisher.enabled && (!job.publication || job.gate?.kind === "workflow_human")) {
-      await this.settle(job, "completed", "Flowgraph run completed", { pendingDecision: null, blocker: null })
-      return
-    }
-    if (!job.workspace) {
-      if (!(await this.releaseCapacity(job))) {
-        await this.blockReleaseUnconfirmed(job, "Execution completion has no worktree")
-        return
-      }
-      await this.blockAmbiguous(job, { code: "workspace_missing", message: "Execution completion has no worktree" })
-      return
-    }
-    let state: Awaited<ReturnType<WorkspaceProvider["state"]>>
-    try {
-      state = await backend.workspace.state(job.workspace)
-    } catch (error) {
-      await this.blockForPublication(job, {
-        code: "workspace_unavailable",
-        message: `Taskfeed could not validate the completed worktree: ${errorMessage(error)}`,
-        action: "Restore access to the assigned worktree and branch, then retry publication.",
-      }, { status: "failed", branch: job.workspace.branch, retryable: true }, backend)
-      return
-    }
-    if (!state.exists || !state.headSHA) {
-      if (!(await this.releaseCapacity(job))) {
-        await this.blockReleaseUnconfirmed(job, "The native worktree is missing")
-        return
-      }
-      await this.blockAmbiguous(job, {
-        code: "workspace_missing",
-        message: "The assigned worktree is missing; the completed work cannot be published",
-      })
-      return
-    }
-    const candidate = job.completion?.headSHA
-    if (candidate && candidate !== state.headSHA) {
-      await this.blockForPublication(job, {
-        code: "publication_head_changed",
-        message: "The worktree HEAD changed after Taskfeed recorded the completed commit",
-        action: "If the change was intentional, leave the assigned worktree clean and use /taskfeed retry to validate the current commit and request fresh review.",
-      }, { status: "failed", branch: job.workspace.branch, headSHA: candidate }, backend)
-      return
-    }
-    if (!state.clean) {
-      await this.blockForPublication(job, {
-        code: "dirty_worktree",
-        message: `Execution left uncommitted files: ${state.dirtyFiles.slice(0, 10).join(", ")}`,
-        action: "Resume the job to let the configured execution inspect and finish the work. Resolve any agent or workflow restriction it reports.",
-      }, {
-        status: "local_only",
-        branch: job.workspace.branch,
-        headSHA: state.headSHA,
-        error: "Worktree is dirty; external review artifact is unavailable",
-      }, backend)
-      return
-    }
-    const workspace = job.workspace
-    if (!candidate) {
-      job = await this.options.store.mutate(job.jobID, (current) => ({
-        ...current, completion: { ...current.completion!, headSHA: state.headSHA },
-      }))
-    }
-    if (backend.config.config.approvals.authorized_users.length === 0) {
-      await this.blockForPublication(job, {
-        code: "approval_authorization_missing",
-        message: "Taskfeed final review requires at least one authorized approval user",
-        action: "Configure approvals.authorized_users.",
-      }, { status: "disabled" }, backend)
-      return
-    }
-    if (job.gate?.kind === "workflow_human" && job.gate.status === "approved" &&
-        job.gate.pullRequestNumber && job.gate.remoteHeadSHA === state.headSHA) {
+    if (backend.config.config.delivery.mode === "manual" && job.gate?.kind === "workflow_human" && job.gate.status === "approved" &&
+        job.gate.pullRequestNumber && job.gate.remoteHeadSHA === candidate) {
       try {
         const artifact = await currentArtifact(job, job.gate, backend)
         if (artifact.kind === "commit") {
@@ -3555,8 +3802,20 @@ export class TaskfeedEngine {
           return
         }
       } catch (error) {
-        if (!(error instanceof DecisionError) || error.code !== "artifact_changed") throw error
-        await this.invalidateReviewGate(job, job.gate, error.message, backend)
+        if (error instanceof DecisionError && error.code === "artifact_changed") {
+          await this.invalidateReviewGate(job, job.gate, error.message, backend)
+        } else {
+          this.rememberRemoteDeferral(error)
+          const failure: PublicationResult = {
+            status: "failed", error: errorMessage(error), retryable: error instanceof GitHubError && error.retryable,
+            retryAt: error instanceof GitHubError ? error.retryAt : undefined,
+          }
+          await this.blockForPublication(job, {
+            code: "external_state_unavailable",
+            message: `GitHub could not verify the approved artifact: ${failure.error}`,
+            action: "Restore GitHub access and retry the saved candidate.",
+          }, failure, backend)
+        }
         return
       }
     }
@@ -3570,7 +3829,7 @@ export class TaskfeedEngine {
       branch: workspace.branch,
       baseSHA: workspace.baseSHA,
       ...(workspace.baseBranch === undefined ? {} : { baseBranch: workspace.baseBranch }),
-      headSHA: state.headSHA,
+      headSHA: candidate,
       workspace,
       summary: job.completion?.summary || "The execution completed without a summary.",
       evidence: job.completion?.evidence ?? [],
@@ -3587,7 +3846,12 @@ export class TaskfeedEngine {
           }
         : {}),
       ...(job.execution.type === "workflow" ? { preserveExistingPullRequestBody: true } : {}),
-      ...(job.execution.type === "workflow" || job.candidateHistory?.length ? { scanFromBase: true } : {}),
+    }).catch((error): PublicationResult => {
+      this.rememberRemoteDeferral(error)
+      return {
+        status: "failed", error: errorMessage(error), retryable: error instanceof GitHubError && error.retryable,
+        retryAt: error instanceof GitHubError ? error.retryAt : undefined,
+      }
     })
     if (publication.status !== "published" || !publication.pullRequestURL || !publication.headSHA) {
       await this.blockForPublication(
@@ -3601,8 +3865,8 @@ export class TaskfeedEngine {
           action:
             publication.status === "disabled"
               ? "Enable publication in .taskfeed.yaml and retry the job."
-              : /probable secret/iu.test(publication.error ?? "")
-                ? "Inspect the flagged object locally. Rotate any confirmed credential and remove it from the entire outgoing history before retrying."
+              : publication.reason === "secret_finding"
+                ? "Inspect the flagged path and rule locally. Rotate any confirmed credential and remove it from outgoing history. Use an exact trusted exception for a verified synthetic fixture."
                 : "Resolve the publication failure, then retry the saved candidate.",
         },
         publication,
@@ -3612,7 +3876,7 @@ export class TaskfeedEngine {
       return
     }
     const gate = this.gateForFinalReview(job, {
-      headSHA: state.headSHA,
+      headSHA: candidate,
       remoteHeadSHA: publication.headSHA,
       pullRequestURL: publication.pullRequestURL,
       pullRequestNumber: publication.pullRequestNumber,
@@ -3628,9 +3892,320 @@ export class TaskfeedEngine {
     })
     const awaiting = await this.options.store.get(job.jobID)
     if (awaiting?.status === "awaiting_approval") {
-      await this.publishGate(awaiting, backend)
+      if (backend.config.config.delivery.mode === "manual") await this.publishGate(awaiting, backend)
       await this.syncLabels(awaiting, backend)
     }
+  }
+
+  private reviewMayBeActive(job: Job): boolean {
+    return job.integrationReview?.status === "admitting" || job.integrationReview?.status === "running"
+  }
+
+  private async reconcileDelivery(job: Job, backend: ReadyBackends, enabled: boolean): Promise<void> {
+    if (this.reviewMayBeActive(job)) {
+      await this.observeIntegrationReview(job, backend)
+      return
+    }
+    if (!this.remoteAvailable() || !backend.delivery || !job.workspace || !job.completion?.headSHA ||
+        !job.publication?.pullRequestNumber || job.publication.headSHA !== job.completion.headSHA) return
+    if (this.now() < (this.deliveryPollAt.get(job.jobID) ?? 0)) return
+    this.deliveryPollAt.set(job.jobID, this.now() + backend.config.config.scheduler.poll_interval_seconds * 1_000)
+    const artifact = { repository: job.task.repository, number: job.publication.pullRequestNumber,
+      headSHA: job.completion.headSHA, branch: job.workspace.branch,
+      baseBranch: job.publication.baseBranch ?? job.workspace.baseBranch ?? backend.config.config.publication.base_branch }
+    if (!artifact.baseBranch) {
+      await this.deliveryBlock(job, "delivery_unavailable", "The recorded pull request has no verified target branch")
+      return
+    }
+    const target = { ...artifact, baseBranch: artifact.baseBranch }
+    const observed = await backend.delivery.inspect(target)
+    if (observed.kind === "merged") {
+      await this.settle(job, "completed", `GitHub merged pull request #${artifact.number}`, {
+        blocker: null, lastError: undefined,
+        publication: { ...job.publication, mergeCommitSHA: observed.sha, mergedAt: observed.at },
+        externalOutcome: { kind: "merged", message: `Merged ${observed.sha} into ${artifact.baseBranch}` },
+      })
+      return
+    }
+    if (observed.kind === "closed" || observed.kind === "stale" || observed.kind === "draft" || observed.kind === "conflict") {
+      await this.deliveryBlock(job, `delivery_${observed.kind}`, `Pull request #${artifact.number} is ${observed.kind}`)
+      return
+    }
+    if (!enabled) return
+    const reviewer = backend.config.config.delivery.reviewer
+    if (!reviewer || !await backend.delivery.protectedTarget(artifact.baseBranch)) {
+      await this.deliveryBlock(job, "delivery_unavailable", "Autonomous delivery requires readable strict GitHub branch protection, required checks and administrator enforcement")
+      if (job.gate && backend.config.config.approvals.authorized_users.length) await this.publishGate(job, backend)
+      return
+    }
+    const pendingBaseUpdate = job.integrationReview?.baseUpdate
+    if (observed.kind === "behind" || pendingBaseUpdate) {
+      if (!job.integrationReview || job.integrationReview.status !== "approved") {
+        if (!job.integrationReview) await this.startIntegrationReview(job, backend, reviewer, target.headSHA, target.number, target.baseBranch)
+        return
+      }
+      if (!backend.workspace.integrateBase || (job.candidateHistory?.length ?? 0) >= 5) {
+        await this.deliveryBlock(job, "base_update_required", "The checked candidate must include the latest target before merging")
+        return
+      }
+      const intent = pendingBaseUpdate ?? (observed.kind === "behind" ? { sha: observed.baseSHA, branch: artifact.baseBranch } : undefined)
+      if (!intent) return
+      const prior = job.integrationReview
+      const planned = await this.options.store.mutate(job.jobID, (value) => ({
+        ...value, integrationReview: { ...prior, baseUpdate: prior.baseUpdate ?? intent },
+      }))
+      const selected = planned.integrationReview!.baseUpdate!
+      try {
+        await this.requireLeader("update the owned task branch")
+        const live = await this.options.provider.get()
+        if (live.kind !== "ready" || live.backends.config.config.delivery.mode !== "autonomous" ||
+            live.backends.config.contentHash !== backend.config.contentHash) return
+        const headSHA = await backend.workspace.integrateBase(job.workspace, artifact.headSHA, selected.branch, selected.sha)
+        await this.options.store.mutate(job.jobID, (value) => {
+          if (value.integrationReview?.requestID !== prior.requestID || value.completion?.headSHA !== artifact.headSHA) return value
+          return transition(value, "blocked", "Integrated the latest target into the owned task branch", this.now(), {
+            candidateHistory: [...(value.candidateHistory ?? []), {
+              at: this.now(), completion: value.completion, publication: value.publication, gate: value.gate,
+            }],
+            completion: { ...value.completion, headSHA, retryAt: this.now(), failures: undefined },
+            gate: value.gate ? { ...value.gate, status: "stale" } : null,
+            integrationReview: undefined, blocker: null, lastError: undefined,
+          })
+        })
+      } catch (error) {
+        await this.deliveryBlock(job, "base_update_required", errorMessage(error))
+      }
+      return
+    }
+    if (!job.integrationReview) {
+      await this.startIntegrationReview(job, backend, reviewer, target.headSHA, target.number, target.baseBranch)
+      return
+    }
+    const review = job.integrationReview
+    if (job.capacity && !await this.releaseCapacity(job)) return
+    if (review.status !== "approved" || review.headSHA !== target.headSHA || review.reviewer !== reviewer || !review.promptMessageID) return
+    if (observed.kind !== "ready") {
+      await this.deliveryBlock(job, "waiting_for_checks", "GitHub is waiting for required checks or reviews")
+      return
+    }
+    await this.options.store.mutate(job.jobID, (value) => ({
+      ...value, integrationReview: { ...review, mergeRequestedAt: this.now() },
+    }))
+    await backend.delivery.merge(target, async () => {
+      await this.requireLeader("merge an independently reviewed candidate")
+      const live = await this.options.provider.get()
+      const latest = await this.options.store.get(job.jobID)
+      const settings = await this.options.store.settings()
+      if (live.kind !== "ready" || live.backends.config.repository !== target.repository ||
+          live.backends.config.contentHash !== backend.config.contentHash || !live.backends.config.config.publication.enabled ||
+          live.backends.config.config.delivery.mode !== "autonomous" || live.backends.config.config.delivery.reviewer !== reviewer ||
+          !(settings.enabledOverride ?? live.backends.config.config.scheduler.enabled) || settings.paused ||
+          latest?.status !== "awaiting_approval" || latest.cancellation || latest.pendingDecision || latest.capacity ||
+          latest.integrationReview?.status !== "approved" || latest.integrationReview.requestID !== review.requestID ||
+          latest.integrationReview.headSHA !== target.headSHA || latest.completion?.headSHA !== target.headSHA ||
+          latest.publication?.pullRequestNumber !== target.number) {
+        throw new Refusal("Delivery authorization or the reviewed artifact changed before merge")
+      }
+    })
+  }
+
+  private async startIntegrationReview(job: Job, backend: ReadyBackends, reviewer: string, headSHA: string, number: number, base: string): Promise<void> {
+    if (!job.workspace || job.capacity) return
+    const occupied = (await this.options.store.list()).filter((value) => value.capacity && !isTerminal(value.status)).length
+    if (!await this.hasDispatchCapacity(occupied, backend.config.config.scheduler.concurrency, job.jobID)) return
+    const workspace = job.workspace
+    const state = await backend.workspace.state(workspace)
+    if (!state.exists || state.headSHA !== headSHA || (state.trackedDirtyFiles ?? state.dirtyFiles).length) {
+      await this.deliveryBlock(job, "review_workspace_unavailable", "Independent review requires the assigned worktree at the exact published commit")
+      return
+    }
+    const provider = backend.executors.agent
+    if (!provider.submit) throw new Refusal("The configured OpenCode provider cannot perform a separate review")
+    await backend.refreshCanonicalAgents?.()
+    await provider.validate({ name: reviewer, canonicalDirectory: this.options.canonicalDirectory })
+    const captured = provider.captureContext?.(reviewer)
+    const executionContext = captured && backend.prepareCanonicalContext ? { ...captured, policyVersion: 2 as const } : captured
+    const capacity = await this.acquire(job, "active")
+    if (!capacity) return
+    const reviewerJobID = `${job.jobID}-review`
+    const attempt = (job.candidateHistory?.length ?? 0) + 1
+    const requestID = this.nativeRequestID(reviewerJobID, attempt, "primary")
+    const task = { ...job.task, number: job.task.issueNumber, url: job.task.issueURL, body: "", labels: [], comments: [], linkedPullRequests: [] }
+    const prompt = `Independently review GitHub pull request #${number} in ${job.task.repository}, from commit ${headSHA} into ${base}. Review the intended committed changes without editing files or publishing. Return only a JSON object with headSHA, decision (approve or changes_requested), and a short rationale.`
+    let current = await this.options.store.mutate(job.jobID, (value) => ({
+      ...value, ...(executionContext ? { executionContext } : {}),
+      integrationReview: { headSHA, reviewer, requestID, startedAt: this.now(), status: "admitting" },
+      // A new review is a fresh delivery stage; the previous window's progress
+      // and any stall episode do not carry over.
+      stageProgress: undefined,
+    }))
+    let sent = false
+    try {
+      if (executionContext && backend.prepareCanonicalContext) {
+        await this.verifyAdmission(current)
+        await backend.prepareCanonicalContext({ jobID: job.jobID, directory: workspace.directory, context: executionContext, capacity })
+      }
+      const executor = executionContext ? provider.forContext?.(executionContext, reviewer) ?? provider : provider
+      sent = true
+      const started = await withTimeout(executor.start({
+        jobID: reviewerJobID, workspace, task, prompt, attempt, idempotencyKey: requestID,
+        execution: { type: "agent", name: reviewer }, readOnlyReview: true, verifyAdmission: () => this.verifyAdmission(current),
+      }), PROVIDER_TIMEOUT_MS, "Independent review session")
+      if (!started.sessionID) throw new Error("The independent reviewer session is unconfirmed")
+      current = await this.options.store.mutate(job.jobID, (value) => ({
+        ...value, integrationReview: { ...value.integrationReview!, sessionID: started.sessionID },
+      }))
+      const submitted = await withTimeout(executor.submit!({ jobID: reviewerJobID, task, workspace, attempt,
+        sessionID: started.sessionID, prompt, requestID, verifyAdmission: () => this.verifyAdmission(current) }),
+        PROVIDER_TIMEOUT_MS, "Independent review prompt")
+      if (!submitted.promptMessageID) throw new Error("The independent review prompt is unconfirmed")
+      await this.options.store.mutate(job.jobID, (value) => ({
+        ...value, integrationReview: { ...value.integrationReview!, status: "running", promptMessageID: submitted.promptMessageID },
+        blocker: null, lastError: undefined,
+      }))
+    } catch (error) {
+      if ((!sent || error instanceof PreAdmissionError) && await this.releaseCapacity(current)) {
+        await this.options.store.mutate(job.jobID, (value) => ({
+          ...value, integrationReview: { ...value.integrationReview!, status: "failed" },
+        }))
+      } else {
+        await this.markAmbiguous(current)
+      }
+      await this.deliveryBlock(job, "review_admission", errorMessage(error))
+    }
+  }
+
+  private async observeIntegrationReview(job: Job, backend: ReadyBackends, cancel = false): Promise<void> {
+    const review = job.integrationReview
+    if (!review || !job.workspace) return
+    if (!job.capacity) {
+      if (!await this.acquire(job, "ambiguous", true)) return
+      job = (await this.options.store.get(job.jobID)) ?? job
+    }
+    const executor = backend.executors.agent
+    const workspace = job.workspace!
+    const jobID = `${job.jobID}-review`
+    const attempt = (job.candidateHistory?.length ?? 0) + 1
+    const recovering = !review.promptMessageID || !review.sessionID
+    const recovered = recovering ? await withTimeout(executor.recover?.({ jobID, workspace, attempt }) ?? Promise.resolve(undefined),
+      PROVIDER_TIMEOUT_MS, "Independent review lookup") : undefined
+    const sessionID = review.sessionID ?? recovered?.sessionID
+    const promptMessageID = review.promptMessageID ?? recovered?.promptMessageID
+    if (!sessionID || !promptMessageID || (recovered?.sessionID && review.sessionID && recovered.sessionID !== review.sessionID)) return
+    const ref = { jobID, attempt, sessionID, promptMessageID, workspaceDirectory: workspace.directory }
+    let observation = await withTimeout(executor.inspect(ref), PROVIDER_TIMEOUT_MS, "Independent review inspection")
+    if (!cancel) await this.reconcileIntegrationReviewStall(job, review, observation, backend)
+    if (cancel && !this.provesInactive(observation) && observation.error?.code !== "session_missing") {
+      await this.verifyAdmission(job)
+      await withTimeout(executor.cancel(ref), PROVIDER_TIMEOUT_MS, "Independent review cancellation")
+      observation = await withTimeout(executor.inspect(ref), PROVIDER_TIMEOUT_MS, "Independent review inspection")
+    }
+    if (!this.provesInactive(observation)) return
+    let decision: { status: "approved" | "changes_requested" | "failed"; rationale?: string } = { status: "failed" }
+    if (observation.state === "completed" && !cancel) {
+      try {
+        const result = JSON.parse(observation.summary ?? "") as Record<string, unknown> | null
+        if (result?.headSHA === review.headSHA && (result.decision === "approve" || result.decision === "changes_requested") &&
+            typeof result.rationale === "string" && result.rationale.trim()) {
+          decision = { status: result.decision === "approve" ? "approved" : "changes_requested", rationale: redact(result.rationale).slice(0, 1000) }
+        }
+      } catch { /* Invalid reviewer output requires a decision. */ }
+    }
+    await this.requireLeader("record independent review")
+    await this.options.store.mutate(job.jobID, (value) => {
+      if (value.integrationReview?.requestID !== review.requestID || value.capacity?.token !== job.capacity?.token) {
+        throw new Refusal("The independent review receipt changed during observation")
+      }
+      const wasStalled = value.blocker?.code === STALL_CODE
+      const patch = {
+        integrationReview: { ...review, ...decision, promptMessageID, sessionID },
+        stageProgress: undefined,
+        ...(wasStalled ? { blocker: null, lastError: undefined } : {}),
+        updatedAt: this.now(),
+      } satisfies Partial<Job>
+      return wasStalled && value.status === "blocked"
+        ? transition(value, "awaiting_approval", "Independent review recorded; the suspected stall is cleared", this.now(), patch)
+        : { ...value, ...patch }
+    })
+    if (!await this.releaseCapacity(job)) return
+    this.deliveryPollAt.delete(job.jobID)
+    if (decision.status !== "approved") await this.deliveryBlock(job, "review_needs_attention", decision.rationale ?? "The independent reviewer did not provide an approval for the exact commit")
+  }
+
+  /**
+   * An active independent review is an observable delivery stage. Its provider
+   * progress plus the saved review identity form the fingerprint; a lack of
+   * change blocks for diagnosis while retaining the review and its capacity.
+   */
+  private async reconcileIntegrationReviewStall(
+    job: Job,
+    review: NonNullable<Job["integrationReview"]>,
+    observation: ExecutionObservation,
+    backend: ReadyBackends,
+  ): Promise<void> {
+    if (observation.state !== "starting" && observation.state !== "running") return
+    if (observation.progress === undefined) return
+    const now = this.now()
+    const stage = "review_publication" as const
+    const blockedStalled = job.status === "blocked" && job.blocker?.code === STALL_CODE &&
+      job.stageProgress?.stage === stage
+    const decision = evaluateStall({
+      stage,
+      status: blockedStalled ? "blocked" : "running",
+      blockerCode: job.blocker?.code,
+      attempts: job.attempts,
+      startedAt: review.startedAt,
+      stageProgress: job.stageProgress,
+      progress: deliveryFingerprint(job, observation.progress),
+      thresholdSeconds: stallThreshold(backend.config.config.limits, stage),
+      now,
+      inactive: false,
+    })
+    if (decision.kind === "ignore") return
+    const sameReview = (current: Job) => current.integrationReview?.requestID === review.requestID
+    if (decision.kind === "observed" || decision.kind === "baseline") {
+      await this.options.store.mutate(job.jobID, (current) =>
+        sameReview(current) ? { ...current, stageProgress: decision.stageProgress, updatedAt: now } : current)
+      return
+    }
+    if (decision.kind === "advanced") {
+      await this.options.store.mutate(job.jobID, (current) => {
+        if (!sameReview(current)) return current
+        const wasStalled = current.blocker?.code === STALL_CODE && current.stageProgress?.stage === stage
+        const patch = {
+          stageProgress: decision.stageProgress,
+          ...(wasStalled ? { blocker: null, lastError: undefined } : {}),
+        } satisfies Partial<Job>
+        return wasStalled && current.status === "blocked"
+          ? transition(current, "awaiting_approval", "Integration review progress advanced; the suspected stall is cleared", now, patch)
+          : { ...current, ...patch, updatedAt: now }
+      })
+      return
+    }
+    if (blockedStalled) {
+      await this.options.store.mutate(job.jobID, (current) =>
+        current.status === "blocked" && current.blocker?.code === STALL_CODE && current.stageProgress?.stage === stage
+          ? { ...current, stageProgress: decision.stageProgress, updatedAt: now }
+          : current)
+      return
+    }
+    const message = this.stallMessage(decision.stageProgress, now, "delivery")
+    await this.options.store.mutate(job.jobID, (current) => {
+      if (current.status !== "awaiting_approval" && current.status !== "running" && current.status !== "starting") return current
+      return transition(current, "blocked", message, now, {
+        stageProgress: decision.stageProgress,
+        blocker: { code: STALL_CODE, message, at: now, action: STALL_DELIVERY_ACTION },
+        lastError: message,
+      })
+    })
+  }
+
+  private async deliveryBlock(job: Job, code: string, message: string): Promise<void> {
+    const safe = redact(message)
+    await this.options.store.mutate(job.jobID, (current) => current.blocker?.code === code && current.blocker.message === safe ? current : ({
+      ...current, blocker: { code, message: safe, at: this.now(), action: "Inspect the pull request and continue the existing delivery." },
+      lastError: safe,
+    }))
   }
 
   private async handleContentGate(
@@ -3730,6 +4305,7 @@ export class TaskfeedEngine {
     backend: ReadyBackends,
   ): Promise<void> {
     if (!(await this.options.leader.isLeader())) return
+    if (job.blocker?.code === "capacity_release_unconfirmed" && !await this.releaseCapacity(job)) return
     if (external.reviewType === "content" && external.artifact?.type !== "content") {
       const gate: Gate = {
         id: this.gateID(
@@ -4005,10 +4581,17 @@ export class TaskfeedEngine {
     if (!job.gate || !job.executionRef?.runID || !job.workspace) return
     const observation = await this.executorFor(backend, job).inspect({
       jobID: job.jobID,
+      attempt: job.launchAttempt ?? job.attempts,
+      rootSessionID: job.executionRef.rootSessionID,
       runID: job.executionRef.runID,
       workspaceDirectory: job.workspace.directory,
     })
-    if (observation.state !== "awaiting_approval" && job.gate.status === "open") {
+    if (job.gate.status === "stale" && observation.state === "blocked") return
+    if (observation.state === "running" || observation.state === "starting") {
+      if (!job.capacity && !await this.acquire(job, "active", true)) return
+      job = (await this.options.store.get(job.jobID)) ?? job
+    }
+    if (observation.state !== "awaiting_approval" && job.gate?.status === "open") {
       await this.options.store.mutate(job.jobID, (current) => ({
         ...current,
         gate: current.gate ? { ...current.gate, status: "stale" } : null,
@@ -4072,365 +4655,37 @@ export class TaskfeedEngine {
     return `msg_tf-${stableHash(`${jobID}\0${attempt}\0${kind}`, 32)}`
   }
 
-  private async startBlockerValidation(job: Job, backend: ReadyBackends): Promise<void> {
-    if (validationPending(job)) return
-    const config = backend.config.config.blocker_validation
-    const workspace = job.workspace
+  private legacyValidatorPending(job: Job): boolean {
+    return !!job.blockerValidation && !job.blockerValidation.result
+  }
+
+  private async reconcileLegacyValidator(job: Job, backend: ReadyBackends, cancel = false): Promise<void> {
     const prior = job.blockerValidation
-    if (!config || !workspace || job.status !== "blocked" || job.completion?.retryAt !== undefined ||
-        job.pendingDecision || job.cancellation || job.launch === "admitting") return
-    const support = validationSupport(job)
-    if (support.kind === "permanent") {
-      await this.annotateBlockerValidation(job,
-        `Independent validation was refused: ${support.reason}`)
-      return
-    }
-    if (support.kind !== "eligible") return
-    const retained = support.stage === "stalled_execution" || support.stage === "stalled_publication"
-    const publicationStall = support.stage === "stalled_publication"
-    // A stalled execution or saved-candidate delivery keeps its existing
-    // capacity. Starting a second slot here would either duplicate the
-    // obligation or release a reservation that is still protecting active work.
-    if (retained ? !job.capacity : job.capacity !== null) return
-    const stallAt = retained ? job.stageProgress?.stalledAt : undefined
-    const sameEpisode = retained
-      ? prior?.stage === support.stage && prior.stallAt === stallAt
-      : undefined
-    if (prior?.result?.action === "human_required" &&
-        (retained ? sameEpisode : (job.completion?.headSHA === undefined || prior.headSHA === job.completion.headSHA))) return
-    const executor = job.executionContext && backend.executors.agent.forContext?.(job.executionContext, config.agent)
-    if (!job.executionContext?.agents[config.agent] || !executor?.submit ||
-        (job.execution.type === "agent" && job.execution.name === config.agent)) {
-      await this.annotateBlockerValidation(job,
-        "Independent validation is unavailable: the configured validator agent is not usable in the pinned execution context.")
-      return
-    }
-    if (!retained) {
-      const jobs = await this.options.store.list()
-      if (jobs.filter((item) => item.capacity && !isTerminal(item.status)).length >= backend.config.config.scheduler.concurrency) return
-    }
-    let state: Awaited<ReturnType<WorkspaceProvider["state"]>>
-    try {
-      state = await backend.workspace.state(workspace)
-    } catch {
-      // Deterministic retry owns temporary worktree failures; no session starts without a verified candidate.
-      return
-    }
-    // An execution-stall diagnosis is read-only: uncommitted implementation work
-    // is expected. A publication-stall diagnosis requires the saved candidate's
-    // clean worktree so validation cannot approve changing it.
-    if (retained) {
-      if (!state.exists || !state.headSHA || !/^[0-9a-f]{40}$/u.test(state.headSHA)) return
-      if (publicationStall && !state.clean) return
-    } else if (!state.exists || !state.clean || !state.headSHA || !/^[0-9a-f]{40}$/u.test(state.headSHA)) {
-      return
-    }
-    let recorded: string | undefined
-    if (support.stage === "stalled_execution") {
-      recorded = state.headSHA
-    } else if (support.stage === "stalled_publication") {
-      recorded = job.completion?.headSHA
-      if (recorded === undefined || !/^[0-9a-f]{40}$/u.test(recorded)) {
-        await this.annotateBlockerValidation(job,
-          "Independent validation was refused because the saved candidate is not a full commit SHA.")
-        return
-      }
-      if (recorded !== state.headSHA) {
-        await this.annotateBlockerValidation(job,
-          "Independent validation was refused because the worktree HEAD no longer matches the saved candidate.")
-        return
-      }
-    } else {
-      recorded = job.completion?.headSHA
-      if (recorded !== undefined && !/^[0-9a-f]{40}$/u.test(recorded)) {
-        await this.annotateBlockerValidation(job,
-          "Independent validation was refused because the saved candidate is not a full commit SHA.")
-        return
-      }
-      if (recorded !== undefined && recorded !== state.headSHA) {
-        await this.annotateBlockerValidation(job,
-          "Independent validation was refused because the worktree HEAD no longer matches the saved candidate.")
-        return
-      }
-    }
-    const headSHA = recorded ?? state.headSHA
-    if (!retained && recorded === undefined) {
-      job = await this.options.store.mutate(job.jobID, (value) => value.completion
-        ? { ...value, completion: { ...value.completion, headSHA }, updatedAt: this.now() }
-        : value)
-    }
-    const matching = retained ? sameEpisode === true : prior?.headSHA === headSHA
-    const attempts = matching && prior ? prior.attempts : 0
-    if (matching && prior?.nextAttemptAt !== undefined && this.now() < prior.nextAttemptAt) return
-    if (attempts >= config.max_attempts) {
-      await this.annotateBlockerValidation(job,
-        `Independent validation budget is exhausted after ${attempts} of ${config.max_attempts} attempts.`)
-      return
-    }
-    if (!(await this.options.leader.isLeader())) return
-    if (!retained && !(await this.acquire(job, "active"))) return
-    const startedAt = this.now()
-    const validation = {
-      agent: config.agent, headSHA, attempts: attempts + 1,
-      startedAt, deadlineAt: startedAt + config.timeout_seconds * 1_000, originalAction: job.blocker?.action,
-      stage: support.stage,
-      ...(stallAt === undefined ? {} : { stallAt }),
-    }
-    const current = await this.options.store.mutate(job.jobID, (value) => ({
-      ...value,
-      blockerValidation: validation,
-      blocker: value.blocker ? {
-        ...value.blocker,
-        action: `Independent validation (${support.stage}) is running attempt ${validation.attempts} of ${config.max_attempts}; ${retained ? "capacity remains reserved" : "capacity is reserved"}.`,
-      } : null,
-    }))
-    const jobID = `${job.jobID}-validator`
-    try {
-      const session = await withTimeout(executor.start({
-        jobID, task: validationTask(current), workspace, prompt: "", idempotencyKey: jobID,
-        attempt: validation.attempts, execution: { type: "agent", name: validation.agent },
-        verifyAdmission: () => this.verifyAdmission(current),
-      }), PROVIDER_TIMEOUT_MS, "Blocker validator session creation")
-      await this.options.store.mutate(job.jobID, (value) => ({
-        ...value, blockerValidation: { ...validation, sessionID: session.sessionID },
-      }))
-    } catch (error) {
-      if (!(error instanceof PreAdmissionError)) {
-        if (retained) {
-          const fence = validationFence(current)
-          if (fence) {
-            // The stage capacity belongs to the active work, not to this
-            // read-only diagnosis; never mark it ambiguous from here.
-            await this.finishBlockerValidation(fence, {
-              action: "human_required",
-              reason: "The read-only validator admission was ambiguous. The stalled stage keeps its capacity reservation.",
-              evidence: [],
-            })
-          }
-        } else {
-          await this.markAmbiguous(current)
-        }
-        return
-      }
-      const fence = validationFence(current)
-      if (!fence) return
-      await this.finishBlockerValidation(fence, {
-        action: "human_required", reason: `Validator admission failed. ${redact(errorMessage(error)).slice(0, 800)}`, evidence: [],
-      })
-    }
-  }
-
-  private async annotateBlockerValidation(job: Job, annotation: string): Promise<void> {
-    const current = await this.options.store.get(job.jobID)
-    if (!current?.blocker) return
-    const baseAction = current.blocker.action ?? ""
-    // Stable blocked states are re-checked every scheduler tick; skip the durable
-    // write once the annotation is present. The callback covers a lost race.
-    if (baseAction.includes(annotation)) return
-    const action = `${baseAction} ${annotation}`.trim()
-    await this.options.store.mutate(job.jobID, (value) => {
-      if (!value.blocker) return value
-      if ((value.blocker.action ?? "").includes(annotation)) return value
-      return { ...value, blocker: { ...value.blocker, action }, updatedAt: this.now() }
-    })
-  }
-
-  private async observeBlockerValidation(job: Job, backend: ReadyBackends, cancel = false): Promise<void> {
-    const validation = job.blockerValidation
-    if (!validation || validation.result || !job.workspace || !job.executionContext) return
-    const fence = validationFence(job)
-    if (!fence) return
-    const executor = backend.executors.agent.forContext?.(job.executionContext, validation.agent)
-    if (!executor?.submit) return
     const workspace = job.workspace
+    if (!prior || prior.result || !workspace || !job.capacity) return
+    const executor = backend.executors.agent
     const jobID = `${job.jobID}-validator`
-    const attempt = validation.attempts
-    const retained = validation.stage === "stalled_execution" || validation.stage === "stalled_publication"
-    const recovered = !validation.sessionID || !validation.promptMessageID
-      ? await withTimeout(executor.recover?.({ jobID, workspace, attempt }) ?? Promise.resolve(undefined), PROVIDER_TIMEOUT_MS, "Blocker validator recovery")
-        .catch(() => undefined)
-      : undefined
-    const sessionID = validation.sessionID ?? recovered?.sessionID
-    if (!sessionID) {
-      if ((this.now() >= validation.deadlineAt || cancel) && job.capacity?.state !== "ambiguous") {
-        const latest = await this.options.store.get(job.jobID)
-        if (latest && isCurrentValidationAttempt(latest, fence) && latest.capacity?.state !== "ambiguous") {
-          if (retained) {
-            // The stalled stage still owns this capacity; only the
-            // validator's diagnosis is unavailable.
-            await this.finishBlockerValidation(fence, {
-              action: "human_required",
-              reason: "The read-only validator session could not be reconciled. The stalled stage keeps its capacity reservation.",
-              evidence: [],
-            })
-          } else {
-            await this.blockAmbiguous(latest, {
-              code: latest.blocker?.code ?? "publication_failed",
-              message: latest.blocker?.message ?? "The validator could not be reconciled",
-              action: "The validator session could not be verified using its saved job and attempt. Inspect OpenCode before retrying. Capacity is retained.",
-            })
-          }
-        }
-      }
-      return
+    const recovered = prior.sessionID ? undefined : await withTimeout(executor.recover?.({
+      jobID, workspace, attempt: prior.attempts,
+    }) ?? Promise.resolve(undefined), PROVIDER_TIMEOUT_MS, "Legacy validator lookup").catch(() => undefined)
+    const sessionID = prior.sessionID ?? recovered?.sessionID
+    if (!sessionID) return
+    const reference = { jobID, sessionID, attempt: prior.attempts, workspaceDirectory: workspace.directory,
+      promptMessageID: prior.promptMessageID ?? recovered?.promptMessageID }
+    let observation = await withTimeout(executor.inspect(reference), PROVIDER_TIMEOUT_MS, "Legacy validator inspection").catch(() => undefined)
+    if (cancel && observation && ["starting", "running"].includes(observation.state)) {
+      await this.verifyAdmission(job)
+      await withTimeout(executor.cancel(reference), PROVIDER_TIMEOUT_MS, "Legacy validator cancellation").catch(() => undefined)
+      observation = await withTimeout(executor.inspect(reference), PROVIDER_TIMEOUT_MS, "Legacy validator inspection").catch(() => undefined)
     }
-    let promptMessageID = validation.promptMessageID ?? recovered?.promptMessageID
-    if (!promptMessageID && !cancel && this.now() < validation.deadlineAt) {
-      // The provider prompt is a side effect: only the attempt still owning the
-      // job at this instant may send it.
-      if (!isCurrentValidationAttempt(await this.options.store.get(job.jobID), fence)) return
-      const task = validationTask(job)
-      const requestID = this.nativeRequestID(jobID, attempt, "diagnosis")
-      const admitted = await withTimeout(executor.submit({
-        jobID, task, workspace, sessionID, prompt: validationPrompt(job, validation), attempt,
-        requestID, verifyAdmission: () => this.verifyAdmission(job),
-      }), PROVIDER_TIMEOUT_MS, "Blocker validator prompt").catch(() => undefined)
-      if (!admitted?.promptMessageID) {
-        const latest = await this.options.store.get(job.jobID)
-        if (!latest || !isCurrentValidationAttempt(latest, fence)) return
-        if (retained) {
-          if (this.now() >= validation.deadlineAt) {
-            await this.finishBlockerValidation(fence, {
-              action: "human_required",
-              reason: "The read-only validator prompt could not be admitted before its deadline. The stalled stage keeps its capacity reservation.",
-              evidence: [],
-            })
-          }
-          return
-        }
-        await this.markAmbiguous(latest)
-        return
-      }
-      promptMessageID = admitted.promptMessageID
-    }
-    const current = await this.options.store.mutate(job.jobID, (value) => {
-      if (!isCurrentValidationAttempt(value, fence)) return value
-      const stored = value.blockerValidation!
-      return {
-        ...value,
-        blockerValidation: {
-          ...stored,
-          sessionID: stored.sessionID ?? sessionID,
-          promptMessageID: stored.promptMessageID ?? promptMessageID,
-        },
-      }
-    })
-    if (!isCurrentValidationAttempt(current, fence)) return
-    const stored = current.blockerValidation!
-    const reference = { jobID, sessionID: stored.sessionID ?? sessionID, workspaceDirectory: workspace.directory }
-    const overdue = cancel || this.now() >= validation.deadlineAt
-    if (overdue && (cancel || (stored.stopAttempts ?? 0) < 2) &&
-        (stored.stopRequestedAt === undefined || this.now() - stored.stopRequestedAt >= 15_000)) {
-      if (!(await this.options.leader.isLeader())) return
-      const stopped = await this.options.store.mutate(job.jobID, (value) => {
-        if (!isCurrentValidationAttempt(value, fence)) return value
-        const stopping = value.blockerValidation!
-        return {
-          ...value,
-          blockerValidation: {
-            ...stopping, stopRequestedAt: this.now(), stopAttempts: (stopping.stopAttempts ?? 0) + 1,
-          },
-          blocker: value.blocker ? {
-            ...value.blocker,
-            action: "Taskfeed requested validator interruption and is waiting for authoritative confirmation. Capacity is retained.",
-          } : null,
-        }
-      })
-      if (!isCurrentValidationAttempt(stopped, fence)) return
-      await withTimeout(executor.cancel(reference), PROVIDER_TIMEOUT_MS, "Blocker validator interruption").catch(() => undefined)
-    }
-    const observation = await withTimeout(executor.inspect({
-      ...reference,
-      promptMessageID: stored.promptMessageID ?? promptMessageID,
-    }), PROVIDER_TIMEOUT_MS, "Blocker validator inspection")
-      .catch(() => undefined)
-    const latest = await this.options.store.get(job.jobID)
-    if (!latest || !isCurrentValidationAttempt(latest, fence)) return
-    if (!observation || !this.provesInactive(observation)) {
-      if (overdue && latest.capacity?.state !== "ambiguous") {
-        if (retained) {
-          await this.finishBlockerValidation(fence, {
-            action: "human_required",
-            reason: "The read-only validator did not stop before its deadline. The stalled stage keeps its capacity reservation.",
-            evidence: [],
-          })
-        } else {
-          await this.markAmbiguous(latest)
-        }
-      }
-      return
-    }
-    const outcome = observation.state === "completed" && !cancel
-      ? validationOutcome(observation.summary)
-      : { action: "human_required" as const, reason: "The validator stopped before delivering a diagnosis.", evidence: [] }
-    await this.finishBlockerValidation(fence, outcome)
-  }
-
-  private async finishBlockerValidation(fence: ValidationFence, result: ReturnType<typeof validationOutcome>): Promise<void> {
-    const latest = await this.options.store.get(fence.jobID)
-    if (!latest || !isCurrentValidationAttempt(latest, fence)) return
-    const stage = latest.blockerValidation?.stage
-    const retainCapacity = stage === "stalled_execution" || stage === "stalled_publication"
-    const refusal = this.validationRetryRefusal(latest)
-    const outcome = result.action === "retry" && refusal
-      ? {
-          action: "human_required" as const,
-          reason: redact(`Recovery was refused: ${refusal}`),
-          evidence: result.evidence,
-        }
-      : result
-    // A stalled validator never owned a separate slot and never proves the work
-    // inactive, so it must not release the stage's existing reservation.
-    if (!retainCapacity && !(await this.releaseCapacity(latest))) return
-    const nextAttemptAt = outcome.action === "retry"
-      ? this.validationBackoffAt(fence.jobID, fence.attempts)
-      : undefined
-    await this.options.store.mutate(fence.jobID, (value) => {
-      const validation = value.blockerValidation
-      // Only the observed attempt may record its result; a delayed completion
-      // must not consume a newer attempt's reservation.
-      if (!validation || validation.result || validation.attempts !== fence.attempts ||
-          validation.headSHA !== fence.headSHA) return value
-      if (!retainCapacity && value.capacity !== null) return value
-      return {
-        ...value,
-        blockerValidation: { ...validation, result: outcome, nextAttemptAt },
-        completion: value.completion && outcome.action === "retry" && validation.headSHA === value.completion.headSHA
-          ? { ...value.completion, retryAt: this.now() + 5_000 }
-          : value.completion,
-        blocker: value.blocker ? {
-          ...value.blocker,
-          action: outcome.action === "retry" && nextAttemptAt !== undefined
-            ? `Independent validation requested a retry of the saved candidate. ${outcome.reason}`
-            : `Independent validation requires maintainer action. ${outcome.reason} ${validation.originalAction ?? ""}`.trim(),
-        } : null,
-      }
-    })
-  }
-
-  private validationRetryRefusal(job: Job): string | undefined {
-    if (job.status !== "blocked") return "The job is no longer blocked."
-    if (job.cancellation) return "Cancellation was requested."
-    if (job.pendingDecision) return "A review decision is pending."
-    if (job.launch === "admitting") return "Execution admission is in progress."
-    if (job.capacity?.state === "ambiguous") return "Capacity is ambiguous."
-    const support = validationSupport(job)
-    if (support.kind === "permanent") return support.reason
-    if (support.kind !== "eligible") return "This blocker is no longer eligible for independent validation."
-    if (support.stage === "stalled_execution") {
-      return "A stalled execution cannot be replayed automatically; only provider-side progress resumes it."
-    }
-    if (!job.completion?.headSHA || job.blockerValidation?.headSHA !== job.completion.headSHA) return "The saved candidate changed."
-    // A stalled publication is retried at the same saved candidate without
-    // starting a new implementation attempt; the exact-candidate check above
-    // keeps a changed worktree or history fail-closed.
-    return undefined
-  }
-
-  private validationBackoffAt(jobID: string, attempt: number): number {
-    const base = Math.min(5_000 * 2 ** Math.max(0, attempt - 1), 60_000)
-    const jitter = Number.parseInt(stableHash(`${jobID}:validation:${attempt}`, 6), 16) % 999 + 1
-    return this.now() + base + jitter
+    if (!observation || !this.provesInactive(observation) || !await this.releaseCapacity(job)) return
+    await this.options.store.mutate(job.jobID, (current) => ({
+      ...current,
+      capacity: null,
+      blockerValidation: { ...prior, sessionID, result: {
+        action: "human_required", reason: "The legacy validator stopped. Continue the saved delivery directly.", evidence: [],
+      } },
+    }))
   }
 
   private deliveryRetryAt(jobID: string, failures: number, retryable: boolean): number | undefined {
@@ -4442,11 +4697,12 @@ export class TaskfeedEngine {
   private async blockForPublication(
     job: Job,
     blocker: { code: string; message: string; action?: string },
-    publication: PublicationResult,
+    publication: PublicationResult | NonNullable<Job["publication"]>,
     backend: ReadyBackends,
     deferredUntil?: number,
   ): Promise<void> {
     deferredUntil ??= publication.retryAt
+    if (deferredUntil !== undefined && deferredUntil <= this.now()) deferredUntil = undefined
     const failures = (job.completion?.failures ?? 0) + Number(deferredUntil === undefined)
     const temporary = publication.retryable === true
     const completion = job.completion ? {
@@ -4572,7 +4828,7 @@ export class TaskfeedEngine {
     }
   }
 
-  private async pollDecisions(job: Job, backend: ReadyBackends): Promise<void> {
+  private async pollDecisions(job: Job, backend: ReadyBackends, liveWorkflowGate?: ExecutionObservation): Promise<void> {
     if (!this.remoteAvailable() || !(await this.options.leader.isLeader())) return
     const gate = job.gate
     if (!gate || gate.status !== "open" || gate.commentID === undefined) return
@@ -4589,22 +4845,27 @@ export class TaskfeedEngine {
     if (now - last < pollIntervalMs) return
     this.decisionPollAt.set(job.jobID, now)
     this.approvalReadsThisTick.add(job.jobID)
+    let comments: readonly DecisionComment[]
+    try {
+      comments = await backend.source.readDecisions(job, "approval")
+    } catch (error) {
+      this.addWarning(`Could not read approval comments: ${errorMessage(error)}`)
+      return
+    }
+    if (comments.length === 0 && !liveWorkflowGate) return
     let artifact: ArtifactState
     try {
       artifact = await currentArtifact(job, gate, backend)
     } catch (error) {
       if (error instanceof DecisionError && error.code === "artifact_changed") {
         await this.invalidateReviewGate(job, gate, error.message, backend)
+        if (liveWorkflowGate) {
+          const stale = await this.options.store.get(job.jobID)
+          if (stale?.blocker?.code === "review_artifact_changed") await this.handleObservation(stale, liveWorkflowGate, backend)
+        }
       } else {
         this.addWarning(`Could not verify the review artifact on #${job.task.issueNumber}: ${errorMessage(error)}`)
       }
-      return
-    }
-    let comments: readonly DecisionComment[]
-    try {
-      comments = await backend.source.readDecisions(job, "approval")
-    } catch (error) {
-      this.addWarning(`Could not read approval comments: ${errorMessage(error)}`)
       return
     }
     for (const comment of comments) {
@@ -4614,7 +4875,6 @@ export class TaskfeedEngine {
           gate,
           comment,
           authorizedUsers: backend.config.config.approvals.authorized_users,
-          currentHeadSHA: artifact.kind === "commit" ? artifact.localHeadSHA : undefined,
           currentPullRequest: artifact.kind === "commit" ? artifact.pull : undefined,
           ...(artifact.kind === "content" ? { currentContentHash: artifact.contentHash } : {}),
         })
@@ -4631,6 +4891,9 @@ export class TaskfeedEngine {
           throw new DecisionError("edited", "The decision comment changed or was deleted during validation.")
         }
         if (!(await this.options.leader.isLeader())) return
+        if (!(gate.kind === "native_review" && validated.decision.kind === "approved")) {
+          await currentArtifact(job, gate, backend)
+        }
         this.lastMeaningfulActivityAt = now
         const decidedGate: Gate = {
           ...gate,
@@ -4724,10 +4987,7 @@ export class TaskfeedEngine {
 
   private async finalizeApproval(job: Job, gate: Gate, backend: ReadyBackends): Promise<void> {
     try {
-      const artifact = await currentArtifact(job, gate, backend)
-      if (artifact.kind === "commit" && !reviewedCommitMatches(gate, artifact)) {
-        throw new DecisionError("artifact_changed", "The reviewed pull request changed before approval was finalized.")
-      }
+      await currentArtifact(job, gate, backend)
     } catch (error) {
       if (error instanceof DecisionError) {
         await this.invalidateReviewGate(job, gate, error.message, backend)
@@ -4832,6 +5092,7 @@ export class TaskfeedEngine {
     const decision = job.pendingDecision
     const gate = job.gate
     if (!decision || !gate) return
+    if (!decision.admission && (!this.remoteAvailable() || !this.retryAllowed(this.executionRetry, job.jobID))) return
     if (!job.workspace) {
       await this.blockAmbiguous(job, {
         code: "workspace_missing",
@@ -4854,7 +5115,7 @@ export class TaskfeedEngine {
       capacity = await this.acquire(job, "active")
     }
     if (!capacity) return
-    const latest = (await this.options.store.get(job.jobID)) ?? job
+    let latest = (await this.options.store.get(job.jobID)) ?? job
     if (latest.pendingDecision?.admission) {
       if (latest.pendingDecision.admission.kind === "workflow_rework") {
         await this.startWorkflowRework(latest, backend)
@@ -4863,13 +5124,9 @@ export class TaskfeedEngine {
       await this.reconcileAdmittedDecision(latest, backend)
       return
     }
-    const task = await this.loadTask(latest, backend)
-    if (!task) {
-      await this.releaseCapacity(latest)
-      return
-    }
     let forwarding = false
     try {
+      const task = await this.loadTask(latest, backend)
       const original = await backend.source.getComment(
         latest.task.repository,
         latest.task.issueNumber,
@@ -4890,8 +5147,7 @@ export class TaskfeedEngine {
       const artifact = await currentArtifact(latest, gate, backend)
       if (
         artifact.kind === "commit" &&
-        (!reviewedCommitMatches(gate, artifact) ||
-          (decision.reviewedSHA !== undefined && decision.reviewedSHA !== artifact.pull.headSHA))
+        decision.reviewedSHA !== undefined && decision.reviewedSHA !== artifact.pull.headSHA
       ) {
         throw new DecisionError("artifact_changed", "The reviewed pull request changed before the decision could be forwarded.")
       }
@@ -4901,6 +5157,23 @@ export class TaskfeedEngine {
         decision.reviewedContentHash !== artifact.contentHash
       ) {
         throw new DecisionError("artifact_changed", "The reviewed content changed before the decision could be forwarded.")
+      }
+      if (artifact.kind === "commit") {
+        const workspace = latest.workspace!
+        const reviewedSHA = artifact.pull.headSHA
+        if (!reviewedSHA) throw new Error("The reviewed commit is unavailable")
+        let state = await backend.workspace.state(workspace)
+        if (!state.exists && latest.execution.type === "workflow" && gate.kind === "native_review" &&
+            backend.workspace.restore) {
+          await this.requireLeader("restore the reviewed task worktree")
+          const restored = await backend.workspace.restore(workspace, reviewedSHA)
+          latest = await this.options.store.mutate(job.jobID, (current) => ({ ...current, workspace: restored }))
+          state = await backend.workspace.state(restored)
+        }
+        if (!state.exists || !state.clean || state.headSHA !== reviewedSHA) {
+          throw new Error(`Rework requires a clean assigned worktree at the reviewed commit ${reviewedSHA}`)
+        }
+        await currentArtifact(latest, gate, backend)
       }
       if (!(await this.options.leader.isLeader())) {
         await this.releaseCapacity(latest)
@@ -4996,13 +5269,31 @@ export class TaskfeedEngine {
       )
       const running = await this.options.store.get(job.jobID)
       if (running) await this.syncLabels(running, backend)
+      this.executionRetry.delete(job.jobID)
     } catch (error) {
       const message = errorMessage(error)
       if (error instanceof DecisionError && error.code === "artifact_changed") {
         await this.invalidateReviewGate(latest, gate, message, backend)
         return
       }
-      const stale = /stale|revision|not resumable|no human step/iu.test(message)
+      if (error instanceof PreAdmissionError && forwarding) {
+        this.recordRetry(this.executionRetry, job.jobID, error)
+        if (!(await this.releaseCapacity(latest))) {
+          await this.blockReleaseUnconfirmed(latest, "The continuation was rejected before admission")
+          return
+        }
+        await this.options.store.mutate(job.jobID, (current) => {
+          if (!current.pendingDecision) return current
+          const { admission: _admission, ...pendingDecision } = current.pendingDecision
+          return {
+            ...current, capacity: null, pendingDecision,
+            blocker: { code: "continuation_precheck_failed", message, at: this.now() },
+            lastError: message,
+          }
+        })
+        return
+      }
+      const stale = !forwarding && /stale|revision|not resumable|no human step/iu.test(message)
       if (stale) {
         const released = await this.releaseCapacity(latest)
         await this.options.store.mutate(job.jobID, (current) =>
@@ -5022,6 +5313,7 @@ export class TaskfeedEngine {
           }),
         )
       } else if (!forwarding) {
+        this.recordRetry(this.executionRetry, job.jobID, error)
         const released = await this.releaseCapacity(latest)
         this.addWarning(`Could not prepare external decision: ${message}`)
         await this.options.store.mutate(job.jobID, (current) =>
@@ -5078,34 +5370,32 @@ export class TaskfeedEngine {
       return
     }
     if (!(await this.options.leader.isLeader())) return
+    const recovering = task === undefined
+    let restoredRun: ExecutionStart | undefined
     try {
-      const original = await backend.source.getComment(job.task.repository, job.task.issueNumber, decision.commentID)
-      if (
-        !original ||
-        (decision.commentAuthor !== undefined && original.author !== decision.commentAuthor) ||
-        (decision.commentBodyHash !== undefined && stableHash(original.body, 64) !== decision.commentBodyHash) ||
-        original.createdAt !== original.updatedAt ||
-        (gate.decisionCommentUpdatedAt !== undefined && original.updatedAt !== gate.decisionCommentUpdatedAt) ||
-        !backend.config.config.approvals.authorized_users.map((user) => user.toLowerCase()).includes(original.author.toLowerCase())
-      ) {
-        throw new DecisionError("artifact_changed", "The original review comment was deleted, edited or is no longer authorized.")
+      if (recovering) {
+        const executor = this.executorFor(backend, job)
+        const found = await withTimeout(executor.recover?.({
+          jobID: job.jobID,
+          workspace: job.workspace,
+          attempt: job.launchAttempt ?? job.attempts,
+          rework: { requestID: admission.requestID, objective: admission.objective },
+        }) ?? Promise.resolve(undefined), PROVIDER_TIMEOUT_MS, "Admitted Flowgraph rework lookup")
+        if (found?.runID) restoredRun = found
       }
-      const artifact = await currentArtifact(job, gate, backend)
-      if (
-        artifact.kind !== "commit" ||
-        !reviewedCommitMatches(gate, artifact) ||
-        (decision.reviewedSHA !== undefined && decision.reviewedSHA !== artifact.pull.headSHA)
-      ) {
-        throw new DecisionError("artifact_changed", "The reviewed pull request changed before Flowgraph rework could start.")
+      if (!restoredRun) {
+        if (!this.remoteAvailable() || !this.retryAllowed(this.executionRetry, job.jobID)) return
+        await this.verifyWorkflowReworkArtifact(job, gate, decision, backend)
       }
     } catch (error) {
-      if (error instanceof DecisionError) {
+      if (error instanceof DecisionError && !recovering) {
         await this.invalidateReviewGate(job, gate, error.message, backend)
       } else {
+        this.recordRetry(this.executionRetry, job.jobID, error)
         await this.blockAmbiguous(job, {
           code: "workflow_rework_precheck_unavailable",
-          message: `Taskfeed could not recheck the final review artifact: ${errorMessage(error)}`,
-          action: "Taskfeed will retry the same admitted workflow request after GitHub is available.",
+          message: `Taskfeed could not reconcile the final review rework: ${errorMessage(error)}`,
+          action: "Taskfeed will recheck the same admitted workflow request. Capacity remains reserved.",
         })
       }
       return
@@ -5113,7 +5403,7 @@ export class TaskfeedEngine {
 
     let current = (await this.options.store.get(job.jobID)) ?? job
     if (!current.capacity) {
-      const capacity = await this.acquire(current, "active")
+      const capacity = await this.acquire(current, "active", restoredRun !== undefined)
       if (!capacity) return
       current = (await this.options.store.get(job.jobID)) ?? current
     }
@@ -5138,7 +5428,7 @@ export class TaskfeedEngine {
     }
     let started: ExecutionStart
     try {
-      started = await withTimeout(
+      started = restoredRun ?? await withTimeout(
         this.executorFor(backend, current).start({
           jobID: current.jobID,
           task: storedTask,
@@ -5154,7 +5444,8 @@ export class TaskfeedEngine {
         "Flowgraph rework start",
       )
     } catch (error) {
-      if (error instanceof PreAdmissionError) {
+      this.recordRetry(this.executionRetry, job.jobID, error)
+      if (error instanceof PreAdmissionError && !recovering) {
         if (!(await this.releaseCapacity(current))) {
           await this.blockReleaseUnconfirmed(current, "Flowgraph rejected the rework before admission")
           return
@@ -5180,6 +5471,7 @@ export class TaskfeedEngine {
     }
 
     if (!started.runID || started.runRevision === undefined || started.runID === current.executionRef?.runID) {
+      this.recordRetry(this.executionRetry, job.jobID, new Error("Flowgraph run identity did not match"))
       await this.blockAmbiguous(current, {
         code: "workflow_rework_run_mismatch",
         message: "Flowgraph did not return a distinct run for the final review rework",
@@ -5217,6 +5509,31 @@ export class TaskfeedEngine {
     })
     const running = await this.options.store.get(job.jobID)
     if (running) await this.syncLabels(running, backend)
+    this.executionRetry.delete(job.jobID)
+  }
+
+  private async verifyWorkflowReworkArtifact(
+    job: Job,
+    gate: Gate,
+    decision: NonNullable<Job["pendingDecision"]>,
+    backend: ReadyBackends,
+  ): Promise<void> {
+    const original = await backend.source.getComment(job.task.repository, job.task.issueNumber, decision.commentID)
+    if (!original || original.createdAt !== original.updatedAt ||
+        (decision.commentAuthor !== undefined && original.author !== decision.commentAuthor) ||
+        (decision.commentBodyHash !== undefined && stableHash(original.body, 64) !== decision.commentBodyHash) ||
+        (gate.decisionCommentUpdatedAt !== undefined && original.updatedAt !== gate.decisionCommentUpdatedAt) ||
+        !backend.config.config.approvals.authorized_users.some((user) => user.toLowerCase() === original.author.toLowerCase())) {
+      throw new DecisionError("artifact_changed", "The original review comment was deleted, edited or is no longer authorized.")
+    }
+    const artifact = await currentArtifact(job, gate, backend)
+    if (artifact.kind !== "commit" || (decision.reviewedSHA !== undefined && decision.reviewedSHA !== artifact.pull.headSHA)) {
+      throw new DecisionError("artifact_changed", "The reviewed pull request changed before Flowgraph rework could start.")
+    }
+    const state = await backend.workspace.state(job.workspace!)
+    if (!state.exists || !state.clean || state.headSHA !== artifact.pull.headSHA) {
+      throw new Error("Flowgraph rework requires the clean assigned worktree at the reviewed commit.")
+    }
   }
 
   private async reconcileExternalState(job: Job, backend: ReadyBackends): Promise<boolean> {
@@ -5233,10 +5550,9 @@ export class TaskfeedEngine {
     }
     await this.refreshPriority(job, issue.labels)
     const gate = job.gate
-    if (gate?.pullRequestNumber && gate.remoteHeadSHA && job.workspace) {
+    if (gate?.pullRequestNumber && gate.remoteHeadSHA) {
       const pull = await backend.source.getPullRequest(job.task.repository, gate.pullRequestNumber)
-      const associated = pull?.number === gate.pullRequestNumber && pull.url === gate.pullRequestURL &&
-        pull.headRef === job.workspace.branch
+      const associated = pull && matchesReviewPull(job, gate, pull)
       if (associated && pull.state === "merged" && pull.headSHA === gate.remoteHeadSHA &&
           job.status !== "queued" && job.status !== "discovered") {
         await this.settleExternalOutcome(job, backend, {
@@ -5248,7 +5564,7 @@ export class TaskfeedEngine {
       if (issue.state === "open" && !job.pendingDecision?.admission &&
           (job.status === "awaiting_approval" || job.completion) &&
           (!associated || pull.state !== "open" ||
-            (job.status === "awaiting_approval" && gate.status === "open" && pull.headSHA !== gate.remoteHeadSHA))) {
+            (job.status === "awaiting_approval" && gate.kind !== "workflow_human" && gate.status === "open" && pull.headSHA !== gate.remoteHeadSHA))) {
         const reason = associated
           ? `PR #${pull.number} is ${pull.state} at ${pull.headSHA}; the saved review requires the open pull request at ${gate.remoteHeadSHA}.`
           : `Could not verify the associated PR #${gate.pullRequestNumber} and worktree branch.`
@@ -5285,7 +5601,8 @@ export class TaskfeedEngine {
   }
 
   private async publishBlocker(job: Job, backend: ReadyBackends): Promise<void> {
-    if (!this.remoteAvailable() || !this.retryAllowed(this.blockerRetry, job.jobID) || job.externalOutcome?.kind === "missing" || validationPending(job) || job.completion?.retryAt !== undefined) return
+    if (!this.remoteAvailable() || !this.retryAllowed(this.blockerRetry, job.jobID) || job.externalOutcome?.kind === "missing" || this.legacyValidatorPending(job) ||
+        (job.completion?.retryAt !== undefined && job.completion.retryAt > this.now())) return
     if (job.status !== "blocked" && job.status !== "failed" && !job.blocker) return
     const body = redact(blockerComment(job))
     const hash = stableHash(body, 64)

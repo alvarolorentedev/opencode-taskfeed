@@ -156,6 +156,22 @@ afterEach(async () => {
 })
 
 describe("native worktree isolation", () => {
+
+  it("restores a missing checkout from the exact reviewed branch without moving it", async () => {
+    const { prepare, provider, repo } = await fixture()
+    const workspace = await prepare({ jobID: "review", issueNumber: 7, title: "Rework" })
+    await writeFile(path.join(workspace.directory, "implementation.txt"), "reviewed work\n")
+    await git(workspace.directory, "add", "implementation.txt")
+    await git(workspace.directory, "commit", "-qm", "implementation")
+    const head = await git(workspace.directory, "rev-parse", "HEAD")
+    await git(repo, "worktree", "remove", workspace.directory)
+    await expect(provider.restore(workspace, workspace.baseSHA)).rejects.toThrow(/must point at the reviewed commit/)
+    const restored = await provider.restore(workspace, head)
+    expect(restored).toMatchObject({ branch: workspace.branch, baseSHA: workspace.baseSHA })
+    expect(await provider.state(restored)).toMatchObject({ exists: true, clean: true, headSHA: head })
+    expect(await readFile(path.join(restored.directory, "implementation.txt"), "utf8")).toBe("reviewed work\n")
+  })
+
   it.each(["canonical path", "canonical symlink alias"])("rejects OpenCode returning the %s without removing it", async (kind) => {
     const { prepare } = await fixture({
       createdDirectory: async (canonical) => {

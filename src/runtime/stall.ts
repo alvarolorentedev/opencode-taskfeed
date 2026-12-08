@@ -27,10 +27,12 @@ export function activeExecutionStage(job: Pick<Job, "completion" | "gate">): Sta
  * a timer or retry write must never prove progress.
  */
 export function deliveryFingerprint(
-  job: Pick<Job, "completion" | "publication" | "candidateHistory" | "gate">,
+  job: Pick<Job, "completion" | "publication" | "candidateHistory" | "gate" | "integrationReview">,
+  executionProgress?: string,
 ): string | undefined {
   if (job.completion === undefined) return undefined
   const gate = job.gate
+  const review = job.integrationReview
   const value = JSON.stringify({
     completion: job.completion.headSHA ?? null,
     publication: job.publication
@@ -51,6 +53,15 @@ export function deliveryFingerprint(
           artifactCommentID: gate.artifact?.type === "content" ? gate.artifact.commentID ?? null : null,
         }
       : null,
+    review: review
+      ? {
+          requestID: review.requestID,
+          headSHA: review.headSHA,
+          status: review.status,
+          baseUpdate: review.baseUpdate?.sha ?? null,
+        }
+      : null,
+    ...(executionProgress === undefined ? {} : { executionProgress }),
   })
   return `delivery:${stableHash(value, 32)}`
 }

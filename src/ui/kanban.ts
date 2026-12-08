@@ -89,7 +89,7 @@ export function formatDuration(ms: number): string {
 
 /** Live stage/inactivity/contact ages for status surfaces. */
 export function progressSummary(job: JobView, now = Date.now()): string | undefined {
-  if (job.status === "awaiting_approval") return "waiting for human review"
+  if (job.status === "awaiting_approval" && job.integrationStatus === undefined) return "waiting for human review"
   const progress = job.progress
   if (!progress) return undefined
   const retryAt = job.publication?.retryAt ?? job.gate?.noticeFailure?.retryAt

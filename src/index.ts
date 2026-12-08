@@ -3,10 +3,10 @@ import { ConsoleLogger } from "./util/logger.js"
 import { registerServerCommands } from "./runtime/server-commands.js"
 import { TaskfeedRpc } from "./rpc.js"
 import { TaskfeedService } from "./runtime/service.js"
-import { PLUGIN_NAME, PLUGIN_VERSION } from "./version.js"
+import { PLUGIN_ID, PLUGIN_NAME, PLUGIN_VERSION } from "./version.js"
 
 export default Plugin.define({
-  id: "taskfeed",
+  id: PLUGIN_ID,
   async setup(ctx) {
     const logger = new ConsoleLogger()
     let emitChanged: ((data: { at: number }) => Promise<void>) | undefined
@@ -48,10 +48,13 @@ export default Plugin.define({
         await current.requestControl({
           action: "retry",
           jobID: input.jobID,
+          ...(input.refreshExecutionPolicy ? { refreshExecutionPolicy: true } : {}),
           ...(input.authorizeExtraAttempt === undefined
             ? {}
             : { authorizeExtraAttempt: input.authorizeExtraAttempt }),
         }),
+      continueJob: async (input) => await current.requestControl({ action: "resume_job", jobID: input.jobID }),
+      adoptCandidate: async (input) => await current.adoptCandidate(input),
       recover: async (input) => await current.requestControl({ action: "recover", jobID: input.jobID }),
       recoverOrphan: async (input) =>
         await current.requestControl({ action: "recover_orphan", jobID: input.jobID }),

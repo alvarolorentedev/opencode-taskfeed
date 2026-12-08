@@ -283,6 +283,10 @@ function TaskfeedPage(props: { data?: Record<string, unknown> }) {
   const recover = () => {
     const job = selected()
     if (!job) return
+    if (job.blocker?.code === "workflow_route") {
+      setOperation({ label: "Recover job", outcome: "refused", message: job.blocker.action ?? "This workflow route has no continuation" })
+      return
+    }
     void action(
       "Recover job",
       () => rpc().recover({ jobID: job.jobID }, { location: { directory: scopeDirectory() } }),
@@ -400,12 +404,12 @@ function TaskfeedPage(props: { data?: Record<string, unknown> }) {
 
   const toggleWorkflow = () => {
     const job = selected()
-    if (!job) return
+    if (!job || job.execution.type !== "workflow") return
     if (job.status === "paused") {
       void action("Resume workflow", () =>
         rpc().resumeWorkflow({ jobID: job.jobID }, { location: { directory: scopeDirectory() } }),
       )
-    } else {
+    } else if (job.status === "running") {
       void action("Pause workflow", () =>
         rpc().pauseWorkflow({ jobID: job.jobID }, { location: { directory: scopeDirectory() } }),
       )
@@ -471,6 +475,10 @@ function TaskfeedPage(props: { data?: Record<string, unknown> }) {
       { id: "taskfeed.pause", title: "Pause Taskfeed scheduling", bind: "p", run: togglePaused },
       { id: "taskfeed.dispatch", title: "Dispatch Taskfeed job", bind: "d", run: dispatch },
       { id: "taskfeed.cancel", title: "Cancel Taskfeed job", bind: "x", run: cancel },
+      { id: "taskfeed.continue", title: "Continue Taskfeed job", run: async () => {
+        const job = selected()
+        if (job) await action("Continue job", () => rpc().continueJob({ jobID: job.jobID }, { location: { directory: scopeDirectory() } }))
+      } },
       { id: "taskfeed.retry", title: "Retry Taskfeed job", bind: "t", run: retry },
       { id: "taskfeed.recover", title: "Recover blocked Taskfeed job", bind: "g", run: recover },
       { id: "taskfeed.recoverOrphan", title: "Force orphan recovery for a blocked Taskfeed job", bind: "o", run: recoverOrphan },

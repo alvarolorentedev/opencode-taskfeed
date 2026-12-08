@@ -11,6 +11,7 @@ import type {
   IssueContext,
   IssueTask,
   LinkedPullRequest,
+  PolicyFiles,
   PublicationResult,
   RemoteSourceStatus,
   PublishedComment,
@@ -21,9 +22,12 @@ import type {
 
 /** A provider failure proven to happen before session creation or prompt submission. */
 export class PreAdmissionError extends Error {
-  constructor(message: string, options?: { cause?: unknown }) {
+  readonly transient: boolean
+
+  constructor(message: string, options?: { cause?: unknown; transient?: boolean }) {
     super(message, options)
     this.name = "PreAdmissionError"
+    this.transient = options?.transient ?? false
   }
 }
 
@@ -36,6 +40,7 @@ export type WorkspacePreparationCode =
   | "base_mismatch"
   | "workspace_conflict"
   | "worktree_invalid"
+  | "execution_preflight"
 
 export class WorkspacePreparationError extends Error {
   constructor(
@@ -123,6 +128,7 @@ export interface WorkspaceState {
   readonly clean: boolean
   readonly headSHA?: string
   readonly dirtyFiles: readonly string[]
+  readonly trackedDirtyFiles?: readonly string[]
 }
 
 export interface WorkspaceProvider {
@@ -137,7 +143,12 @@ export interface WorkspaceProvider {
     /** Persists the plan before the first worktree side effect. */
     onPlan?: (plan: WorkspacePlan) => Promise<void>
   }): Promise<Workspace>
-  state(workspace: Workspace): Promise<WorkspaceState>
+  state(workspace: Workspace, workflowPolicy?: PolicyFiles): Promise<WorkspaceState>
+  workflowPolicy?(): Promise<PolicyFiles>
+  installWorkflowPolicy?(workspace: Workspace, previous: PolicyFiles | undefined, expected: PolicyFiles): Promise<void>
+  candidateSHA?(workspace: Workspace): Promise<string | undefined>
+  integrateBase?(workspace: Workspace, headSHA: string, baseBranch: string, baseSHA: string): Promise<string>
+  restore?(workspace: Workspace, reviewedSHA: string): Promise<Workspace>
   cleanup(workspace: Workspace): Promise<void>
 }
 
@@ -151,6 +162,8 @@ export interface ExecutionStart {
 
 export interface ExecutionInspectionInput {
   readonly jobID: string
+  readonly attempt?: number
+  readonly rootSessionID?: string
   readonly sessionID?: string
   readonly runID?: string
   readonly workspaceDirectory?: string
@@ -178,6 +191,7 @@ export interface Executor {
     attempt: number
     requestID?: string
     objective?: string
+    readOnlyReview?: true
     verifyAdmission?: () => Promise<void>
   }): Promise<ExecutionStart>
   /** Native execution creates a session first, then admits its prompt. */
@@ -209,6 +223,7 @@ export interface Executor {
     jobID: string
     workspace: Workspace
     attempt: number
+    rework?: { requestID: string; objective: string }
   }): Promise<ExecutionStart | undefined>
   /** Explicit developer override for a session the provider confirms no longer exists. */
   inspectOrphan?(input: {
@@ -218,7 +233,10 @@ export interface Executor {
     attempt: number
   }): Promise<OrphanRecoveryEvidence>
   pause?(input: ExecutionInspectionInput): Promise<void>
-  resume?(input: ExecutionInspectionInput & { interruptedRevision?: number }): Promise<void>
+  resume?(input: ExecutionInspectionInput & {
+    interruptedRevision?: number
+    verifyAdmission?: () => Promise<void>
+  }): Promise<void>
 }
 
 export interface PublicationInput {
@@ -236,8 +254,26 @@ export interface PublicationInput {
   readonly summary: string
   readonly evidence: readonly ExecutionEvidence[]
   readonly existingPullRequest?: { number: number; url: string; headSHA: string }
-  readonly scanFromBase?: boolean
   readonly preserveExistingPullRequestBody?: boolean
+}
+
+export interface DeliveryArtifact {
+  readonly repository: string
+  readonly number: number
+  readonly branch: string
+  readonly baseBranch: string
+  readonly headSHA: string
+}
+
+export type DeliveryObservation =
+  | { kind: "ready" | "waiting" | "stale" | "closed" | "draft" | "conflict" }
+  | { kind: "behind"; baseSHA: string }
+  | { kind: "merged"; sha: string; at: number }
+
+export interface DeliveryPort {
+  inspect(artifact: DeliveryArtifact): Promise<DeliveryObservation>
+  protectedTarget(baseBranch: string): Promise<boolean>
+  merge(artifact: DeliveryArtifact, authorize: () => Promise<void>): Promise<void>
 }
 
 export interface Publisher {

@@ -1,5 +1,6 @@
 import type { ConfigState, LoadedConfig } from "../config/load.js"
-import type { Executor, Publisher, WorkSource, WorkspaceProvider } from "../core/ports.js"
+import type { DeliveryPort, Executor, Publisher, WorkSource, WorkspaceProvider } from "../core/ports.js"
+import type { CapacityRef, ExecutionContext } from "../core/types.js"
 
 export interface ReadyBackends {
   readonly config: LoadedConfig
@@ -7,6 +8,14 @@ export interface ReadyBackends {
   readonly executors: Readonly<Record<"agent" | "workflow", Executor>>
   readonly workspace: WorkspaceProvider
   readonly publisher: Publisher
+  readonly delivery?: DeliveryPort
+  refreshCanonicalAgents?(): Promise<void>
+  prepareCanonicalContext?(input: {
+    jobID: string
+    directory: string
+    context: ExecutionContext
+    capacity: CapacityRef
+  }): Promise<void>
 }
 
 export type BackendsResult =

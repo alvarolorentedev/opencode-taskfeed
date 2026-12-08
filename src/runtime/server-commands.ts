@@ -13,7 +13,9 @@ const commands = {
   "taskfeed-pause": "Pause Taskfeed scheduling",
   "taskfeed-resume": "Resume Taskfeed scheduling",
   "taskfeed-refresh": "Refresh the Taskfeed queue",
-  "taskfeed-resume-job": "Resume a Taskfeed job by GitHub issue number",
+  "taskfeed-resume-job": "Continue the current Taskfeed obligation for an issue",
+  "taskfeed-continue": "Continue the current Taskfeed obligation for an issue",
+  "taskfeed-adopt-candidate": "Adopt an exact replacement commit for a finished Taskfeed job",
   "taskfeed-recover": "Reconcile a Taskfeed job by GitHub issue number",
   "taskfeed-retry": "Retry a Taskfeed job by GitHub issue number",
   "taskfeed-cancel": "Cancel a Taskfeed job by GitHub issue number",
@@ -23,6 +25,7 @@ const commands = {
 type Name = keyof typeof commands
 const jobActions = {
   "taskfeed-resume-job": "resume_job",
+  "taskfeed-continue": "resume_job",
   "taskfeed-recover": "recover",
   "taskfeed-retry": "retry",
   "taskfeed-cancel": "cancel",
@@ -33,6 +36,8 @@ function jobStatus(job: JobView): string {
     `#${job.task.issueNumber} ${job.status} (attempt ${job.attempts}) · priority ${job.priority}`,
     ...blockerDetails(job, Boolean(job.sessionID || job.runID)),
     job.externalOutcome?.message,
+    job.integrationStatus && `Independent review: ${job.integrationStatus}`,
+    job.publication?.mergeCommitSHA && `Merged commit: ${job.publication.mergeCommitSHA}`,
     job.gate?.noticeFailure && (job.gate.noticeFailure.retryAt
       ? `Review notice retry at ${new Date(job.gate.noticeFailure.retryAt).toISOString()}`
       : `Review notice requires retry after ${job.gate.noticeFailure.attempts} attempt(s): ${job.gate.noticeFailure.error}`),
@@ -89,8 +94,12 @@ function projectStatus(snapshot: TaskfeedSnapshot): string {
 
 async function execute(service: TaskfeedService, name: Name, text: string): Promise<string> {
   const argument = text.trim()
-  const needsIssue = name === "taskfeed-enqueue" || Object.hasOwn(jobActions, name)
-  const issue = /^[1-9]\d*$/u.test(argument) ? Number(argument) : undefined
+  const refreshExecutionPolicy = name === "taskfeed-retry" && /^[1-9]\d*\s+--refresh-policy$/u.test(argument)
+  const adoption = name === "taskfeed-adopt-candidate" ? /^([1-9]\d*) ([0-9a-f]{40}) ([0-9a-f]{40})$/u.exec(argument) : undefined
+  if (name === "taskfeed-adopt-candidate" && !adoption) return "Usage /taskfeed-adopt-candidate <issue-number> <saved-sha> <replacement-sha>"
+  const needsIssue = name === "taskfeed-enqueue" || adoption || Object.hasOwn(jobActions, name)
+  const issueNumber = adoption?.[1] ?? (refreshExecutionPolicy ? argument.split(/\s+/u)[0]! : argument)
+  const issue = /^[1-9]\d*$/u.test(issueNumber) ? Number(issueNumber) : undefined
   if (needsIssue || (name === SERVER_STATUS_COMMAND && argument)) {
     if (!issue || !Number.isSafeInteger(issue)) return `Usage /${name} <issue-number>`
     const snapshot = await service.snapshotStrict()
@@ -108,8 +117,16 @@ async function execute(service: TaskfeedService, name: Name, text: string): Prom
     if (!job) return `Taskfeed has no job for #${issue} in ${snapshot.config.repository}`
     if (name === SERVER_STATUS_COMMAND) return jobStatus(job)
     await service.requireCommandOwner()
+    if (adoption) {
+      const updated = await service.adoptCandidate({ jobID: job.jobID, expectedHeadSHA: adoption[2]!, candidateSHA: adoption[3]! })
+      const after = updated.jobs.find((item) => item.jobID === job.jobID)
+      return after ? jobStatus(after) : "Replacement commit recorded"
+    }
     const action = jobActions[name as keyof typeof jobActions]
-    const operation = await service.requestControl({ action, jobID: job.jobID, requestedBy: "server-command" })
+    const operation = await service.requestControl({
+      action, jobID: job.jobID, requestedBy: "server-command",
+      ...(refreshExecutionPolicy ? { refreshExecutionPolicy: true } : {}),
+    })
     const after = operation.snapshot.jobs.find((item) => item.jobID === job.jobID)
     return [`Taskfeed ${operation.outcome === "pending" ? "queued" : operation.outcome}. ${operation.message ?? "Request queued"}`, after ? jobStatus(after) : undefined].filter(Boolean).join("\n")
   }
