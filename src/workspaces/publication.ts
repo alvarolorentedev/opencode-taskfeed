@@ -1,5 +1,4 @@
 import path from "node:path"
-import { StringDecoder } from "node:string_decoder"
 import { parseGitHubRemote } from "../config/repository.js"
 import type { CommandOptions, CommandRunner, CommandResult } from "../util/process.js"
 import { CommandFailure } from "../util/process.js"
@@ -8,6 +7,7 @@ import type { PublicationResult } from "../core/types.js"
 import type { PublicationInput, Publisher } from "../core/ports.js"
 import { GitHubClient, GitHubError, repositoryPath } from "../sources/github/client.js"
 import { redact } from "../util/redact.js"
+import { scanSecrets, unapprovedFinding, type SecretException } from "./secrets.js"
 
 export interface GitHubPublisherOptions {
   readonly runner: CommandRunner
@@ -22,6 +22,7 @@ export interface GitHubPublisherOptions {
   readonly branchPrefix: string
   readonly protectedPaths: readonly string[]
   readonly generatedArtifacts?: readonly string[]
+  readonly secretExceptions?: readonly SecretException[]
   readonly maxFileBytes?: number
   readonly enabled: boolean
   readonly isLeader?: () => Promise<boolean>
@@ -38,38 +39,13 @@ interface PullRequest {
 }
 
 interface ChangedFile {
-  readonly status: string
   readonly path: string
-  readonly oldPath?: string
+  readonly mode: string
+  readonly sha: string
 }
 
 const GITHUB_MAX_FILE_BYTES = 100 * 1024 * 1024
-
-function sensitiveHostPath(file: string): boolean {
-  const segments = file.toLowerCase().split("/")
-  const name = segments.at(-1)!
-  return segments.includes(".ssh") || segments.includes(".aws") ||
-    name === ".env" || (name.startsWith(".env.") && !/\.(?:example|sample|template|dist)$/u.test(name)) ||
-    /^(?:id_rsa|id_ed25519|id_ecdsa|id_dsa)$/u.test(name) || /\.(?:p12|pfx)$/u.test(name)
-}
-
 const SHA = /^[0-9a-f]{40}$/u
-const pem = (label: string) => new RegExp(`-----${"BEGIN"} ${label}-----`, "u")
-const SECRET_CONTENT = [
-  pem("(?:RSA |DSA |EC |OPENSSH |PGP )?PRIVATE KEY"),
-  /PuTTY-User-Key-File-\d+:/u,
-  /\bgh[pousr]_[A-Za-z0-9_]{20,}\b/u,
-  /\bgithub_pat_[A-Za-z0-9_]{20,}\b/u,
-  /\bsk-[A-Za-z0-9_-]{20,}\b/u,
-  /\bAKIA(?!IOSFODNN7EXAMPLE\b)[0-9A-Z]{16}\b/u,
-  /\bASIA[0-9A-Z]{16}\b/u,
-  /\bxox[baprs]-[A-Za-z0-9-]{10,}\b/u,
-  /\bnpm_[A-Za-z0-9]{30,}\b/u,
-  /\bpypi-AgEIcHlwaS5vcmc[A-Za-z0-9_-]{20,}\b/u,
-  /\bAIza[0-9A-Za-z_-]{35}\b/u,
-  /\bhttps?:\/\/[^\s:@/]+:[^\s@/]+@/iu,
-  /(?:^|\n)\s*(?:[^\n=]*:_authToken|_auth|password)\s*=\s*(?!\$\{|<|changeme\b|placeholder\b|example\b)[^\s\n]{8,}/iu,
-]
 
 function globToRegExp(pattern: string): RegExp {
   let source = "^"
@@ -117,23 +93,22 @@ export class GitHubPublisher implements Publisher {
         return { status: "failed", branch: input.branch, error: "Branch is not a Taskfeed-owned branch" }
       }
       await this.assertDestination()
-      const state = await this.state(input)
-      if (!state.clean) {
-        return {
-          status: "local_only",
-          branch: input.branch,
-          error: `Worktree is not clean: ${state.dirtyFiles.slice(0, 10).join(", ")}`,
-        }
-      }
-      if (state.headSHA !== input.headSHA) {
-        return { status: "failed", branch: input.branch, error: "Workspace HEAD changed before publication" }
+      const ref = await this.run(this.options.canonicalDirectory, ["rev-parse", "--verify", `refs/heads/${input.branch}^{commit}`])
+      if (ref.exitCode !== 0 || ref.stdout.trim() !== input.headSHA) {
+        return { status: "failed", reason: "candidate_changed", branch: input.branch, error: "The assigned branch no longer points at the saved candidate" }
       }
       const candidate = input.headSHA
       const { remoteHead, remoteBase } = await this.remoteBaseline(input, candidate, baseBranch)
       const reviewBase = await this.trustedScanBase(input, candidate, baseBranch, remoteBase)
       const baseAdvanced = remoteBase !== reviewBase
-      const guard = await this.scanOutgoing(reviewBase, candidate)
-      if (guard) return { status: "local_only", branch: input.branch, error: guard }
+      let guard: Pick<PublicationResult, "reason" | "error"> | undefined
+      try {
+        guard = await this.scanOutgoing(reviewBase, candidate)
+      } catch {
+        return { status: "failed", reason: "scanner_unavailable", branch: input.branch,
+          error: "Outgoing history could not be scanned completely. Verify Git objects and the installed Secretlint package, then continue publication." }
+      }
+      if (guard) return { status: "local_only", branch: input.branch, ...guard }
 
       const existing = await this.existingPullRequest(input, candidate, baseBranch)
       await this.requireLeader()
@@ -155,6 +130,7 @@ export class GitHubPublisher implements Publisher {
         status: "published",
         branch: input.branch,
         remote: this.options.remote,
+        baseBranch,
         pullRequestNumber: pullRequest.number,
         pullRequestURL: pullRequest.html_url,
         headSHA: candidate,
@@ -197,25 +173,6 @@ export class GitHubPublisher implements Publisher {
       throw new Error(`Git publication scanner output was truncated while running ${args[0]}`)
     }
     return result
-  }
-
-  private async state(input: PublicationInput): Promise<{ clean: boolean; headSHA: string; dirtyFiles: string[] }> {
-    const status = await this.run(input.workspace.directory, ["status", "--porcelain=v1", "--untracked-files=all"])
-    if (status.exitCode !== 0) throw new CommandFailure(status)
-    const branch = await this.run(input.workspace.directory, ["symbolic-ref", "--quiet", "HEAD"])
-    if (branch.stdout.trim() !== `refs/heads/${input.branch}` || branch.exitCode !== 0) {
-      throw new Error("The publication worktree is no longer on the assigned branch")
-    }
-    const head = await this.run(input.workspace.directory, ["rev-parse", "HEAD"])
-    if (head.exitCode !== 0) throw new CommandFailure(head)
-    return {
-      clean: status.stdout.trim() === "",
-      headSHA: head.stdout.trim(),
-      dirtyFiles: status.stdout
-        .split(/\r?\n/u)
-        .map((line) => line.slice(3).trim())
-        .filter(Boolean),
-    }
   }
 
   private async ensureObject(sha: string): Promise<void> {
@@ -278,144 +235,139 @@ export class GitHubPublisher implements Publisher {
     throw new Error("The candidate has diverged from the trusted workspace base. Taskfeed does not rebase, merge or reset existing work; reconcile it manually before retrying publication.")
   }
 
-  private async scanOutgoing(baseline: string, candidate: string): Promise<string | undefined> {
+  private async scanOutgoing(baseline: string, candidate: string): Promise<Pick<PublicationResult, "reason" | "error"> | undefined> {
+    const cwd = this.options.canonicalDirectory
     const range = `${baseline}..${candidate}`
-    const commits = await this.run(this.options.canonicalDirectory, ["rev-list", "--reverse", range])
-    if (commits.exitCode !== 0) throw new CommandFailure(commits)
-    const commitIDs = commits.stdout.split(/\r?\n/u).filter(Boolean)
-    if (commitIDs.some((sha) => !SHA.test(sha))) throw new Error("Could not enumerate the complete outgoing commit history")
-    if (commitIDs.length === 0) return undefined
-
-    const objects = await this.run(
-      this.options.canonicalDirectory,
-      ["rev-list", "--objects", "--no-object-names", range],
-      { maxBytes: 16 * 1024 * 1024 },
-    )
-    if (objects.exitCode !== 0) throw new CommandFailure(objects)
-    const objectIDs = objects.stdout.split(/\r?\n/u).filter(Boolean)
-    if (objectIDs.some((sha) => !SHA.test(sha))) throw new Error("Could not enumerate all newly reachable Git objects")
-    const types = await this.run(
-      this.options.canonicalDirectory,
-      ["cat-file", "--batch-check=%(objectname) %(objecttype) %(objectsize)"],
-      { stdin: `${objectIDs.join("\n")}\n`, maxBytes: 16 * 1024 * 1024 },
-    )
-    if (types.exitCode !== 0) throw new CommandFailure(types)
-    const scanned = new Set<string>()
-    const rows = types.stdout.split(/\r?\n/u).filter(Boolean)
-    if (rows.length !== objectIDs.length) throw new Error("Git object inspection was incomplete")
-    for (const [index, row] of rows.entries()) {
-      const match = /^([0-9a-f]{40}) (blob|tree|commit) (\d+)$/u.exec(row)
-      if (!match || match[1] !== objectIDs[index]) throw new Error("Git object inspection returned an invalid record")
-      const [, sha, type, sizeText] = match
-      const size = Number(sizeText)
-      if (!Number.isSafeInteger(size)) throw new Error("Could not determine the size of an outgoing Git object")
-      if (type !== "blob") continue
-      if (size > GITHUB_MAX_FILE_BYTES) return `Outgoing Git object ${sha} exceeds GitHub's 100 MiB file limit`
-      scanned.add(sha!)
-      if (await this.blobContainsSecret(sha!, size)) return `Publication blocked: Git object ${sha} contains a probable secret`
+    const [commits, objects] = await Promise.all([
+      this.run(cwd, ["rev-list", "--reverse", range]),
+      this.run(cwd, ["rev-list", "--objects", "--no-object-names", range], { maxBytes: 16 * 1024 * 1024 }),
+    ])
+    const ids = (result: CommandResult) => {
+      const output = result.stdout.split(/\r?\n/u).filter(Boolean)
+      if (result.exitCode !== 0 || output.some((sha) => !SHA.test(sha))) throw new Error("Git history is incomplete")
+      return output
     }
-    for (const commit of commitIDs) {
-      const message = await this.run(this.options.canonicalDirectory, [
-        "show", "-s", "--format=%an%n%ae%n%cn%n%ce%n%B", commit,
-      ])
-      if (message.exitCode !== 0) throw new CommandFailure(message)
-      if (SECRET_CONTENT.some((pattern) => pattern.test(message.stdout))) {
-        return `Publication blocked: commit ${commit} message contains a probable secret`
-      }
-      for (const file of await this.changedFiles(commit)) {
-        if (file.status !== "D" && (sensitiveHostPath(file.path) || (file.oldPath && sensitiveHostPath(file.oldPath)))) {
-          return `Publication blocked: sensitive host path changed in commit ${commit} (${file.path})`
-        }
-      }
+    const commitIDs = ids(commits)
+    if (!commitIDs.length) return undefined
+    const objectIDs = ids(objects)
+    const sizes = await this.blobSizes(objectIDs)
+    for (const [sha, size] of sizes) {
+      if (size > GITHUB_MAX_FILE_BYTES) return { reason: "artifact_policy", error: `Outgoing Git object ${sha} exceeds GitHub's 100 MiB file limit` }
     }
 
     const protectedPaths = this.options.protectedPaths.map(globToRegExp)
     const generatedPaths = (this.options.generatedArtifacts ?? []).map(globToRegExp)
-    for (const file of await this.changedFiles(baseline, candidate)) {
-      const paths = [file.path, ...(file.oldPath ? [file.oldPath] : [])]
-      if (paths.some((name) => protectedPaths.some((pattern) => pattern.test(name)))) {
-        return `Publication blocked: protected path in candidate (${paths.join(", ")})`
+    const changed = await this.changedFiles(baseline, candidate)
+    const oldBlobs = [...new Set(changed.filter((file) => file.mode.startsWith("100") && !sizes.has(file.sha)).map((file) => file.sha))]
+    const finalSizes = await this.blobSizes(oldBlobs)
+    for (const file of changed) {
+      const display = await this.safePath(file.path)
+      if (protectedPaths.some((pattern) => pattern.test(file.path))) {
+        return { reason: "artifact_policy", error: `Publication blocked: protected path in candidate (${display})` }
       }
-      if (paths.some((name) => generatedPaths.some((pattern) => pattern.test(name)))) {
-        return `Publication blocked: generated artifacts in candidate (${paths.join(", ")})`
+      if (generatedPaths.some((pattern) => pattern.test(file.path))) {
+        return { reason: "artifact_policy", error: `Publication blocked: generated artifacts in candidate (${display})` }
       }
-      if (file.status === "D") continue
-      const tree = await this.run(this.options.canonicalDirectory, ["ls-tree", "-l", "-z", candidate, "--", `:(literal)${file.path}`])
-      const record = /^(100644|100755|120000|160000) (?:blob|commit) ([0-9a-f]{40}) +([0-9]+|-)\t/u.exec(tree.stdout)
-      if (tree.exitCode !== 0 || !record) throw new Error("Could not inspect a changed file in the candidate tree")
-      const [, mode, sha, size] = record
-      if (mode !== "160000" && !scanned.has(sha!) && await this.blobContainsSecret(sha!, Number(size))) {
-        return `Publication blocked: Git object ${sha} contains a probable secret`
-      }
-      if (this.options.maxFileBytes !== undefined && Number(size) > this.options.maxFileBytes) {
-        return `Publication blocked: ${file.path} exceeds the ${this.options.maxFileBytes} byte repository file limit`
-      }
-      if (mode === "120000") {
-        const link = await this.run(this.options.canonicalDirectory, ["cat-file", "blob", sha!], { maxBytes: 4_096 })
-        if (link.exitCode !== 0) throw new CommandFailure(link)
-        const target = path.posix.normalize(path.posix.join(path.posix.dirname(file.path), link.stdout))
-        if (path.posix.isAbsolute(link.stdout) || target === ".." || target.startsWith("../") ||
-            /[\\:\x00-\x1f]/u.test(link.stdout) || target.split("/").some((segment) => segment.toLowerCase() === ".git") ||
-            sensitiveHostPath(target)) {
-          return `Publication blocked: ${file.path} is a symbolic link outside the repository or to a sensitive path`
-        }
+      const size = sizes.get(file.sha) ?? finalSizes.get(file.sha)
+      if (this.options.maxFileBytes !== undefined && size !== undefined && size > this.options.maxFileBytes) {
+        return { reason: "artifact_policy", error: `Publication blocked: ${display} exceeds the ${this.options.maxFileBytes} byte repository file limit` }
       }
     }
+
+    const covered = new Set<string>()
+    const scanned = new Set<string>()
+    for (const commit of commitIDs) {
+      const message = await this.run(cwd, ["show", "-s", "--format=%an%n%ae%n%cn%n%ce%n%B", commit])
+      if (message.exitCode !== 0) throw new Error("Commit metadata could not be read")
+      const metadata = (await scanSecrets("[commit metadata]", message.stdout))[0]
+      if (metadata) return this.secret("[commit metadata]", commit, metadata)
+      for (const { path: file, mode, sha } of await this.changedFiles(commit)) {
+        const name = (await scanSecrets("[Git path]", file))[0]
+        if (name) return this.secret("[redacted path]", commit, name)
+        if (protectedPaths.some((pattern) => pattern.test(file))) {
+          return { reason: "artifact_policy", error: `Publication blocked: protected path in outgoing history (${redact(file)})` }
+        }
+        if (mode === "000000") continue
+        if (mode === "160000") return { reason: "artifact_policy", error: `Publication blocked: submodule change at ${file}` }
+        if (mode === "120000") {
+          covered.add(sha)
+          const link = await this.run(cwd, ["cat-file", "blob", sha], { maxBytes: 4_096 })
+          if (link.exitCode !== 0) throw new Error("Symbolic link could not be read")
+          const finding = (await scanSecrets(file, link.stdout))[0]
+          if (finding) return this.secret(file, commit, finding)
+          const target = path.posix.normalize(path.posix.join(path.posix.dirname(file), link.stdout))
+          if (path.posix.isAbsolute(link.stdout) || target === ".." || target.startsWith("../") ||
+              /[\\:\x00-\x1f]/u.test(link.stdout) || target.split("/").some((part) =>
+                [".git", ".ssh", ".aws"].includes(part.toLowerCase()))) {
+            return { reason: "artifact_policy", error: `Publication blocked: ${file} is a symbolic link outside the repository or to a sensitive path` }
+          }
+          continue
+        }
+        const key = `${sha}\0${file}`
+        if (scanned.has(key)) continue
+        scanned.add(key)
+        covered.add(sha)
+        const size = sizes.get(sha) ?? finalSizes.get(sha) ?? (await this.blobSizes([sha])).get(sha)
+        if (size === undefined) throw new Error("Changed blob size could not be verified")
+        if (size > GITHUB_MAX_FILE_BYTES) return { reason: "artifact_policy", error: `Outgoing Git object ${sha} exceeds GitHub's 100 MiB file limit` }
+        const bytes = Buffer.allocUnsafe(size)
+        let count = 0
+        const blob = await this.run(cwd, ["cat-file", "blob", sha], { onStdout: (chunk) => {
+          if (chunk.length > size - count) throw new Error("Unexpected Git blob length")
+          count += chunk.copy(bytes, count)
+        } })
+        if (blob.exitCode !== 0 || count !== size) throw new Error("Changed blob could not be read completely")
+        // Scan the full decoded view, including ASCII tokens stored in binary files.
+        const findings = await scanSecrets(file, bytes.toString("utf8"))
+        const finding = unapprovedFinding(findings, this.options.secretExceptions ?? [], file, sha)
+        if (finding) return this.secret(file, commit, finding)
+      }
+    }
+    if ([...sizes.keys()].some((sha) => !covered.has(sha))) throw new Error("An outgoing blob was not covered")
     return undefined
   }
 
-  private async blobContainsSecret(sha: string, size: number): Promise<boolean> {
-    const decoder = new StringDecoder("utf8")
-    let bytes = 0
-    let tail = ""
-    let found = false
-    const result = await this.run(this.options.canonicalDirectory, ["cat-file", "blob", sha], {
-      onStdout: (chunk) => {
-        bytes += chunk.byteLength
-        const window = tail + decoder.write(chunk)
-        found ||= SECRET_CONTENT.some((pattern) => pattern.test(window))
-        tail = window.slice(-4_096)
-      },
+  private async blobSizes(ids: readonly string[]): Promise<Map<string, number>> {
+    const sizes = new Map<string, number>()
+    if (!ids.length) return sizes
+    const types = await this.run(this.options.canonicalDirectory, ["cat-file", "--batch-check=%(objectname) %(objecttype) %(objectsize)"], {
+      stdin: `${ids.join("\n")}\n`, maxBytes: 16 * 1024 * 1024,
     })
-    if (result.exitCode !== 0) throw new CommandFailure(result)
-    if (bytes !== size) throw new Error("Git blob inspection was incomplete")
-    return found || SECRET_CONTENT.some((pattern) => pattern.test(tail + decoder.end()))
+    const rows = types.stdout.split(/\r?\n/u).filter(Boolean)
+    if (types.exitCode !== 0 || rows.length !== ids.length) throw new Error("Git object inspection was incomplete")
+    for (const [index, row] of rows.entries()) {
+      const match = /^([0-9a-f]{40}) (blob|tree|commit) (\d+)$/u.exec(row)
+      if (!match || match[1] !== ids[index] || !Number.isSafeInteger(Number(match[3]))) throw new Error("Invalid Git object record")
+      if (match[2] === "blob") sizes.set(match[1]!, Number(match[3]))
+    }
+    return sizes
   }
 
   private async changedFiles(commit: string, candidate?: string): Promise<ChangedFile[]> {
-    const result = await this.run(
-      this.options.canonicalDirectory,
-      ["diff-tree", "--no-commit-id", "--name-status", "-r", "-z", ...(candidate ? [commit, candidate] : ["-m", "--root", commit])],
-      { maxBytes: 8 * 1024 * 1024 },
-    )
-    if (result.exitCode !== 0) throw new CommandFailure(result)
-    const tokens = result.stdout.split("\0")
+    const result = await this.run(this.options.canonicalDirectory, ["diff-tree", "--no-commit-id", "--raw", "--no-renames", "-r", "-z",
+      ...(candidate ? [commit, candidate] : ["-m", "--root", commit])])
+    if (result.exitCode !== 0) throw new Error("Git changed paths could not be read")
+    const entries = result.stdout.split("\0")
+    if (entries.pop() !== "" || entries.length % 2 !== 0) throw new Error("Invalid changed path records")
     const files: ChangedFile[] = []
-    for (let index = 0; index < tokens.length; ) {
-      const status = tokens[index++]?.trim()
-      if (!status) break
-      if (status.startsWith("R") || status.startsWith("C")) {
-        const oldPath = tokens[index++]
-        const newPath = tokens[index++]
-        if (!oldPath || !newPath) throw new Error("Could not parse the renamed publication path")
-        this.assertSafePath(oldPath)
-        this.assertSafePath(newPath)
-        files.push({ status: status[0]!, path: newPath, oldPath })
-        continue
+    for (let index = 0; index < entries.length; index += 2) {
+      const meta = /^:[0-7]{6} (000000|100644|100755|120000|160000) [0-9a-f]{40} ([0-9a-f]{40}) [ADMT]$/u.exec(entries[index]!)
+      const file = entries[index + 1]!
+      if (!meta || /[\\\x00-\x1f]/u.test(file) || file.split("/").some((part) => !part || part === ".." || part.toLowerCase() === ".git")) {
+        throw new Error("An outgoing Git path or mode could not be safely read")
       }
-      const file = tokens[index++]
-      if (!file) throw new Error("Could not parse the changed publication path")
-      this.assertSafePath(file)
-      files.push({ status: status[0]!, path: file })
+      files.push({ path: file, mode: meta[1]!, sha: meta[2]! })
     }
     return files
   }
 
-  private assertSafePath(file: string): void {
-    if (/[\\\x00-\x1f]/u.test(file) || file.split("/").some((segment) =>
-      segment === ".." || segment === "" || segment.toLowerCase() === ".git")) {
-      throw new Error(`Publication blocked: unsafe Git path ${file}`)
-    }
+  private async safePath(file: string): Promise<string> {
+    return (await scanSecrets("[Git path]", file)).length ? "[redacted path]" : redact(file)
+  }
+
+  private secret(file: string, commit: string, finding: { rule: string; line: number }) {
+    return { reason: "secret_finding" as const,
+      error: `Publication blocked: probable secret in ${redact(file)} at ${commit} (line ${finding.line}, ${finding.rule}): [redacted]` }
   }
 
   private async existingPullRequest(
@@ -475,7 +427,7 @@ export class GitHubPublisher implements Publisher {
     const ref = `refs/heads/${input.branch}`
     await this.assertDestination()
     await this.requireLeader()
-    const result = await this.run(this.options.canonicalDirectory, ["push", "--recurse-submodules=no", this.options.remote, `${candidate}:${ref}`], {
+    const result = await this.run(this.options.canonicalDirectory, ["push", "--recurse-submodules=no", "--no-follow-tags", this.options.remote, `${candidate}:${ref}`], {
       timeoutMs: 120_000,
       env: { GIT_TERMINAL_PROMPT: "0" },
     })
@@ -521,15 +473,7 @@ export class GitHubPublisher implements Publisher {
     existing: PullRequest | undefined,
   ): Promise<PullRequest> {
     if (existing) {
-      let found = await this.pullRequestDetail(input, existing.number)
-      for (let attempt = 0; found.head.sha !== headSHA && attempt < 4; attempt++) {
-        this.assertReusablePull(input, found, baseBranch)
-        if (found.number !== existing.number || found.html_url !== existing.html_url || found.head.sha !== existing.head.sha) {
-          throw new Error("The pull request changed after the validated push")
-        }
-        await new Promise((resolve) => setTimeout(resolve, 500))
-        found = await this.pullRequestDetail(input, existing.number)
-      }
+      const found = await this.pullRequestDetail(input, existing.number)
       this.assertReusablePull(input, found, baseBranch)
       if (found.head.sha !== headSHA) {
         throw new GitHubError("GitHub pull request head is temporarily behind the validated commit", "network", true)

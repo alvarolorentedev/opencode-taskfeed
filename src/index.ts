@@ -53,6 +53,8 @@ export default Plugin.define({
             ? {}
             : { authorizeExtraAttempt: input.authorizeExtraAttempt }),
         }),
+      continueJob: async (input) => await current.requestControl({ action: "resume_job", jobID: input.jobID }),
+      adoptCandidate: async (input) => await current.adoptCandidate(input),
       recover: async (input) => await current.requestControl({ action: "recover", jobID: input.jobID }),
       recoverOrphan: async (input) =>
         await current.requestControl({ action: "recover_orphan", jobID: input.jobID }),

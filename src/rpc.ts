@@ -81,6 +81,17 @@ export const TaskfeedRpc = Rpc.define({
       output: TaskfeedOperationSchema,
       errors: { not_found: DeclaredError, unavailable: DeclaredError },
     },
+    continueJob: {
+      input: z.object({ jobID: z.string().min(1) }).strict(),
+      output: TaskfeedOperationSchema,
+      errors: { not_found: DeclaredError, unavailable: DeclaredError },
+    },
+    adoptCandidate: {
+      input: z.object({ jobID: z.string().min(1), expectedHeadSHA: z.string().regex(/^[0-9a-f]{40}$/u),
+        candidateSHA: z.string().regex(/^[0-9a-f]{40}$/u) }).strict(),
+      output: TaskfeedSnapshotSchema,
+      errors: { unavailable: DeclaredError },
+    },
     recover: {
       input: z.object({ jobID: z.string().min(1) }).strict(),
       output: TaskfeedOperationSchema,

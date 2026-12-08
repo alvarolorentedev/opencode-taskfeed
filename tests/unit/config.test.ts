@@ -155,7 +155,6 @@ describe("configuration", () => {
     expect(parsed.scheduler.concurrency).toBe(1)
     expect(parsed.publication.enabled).toBe(false)
     expect(parsed.limits.max_attempts).toBe(2)
-    expect(parsed.workspace.isolation).toBe("worktree")
     expect(parsed.workspace.local_only).toBe(false)
   })
 
@@ -178,13 +177,14 @@ describe("configuration", () => {
     ).toThrow(/enqueue user/)
   })
 
-  it("requires an authorized approver for native agents", () => {
-    expect(() =>
-      TaskfeedConfigSchema.parse({
-        ...base,
-        approvals: { authorized_users: [], enqueue_users: ["alice"] },
-      }),
-    ).toThrow(/authorized approval user/)
+  it("requires an authorized approver for manual publication only", () => {
+    const config = { ...base, approvals: { authorized_users: [], enqueue_users: ["alice"] } }
+    expect(TaskfeedConfigSchema.safeParse(config).success).toBe(true)
+    expect(TaskfeedConfigSchema.safeParse({ ...config, publication: { enabled: true } }).success).toBe(false)
+    expect(TaskfeedConfigSchema.safeParse({ ...config, publication: { enabled: true },
+      delivery: { mode: "autonomous", reviewer: "review" } }).success).toBe(true)
+    expect(TaskfeedConfigSchema.safeParse({ ...config, publication: { enabled: true },
+      delivery: { mode: "autonomous", reviewer: "build" } }).success).toBe(false)
   })
 
   it("parses an explicit local-only workspace only without publication", () => {

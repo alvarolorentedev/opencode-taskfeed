@@ -52,7 +52,7 @@ Taskfeed validates the configured agent, creates a native session at the worktre
 
 Session creation adds scoped deny rules for external directories, `.taskfeed.yaml` and `.taskfeed/**`. These are additional restrictions, not a sandbox. Taskfeed never replies to a permission request. A pending permission is a blocker.
 
-Completion uses native session outcome, pending permissions, idle-hook background work, and the worktree state. The agent must commit and leave the worktree clean. Taskfeed does not auto-commit.
+Completion uses native session outcome, pending permissions, idle-hook background work, and the worktree state. The agent prepares the candidate commit. Publication allows untracked output and reports outstanding uncommitted tracked changes.
 
 Native-agent request-changes decisions continue the same session and worktree, bounded by `max_feedback_iterations`. Decisions at Flowgraph-owned human gates are forwarded to the same run; Flowgraph owns their routing, limits, and internal lifecycle. After a successful workflow run, Taskfeed uses its shared publisher and final review gate. Changes requested at that Taskfeed-owned gate start the configured workflow again in the existing Taskfeed worktree with the original issue requirements and untrusted review feedback. Those final review iterations use `max_feedback_iterations`; internal Flowgraph gate decisions do not.
 

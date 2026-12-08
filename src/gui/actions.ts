@@ -106,6 +106,10 @@ export class TaskfeedDesktopActions {
     await this.apply("Cancel job", () => this.rpc().cancel({ jobID: job.jobID }, this.location()))
   }
 
+  async continueJob(job: JobView): Promise<void> {
+    await this.apply("Continue job", () => this.rpc().continueJob({ jobID: job.jobID }, this.location()))
+  }
+
   async retry(job: JobView): Promise<void> {
     if (!(await this.ui.confirm({
       title: "Retry job",

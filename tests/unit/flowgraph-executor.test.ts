@@ -166,13 +166,6 @@ describe("Flowgraph trusted execution context", () => {
     expect(fake.starts).toEqual([expect.objectContaining({ workflowID: "inventory" })])
   })
 
-  it("classifies worktree workflow discovery failure as confirmed pre-admission", async () => {
-    const fake = client()
-    const instance = await executor({ client: fake })
-    await instance.validate({ name: "wf", canonicalDirectory: canonical })
-    await expect(start(instance, "missing")).rejects.toBeInstanceOf(PreAdmissionError)
-    expect(fake.calls).toEqual([])
-  })
 
   it("fails closed before location activation when worktree executable policy differs", async () => {
     const fake = client()
@@ -209,12 +202,12 @@ describe("Flowgraph trusted execution context", () => {
     expect(fake.calls).toEqual([])
   })
 
-  it("still rejects a workflow hash mismatch and sessions outside the worktree", async () => {
+  it("delegates workflow definition validation and rejects sessions outside the worktree", async () => {
     const hash = client({ hash: "changed" })
     const mismatch = await executor({ client: hash })
     await mismatch.validate({ name: "wf", canonicalDirectory: canonical })
-    await expect(start(mismatch)).rejects.toThrow(/does not match the canonical workflow/)
-    expect(hash.calls).toEqual([])
+    await expect(start(mismatch)).resolves.toMatchObject({ runID: "run_1" })
+    expect(hash.calls).toContain("startRun")
 
     const outside = client({ sessionDirectory: "/tmp/outside" })
     const isolation = await executor({ client: outside })

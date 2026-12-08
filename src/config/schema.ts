@@ -35,12 +35,11 @@ export const StatusLabelsSchema = z
   })
   .strict()
 
-export const TaskfeedConfigSchema = z
+const CurrentConfig = z
   .object({
-    version: z.literal(1),
+    version: z.union([z.literal(1), z.literal(2)]),
     source: z
       .object({
-        type: z.literal("github"),
         repository: z.union([z.literal("auto"), Repository]).default("auto"),
         labels: z.array(Label).min(1).max(10).default(["agent-ready"]),
         status_labels: StatusLabelsSchema.default({
@@ -75,7 +74,6 @@ export const TaskfeedConfigSchema = z
       .default({ enabled: false, poll_interval_seconds: 60, concurrency: 1 }),
     workspace: z
       .object({
-        isolation: z.literal("worktree").default("worktree"),
         base_branch: Ref.optional(),
         /**
          * Explicit opt-in for repositories without a remote. Remote-backed is
@@ -84,39 +82,36 @@ export const TaskfeedConfigSchema = z
         local_only: z.boolean().default(false),
       })
       .strict()
-      .default({ isolation: "worktree", local_only: false }),
+      .default({ local_only: false }),
     limits: z
       .object({
         max_attempts: z.number().int().min(1).max(10).default(2),
         max_feedback_iterations: z.number().int().min(1).max(20).default(3),
-        execution_timeout_seconds: z.number().int().min(60).max(7 * 24 * 60 * 60).default(4 * 60 * 60),
+        native_execution_timeout_seconds: z.number().int().min(60).max(7 * 24 * 60 * 60).default(4 * 60 * 60),
         retry_backoff_seconds: z.number().int().min(1).max(3_600).default(30),
       })
       .strict()
       .default({
         max_attempts: 2,
         max_feedback_iterations: 3,
-        execution_timeout_seconds: 4 * 60 * 60,
+        native_execution_timeout_seconds: 4 * 60 * 60,
         retry_backoff_seconds: 30,
       }),
-    blocker_validation: z.object({
-      agent: z.string().min(1).max(100),
-      max_attempts: z.number().int().min(1).max(3).default(1),
-      timeout_seconds: z.number().int().min(10).max(600).default(90),
-    }).strict().optional(),
     approvals: z
       .object({
-        provider: z.literal("github").default("github"),
         authorized_users: z.array(Login).max(100).default([]),
         /** Who may apply the ready label. Defaults to authorized_users. */
         enqueue_users: z.array(Login).max(100).optional(),
       })
       .strict()
-      .default({ provider: "github", authorized_users: [] }),
+      .default({ authorized_users: [] }),
+    delivery: z.object({
+      mode: z.enum(["manual", "autonomous"]).default("manual"),
+      reviewer: z.string().min(1).max(100).optional(),
+    }).strict().default({ mode: "manual" }),
     publication: z
       .object({
         enabled: z.boolean().default(false),
-        provider: z.literal("github").default("github"),
         remote: z.string().min(1).max(100).regex(/^[A-Za-z0-9._-]+$/u).default("origin"),
         base_branch: Ref.optional(),
         draft_pull_request: z.boolean().default(false),
@@ -130,11 +125,19 @@ export const TaskfeedConfigSchema = z
           .max(200)
           .default([]),
         max_file_bytes: z.number().int().min(1_024).max(100 * 1024 * 1024).optional(),
+        secret_exceptions: z.array(z.object({
+          path: z.string().min(1).max(1024).refine((value) =>
+            !/[\\\x00-\x1f]/u.test(value) && value.split("/").every((part) => part && part !== "." && part !== "..")),
+          blob_sha: z.string().regex(/^[0-9a-f]{40}$/u),
+          rule: z.string().regex(/^@secretlint\/secretlint-rule-[a-z0-9-]+$/u),
+          line: z.number().int().positive(),
+          reason: z.string().trim().min(1).max(300),
+        }).strict()).max(100).default([]),
       })
       .strict()
       .default({
+        secret_exceptions: [],
         enabled: false,
-        provider: "github",
         remote: "origin",
         draft_pull_request: false,
         branch_prefix: "taskfeed/",
@@ -160,12 +163,16 @@ export const TaskfeedConfigSchema = z
         message: "configure at least one enqueue user; a ready label alone is never sufficient authorization",
       })
     }
-    if (value.execution.type === "agent" && value.approvals.authorized_users.length === 0) {
+    if (value.publication.enabled && value.delivery.mode === "manual" && value.approvals.authorized_users.length === 0) {
       context.addIssue({
         code: "custom",
         path: ["approvals", "authorized_users"],
-        message: "native agent execution requires at least one authorized approval user",
+        message: "manual publication requires at least one authorized approval user",
       })
+    }
+    if (value.delivery.mode === "autonomous" && (!value.publication.enabled || !value.delivery.reviewer ||
+        (value.execution.type === "agent" && value.execution.name === value.delivery.reviewer))) {
+      context.addIssue({ code: "custom", path: ["delivery"], message: "autonomous delivery requires publication and a distinct OpenCode reviewer" })
     }
     if (value.workspace.local_only && value.publication.enabled) {
       context.addIssue({
@@ -182,6 +189,31 @@ export const TaskfeedConfigSchema = z
       })
     }
   })
+
+export const TaskfeedConfigSchema = z.preprocess((input) => {
+  if (!input || typeof input !== "object" || Array.isArray(input) || !("version" in input) || input.version !== 1) return input
+  const config: Record<string, unknown> = { ...input }
+  const fields = [
+    ["source", "type", "github"], ["workspace", "isolation", "worktree"],
+    ["approvals", "provider", "github"], ["publication", "provider", "github"],
+  ] as const
+  for (const [section, key, legacy] of fields) {
+    const value = config[section]
+    if (!value || typeof value !== "object" || Array.isArray(value)) continue
+    const object: Record<string, unknown> = { ...value }
+    if (object[key] === legacy) delete object[key]
+    config[section] = object
+  }
+  if (config.limits && typeof config.limits === "object" && !Array.isArray(config.limits)) {
+    const limits: Record<string, unknown> = { ...config.limits }
+    if (Object.hasOwn(limits, "execution_timeout_seconds") && !Object.hasOwn(limits, "native_execution_timeout_seconds")) {
+      limits.native_execution_timeout_seconds = limits.execution_timeout_seconds
+      delete limits.execution_timeout_seconds
+    }
+    config.limits = limits
+  }
+  return config
+}, CurrentConfig)
 
 export type TaskfeedConfig = z.infer<typeof TaskfeedConfigSchema>
 export type PublicationConfig = TaskfeedConfig["publication"]

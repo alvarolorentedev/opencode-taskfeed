@@ -793,12 +793,12 @@ describe.skipIf(!enabled)("real OpenCode runtime", () => {
       const first = await waitFor(async () => {
         const snapshot = await server.rpc("taskfeed", "getSnapshot", {}, repo.project)
         const job = snapshot.jobs[0]
-        return job?.sessionID && job.status === "blocked" ? { snapshot, job } : undefined
+        return job?.sessionID && job.status === "completed" ? { snapshot, job } : undefined
       }, 90_000, "native execution session").catch(async (error) => {
         await reportNativeFailure(server, repo.project, "native execution")
         throw error
       })
-      expect(first.job.status).toBe("blocked")
+      expect(first.job.status).toBe("completed")
       expect(first.job.publication?.status).toBe("disabled")
       expect(first.job.sessionID).toBeTruthy()
       const auth = { authorization: `Basic ${Buffer.from(`opencode:${server.password}`).toString("base64")}` }
@@ -866,7 +866,7 @@ describe.skipIf(!enabled)("real OpenCode runtime", () => {
       const first = await waitFor(async () => {
         const snapshot = await server.rpc("taskfeed", "getSnapshot", {}, repo.project)
         const job = snapshot.jobs[0]
-        return job?.sessionID && job.status === "blocked" ? { snapshot, job } : undefined
+        return job?.sessionID && job.status === "completed" ? { snapshot, job } : undefined
       }, 90_000, "fresh remote execution session").catch(async (error) => {
         await reportNativeFailure(server, repo.project, "fresh remote execution")
         throw error
@@ -1145,12 +1145,12 @@ describe.skipIf(!enabled)("real OpenCode runtime", () => {
       const first = await waitFor(async () => {
         const snapshot = await server.rpc("taskfeed", "getSnapshot", {}, repo.project)
         const job = snapshot.jobs[0]
-        return job?.sessionID && job.status === "blocked" ? { snapshot, job } : undefined
+        return job?.sessionID && job.status === "completed" ? { snapshot, job } : undefined
       }, 90_000, "custom native agent execution").catch(async (error) => {
         await reportNativeFailure(server, repo.project, "custom native execution")
         throw error
       })
-      expect(first.job.status).toBe("blocked")
+      expect(first.job.status).toBe("completed")
       expect(first.job.publication?.status).toBe("disabled")
       const auth = { authorization: `Basic ${Buffer.from(`opencode:${server.password}`).toString("base64")}` }
       const session = (await fetch(`${server.base}/api/session/${first.job.sessionID}`, { headers: auth }).then((response) =>
@@ -1893,10 +1893,16 @@ describe.skipIf(!enabled)("real OpenCode runtime", () => {
       }, 70_000, "first Flowgraph model turn")
       await server.client().session.interrupt({ sessionID: original.step.sessionID, resume: false })
       model.delay(0)
+      const waiting = await waitFor(async () => {
+        const job = (await server.rpc("taskfeed", "getSnapshot", {}, repo.project)).jobs[0]
+        return job?.status === "blocked" && job.blocker?.code === "node_interrupted" ? job : undefined
+      }, 55_000, "Flowgraph checkpoint waiting for retry confirmation")
+      const resumed = await server.rpc("taskfeed", "resumeWorkflow", { jobID: waiting.jobID }, repo.project)
+      expect(["succeeded", "pending"]).toContain(resumed.outcome)
       const completed = await waitFor(async () => {
         const { jobs, scheduler } = await server.rpc("taskfeed", "getSnapshot", {}, repo.project)
         return jobs[0]?.status === "completed" && scheduler.globalUsed === 0 ? jobs[0] : undefined
-      }, 80_000, "interrupted node recovered by Taskfeed")
+      }, 80_000, "interrupted node recovered in Flowgraph")
       expect(completed).toMatchObject({ runID: original.job.runID, workspaceDirectory: original.job.workspaceDirectory, attempts: 1 })
       const detail = await server.rpc("flowgraph", "getRun", { runID: completed.runID }, completed.workspaceDirectory)
       expect(detail.run.steps.at(-1)?.sessionID).not.toBe(original.step.sessionID)
@@ -1910,7 +1916,7 @@ describe.skipIf(!enabled)("real OpenCode runtime", () => {
     }
   }, 180_000)
 
-  it("refreshes the authorized policy at an already loaded Flowgraph worktree", async () => {
+  it("uses authorized canonical workflow updates and installs agents through OpenCode", async () => {
     const modelServer = mockModelServer()
     const model = await modelServer.start(await freePort())
     const repo = await makeRepo({
@@ -1922,54 +1928,31 @@ describe.skipIf(!enabled)("real OpenCode runtime", () => {
     const workflowSource = await readFile(path.join(repo.project, workflow), "utf8")
     const agentSource = await readFile(path.join(repo.project, agent), "utf8")
     await writeFile(path.join(repo.project, workflow), workflowSource + "\n# canonical change before admission\n")
+    await writeFile(path.join(repo.project, agent), agentSource + "\nReport the current inventory concisely.\n")
     const server = await startServer({
       root: repo.root, project: repo.project, xdg: repo.xdg, fakeRoot: repo.fake.fakeRoot, port: await freePort(),
     })
     try {
       await server.session(repo.project)
-      const readJob = async () => (await server.rpc("taskfeed", "getSnapshot", {}, repo.project)).jobs[0]
-      const failed = await waitFor(async () => {
-        const job = await readJob()
-        return job?.blocker?.code === "launch_failed" ? job : undefined
-      }, 50_000, "workflow policy refusal before admission")
-      expect(failed).toMatchObject({ attempts: 0, capacity: null, runID: null })
-      expect(failed.blocker.message).toContain("workflow in the worktree does not match")
-      expect(model.calls()).toBe(0)
-
-      const worktree = failed.workspaceDirectory as string
-      const head = await git(worktree, "rev-parse", "HEAD")
-      const updatedAgent = agentSource + "\nReport the current inventory clearly.\n"
-      const updatedWorkflow = workflowSource + "\n# canonical change on explicit retry\n"
-      await writeFile(path.join(worktree, "local-work.txt"), "preserve this work\n")
-      await writeFile(path.join(repo.project, agent), updatedAgent)
-      await writeFile(path.join(repo.project, workflow), updatedWorkflow)
-      model.delay(15_000)
-      const retry = await server.rpc("taskfeed", "retry", { jobID: failed.jobID, refreshExecutionPolicy: true }, repo.project)
-      expect(retry.outcome).not.toBe("refused")
-      const running = await waitFor(async () => {
-        const job = await readJob()
+      const completed = await waitFor(async () => {
+        const job = (await server.rpc("taskfeed", "getSnapshot", {}, repo.project)).jobs[0]
         if (job?.blocker?.code === "launch_failed") throw new Error(job.blocker.message)
-        return job?.status === "running" && job.runID && model.calls() > 0 ? job : undefined
-      }, 65_000, "Flowgraph admitted the refreshed execution")
-      const [canonical, effective] = await Promise.all([repo.project, worktree].map((directory) =>
-        server.rpc("flowgraph", "listWorkflows", {}, directory)))
+        return job?.status === "completed" && job.runID ? job : undefined
+      }, 90_000, "Flowgraph canonical policy admission")
+      const worktree = completed.workspaceDirectory as string
+      expect(completed.attempts).toBe(1)
+      expect(model.calls()).toBeGreaterThan(0)
+      expect(await readFile(path.join(worktree, agent), "utf8")).toBe(agentSource)
+      expect(await readFile(path.join(worktree, workflow), "utf8")).toBe(workflowSource + "\n# canonical change before admission\n")
+      const canonical = await server.rpc("flowgraph", "listWorkflows", {}, repo.project)
+      const effective = await server.rpc("flowgraph", "listWorkflows", {}, worktree)
       expect(effective.workflows.find((value: { id: string }) => value.id === "inventory")?.hash)
         .toBe(canonical.workflows.find((value: { id: string }) => value.id === "inventory")?.hash)
-      expect(running).toMatchObject({ attempts: 1, branch: failed.branch, workspaceDirectory: worktree })
-      expect(await git(worktree, "rev-parse", "HEAD")).toBe(head)
-      expect(await readFile(path.join(worktree, agent), "utf8")).toBe(updatedAgent)
-      expect(await readFile(path.join(worktree, workflow), "utf8")).toBe(updatedWorkflow)
-      expect(await readFile(path.join(worktree, "local-work.txt"), "utf8")).toBe("preserve this work\n")
-      await writeFile(path.join(repo.project, agent), agentSource)
-      const rejected = await server.rpc("taskfeed", "retry", { jobID: running.jobID, refreshExecutionPolicy: true }, repo.project)
-      expect(rejected).toMatchObject({ outcome: "refused" })
-      expect(await readFile(path.join(worktree, agent), "utf8")).toBe(updatedAgent)
-      expect((await readJob()).runID).toBe(running.runID)
     } finally {
       await server.close()
       await modelServer.close()
     }
-  }, 160_000)
+  }, 140_000)
 
   it("recovers a real Flowgraph job whose worktree used a stale relative plugin config", async () => {
     const modelServer = mockModelServer()

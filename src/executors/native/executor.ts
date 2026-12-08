@@ -71,11 +71,12 @@ export class NativeExecutor implements Executor {
     idempotencyKey: string
     execution: ExecutionMode
     attempt: number
+    readOnlyReview?: true
     verifyAdmission?: () => Promise<void>
   }): Promise<{ sessionID: string }> {
     const trusted = this.trusted
     try {
-      if (this.trust) {
+      if (this.trust && trusted?.policyVersion !== 2) {
         if (!trusted) throw new Error("Native execution has no canonical trusted configuration snapshot")
         const worktreeConfig = await this.trust.configSnapshot(input.workspace.directory, trusted.configHash)
         if (worktreeConfig !== trusted.configHash) {
@@ -86,7 +87,7 @@ export class NativeExecutor implements Executor {
       // wait for the pinned canonical agent before any session is created.
       await this.bridge.ensureLocation(input.workspace.directory)
       await this.bridge.waitForAgent(input.execution.name, input.workspace.directory, AGENT_READY_TIMEOUT_MS)
-      if (this.trust && trusted) {
+      if (this.trust && trusted && trusted.policyVersion !== 2) {
         await this.waitForTrustedContext(input.workspace.directory, trusted)
       }
       await input.verifyAdmission?.()
@@ -99,6 +100,7 @@ export class NativeExecutor implements Executor {
       title: `Taskfeed #${input.task.number} ${input.task.title}`.slice(0, 200),
       directory: input.workspace.directory,
       agent: input.execution.name,
+      readOnlyReview: input.readOnlyReview,
       attempt: input.attempt,
     })
     return { sessionID: session.id }
@@ -114,13 +116,17 @@ export class NativeExecutor implements Executor {
     attempt: number
     verifyAdmission?: () => Promise<void>
   }): Promise<{ promptMessageID?: string }> {
-    if (!input.prompt.trim()) throw new Error("native execution prompt is empty")
-    if (!input.sessionID) throw new Error("native session reference is missing")
-    if (!input.requestID) throw new Error("native execution request ID is missing")
-    if (this.trust && this.trusted) {
-      await this.waitForTrustedContext(input.workspace.directory, this.trusted)
+    try {
+      if (!input.prompt.trim()) throw new Error("native execution prompt is empty")
+      if (!input.sessionID) throw new Error("native session reference is missing")
+      if (!input.requestID) throw new Error("native execution request ID is missing")
+      if (this.trust && this.trusted && this.trusted.policyVersion !== 2) {
+        await this.waitForTrustedContext(input.workspace.directory, this.trusted)
+      }
+      await input.verifyAdmission?.()
+    } catch (error) {
+      throw new PreAdmissionError(errorText(error), { cause: error })
     }
-    await input.verifyAdmission?.()
     const admitted = await this.bridge.prompt({
       sessionID: input.sessionID,
       text: input.prompt,
@@ -285,7 +291,7 @@ export class NativeExecutor implements Executor {
       if (!session || !this.ownsSession(session, input)) {
         throw new Error("The native session no longer matches the recorded Taskfeed job and worktree")
       }
-      if (this.trust) {
+      if (this.trust && this.trusted?.policyVersion !== 2) {
         if (!this.trusted) throw new Error("Native rework requires an authorized execution context")
         if (await this.trust.configSnapshot(input.workspaceDirectory, this.trusted.configHash) !== this.trusted.configHash) {
           throw new Error("Worktree executable policy differs from the authorized snapshot")

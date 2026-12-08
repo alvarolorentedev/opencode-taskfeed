@@ -128,41 +128,49 @@ export class TaskfeedService {
         })
     let disposeTrust: (() => Promise<void>) | undefined
     let refreshTrust: (() => Promise<void>) | undefined
-    const jobAtLocation = !canLead ? (await store.list()).find((job) =>
-      job.status !== "completed" &&
-      job.workspace !== null &&
-      path.resolve(job.workspace.directory) === path.resolve(options.ctx.location.directory),
-    ) : undefined
-    if (jobAtLocation) {
-      let key = jobAtLocation.executionContext && trustedAgentsKey(projectKey, jobAtLocation.executionContext)
+    if (!canLead) {
+      const directory = path.resolve(options.ctx.location.directory)
+      const findJob = async () => (await store.list()).find((job) => job.status !== "completed" &&
+        job.workspace !== null && path.resolve(job.workspace.directory) === directory)
+      let jobID = (await findJob())?.jobID
+      let key: string | undefined
+      let definitions: Record<string, unknown> | undefined
       let preparedToken: string | undefined
       const readDefinitions = async (storageKey: string) => {
         const value = await kv.get(storageKey)
         return value !== null && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : undefined
       }
-      let definitions = key ? await readDefinitions(key) : undefined
+      const initial = jobID ? await store.get(jobID) : undefined
+      if (initial?.executionContext) {
+        key = trustedAgentsKey(projectKey, initial.executionContext)
+        definitions = await readDefinitions(key)
+      }
       const registration = await options.ctx.agent.transform((editor) => {
         if (definitions) applyTrustedAgents(editor as unknown as AgentEditorLike, definitions)
       })
       disposeTrust = () => registration.dispose()
       refreshTrust = async () => {
-        const job = await store.get(jobAtLocation.jobID)
-        if (!job?.executionContext?.policyFiles || job.status !== "starting" || job.launch !== "preparing" ||
-            job.pendingExecutionContext || job.executionRef || job.cancellation || !job.capacity ||
-            job.workspace?.directory !== jobAtLocation.workspace?.directory || job.capacity.token === preparedToken) return
+        const job = jobID ? await store.get(jobID) : await findJob()
+        if (!job) return
+        jobID = job.jobID
+        const starting = job.status === "starting" && job.launch === "preparing" && !job.executionRef
+        const reviewing = job.status === "awaiting_approval" && job.integrationReview?.status === "admitting" && !job.integrationReview.sessionID
+        if (job.executionContext?.policyVersion !== 2 || (!starting && !reviewing) ||
+            job.cancellation || !job.capacity || job.capacity.token === preparedToken ||
+            !job.workspace || path.resolve(job.workspace.directory) !== directory) return
         const nextKey = trustedAgentsKey(projectKey, job.executionContext)
         const next = await readDefinitions(nextKey)
         const generation = await store.schedulerGeneration()
         if (!next || !generation || !await isLockOwnerCurrent(leasePath, generation)) return
         const live = await store.get(job.jobID)
-        if (live?.revision !== job.revision || live.launch !== "preparing" ||
+        if (live?.revision !== job.revision || live.launch !== job.launch ||
+            live.integrationReview?.requestID !== job.integrationReview?.requestID ||
             live.capacity?.token !== job.capacity.token || live.cancellation) return
         if (nextKey !== key || !definitions) {
           definitions = next
           await options.ctx.agent.reload()
           key = nextKey
         }
-        // The scheduler waits for the registry refresh for this capacity reservation.
         await kv.set(trustedAgentsReadyKey(projectKey, job.jobID), job.capacity.token as never)
         preparedToken = job.capacity.token
       }
@@ -337,6 +345,13 @@ export class TaskfeedService {
       controlID: request.id,
       snapshot: await this.engine.snapshot(),
     }
+  }
+
+  async adoptCandidate(input: { jobID: string; expectedHeadSHA: string; candidateSHA: string }): Promise<TaskfeedSnapshot> {
+    this.requireCanLead("adopt a candidate")
+    await this.engine.adoptCandidate(input.jobID, input.expectedHeadSHA, input.candidateSHA)
+    await this.tick()
+    return await this.engine.snapshot()
   }
 
   async deleteJob(jobID: string, authorizeAmbiguous = false): Promise<TaskfeedSnapshot> {

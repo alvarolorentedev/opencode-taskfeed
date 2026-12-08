@@ -70,11 +70,8 @@ publication:
 | `workspace.local_only` | `false` | Explicit local-only base: never fetches from a remote and uses `workspace.base_branch` or the canonical checkout's current branch. Cannot be combined with `publication.enabled`. |
 | `limits.max_attempts` | `2` | Bounded attempts. |
 | `limits.max_feedback_iterations` | `3` | Bounded native-agent rework decisions. Flowgraph applies limits from its configured workflow. |
-| `limits.execution_timeout_seconds` | `14400` | Cancels overrunning execution. |
+| `limits.native_execution_timeout_seconds` | `14400` | Cancels overrunning execution. |
 | `limits.retry_backoff_seconds` | `30` | Retry backoff. |
-| `blocker_validation.agent` | unset | Optional independent native OpenCode agent for diagnosing eligible blockers on a completed saved candidate: publication failures, pre-publication GitHub state failures and worktree verification failures. Configure the agent’s tools and permissions in OpenCode; it must exist in the pinned execution context. |
-| `blocker_validation.max_attempts` | `1` | Maximum bounded diagnostic attempts per saved candidate, from 1 to 3. |
-| `blocker_validation.timeout_seconds` | `90` | Diagnostic session timeout, from 10 to 600 seconds. |
 | `approvals.authorized_users` | `[]` | Required for native approval; a GitHub account allowlist. |
 | `approvals.enqueue_users` | authorized users | Who may apply the ready label. |
 | `publication.enabled` | `false` | Explicit opt-in for push/pull request. |
@@ -87,14 +84,6 @@ publication:
 | `publication.max_file_bytes` | unset | Optional per-file limit for the final PR diff. GitHub’s 100 MiB regular Git blob limit still applies. |
 
 Unknown keys and unsupported modes are rejected. Configuration is read only from the canonical checkout; edits made by an agent inside a worktree cannot change scheduler permissions or trusted configuration.
-
-### Independent blocker validation
-
-`blocker_validation` is opt-in; leaving it unset disables independent validation, while deterministic bounded retries for temporary publication and worktree-verification failures still apply. When configured, the named existing native agent may diagnose only a saved-candidate `publication_failed`, `external_state_unavailable` or `workspace_unavailable` blocker, and only when the assigned worktree is clean at the saved commit, one capacity slot is free, and no deterministic retry is pending. A retry reuses the exact saved candidate: it does not rerun implementation, create a worktree or consume an implementation attempt.
-
-Exact-artifact and history blockers never reach the validator: probable secrets, protected or generated paths, oversized/symlink/submodule objects, annotated tags, unsafe paths, non-fast-forward/diverged/behind branches and merge conflicts. Review/approval changes, permissions, capacity ambiguity, attempt limits, preparation failures and interrupted execution also stay with their existing controls. The validator receives redacted stage evidence and durable job/worktree identity, never issue bodies or comments, and cannot grant approvals, change permissions, push, merge or choose a different commit. Only `retry` or `human_required` is accepted; invalid output, an unavailable agent, an exhausted budget or a changed candidate fails closed with one redacted diagnostic. The budget resets when the saved candidate changes.
-
-Dispatch priority labels are also fixed: `priority-high`, `priority-normal` (the default when absent) and `priority-low`. They are not part of `.taskfeed.yaml`; Taskfeed does not create or remove them. See the user guide for ordering and conflict behavior.
 
 ## Repository resolution
 
@@ -142,13 +131,13 @@ The existing project status and dashboard expose known and estimated requests gr
 
 At least one `enqueue_users` entry is required. It defaults to `authorized_users`. An issue ready label is accepted only when the latest active application of every configured ready label was made by an allowed account. Label removal withdraws authorization; removal and reapplication are evaluated from the current issue labels and timeline immediately before a durable job is created. The actor, label event IDs and timestamps are stored with the job. After admission, Taskfeed consumes the label and reloads context without requiring it again. A label alone is never authorization.
 
-`authorized_users` is the allowlist for approval commands and must be non-empty for native agent execution. Approval requires an unedited comment that matches the gate ID/revision. Commit-based review additionally requires a live open PR on the expected repository and branch at the gate's exact reviewed SHA. Content-based review binds to an immutable published content digest and needs no PR. The artifact and original comment are rechecked immediately before forwarding. Continuations that use a reviewed checkout also verify the necessary local state. GitHub cannot distinguish two users sharing one authenticated identity; delegation is explicit.
+`authorized_users` is the allowlist for approval commands and must be non-empty for Taskfeed’s manual publication review. Approval requires an unedited comment that matches the gate ID/revision. Commit-based review additionally requires a live open PR on the expected repository and branch at the gate's exact reviewed SHA. Content-based review binds to an immutable published content digest and needs no PR. The artifact and original comment are rechecked immediately before forwarding. Continuations that use a reviewed checkout also verify the necessary local state. GitHub cannot distinguish two users sharing one authenticated identity; delegation is explicit.
 
 ## Publication
 
 Publication is disabled by default. Enabling it authorizes Taskfeed to push a Taskfeed-owned branch and create/reuse a pull request. It never force-pushes, merges, deploys or writes a non-Taskfeed branch.
 
-The worktree must be clean. The agent must commit. Publication creates a regular pull request by default when `draft_pull_request` is omitted or `false`; set it to `true` to create a draft. The setting affects initial creation only: an existing open PR is reused in its current draft state and is never promoted or demoted. Publication establishes the remote baseline, verifies fast-forward ancestry, scans every outgoing commit and newly reachable object (including intermediate file versions and commit messages), and pushes only the exact validated SHA. Failure blocks external review.
+The agent must commit its intended changes. Uncommitted tracked changes require attention before publication. Untracked and ignored output stays local. Publication creates a regular pull request by default when `draft_pull_request` is omitted or `false`; set it to `true` to create a draft. The setting affects initial creation only: an existing open PR is reused in its current draft state and is never promoted or demoted. Publication establishes the remote baseline, verifies fast-forward ancestry, scans every outgoing commit and newly reachable object (including intermediate file versions and commit messages), and pushes only the exact validated SHA. Failure blocks external review.
 
 ```yaml
 publication:
@@ -190,7 +179,12 @@ OpenCode does not provide a native per-repository Taskfeed defaults mechanism. R
 
 Missing, non-regular or oversized files, symlinks, invalid YAML, unknown keys, invalid labels, unavailable agents/workflows and incomplete authorization are surfaced in the TUI and stop new work. They never cause a silent fallback.
 
-Flowgraph execution additionally requires the effective worktree agent/plugin context to match the canonical snapshot. Taskfeed compares that context but leaves agent resolution and execution to Flowgraph and OpenCode. The native-agent executor may apply the canonical agent transform in its own worktree. An upgraded installation keeps its explicit `draft_pull_request` value; omitted settings now mean regular pull requests.
+New executions use canonical agent definitions through OpenCode. Executable configuration provenance is checked before worktree activation. Flowgraph 1.3.2 resolves workflow files from the execution worktree, so Taskfeed applies canonical workflow updates when the existing files can be safely replaced. An upgraded installation keeps its explicit `draft_pull_request` value; omitted settings now mean regular pull requests.
 
+## Delivery and scanner migration
 
-When enabled, the validator runs only when no deterministic retry is pending and the blocker is still eligible. It uses the assigned worktree, the saved execution policy and normal capacity and permission controls. Its structured response can request a retry of the same candidate or give the maintainer a reason to intervene. Secret and protected-path diagnostics require direct inspection. A validator that cannot be confirmed stopped retains capacity.
+`delivery.mode` defaults to `manual`. `autonomous` requires `publication.enabled` and a distinct, read-only canonical OpenCode agent named in `delivery.reviewer`. The target must have readable classic GitHub branch protection with strict required checks and administrator enforcement. Required GitHub reviews still apply. Branches requiring a merge queue use manual delivery.
+
+Configuration version 2 omits `source.type`, `workspace.isolation`, `approvals.provider` and `publication.provider`. Version 1 accepts their previous values and maps `limits.execution_timeout_seconds` to `limits.native_execution_timeout_seconds`. Flowgraph owns its own deadlines. Remove `blocker_validation` from older configuration.
+
+Publication uses Secretlint locally and keeps the saved commit when scanning fails. Each optional `publication.secret_exceptions` entry requires `path`, `blob_sha`, `rule`, `line` and `reason`. Review exceptions in the canonical checkout and use them only for verified synthetic fixtures. Node package use requires Node 22 or later.

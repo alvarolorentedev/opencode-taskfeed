@@ -79,6 +79,8 @@ function runQuiescent(detail: FlowgraphRunDetail): boolean {
   return "activeStep" in detail.run && detail.run.activeStep === null
 }
 
+export const PRE_ADMISSION_START_ERRORS = new Set(["invalid_input", "invalid_workflow", "unsafe_path", "too_many_runs", "project_busy"])
+
 const PRE_ADMISSION_RESUME_ERRORS = new Set([
   "ambiguous_requires_confirmation",
   "idempotency_conflict",
@@ -99,8 +101,8 @@ export class FlowgraphExecutor implements Executor {
   private readonly trust: TrustedContextProvider
   private readonly logger: Logger
   private readonly verificationTimeoutMs: number
-  private readonly validatedWorkflowHashes = new Map<string, string>()
   private trusted?: TrustedContextSnapshot
+  private validatedWorkflowHash?: string
 
   constructor(private readonly options: FlowgraphExecutorOptions) {
     this.client = options.client
@@ -122,13 +124,12 @@ export class FlowgraphExecutor implements Executor {
       if (!workflow) {
         throw new FlowgraphUnavailableError(`Flowgraph workflow "${input.name}" was not found`)
       }
-      if (!workflow.valid) {
+      if (!workflow.valid || !workflow.hash) {
         throw new FlowgraphUnavailableError(
           `Flowgraph workflow "${input.name}" is invalid: ${workflow.errors.map((item) => item.message).join("; ")}`,
         )
       }
-      if (!workflow.hash) throw new FlowgraphUnavailableError(`Flowgraph workflow "${input.name}" did not expose a content hash`)
-      this.validatedWorkflowHashes.set(input.name, workflow.hash)
+      this.validatedWorkflowHash = workflow.hash
     } catch (error) {
       if (error instanceof FlowgraphUnavailableError) throw error
       throw new FlowgraphUnavailableError(
@@ -137,17 +138,14 @@ export class FlowgraphExecutor implements Executor {
     }
   }
 
-  captureContext(name: string): ExecutionContext | undefined {
-    const workflowHash = this.validatedWorkflowHashes.get(name)
-    return this.trusted && workflowHash ? { ...contextDigests(this.trusted), workflowHash } : undefined
+  captureContext(_name?: string): ExecutionContext | undefined {
+    return this.trusted && { ...contextDigests(this.trusted), workflowHash: this.validatedWorkflowHash }
   }
 
-  forContext(context: ExecutionContext, name: string): FlowgraphExecutor {
-    const executor = new FlowgraphExecutor({
-      ...this.options,
-    })
-    executor.trusted = contextDigests(context)
-    if (context.workflowHash) executor.validatedWorkflowHashes.set(name, context.workflowHash)
+  forContext(context: ExecutionContext, _name?: string): FlowgraphExecutor {
+    const executor = new FlowgraphExecutor(this.options)
+    executor.trusted = context
+    executor.validatedWorkflowHash = context.workflowHash
     return executor
   }
 
@@ -165,28 +163,11 @@ export class FlowgraphExecutor implements Executor {
     // Validate executable policy before mounting any worktree plugin.
     try {
       await this.ensureTrustedLocation(input.workspace.directory)
-      const mountDeadline = Date.now() + this.verificationTimeoutMs
-      for (;;) {
-        try {
-          const worktreeWorkflows = await this.client.listWorkflows(undefined, callOptions(input.workspace.directory))
-          const workflow = worktreeWorkflows.workflows.find((item) => item.id === input.execution.name)
-          if (!workflow) throw new FlowgraphUnavailableError(`Workflow "${input.execution.name}" is absent in the worktree`)
-          if (!workflow.valid) throw new FlowgraphUnavailableError(`Workflow "${input.execution.name}" is invalid in the worktree`)
-          const canonicalHash = this.validatedWorkflowHashes.get(input.execution.name)
-          if (!canonicalHash || !workflow.hash || workflow.hash !== canonicalHash) {
-            throw new FlowgraphIsolationError(
-              "The workflow in the worktree does not match the canonical workflow validated by Taskfeed",
-            )
-          }
-          break
-        } catch (error) {
-          if (error instanceof FlowgraphIsolationError || error instanceof FlowgraphUnavailableError) throw error
-          if (Date.now() >= mountDeadline) {
-            throw new FlowgraphUnavailableError(
-              `Flowgraph is not available at the Taskfeed worktree location: ${errorText(error)}`,
-            )
-          }
-          await new Promise((resolve) => setTimeout(resolve, 250))
+      if (this.trusted?.policyVersion === 2) {
+        const location = await this.client.listWorkflows(undefined, callOptions(input.workspace.directory))
+        const selected = location.workflows.find((workflow) => workflow.id === input.execution.name)
+        if (!selected?.valid || !selected.hash || selected.hash !== this.validatedWorkflowHash) {
+          throw new FlowgraphIsolationError("The worktree Flowgraph provider did not resolve the authorized workflow")
         }
       }
     } catch (error) {
@@ -208,11 +189,18 @@ export class FlowgraphExecutor implements Executor {
       )
     } catch (error) {
       if (error instanceof PreAdmissionError) throw error
+      if (isRpcError(error) && PRE_ADMISSION_START_ERRORS.has(error.type)) {
+        throw new PreAdmissionError(errorText(error), { transient: error.type === "project_busy" })
+      }
       throw new FlowgraphUnavailableError(
         `Could not start Flowgraph workflow "${input.execution.name}": ${
           errorText(error)
         }`,
       )
+    }
+    if (this.trusted?.policyVersion === 2) {
+      const accepted = FlowgraphRpc.methods.startRun.output.parse(started)
+      return { runID: accepted.runID, runRevision: accepted.revision }
     }
     const deadline = Date.now() + this.verificationTimeoutMs
     for (;;) {
@@ -344,7 +332,9 @@ export class FlowgraphExecutor implements Executor {
     const timing = detail.executionElapsedMs === undefined || detail.executionBudgetMs === undefined ? {} :
       { workflowExecution: { elapsedMs: detail.executionElapsedMs, budgetMs: detail.executionBudgetMs } }
     const last = run.steps.at(-1)
-    const lastStep = last ? await this.lastStep(run.runID, last, input.workspaceDirectory) : undefined
+    const needsResult = ["completed", "failed", "cancelled"].includes(run.status) ||
+      detail.blockers?.some((blocker) => blocker.type === "human_input") || run.blocker?.type === "human_input"
+    const lastStep = last && needsResult ? await this.lastStep(run.runID, last, input.workspaceDirectory) : undefined
     const evidence = this.evidence(lastStep)
     const summary = lastStep?.result?.summary?.slice(0, 8_000)
     if (detail.pendingPermissions?.length) {
@@ -494,7 +484,7 @@ export class FlowgraphExecutor implements Executor {
         usage,
         resumable: detail.resumable === true && !detail.readOnly,
         ...(interrupted || manualRecovery ? { interruptedRevision: run.revision } : {}),
-        ...(manualRecovery ? { inactive: true as const } : {}),
+        ...(interrupted || manualRecovery ? { inactive: true as const } : {}),
         error: {
           code: blocker?.type ?? "flowgraph_blocked",
           message: blocker?.message ?? "Flowgraph run is blocked",
@@ -712,6 +702,7 @@ export class FlowgraphExecutor implements Executor {
 
   private async ensureTrustedLocation(directory: string): Promise<void> {
     if (!this.trusted) throw new FlowgraphIsolationError("Taskfeed has no canonical trusted execution snapshot")
+    if (this.trusted.policyVersion === 2) return
     if (await this.trust.configSnapshot(directory, this.trusted.configHash) !== this.trusted.configHash) {
       throw new FlowgraphIsolationError(
         "Worktree executable policy differs from the authorized snapshot before location activation. Compare opencode.json, opencode.jsonc and .opencode files with the canonical checkout.",
@@ -738,7 +729,7 @@ export class FlowgraphExecutor implements Executor {
         (input.attempt !== undefined && Number(identity[2]) !== input.attempt))) return "mismatch"
     if (input.rootSessionID && run.runSessionID && input.rootSessionID !== run.runSessionID) return "mismatch"
     const durable = Boolean(run.project && identity)
-    if (durable && (!verifyActive || runInactive(detail))) return "verified"
+    if (durable && (this.trusted?.policyVersion === 2 || !verifyActive || runInactive(detail))) return "verified"
 
     const active = detail.currentSteps ?? []
     const sessions = new Set(active.map((step) => step.sessionID))

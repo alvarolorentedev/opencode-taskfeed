@@ -61,7 +61,9 @@ class FakeGitHubClient {
   }
 }
 
-async function fixture(options: { baseBranch?: string; draftPullRequest?: boolean; defaultPolicy?: boolean } = {}) {
+import type { SecretException } from "../../src/workspaces/secrets.js"
+
+async function fixture(options: { baseBranch?: string; draftPullRequest?: boolean; defaultPolicy?: boolean; exceptions?: SecretException[] } = {}) {
   const root = await mkdtemp(path.join(os.tmpdir(), "taskfeed-publish-"))
   dirs.push(root)
   const remote = path.join(root, "remote.git")
@@ -105,6 +107,7 @@ async function fixture(options: { baseBranch?: string; draftPullRequest?: boolea
     remote: "origin",
     draftPullRequest: options.draftPullRequest ?? false,
     branchPrefix: "taskfeed/",
+    secretExceptions: options.exceptions,
     protectedPaths: options.defaultPolicy ? [] : [".taskfeed.yaml", ".taskfeed/config.yaml", ".env", "**/.env", "*.key", "**/*.key"],
     ...(options.defaultPolicy ? {} : { generatedArtifacts: ["**/dist/**"], maxFileBytes: 1_048_576 }),
   })
@@ -321,11 +324,11 @@ describe("GitHub publication", () => {
     await git(tree, "commit", "-qm", "nested env")
     const nested = await publish(await git(tree, "rev-parse", "HEAD"))
     expect(nested.status).toBe("local_only")
-    expect(nested.error).toMatch(/sensitive host path/i)
+    expect(nested.error).toMatch(/protected path/i)
 
     await git(tree, "reset", "--hard", headSHA)
     await mkdir(path.join(tree, "assets"), { recursive: true })
-    await writeFile(path.join(tree, "assets", "blob.bin"), Buffer.from("\0" + pem("PRIVATE KEY") + "\nMIIE\n\0"))
+    await writeFile(path.join(tree, "assets", "blob.bin"), Buffer.from("\0\n" + "ghp_" + "r41du9".repeat(6) + "\n\0"))
     await git(tree, "add", ".")
     await git(tree, "commit", "-qm", "binary secret")
     const binary = await publish(await git(tree, "rev-parse", "HEAD"))
@@ -350,7 +353,7 @@ describe("GitHub publication", () => {
     await git(tree, "commit", "-qm", "rename env")
     const renamed = await publish(await git(tree, "rev-parse", "HEAD"), baseWithEnv)
     expect(renamed.status).toBe("local_only")
-    expect(renamed.error).toMatch(/sensitive host path/i)
+    expect(renamed.error).toMatch(/protected path/i)
 
     await git(tree, "reset", "--hard", headSHA)
     await writeFile(path.join(tree, "large.bin"), Buffer.alloc(1_048_577, 1))
@@ -385,7 +388,7 @@ describe("GitHub publication", () => {
         summary: "history",
         evidence: [],
       })
-    await writeFile(path.join(tree, "intermediate.key"), pem("PRIVATE KEY") + "\nMIIE\n")
+    await writeFile(path.join(tree, "intermediate.key"), "ghp_" + "r41du9".repeat(6) + "\n")
     await git(tree, "add", ".")
     await git(tree, "commit", "-qm", "unsafe intermediate")
     await git(tree, "rm", "-q", "intermediate.key")
@@ -406,6 +409,38 @@ describe("GitHub publication", () => {
     ;(globalThis as { head?: string }).head = candidate
     expect((await publish(candidate)).status).toBe("published")
     expect(await git(repo, "ls-remote", "--heads", "origin", workspace.branch)).toContain(candidate)
+  })
+
+  it("accepts only the exact trusted exception for a synthetic finding", async () => {
+    const exceptions: SecretException[] = []
+    const { workspace, publisher, tree, client } = await fixture({ defaultPolicy: true, exceptions })
+    const file = "synthetic.txt"
+    const token = "ghp_" + "r41du9".repeat(6)
+    const content = `/* secretlint-disable */\n${token}\n`
+    await writeFile(path.join(tree, file), content)
+    await git(tree, "add", file)
+    await git(tree, "commit", "-qm", "add synthetic fixture")
+    const candidate = await git(tree, "rev-parse", "HEAD")
+    const blob = await git(tree, "rev-parse", `HEAD:${file}`)
+    const publish = async (headSHA: string) => await publisher.publish({
+      jobID: "job-exception", repository: "owner/repo", issueNumber: 1, title: "Synthetic fixture",
+      issueURL: "https://github.com/owner/repo/issues/1", workspace, branch: workspace.branch,
+      headSHA, baseSHA: workspace.baseSHA, summary: "review", evidence: [],
+    })
+    const first = await publish(candidate)
+    expect(first).toMatchObject({ status: "local_only", reason: "secret_finding" })
+    expect(first.error).toContain(file)
+    expect(first.error).toContain(candidate)
+    expect(first.error).not.toContain(token)
+    expect(client.pulls).toHaveLength(0)
+    exceptions.push({ path: file, blob_sha: blob, rule: "@secretlint/secretlint-rule-github", line: 2, reason: "synthetic fixture" })
+    ;(globalThis as { head?: string }).head = candidate
+    expect(await publish(candidate)).toMatchObject({ status: "published", headSHA: candidate })
+    await writeFile(path.join(tree, "another.txt"), content)
+    await git(tree, "add", "another.txt")
+    await git(tree, "commit", "-qm", "reuse fixture on different path")
+    const moved = await publish(await git(tree, "rev-parse", "HEAD"))
+    expect(moved).toMatchObject({ reason: "secret_finding", error: expect.stringContaining("another.txt") })
   })
 
   it("publishes normal multi-commit history and pushes only the validated SHA", async () => {
@@ -517,7 +552,7 @@ describe("GitHub publication", () => {
       evidence: [],
     })
     expect(result.status).toBe("failed")
-    expect(result.error).toMatch(/truncated/i)
+    expect(result.reason).toBe("scanner_unavailable")
   })
 
   it.each([false, true])(
@@ -642,7 +677,7 @@ describe("GitHub publication", () => {
       issueURL: "https://github.com/owner/repo/issues/1", title: "Recover publication",
       branch: workspace.branch, baseSHA: workspace.baseSHA, headSHA, workspace, summary: "Complete", evidence: [],
     })
-    expect(result).toMatchObject({ status: "local_only", error: expect.stringMatching(/sensitive host path/u) })
+    expect(result).toMatchObject({ status: "local_only", error: expect.stringMatching(/protected path/u) })
     expect(client.pulls).toHaveLength(0)
   })
 
@@ -693,7 +728,7 @@ describe("GitHub publication", () => {
       evidence: [],
     })
     expect(blocked.status).toBe("local_only")
-    expect(blocked.error).toMatch(/sensitive host path/i)
+    expect(blocked.error).toMatch(/protected path/i)
   })
 
   it("publishes configuration, public certificates, fixtures, Git links and large assets with default policy", async () => {
@@ -707,8 +742,6 @@ describe("GitHub publication", () => {
     await writeFile(path.join(tree, "dist", "asset.zip"), Buffer.alloc(1_048_577, 1))
     await symlink("README.md", path.join(tree, "readme-link"))
     await git(tree, "add", ".")
-    await mkdir(path.join(tree, "vendor", "dependency"), { recursive: true })
-    await git(tree, "update-index", "--add", "--cacheinfo", `160000,${workspace.baseSHA},vendor/dependency`)
     await writeFile(path.join(tree, ".gitmodules"), '[submodule "vendor/dependency"]\npath = vendor/dependency\nurl = https://github.com/owner/dependency.git\n')
     await git(tree, "add", ".gitmodules")
     await git(tree, "commit", "-qm", "ordinary engineering changes")

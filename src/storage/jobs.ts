@@ -11,6 +11,7 @@ import {
   type JobRemoval,
   type Settings,
 } from "../core/types.js"
+import { storedJob, StoredJobReader } from "./job-record.js"
 import { stableHash } from "../util/ids.js"
 
 export interface KVPort {
@@ -124,7 +125,7 @@ export class ProjectStore {
   async get(jobID: string): Promise<Job | undefined> {
     const value = await this.kv.get(this.jobKey(jobID))
     if (value === undefined) return undefined
-    const parsed = JobSchema.safeParse(value)
+    const parsed = StoredJobReader.safeParse(value)
     if (!parsed.success) throw new StateCorruptionError(this.jobKey(jobID), "Stored Taskfeed job is invalid")
     return parsed.data
   }
@@ -132,7 +133,7 @@ export class ProjectStore {
   async list(): Promise<Job[]> {
     const jobs: Job[] = []
     for (const entry of await this.scanPages(this.prefix("jobs"))) {
-      const parsed = JobSchema.safeParse(entry.value)
+      const parsed = StoredJobReader.safeParse(entry.value)
       if (!parsed.success) throw new StateCorruptionError(entry.key, "Stored Taskfeed job is invalid")
       jobs.push(parsed.data)
     }
@@ -271,7 +272,7 @@ export class ProjectStore {
   }
 
   private async saveUnlocked(job: Job): Promise<void> {
-    await this.kv.set(this.jobKey(job.jobID), job as never)
+    await this.kv.set(this.jobKey(job.jobID), storedJob(job) as never)
     await this.kv.set(this.indexKey(job.taskKey), job.jobID as never)
   }
 

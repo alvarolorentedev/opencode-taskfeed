@@ -475,6 +475,10 @@ function TaskfeedPage(props: { data?: Record<string, unknown> }) {
       { id: "taskfeed.pause", title: "Pause Taskfeed scheduling", bind: "p", run: togglePaused },
       { id: "taskfeed.dispatch", title: "Dispatch Taskfeed job", bind: "d", run: dispatch },
       { id: "taskfeed.cancel", title: "Cancel Taskfeed job", bind: "x", run: cancel },
+      { id: "taskfeed.continue", title: "Continue Taskfeed job", run: async () => {
+        const job = selected()
+        if (job) await action("Continue job", () => rpc().continueJob({ jobID: job.jobID }, { location: { directory: scopeDirectory() } }))
+      } },
       { id: "taskfeed.retry", title: "Retry Taskfeed job", bind: "t", run: retry },
       { id: "taskfeed.recover", title: "Recover blocked Taskfeed job", bind: "g", run: recover },
       { id: "taskfeed.recoverOrphan", title: "Force orphan recovery for a blocked Taskfeed job", bind: "o", run: recoverOrphan },

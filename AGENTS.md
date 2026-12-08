@@ -20,7 +20,7 @@ Taskfeed is an OpenCode V2 automation plugin. Read this before changing code.
 - Do not silently replay ambiguous execution.
 - Do not remove/dirty a user's checkout or a worktree containing unpreserved work.
 - Do not auto-commit every dirty file, bypass hooks, or reset branches.
-- Taskfeed never pushes unless publication is explicitly enabled, never force-pushes, and never merges/deploys.
+- Taskfeed pushes only with publication enabled and never force-pushes or deploys. Automated GitHub merge requires canonical `delivery.mode: autonomous`, independent review of the exact PR head, and GitHub-enforced strict required checks with administrator enforcement.
 - Approval resumption acquires execution capacity before forwarding to the provider.
 - Ambiguous executions retain capacity until proven inactive.
 
@@ -40,7 +40,7 @@ Taskfeed is an OpenCode V2 automation plugin. Read this before changing code.
 - Lease and capacity mutations are token+generation fenced under a local mutex; never let a former owner release or heartbeat a replacement.
 - Native prompt IDs are deterministic OpenCode message IDs. Recovery requires exact job/attempt/worktree metadata; never adopt an arbitrary session.
 - Flowgraph side effects require a live trusted-context snapshot, scheduler generation and unexpired request. Worktree agent definitions are pinned from canonical; plugin/local-source drift fails closed.
-- Publication creates regular pull requests by default; drafts are opt-in. Inspect every committed changed path and file; reject symlinks/submodules, protected/generated paths, oversized files and probable secrets.
+- Publication creates regular pull requests by default; drafts are opt-in. Inspect every committed changed path and file; reject outbound or sensitive symlinks, submodule changes, configured protected/generated paths, oversized objects and scanner findings without exact trusted exceptions.
 
 ## Engineering rules
 

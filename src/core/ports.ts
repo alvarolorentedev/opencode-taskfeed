@@ -22,9 +22,12 @@ import type {
 
 /** A provider failure proven to happen before session creation or prompt submission. */
 export class PreAdmissionError extends Error {
-  constructor(message: string, options?: { cause?: unknown }) {
+  readonly transient: boolean
+
+  constructor(message: string, options?: { cause?: unknown; transient?: boolean }) {
     super(message, options)
     this.name = "PreAdmissionError"
+    this.transient = options?.transient ?? false
   }
 }
 
@@ -125,6 +128,7 @@ export interface WorkspaceState {
   readonly clean: boolean
   readonly headSHA?: string
   readonly dirtyFiles: readonly string[]
+  readonly trackedDirtyFiles?: readonly string[]
 }
 
 export interface WorkspaceProvider {
@@ -139,9 +143,11 @@ export interface WorkspaceProvider {
     /** Persists the plan before the first worktree side effect. */
     onPlan?: (plan: WorkspacePlan) => Promise<void>
   }): Promise<Workspace>
-  state(workspace: Workspace): Promise<WorkspaceState>
-  capturePolicyFiles?(workflow: boolean): Promise<PolicyFiles>
-  syncPolicyFiles?(workspace: Workspace, workflow: boolean, previous: PolicyFiles | undefined, expected: PolicyFiles): Promise<void>
+  state(workspace: Workspace, workflowPolicy?: PolicyFiles): Promise<WorkspaceState>
+  workflowPolicy?(): Promise<PolicyFiles>
+  installWorkflowPolicy?(workspace: Workspace, previous: PolicyFiles | undefined, expected: PolicyFiles): Promise<void>
+  candidateSHA?(workspace: Workspace): Promise<string | undefined>
+  integrateBase?(workspace: Workspace, headSHA: string, baseBranch: string, baseSHA: string): Promise<string>
   restore?(workspace: Workspace, reviewedSHA: string): Promise<Workspace>
   cleanup(workspace: Workspace): Promise<void>
 }
@@ -185,6 +191,7 @@ export interface Executor {
     attempt: number
     requestID?: string
     objective?: string
+    readOnlyReview?: true
     verifyAdmission?: () => Promise<void>
   }): Promise<ExecutionStart>
   /** Native execution creates a session first, then admits its prompt. */
@@ -248,6 +255,25 @@ export interface PublicationInput {
   readonly evidence: readonly ExecutionEvidence[]
   readonly existingPullRequest?: { number: number; url: string; headSHA: string }
   readonly preserveExistingPullRequestBody?: boolean
+}
+
+export interface DeliveryArtifact {
+  readonly repository: string
+  readonly number: number
+  readonly branch: string
+  readonly baseBranch: string
+  readonly headSHA: string
+}
+
+export type DeliveryObservation =
+  | { kind: "ready" | "waiting" | "stale" | "closed" | "draft" | "conflict" }
+  | { kind: "behind"; baseSHA: string }
+  | { kind: "merged"; sha: string; at: number }
+
+export interface DeliveryPort {
+  inspect(artifact: DeliveryArtifact): Promise<DeliveryObservation>
+  protectedTarget(baseBranch: string): Promise<boolean>
+  merge(artifact: DeliveryArtifact, authorize: () => Promise<void>): Promise<void>
 }
 
 export interface Publisher {

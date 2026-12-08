@@ -49,7 +49,7 @@ GitHub attributes comments to an account. If ChatGPT and the human share the sam
 - The exact validated commit SHA is pushed. Symbolic `HEAD` is never pushed after validation.
 - An existing PR is checked for open/branch/base state before the remote branch is modified.
 - The internal scanner is a conservative denylist, not a replacement for a dedicated secret scanner. See [Known limitations](#known-limitations).
-- Approvals never merge or deploy.
+- Manual approval does not merge. Autonomous delivery makes a separate expected-head GitHub merge request under canonical policy.
 - Taskfeed does not auto-approve native permissions.
 
 ## Native permissions
@@ -68,7 +68,7 @@ Issue content is delimited and labeled untrusted, but prompt boundaries are not 
 - explicit enqueue/approval allowlists;
 - dependency declarations parsed as fixed-format data: they can only reference same-repository issues, never grant authorization, enqueue work or direct an agent;
 - isolated worktrees and session restrictions;
-- no automatic merge/deploy.
+- no deployment.
 
 ## Credentials
 
@@ -121,4 +121,4 @@ Do not include provider tokens, GitHub tokens, private issue bodies or local abs
 
 Install the corrected Taskfeed package or point OpenCode at the corrected checkout, then restart the canonical OpenCode server using its existing project and Taskfeed storage. Keep the existing branches, worktrees, and job records. Taskfeed re-observes owned Flowgraph runs from the canonical checkout and reconciles verified completed runs through the normal delivery stage. Recovery requires a compatible Flowgraph RPC and a run record that identifies the job and assigned worktree. Historical session eviction does not prevent completion when the durable run record supplies that identity.
 
-Execution still needs authorized policy. If an older job’s original raw policy pin cannot be verified before worktree activation, correct the specific configuration difference before continuing it. A canonical OpenCode operator can run `/taskfeed-retry <issue-number> --refresh-policy` to capture current canonical policy for a fresh attempt once prior execution, publication and review obligations are settled. The refreshed worktree still has to pass activation checks. Observation and cancellation do not require that repair. Explicit `protected_paths`, `generated_artifacts` and `max_file_bytes` settings retain their values. Repositories that relied on the former implicit hygiene settings can add those patterns or limits explicitly.
+New authorized attempts use current canonical OpenCode agent definitions. On Flowgraph 1.3.2, Taskfeed updates only unchanged managed workflow source files and refuses conflicts. Active executions retain their existing context.

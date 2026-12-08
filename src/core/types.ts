@@ -39,6 +39,7 @@ export const ExecutionContextSchema = z.object({
   plugins: z.record(z.string(), ContextDigest),
   workflowHash: z.string().min(1).max(256).optional(),
   policyFiles: PolicyFilesSchema.optional(),
+  policyVersion: z.literal(2).optional(),
 }).strict()
 export type ExecutionContext = z.infer<typeof ExecutionContextSchema>
 
@@ -176,8 +177,14 @@ export const PendingDecisionSchema = z.object({
 })
 export type PendingDecision = z.infer<typeof PendingDecisionSchema>
 
+export const PublicationIssueSchema = z.enum(["secret_finding", "scanner_unavailable", "candidate_changed", "artifact_policy"])
+
 export const PublicationSchema = z.object({
+  reason: PublicationIssueSchema.optional(),
   status: z.enum(["disabled", "pending", "published", "failed", "local_only"]),
+  baseBranch: z.string().optional(),
+  mergeCommitSHA: z.string().regex(/^[0-9a-f]{40}$/u).optional(),
+  mergedAt: z.number().int().nonnegative().optional(),
   branch: z.string().optional(),
   remote: z.string().optional(),
   pullRequestNumber: z.number().int().positive().optional(),
@@ -305,8 +312,6 @@ export const JobSchema = z.object({
   idempotencyKey: z.string().min(1),
   execution: ExecutionModeSchema,
   executionContext: ExecutionContextSchema.optional(),
-  /** Explicit retry policy waiting for synchronization in the assigned worktree. */
-  pendingExecutionContext: ExecutionContextSchema.optional(),
   workspace: WorkspaceSchema.nullable(),
   /** Durable base decision written before any worktree side effect. */
   workspacePlan: WorkspacePlanSchema.optional(),
@@ -314,6 +319,8 @@ export const JobSchema = z.object({
   preparationFailures: z.number().int().nonnegative().optional(),
   executionRef: ExecutionRefSchema.nullable(),
   launch: z.enum(["preparing", "admitting"]).optional(),
+  /** Optional on older records, whose attempt was already charged at launch. */
+  launchAttempt: z.number().int().positive().optional(),
   completion: CompletionSchema.optional(),
   candidateHistory: z.array(z.object({
     at: z.number().int().nonnegative(),
@@ -340,17 +347,24 @@ export const JobSchema = z.object({
       evidence: z.array(z.string().max(250)).max(4),
     }).strict().optional(),
   }).optional(),
-  interruptedRecovery: z.object({
-    runID: z.string().min(1),
-    revision: z.number().int().nonnegative(),
-    attempts: z.number().int().positive(),
-  }).optional(),
   recovery: z.object({ reason: z.string(), summary: z.string().optional() }).optional(),
   executionHistory: z.array(ExecutionRefSchema).default([]),
   extraAttemptsUsed: z.number().int().nonnegative().default(0),
   gate: GateSchema.nullable(),
   pendingDecision: PendingDecisionSchema.nullable(),
   publication: PublicationSchema.nullable(),
+  integrationReview: z.object({
+    headSHA: z.string().regex(/^[0-9a-f]{40}$/u),
+    reviewer: z.string().min(1),
+    requestID: z.string().min(1),
+    startedAt: z.number().int().nonnegative(),
+    status: z.enum(["admitting", "running", "approved", "changes_requested", "failed"]),
+    sessionID: z.string().optional(),
+    promptMessageID: z.string().optional(),
+    rationale: z.string().max(1000).optional(),
+    mergeRequestedAt: z.number().int().nonnegative().optional(),
+    baseUpdate: z.object({ sha: z.string().regex(/^[0-9a-f]{40}$/u), branch: z.string() }).optional(),
+  }).optional(),
   capacity: CapacityRefSchema.nullable(),
   cancellation: CancellationSchema.nullable().default(null),
   blocker: BlockerSchema.nullable(),
@@ -460,6 +474,7 @@ export const JobViewSchema = z.object({
   capacity: CapacityRefSchema.nullable(),
   gate: GateSchema.nullable(),
   pendingDecision: PendingDecisionSchema.nullable(),
+  integrationStatus: z.enum(["admitting", "running", "approved", "changes_requested", "failed"]).optional(),
   blocker: BlockerSchema.nullable(),
   cancellation: CancellationSchema.nullable(),
   queueReason: z.string().nullable(),
@@ -622,6 +637,8 @@ export interface LinkedPullRequest {
 }
 
 export interface PullRequestInfo extends LinkedPullRequest {
+  readonly baseRef?: string
+  readonly baseRepository?: string | null
   readonly headRepository?: string | null
   readonly headSHA: string
   readonly headRef?: string
@@ -730,6 +747,8 @@ export interface ExecutionObservation {
 }
 
 export interface PublicationResult {
+  readonly reason?: z.infer<typeof PublicationIssueSchema>
+  readonly baseBranch?: string
   readonly status: "published" | "disabled" | "failed" | "local_only"
   readonly branch?: string
   readonly remote?: string

@@ -5,13 +5,10 @@ import path from "node:path"
 import { WorkspacePreparationError } from "../core/ports.js"
 import type { PolicyFiles } from "../core/types.js"
 
-export const policyRoots = (workflow: boolean) => workflow
-  ? [".opencode/agents", ".opencode/agent", ".flowgraph"]
-  : [".opencode/agents", ".opencode/agent"]
+export const workflowPolicyRoot = ".flowgraph"
 
-export function isPolicyFile(file: string, workflow: boolean): boolean {
-  return /^\.opencode\/agents?\/.+\.md$/u.test(file) ||
-    (workflow && /^\.flowgraph\/(?:workflows\/.+|[^/]+)\.ya?ml$/u.test(file))
+export function isWorkflowFile(file: string): boolean {
+  return /^\.flowgraph\/(?:workflows\/.+|[^/]+)\.ya?ml$/u.test(file)
 }
 
 function conflict(detail: string): never {
@@ -55,14 +52,14 @@ async function readFile(root: string, file: string) {
   }
 }
 
-export async function readPolicyFiles(root: string, workflow: boolean) {
+export async function readWorkflowFiles(root: string) {
   const files = new Map<string, NonNullable<Awaited<ReturnType<typeof readFile>>>>()
   let bytes = 0
   const visit = async (relative: string): Promise<void> => {
     if (!await directory(root, relative)) return
     for (const entry of await readdir(path.join(root, relative), { withFileTypes: true })) {
       const file = `${relative}/${entry.name}`
-      if (isPolicyFile(file, workflow)) {
+      if (isWorkflowFile(file)) {
         const value = await readFile(root, file)
         if (!value) conflict(`policy file disappeared at ${file}`)
         bytes += value.content.length
@@ -70,32 +67,29 @@ export async function readPolicyFiles(root: string, workflow: boolean) {
         files.set(file, value)
       } else if (file === ".flowgraph/workflows" || (relative !== ".flowgraph" && entry.isDirectory())) {
         await visit(file)
-      } else if (relative.startsWith(".opencode/") && entry.isSymbolicLink()) {
-        conflict(`unsupported symlink at ${file}`)
       }
     }
   }
-  for (const rootPath of policyRoots(workflow)) await visit(rootPath)
+  await visit(workflowPolicyRoot)
   return files
 }
 
-export async function syncPolicyFiles(input: {
+export async function syncWorkflowFiles(input: {
   canonical: string
   worktree: string
-  workflow: boolean
   base: PolicyFiles
   head: PolicyFiles
   staged: ReadonlySet<string>
   previous?: PolicyFiles
   expected: PolicyFiles
 }) {
-  const canonical = await readPolicyFiles(input.canonical, input.workflow)
-  const worktree = await readPolicyFiles(input.worktree, input.workflow)
+  const canonical = await readWorkflowFiles(input.canonical)
+  const worktree = await readWorkflowFiles(input.worktree)
   const paths = new Set([...Object.keys(input.expected), ...canonical.keys(), ...worktree.keys(),
     ...Object.keys(input.head), ...Object.keys(input.previous ?? input.base), ...input.staged])
   const updates: string[] = []
   for (const file of [...paths].sort()) {
-    if (!isPolicyFile(file, input.workflow)) conflict(`invalid policy file ${file}`)
+    if (!isWorkflowFile(file)) conflict(`invalid policy file ${file}`)
     const desired = canonical.get(file)?.digest
     const actual = worktree.get(file)?.digest
     const prior = (input.previous ?? input.base)[file]

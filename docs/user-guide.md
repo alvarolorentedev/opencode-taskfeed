@@ -23,17 +23,16 @@ Taskfeed is not another coding harness, agent platform, model provider, SDLC eng
 4. Creates an isolated Git worktree and a deterministic Taskfeed branch from the latest fetched configured remote base commit. Only an explicit `workspace.local_only: true` uses the canonical checkout's current branch without fetching.
 5. Starts the configured existing native OpenCode agent in that worktree. Flowgraph workflows are an experimental opt-in.
 6. Tracks the native session (or experimental Flowgraph run), permission blockers, timeouts and recovery.
-7. For either execution backend, requires committed changes and a clean worktree when publication is enabled.
+7. Saves the candidate commit for publication. Outstanding tracked changes require attention, and untracked output stays local.
 8. When publication is enabled, pushes only the Taskfeed-owned branch and creates or reuses a pull request.
-9. Publishes a review gate with the pull request, exact commit SHA and `/taskfeed` decision commands.
-10. Applies authorized final approval or requests rework. Native rework resumes the existing session; final Flowgraph rework starts the configured workflow again in the same worktree.
+9. Publishes an exact-commit review gate for manual delivery or starts an independent review for autonomous delivery.
+10. Applies authorized decisions or requests rework. Autonomous delivery asks GitHub to merge the reviewed commit once the configured branch requirements are met.
 11. Posts the result to GitHub and updates Taskfeed labels.
 
 Taskfeed never calls an LLM to poll, schedule, prioritize, synchronize, validate approvals or reconcile state.
 
 ## What it is not
 
-- It does not merge, deploy, or approve its own work.
 - It does not define agents, models, prompts, provider credentials or permission policies.
 - It does not provide a separate workflow engine or interpret a Flowgraph graph.
 - It does not run a web dashboard, hosted service, broker or database server.
@@ -145,7 +144,7 @@ gh issue edit <number> --add-label agent-ready
 
 The label alone is not authorization. Taskfeed checks the current issue labels and the latest active label event in the issue timeline, and requires the actor to be in `enqueue_users` (which defaults to `authorized_users`). Removal withdraws authorization; removal and reapplication are revalidated immediately before a durable job is created. The actor, label event IDs and timestamps are persisted with the job. After admission, Taskfeed consumes the label and reloads context without requiring it again.
 
-5. The execution must commit its changes and leave the worktree clean for publication. Taskfeed does not auto-commit dirty files. With publication enabled it pushes the Taskfeed branch, creates/reuses a pull request, and publishes a review gate. If publication fails, the job is blocked as local-only. With publication disabled, native jobs block as local-only; successful Flowgraph jobs complete without remote publication or a final review gate.
+5. The execution commits its intended changes. With publication enabled, Taskfeed pushes the saved commit and creates or reuses its pull request. Publication failures preserve the candidate for Continue. With publication disabled, the job completes locally.
 
 ## Task dependencies
 
@@ -274,9 +273,9 @@ When enabled, Taskfeed:
 - verifies the remote head SHA;
 - records the PR URL and exact SHA on the review gate.
 
-`draft_pull_request` defaults to `false`. Explicit `true` creates drafts; explicit `false` and omitted values create regular pull requests. The setting controls initial creation only. Taskfeed never promotes, demotes or merges an existing pull request, so draft-state changes do not invalidate an otherwise valid review gate.
+`draft_pull_request` defaults to `false`. Explicit `true` creates drafts; explicit `false` and omitted values create regular pull requests. The setting controls initial creation only. Taskfeed preserves the draft state of an existing PR. Autonomous delivery waits for an open, non-draft PR.
 
-For native agent execution, disabled or failed publication remains local-only and blocks the job without publishing a review gate. For Flowgraph execution, disabling Taskfeed publication preserves its existing behavior: Taskfeed records successful completion and publishes a result comment without pushing or creating a PR. Enabled publication failures block either backend before final review. Automatic merging and deployment are not implemented.
+Both execution modes complete locally when publication is disabled. Delivery failures preserve the candidate for retry. Manual delivery is the default. Autonomous delivery requires explicit configuration, a separate reviewer, and GitHub branch protection and required checks.
 
 For Flowgraph execution, Taskfeed publishes a successful completed run through the same publisher and final review gate used by native execution. If the workflow already created a pull request on the assigned Taskfeed branch, Taskfeed validates and reuses it. Internal Flowgraph human gates remain owned by the workflow; only final Taskfeed review feedback uses `limits.max_feedback_iterations` and starts the configured workflow again with the original requirements and review feedback.
 

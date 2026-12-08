@@ -7,8 +7,9 @@ import { FileMutex, isLockOwnerCurrent, projectLockPath, taskfeedRoot } from "..
 import { stableHash, uuid } from "../../util/ids.js"
 import type { TrustedContextSnapshot } from "../native/bridge.js"
 import { PreAdmissionError, type CapacityPort } from "../../core/ports.js"
-import { contextDigests, policyDifferences } from "../native/trust.js"
-import { JobSchema } from "../../core/types.js"
+import { contextDigests, policyDifferences, trustedAgentsReadyKey } from "../native/trust.js"
+import { PRE_ADMISSION_START_ERRORS } from "./executor.js"
+import { StoredJobReader } from "../../storage/job-record.js"
 
 const TrustSnapshot = z
   .object({
@@ -246,7 +247,10 @@ export class FlowgraphWorker {
           : rejected)
         return
       }
-      if (SIDE_EFFECTS.has(claimed.method) && claimed.method !== "cancelRun") {
+      const jobID = requestIdentity(claimed.input)?.[1]
+      const job = jobID ? StoredJobReader.safeParse(await this.options.kv.get(`${this.options.projectKey}/jobs/${jobID}`)) : undefined
+      if (SIDE_EFFECTS.has(claimed.method) && claimed.method !== "cancelRun" &&
+          (!job?.success || job.data.executionContext?.policyVersion !== 2)) {
         if (!claimed.trust || !this.options.trust) {
           await this.respond(key, claimed, this.failure(claimed, "untrusted_context", "Flowgraph side effects require a trusted context snapshot", admitted ? "uncertain" : "rejected"))
           return
@@ -315,7 +319,7 @@ export class FlowgraphWorker {
     const jobID = match[1]!
     const attempt = Number(match[2])
     const stored = await this.options.kv.get(`${this.options.projectKey}/jobs/${jobID}`)
-    const job = JobSchema.safeParse(stored)
+    const job = StoredJobReader.safeParse(stored)
     if (!job.success || job.data.workspace?.directory !== request.directory) {
       return this.failure(request, "job_mismatch", "Flowgraph request does not match the admitted job and worktree")
     }
@@ -324,11 +328,16 @@ export class FlowgraphWorker {
          !sameTrust(job.data.executionContext, request.trust))) {
       return this.failure(request, "untrusted_context", "Flowgraph request does not match the authorized execution context")
     }
+    if (request.method === "startRun" && job.data.executionContext?.policyVersion === 2 &&
+        !(requestID.includes(":decision:")) &&
+        (!job.data.capacity || await this.options.kv.get(trustedAgentsReadyKey(this.options.projectKey, jobID)) !== job.data.capacity.token)) {
+      return this.failure(request, "untrusted_context", "The canonical agent view is not installed for this admission")
+    }
     if (request.method === "startRun" && job.data.executionContext &&
         (job.data.execution.type !== "workflow" || input.workflowID !== job.data.execution.name)) {
       return this.failure(request, "job_mismatch", "Flowgraph request does not match the authorized workflow")
     }
-    if (attempt > 0 && job.data.attempts !== attempt) {
+    if (attempt > 0 && (job.data.launchAttempt ?? job.data.attempts) !== attempt) {
       return this.failure(request, "job_mismatch", "Flowgraph request belongs to a different execution attempt")
     }
     if (request.method !== "startRun" && input.runID !== job.data.executionRef?.runID) {
@@ -427,7 +436,8 @@ export class FlowgraphWorker {
         error: error instanceof Error || isRpcError(error) ? error.message : String(error),
         ...(isRpcError(error) && error.type === "not_found" ? { providerNotFound: true as const } : {}),
         errorCode: "failed",
-        ...(SIDE_EFFECTS.has(request.method) ? { admission: "uncertain" as const } : {}),
+        ...(SIDE_EFFECTS.has(request.method) ? { admission: request.method === "startRun" &&
+          isRpcError(error) && PRE_ADMISSION_START_ERRORS.has(error.type) ? "rejected" as const : "uncertain" as const } : {}),
         completedAt: this.now(),
       }
     }
@@ -490,19 +500,19 @@ export class WorkerFlowgraphClient {
         if (this.now() - at < 30_000) break
       }
       if (this.now() >= deadline) {
-        throw new Error(
-          `No Taskfeed Flowgraph worker is active at ${directory}. Configure Taskfeed and Flowgraph globally or commit their plugin config so the worktree location can load them.`,
+        throw new PreAdmissionError(
+          `No Taskfeed Flowgraph worker is active at ${directory}. Install the configured plugins at that OpenCode location.`, { transient: true },
         )
       }
       await new Promise((resolve) => setTimeout(resolve, 250))
     }
     const id = `fgrpc_${uuid()}`
     const generation = this.generation()
-    if (!generation) throw new Error("Taskfeed scheduler generation is unavailable; refusing a Flowgraph side effect")
+    if (!generation) throw new PreAdmissionError("Taskfeed scheduler generation is unavailable", { transient: true })
     let trust: WorkerRequest["trust"]
     if (SIDE_EFFECTS.has(method) && method !== "cancelRun") {
       const jobID = requestIdentity(input)?.[1]
-      const job = jobID ? JobSchema.safeParse(await this.kv.get(`${this.projectKey}/jobs/${jobID}`)) : undefined
+      const job = jobID ? StoredJobReader.safeParse(await this.kv.get(`${this.projectKey}/jobs/${jobID}`)) : undefined
       const snapshot = (job?.success ? job.data.executionContext : undefined) ?? await this.trust?.()
       if (!snapshot) throw new PreAdmissionError("Taskfeed has no authorized context for the Flowgraph worker")
       trust = contextDigests(snapshot)
@@ -530,7 +540,7 @@ export class WorkerFlowgraphClient {
           if (!response.success) throw new Error("Flowgraph worker returned an invalid response")
           if (!response.data.ok) {
             const message = response.data.error ?? `Flowgraph ${method} failed`
-            if (response.data.admission === "rejected") throw new PreAdmissionError(message)
+            if (response.data.admission === "rejected") throw new PreAdmissionError(message, { transient: response.data.errorCode === "expired" || response.data.errorCode === "claim_lost" })
             throw Object.assign(new Error(message), { code: response.data.providerNotFound ? "not_found" : response.data.errorCode })
           }
           return response.data.output

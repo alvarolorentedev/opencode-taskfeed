@@ -76,7 +76,14 @@ describe("ProjectStore", () => {
       now: 1,
       jobID: "job_noop",
     })
-    await store.create(job)
+    await kv.set(`project-noop/jobs/${job.jobID}`, job as never)
+    expect(await store.get(job.jobID)).toEqual(job)
+    await store.mutate(job.jobID, (value) => ({ ...value, launch: "admitting", launchAttempt: 1,
+      completion: { headSHA: "a".repeat(40), summary: "Saved", evidence: [] } }))
+    const wire = await kv.get(`project-noop/jobs/${job.jobID}`)
+    expect(wire).toMatchObject({ schemaVersion: 2, launch: { phase: "admitting", attempt: 1 },
+      delivery: { candidate: { headSHA: "a".repeat(40) } } })
+    expect(await store.get(job.jobID)).toMatchObject({ attempts: 0, launchAttempt: 1, completion: { summary: "Saved" } })
     const before = writes
 
     const unchanged = await store.mutate(job.jobID, (current) => current)

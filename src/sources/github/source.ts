@@ -38,6 +38,7 @@ interface GhPullRequest {
   readonly state?: string
   readonly merged_at?: string | null
   readonly draft?: boolean
+  readonly base?: { readonly ref?: string; readonly repo?: { readonly full_name?: string } | null }
   readonly head?: { readonly sha?: string; readonly ref?: string; readonly repo?: { readonly full_name?: string } | null }
 }
 
@@ -545,6 +546,8 @@ export class GitHubSource implements WorkSource {
         state: detail.merged_at ? "merged" : detail.state === "closed" ? "closed" : "open",
         headSHA: detail.head.sha,
         headRef: detail.head.ref,
+        baseRef: detail.base?.ref,
+        ...(detail.base?.repo === undefined ? {} : { baseRepository: detail.base.repo?.full_name ?? null }),
         ...(detail.head.repo === undefined ? {} : { headRepository: detail.head.repo?.full_name ?? null }),
         draft: detail.draft === true,
       }

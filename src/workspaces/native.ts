@@ -8,7 +8,8 @@ import type { WorkspaceProvider, WorkspaceState } from "../core/ports.js"
 import { WorkspacePreparationError } from "../core/ports.js"
 import { stableHash, slug } from "../util/ids.js"
 import { redact } from "../util/redact.js"
-import { isPolicyFile, policyRoots, readPolicyFiles, syncPolicyFiles } from "./execution-policy.js"
+
+import { isWorkflowFile, readWorkflowFiles, syncWorkflowFiles, workflowPolicyRoot } from "./workflow-policy.js"
 
 export interface NativeWorktreeApi {
   create(input: { projectID: string; name?: string; branch?: string; from?: string }): Promise<{ directory: string }>
@@ -114,7 +115,7 @@ export class NativeWorkspaceProvider implements WorkspaceProvider {
     return { directory, branch, baseBranch: plan.baseBranch, baseSHA: plan.baseSHA, strategy: "opencode-worktree", createdAt: this.now() }
   }
 
-  async state(workspace: Workspace): Promise<WorkspaceState> {
+  async state(workspace: Workspace, workflowPolicy?: PolicyFiles): Promise<WorkspaceState> {
     try {
       const info = await lstat(workspace.directory)
       if (!info.isDirectory() || info.isSymbolicLink()) return { exists: false, clean: false, dirtyFiles: [] }
@@ -133,42 +134,79 @@ export class NativeWorkspaceProvider implements WorkspaceProvider {
       timeoutMs: 10_000,
     })
     if (head.exitCode !== 0) throw new CommandFailure(head)
+    if (status.truncated || head.truncated) throw new Error("Worktree inspection was incomplete")
+    const files = status.stdout.split(/\r?\n/u).filter(Boolean)
+    const tracked = files.filter((line) => !line.startsWith("?? "))
+    const injected = workflowPolicy && tracked.some((line) => line.startsWith(" M ") && isWorkflowFile(line.slice(3)))
+      ? await readWorkflowFiles(workspace.directory) : undefined
     return {
       exists: true,
-      clean: status.stdout.trim() === "",
+      clean: files.length === 0,
       headSHA: head.stdout.trim(),
-      dirtyFiles: status.stdout
-        .split(/\r?\n/u)
-        .map((line) => line.slice(3).trim())
-        .filter(Boolean),
+      dirtyFiles: files.map((line) => line.slice(3).trim()),
+      trackedDirtyFiles: tracked.filter((line) => {
+        const file = line.slice(3)
+        return !line.startsWith(" M ") || !workflowPolicy?.[file] || injected?.get(file)?.digest !== workflowPolicy[file]
+      }).map((line) => line.slice(3).trim()),
     }
   }
 
-  async capturePolicyFiles(workflow: boolean): Promise<PolicyFiles> {
-    const files = await readPolicyFiles(this.options.canonicalDirectory, workflow)
-    return Object.fromEntries([...files].map(([file, value]) => [file, value.digest]))
+  async workflowPolicy(): Promise<PolicyFiles> {
+    return Object.fromEntries([...await readWorkflowFiles(this.options.canonicalDirectory)].map(([file, value]) => [file, value.digest]))
   }
 
-  async syncPolicyFiles(workspace: Workspace, workflow: boolean, previous: PolicyFiles | undefined, expected: PolicyFiles): Promise<void> {
+  async installWorkflowPolicy(workspace: Workspace, previous: PolicyFiles | undefined, expected: PolicyFiles): Promise<void> {
     await this.assertOwned(workspace.directory, workspace.branch)
-    await this.assertCommitExists(workspace.baseSHA)
-    const roots = policyRoots(workflow)
     const entries = async (ref: string) => {
-      const result = await this.git(workspace.directory, ["ls-tree", "-rz", ref, "--", ...roots])
-      return Object.fromEntries(result.split("\0").flatMap((record) => {
+      const output = await this.git(workspace.directory, ["ls-tree", "-rz", ref, "--", workflowPolicyRoot])
+      return Object.fromEntries(output.split("\0").flatMap((record) => {
         const match = /^(\d+) \w+ ([0-9a-f]{40})\t([\s\S]+)$/u.exec(record)
-        return match && isPolicyFile(match[3]!, workflow) ? [[match[3]!, `${match[1]}:${match[2]}`]] : []
+        return match && isWorkflowFile(match[3]!) ? [[match[3]!, `${match[1]}:${match[2]}`]] : []
       }))
     }
     const [base, head, staged] = await Promise.all([
       entries(workspace.baseSHA), entries("HEAD"),
-      this.git(workspace.directory, ["diff", "--cached", "--name-only", "-z", "--", ...roots]),
+      this.git(workspace.directory, ["diff", "--cached", "--name-only", "-z", "--", workflowPolicyRoot]),
     ])
-    await syncPolicyFiles({
-      canonical: this.options.canonicalDirectory,
-      worktree: workspace.directory, workflow, base, head, previous, expected,
-      staged: new Set(staged.split("\0").filter((file) => isPolicyFile(file, workflow))),
+    await syncWorkflowFiles({ canonical: this.options.canonicalDirectory, worktree: workspace.directory,
+      base, head, previous, expected, staged: new Set(staged.split("\0").filter(isWorkflowFile)) })
+  }
+
+  async candidateSHA(workspace: Workspace): Promise<string | undefined> {
+    const branch = assertSafeRef(workspace.branch, "assigned branch")
+    if (!branch.startsWith(this.options.branchPrefix)) throw new Error("The branch is not Taskfeed-owned")
+    const sha = await this.revParse(this.options.canonicalDirectory, `refs/heads/${branch}`, true)
+    return SHA.test(sha) ? sha : undefined
+  }
+
+  async integrateBase(workspace: Workspace, headSHA: string, baseBranch: string, baseSHA: string): Promise<string> {
+    if (!SHA.test(headSHA) || !SHA.test(baseSHA)) throw new Error("Integration requires exact commit SHAs")
+    const state = await this.state(workspace)
+    if (!state.exists || !state.clean) throw new Error("Integration requires a clean assigned worktree")
+    if (state.headSHA !== headSHA) {
+      const parents = (await this.git(workspace.directory, ["rev-list", "--parents", "-1", "HEAD"])).trim().split(" ")
+      if (parents.length === 3 && parents[1] === headSHA && parents[2] === baseSHA && SHA.test(parents[0]!)) return parents[0]!
+      throw new Error("The assigned branch changed during integration")
+    }
+    const remote = await this.effectiveRemote()
+    if (!remote) throw new Error("Integration requires the configured remote")
+    const branch = assertSafeRef(baseBranch, "integration base")
+    await this.fetchBase(remote, branch)
+    if (await this.baseSHA(`refs/remotes/${remote}/${branch}`, "Integration base is unavailable") !== baseSHA) {
+      throw new Error("The remote base advanced again. Continue after refreshing the pull request.")
+    }
+    const merge = await this.options.runner.run("git", ["merge-tree", "--write-tree", headSHA, baseSHA], {
+      cwd: workspace.directory, timeoutMs: 30_000,
     })
+    if (merge.exitCode !== 0 || merge.truncated) throw new Error("Git could not prepare a clean base integration")
+    const latest = await this.state(workspace)
+    if (!latest.clean || latest.headSHA !== headSHA) throw new Error("The assigned worktree changed during integration")
+    await this.git(workspace.directory, ["merge", "--no-edit", "--no-ff", "--no-autostash", baseSHA])
+    const parents = (await this.git(workspace.directory, ["rev-list", "--parents", "-1", "HEAD"])).trim().split(" ")
+    if (parents.length !== 3 || parents[1] !== headSHA || parents[2] !== baseSHA || !SHA.test(parents[0]!)) {
+      throw new Error("Git integration did not produce the expected parents")
+    }
+    return parents[0]!
   }
 
   async restore(workspace: Workspace, reviewedSHA: string): Promise<Workspace> {
@@ -208,6 +246,8 @@ export class NativeWorkspaceProvider implements WorkspaceProvider {
     if (await sameDirectory(workspace.directory, this.options.canonicalDirectory)) {
       throw new Error("Refusing to remove the canonical checkout")
     }
+    const ignored = await this.git(entry.directory, ["status", "--porcelain=v1", "--ignored=matching", "--untracked-files=normal"])
+    if (ignored.trim()) throw new Error("Refusing to remove a worktree containing unpreserved files")
     await this.options.worktree.remove({
       projectID: this.options.projectID,
       directory: entry.directory,

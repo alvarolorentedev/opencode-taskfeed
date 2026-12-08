@@ -11,7 +11,10 @@ export type ArtifactState =
 export function matchesReviewPull(job: Job, gate: Gate, pull: PullRequestInfo): boolean {
   const identity = gate.artifact?.type === "commit" ? gate.artifact : undefined
   const branch = identity?.headRef ?? job.workspace?.branch
+  const base = job.publication?.baseBranch ?? job.workspace?.baseBranch
   return Boolean(branch && pull.headRef === branch &&
+    (base === undefined || pull.baseRef === undefined || pull.baseRef === base) &&
+    (pull.baseRepository === undefined || pull.baseRepository?.toLowerCase() === job.task.repository.toLowerCase()) &&
     pull.number === gate.pullRequestNumber && pull.url === gate.pullRequestURL &&
     (pull.headRepository === undefined || pull.headRepository?.toLowerCase() === job.task.repository.toLowerCase()) &&
     (!identity || (identity.repository === job.task.repository && identity.pullRequestNumber === pull.number &&

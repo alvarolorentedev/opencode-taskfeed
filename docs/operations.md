@@ -48,7 +48,7 @@ The GitHub client reads REST rate-limit headers and coordinates request spacing 
 
 Status and the existing dashboard show known requests by repository/operation, estimated CLI mutations, unmeasured API invocations, REST/GraphQL allowance where available, cooldown/reset time, deferred operations and recent failures. Known request counts are measured `gh api` calls; a CLI invocation is not presented as one request when the number of underlying requests is unknown.
 
-When publication is interrupted by GitHub rate limiting, Taskfeed retains the completed candidate and retries the saved publication stage after the cooldown. It does not rerun implementation or start the optional blocker validator for a temporary outage. Approval comments and remote commands are still checked against the exact live comment before they are accepted or executed.
+When publication is interrupted by GitHub rate limiting, Taskfeed retains the completed candidate and retries the saved publication stage after the cooldown. The implementation attempt count stays unchanged. Approval comments and remote commands are still checked against the exact live comment before they are accepted or executed.
 
 ## Dispatch order and priority
 
@@ -83,15 +83,15 @@ On restart Taskfeed observes rather than replays:
 - Existing capacity obligations are adopted with a new generation; old tokens cannot heartbeat or release them.
 - Native completion is tied to the latest prompt message; the previous turn's success cannot complete a newly submitted rework.
 - Queued Flowgraph worker requests expire and are cancellable. Immediately before admission the worker rechecks the live lease, generation, claim, job/run identity and capacity. A worker restart does not revive an expired or cancelled request.
-- Dirty worktrees are preserved and block publication/cleanup.
+- Tracked changes block publication. Cleanup preserves uncommitted tracked, untracked and ignored work.
 
 #### Execution policy and recovery
 
 New executions save the authorized OpenCode configuration, agent and plugin fingerprints, and the Flowgraph workflow hash when applicable. Advancing canonical main or changing its configuration affects new admissions. Existing jobs still compare the assigned worktree to their saved policy. Review rework uses that same policy and worktree. Older jobs without a saved snapshot continue to require a matching canonical configuration. A worktree policy or executable plugin change requires restoring the authorized policy or explicit maintainer intervention.
 
-A failed preparation uses its own retry budget. After implementation completes, Taskfeed retries transient publication and review notice errors from their saved checkpoints. Status shows the next retry time and exhausted notice attempts. Use `/taskfeed retry` or `/taskfeed-retry <issue>` to retry a stopped delivery stage. If a repair changed a completed candidate, an explicit retry of the clean assigned branch records the replacement SHA, preserves the earlier evidence, scans the complete outgoing history and requests fresh review. Check application-specific test results in that review. The previous approval is tied to the previous artifact.
+A failed preparation uses its own retry budget. After implementation completes, Taskfeed retries transient publication and review notice errors from their saved checkpoints. Status shows the next retry time and exhausted notice attempts. Use `/taskfeed-continue <issue>` to retry a stopped delivery stage. If a repair changed the commit, explicitly adopt it with `/taskfeed-adopt-candidate <issue> <old-sha> <new-sha>`. Taskfeed preserves the earlier evidence, scans the complete outgoing history and requests fresh review. Check application-specific test results in that review. The previous approval is tied to the previous artifact.
 
-An interrupted Flowgraph checkpoint can resume in the original run when Flowgraph and OpenCode both confirm that all affected turns stopped and no permission is pending. With the scheduler enabled and unpaused, Taskfeed records at most two automatic attempts per run. It retains capacity when admission or inactivity is uncertain. Use `/taskfeed-resume-job <issue>` to retry a confirmed interrupted checkpoint explicitly.
+Flowgraph reconciles interruptions and owns automatic node retries. Taskfeed retains capacity when admission or inactivity is uncertain. Use `/taskfeed-resume-job <issue>` when Flowgraph requests confirmation to continue the existing run.
 
 ## Recover, resume and retry
 
@@ -105,12 +105,6 @@ For an admitted native prompt whose recorded session is confirmed deleted, Taskf
 Flowgraph recovery uses its public location-scoped API. New runs carry a Taskfeed identity in the objective for recovery after a lost response. If Flowgraph cannot identify a run or prove native execution has stopped, capacity remains reserved. Use the original run in Flowgraph to resolve the blocker, then recover the Taskfeed job.
 
 Interrupted attempts with a remaining budget get a scheduled retry after backoff while scheduling is enabled. Temporary publication failures retry the saved candidate after bounded backoff. Explicit retry preserves the attempt counter. At the limit the TUI can authorize one extra attempt. GitHub and server commands respect the configured limit.
-
-### Independent blocker validation
-
-When `blocker_validation.agent` is configured, an eligible blocked job may be diagnosed by that existing native agent before Taskfeed declares that human intervention is required. Deterministic retry and interrupted-node reconciliation take precedence: a validator starts only when no deterministic retry is scheduled. Eligible blockers are a saved-candidate `publication_failed`, `external_state_unavailable` or `workspace_unavailable`, with a clean worktree at the recorded commit. Exact-artifact and history blockers, secrets, protected/generated content, review/approval, permissions, capacity ambiguity and interrupted execution never start a validator. A retry repeats worktree verification and publication at the same saved commit; it never reruns implementation, creates a worktree or spends an implementation attempt.
-
-Each validator session receives redacted stage, blocker, job/worktree, candidate, review, completion, publication and capacity evidence as untrusted data. It may return only `retry` or `human_required`. Invalid output, a missing agent, an exhausted per-candidate budget, a changed candidate, a timeout or an ambiguous capacity release fails closed. Taskfeed releases validator capacity only after confirmed inactivity, preserves the completion, candidate history, publication evidence and worktree, and updates the single blocker diagnostic with the validator reason and evidence plus why recovery was refused or exhausted. Omitting `blocker_validation` disables the feature.
 
 ### GitHub controls
 
@@ -132,11 +126,11 @@ The commands use the enqueue allowlist. Taskfeed re-fetches the exact original u
 
 Run these in a session at the canonical checkout. They use OpenCode's authenticated, location-scoped server command catalog and deliver synthetic responses without model prompts. Project controls are `/taskfeed-status`, `/taskfeed-on`, `/taskfeed-off`, `/taskfeed-pause`, `/taskfeed-resume` and `/taskfeed-refresh`. For one issue, append its number to `/taskfeed-status`, `/taskfeed-resume-job`, `/taskfeed-recover`, `/taskfeed-retry`, `/taskfeed-cancel` or `/taskfeed-enqueue`. Enqueue still requires a current authorized ready label. A queued retry waits for scheduling and execution capacity. The interactive dashboard remains at `/taskfeed`.
 
-A blocked job publishes a single diagnostic comment per job. Taskfeed updates that comment when the blocker, capacity state or independent validation outcome changes. The comment shows the blocker code, reason, retained capacity, validator reason/evidence when present and the next recovery action; server status commands show the blocker code, reason, retained capacity and next recovery action.
+A blocked job publishes a single diagnostic comment per job. Taskfeed updates that comment when the blocker or capacity state changes. The comment shows the blocker code, reason, retained capacity and the next recovery action; server status commands show the blocker code, reason, retained capacity and next recovery action.
 
 An external merge of the associated PR at the reviewed SHA records a completed external outcome and invalidates the old gate. Closing or deleting the issue stops outstanding execution through the provider and retains ambiguous capacity until inactivity is confirmed. A closed unmerged or changed PR invalidates its gate; a draft-state change alone does not. Restore the associated open PR if review should continue, then retry publication from the saved candidate. Taskfeed publishes an actionable result comment for merged or closed issues once terminal reconciliation is confirmed. Deleted/missing issues are reconciled locally and reported through status without a GitHub result comment. Transient GitHub API failures are retried and never treated as a closed, merged or deleted resource.
 
-Taskfeed refreshes the configured remote base before creating a worktree. From the canonical checkout, use `/taskfeed-retry <issue> --refresh-policy` to authorize current policy for a new attempt in an inactive assigned worktree. Taskfeed synchronizes the project agent Markdown and Flowgraph workflow YAML during preparation, preserves the branch and index, and reports the path of any conflicting local policy edit. The effective OpenCode registry and workflow hash still have to match before execution starts. Refreshed files can appear as working-tree changes and should be resolved explicitly before publication. Confirmed pre-admission failures count against the preparation retry budget.
+New authorized attempts use current canonical OpenCode agent definitions. On Flowgraph 1.3.2, Taskfeed updates only unchanged managed workflow source files and refuses conflicts. Active executions retain their existing context.
 
 ## Job removal
 
@@ -169,10 +163,10 @@ Reset removes only the current project's Taskfeed keys and releases only that pr
 |---|---|
 | `permission_pending` | Resolve the native permission in the session; Taskfeed resumes observation. |
 | `publication_disabled` | Enable publication and retry; or accept local-only. |
-| `publication_failed` | Deterministic retries run first. When configured, the independent validator may retry the saved candidate when no deterministic retry remains; otherwise, or after its budget, use retry to publish the completed work after fixing the reported problem. If the task branch diverged, reconcile it manually. Rotate confirmed credentials and remove them from the outgoing history before retrying. |
-| `external_state_unavailable` | Restore GitHub access. Taskfeed retries publication from the saved completion; when configured, the independent validator may retry the same saved candidate immediately for a non-retryable error, or after deterministic retries are exhausted. |
-| `workspace_unavailable` | Restore access to the assigned worktree and branch. Taskfeed retries worktree verification with bounded backoff; when configured, the independent validator may retry the saved candidate after deterministic retries are exhausted. |
-| `publication_head_changed` | Commit the repair in the assigned worktree, then explicitly retry to scan the new commit and request fresh review. |
+| `publication_failed` | Continue publication for the saved commit after resolving the reported obstacle. Use explicit candidate adoption for a replacement commit. |
+| `external_state_unavailable` | Restore GitHub access. Continue publication from the saved candidate. |
+| `workspace_unavailable` | Restore access to the assigned worktree and branch. Continue publication after access is restored. |
+| `publication_head_changed` | Commit the repair in the assigned worktree and explicitly adopt the new commit for scanning and fresh review. |
 | `workspace_fetch_failed` | A transient remote fetch/authentication/network or worktree creation failure occurred before any execution side effect. Capacity is released, the attempt count is unchanged, and Taskfeed retries with bounded backoff. If it persists, fix the reported environment and retry explicitly. |
 | `workspace_preparation_failed` | The configured remote, base branch or default branch could not be resolved, no remote exists while `workspace.local_only` is false, the repository/worktree was ambiguous, or preparation retries were exhausted. No execution was admitted. Fix the reported remote/branch/worktree problem and retry; existing branches, commits and dirty files are preserved. |
 | `base_unrecorded` (workspace preparation detail) | A legacy task branch exists without a persisted original base. Inspect it manually; Taskfeed will not recompute a base or delete/reset the work. |
@@ -244,3 +238,7 @@ The suite refuses the production Taskfeed repository, requires an exact allowlis
 - **Publication blocked:** check remote credentials, branch fast-forward state, clean worktree, protected paths/secrets and PR head SHA.
 - **Queued issue waits on dependencies:** read `queueReason` in the TUI or status output. Verify each prerequisite is closed as completed (or explicitly closed non-code). When its Taskfeed job recorded an implementation pull request, that pull request must be freshly verified merged in the configured repository; when none was recorded, associated timeline pull requests must include a merged same-repository one. Merged incidental cross-references cannot override an unmerged recorded pull request. Correct any invalid `Depends on:` syntax. Taskfeed retries on the configured routine synchronization interval; the `/taskfeed-refresh` server command forces an immediate coordinated dependency re-read, while TUI `/taskfeed refresh` only requests a scheduler refresh.
 - **No jobs:** automation disabled, config invalid, GitHub auth/permission failure, no ready label, or ready label applied by an unauthorized account.
+
+Use `/taskfeed-continue <issue-number>` for an existing delivery. A changed commit requires `/taskfeed-adopt-candidate <issue-number> <saved-sha> <replacement-sha>` from the canonical checkout. Untracked output stays local. Resolve tracked changes in the assigned worktree before adopting a replacement. Publication retries preserve implementation attempts and the existing PR association.
+
+Taskfeed reads v1 job records and writes v2 when an individual job changes. Back up the Taskfeed state before upgrading and roll forward after any v2 write. Existing job IDs, attempts, provider references, worktrees, candidates and approval evidence are carried forward.
