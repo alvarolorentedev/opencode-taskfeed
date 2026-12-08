@@ -1152,8 +1152,8 @@ export class TaskfeedEngine {
     const target = await this.recoveryObservation(job, backend, executor)
     job = target.job
     const observation = target.observation
-    if (observation.state === "blocked" && observation.error?.code === "recovery" &&
-        observation.inactive && observation.interruptedRevision !== undefined) {
+    if (observation.state === "blocked" && observation.interruptedRevision !== undefined &&
+        (observation.error?.code === "node_interrupted" || (observation.error?.code === "recovery" && observation.inactive))) {
       if (job.status !== "blocked") await this.handleObservation(job, observation, backend)
       await this.resumeWorkflow(job.jobID)
       return
@@ -2104,6 +2104,7 @@ export class TaskfeedEngine {
         }
         observation = {
           ...observation,
+          inactive: true,
           error: {
             code: "node_interrupted",
             message: observation.error?.message ?? "The workflow is waiting on an interrupted node",
@@ -3446,7 +3447,8 @@ export class TaskfeedEngine {
       case "blocked": {
         const code = observation.error?.code ?? "execution_blocked"
         const message = observation.error?.message ?? "Execution is blocked"
-        if ((code === "workflow_route" || code === "recovery") && observation.inactive === true) {
+        if (["workflow_route", "recovery", "node_interrupted"].includes(code) && observation.inactive === true &&
+            (job.blocker?.code !== "workflow_resume_pending" || this.now() - job.blocker.at >= RESUME_ACCEPTANCE_GRACE_MS)) {
           await this.settle(job, "blocked", message, (current) => ({
             ...withRef(current),
             blocker: {
