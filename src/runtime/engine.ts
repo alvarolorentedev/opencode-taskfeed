@@ -136,6 +136,7 @@ export class TaskfeedEngine {
   private readonly approvalReadsThisTick = new Set<string>()
   private readonly externalPollAt = new Map<string, number>()
   private readonly deliveryPollAt = new Map<string, number>()
+  private readonly integrationCancelAt = new Map<string, number>()
   private readonly decisionPollMs: number
   private preparedHash: string | undefined
   private prepared = false
@@ -2679,7 +2680,7 @@ export class TaskfeedEngine {
         return
       }
       case "cancelled": {
-        await this.settle(job, "cancelled", "Execution provider cancelled the run", (current) => ({
+        await this.settle(job, "cancelled", observation.summary ?? "Execution provider cancelled the run", (current) => ({
           ...this.retireExecution(withRef(current)),
           waiting: undefined,
           blocker: null,
@@ -2984,6 +2985,7 @@ export class TaskfeedEngine {
       return
     }
     if (observed.kind === "merged") {
+      await this.cleanupMergedWorkspace(job, backend)
       await this.settle(job, "completed", `GitHub merged pull request #${target.number}`, {
         blocker: null, lastError: undefined, waiting: undefined, integration: undefined,
         gate: { ...gate, status: "approved" },
@@ -3242,6 +3244,11 @@ export class TaskfeedEngine {
       return
     }
     if (observation.state === "running") {
+      const timeoutMs = backend.config.config.limits.execution_timeout_seconds * 1_000
+      if (integration.startedAt !== undefined && this.now() - integration.startedAt > timeoutMs) {
+        await this.timeoutAgentRun(current, backend)
+        return
+      }
       await this.options.store.mutate(job.jobID, (value) => ({
         ...value,
         waiting: undefined,
@@ -3283,6 +3290,56 @@ export class TaskfeedEngine {
     } else {
       await this.finishIntegrationRun(current, observation, backend)
     }
+  }
+
+  private async timeoutAgentRun(job: Job, backend: ReadyBackends): Promise<void> {
+    const integration = job.integration
+    const workspace = job.workspace
+    if (!integration || !workspace) return
+    const executor = backend.executors.agent
+    const reference = {
+      jobID: this.integrationJobID(job, integration.purpose),
+      attempt: (job.candidateHistory?.length ?? 0) + 1,
+      sessionID: integration.executionRef.sessionID,
+      promptMessageID: integration.executionRef.promptMessageID,
+      workspaceDirectory: workspace.directory,
+    }
+    let confirmed = false
+    if ((this.integrationCancelAt.get(job.jobID) ?? 0) <= this.now()) {
+      this.integrationCancelAt.set(job.jobID, this.now() + CANCEL_RETRY_MS)
+      try {
+        confirmed = (await withTimeout(
+          executor.cancel(reference),
+          PROVIDER_TIMEOUT_MS,
+          "Integration timeout cancellation",
+        )).confirmed
+      } catch {
+        confirmed = false
+      }
+    }
+    if (!confirmed) {
+      try {
+        confirmed = this.provesInactive(await withTimeout(
+          executor.inspect(reference),
+          PROVIDER_TIMEOUT_MS,
+          "Integration timeout inspection",
+        ))
+      } catch {
+        confirmed = false
+      }
+    }
+    if (!confirmed) {
+      await this.blockAmbiguous(job, {
+        code: "integration_timeout_unconfirmed",
+        message: "The integration agent exceeded its timeout and did not confirm cancellation.",
+        action: "Inspect the integration session. Capacity remains reserved and the request will not be replayed.",
+      })
+      return
+    }
+    this.integrationCancelAt.delete(job.jobID)
+    await this.options.store.mutate(job.jobID, (value) => value.integration?.requestID === integration.requestID
+      ? { ...value, integration: { ...value.integration, status: "failed" }, updatedAt: this.now() } : value)
+    await this.deliveryBlock(job, "integration_timeout", "The integration agent exceeded its configured timeout.")
   }
 
   private async finishApprovalRun(job: Job, observation: ExecutionObservation, backend: ReadyBackends): Promise<void> {
@@ -3478,6 +3535,15 @@ export class TaskfeedEngine {
       })
     } catch (error) {
       await this.deliveryWait(job, "merge_uncertain", `Merge was not confirmed: ${errorMessage(error)}`)
+    }
+  }
+
+  private async cleanupMergedWorkspace(job: Job, backend: ReadyBackends): Promise<void> {
+    if (!job.workspace) return
+    try {
+      await backend.workspace.cleanup(job.workspace)
+    } catch (error) {
+      this.options.logger.warn("merged worktree cleanup was skipped", { jobID: job.jobID, error: errorMessage(error) })
     }
   }
 

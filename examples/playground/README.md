@@ -8,8 +8,8 @@ A complete native workflow example for a disposable GitHub repository.
 3. Copy `opencode.jsonc` to the repository root, or install the same package
    version globally.
 4. Create or use an existing native OpenCode `build` agent.
-5. Authenticate `gh` for the disposable repository and start OpenCode in the
-   canonical checkout.
+5. Provide GitHub credentials with `GITHUB_TOKEN` or `GH_TOKEN` (or a Git
+   credential helper), then start OpenCode in the canonical checkout.
 
 The committed example keeps automation and publication disabled. Enable them
 only after the repository, identities and agent are correct:

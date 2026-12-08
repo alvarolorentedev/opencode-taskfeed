@@ -37,9 +37,9 @@ bun run verify:pack
 package. There is no bundled CLI or portable runtime: OpenCode loads the
 TypeScript plugin source.
 
-Taskfeed needs `git` and an authenticated `gh` for real operation. Unit and
-integration tests use fakes and temporary Git repositories and make no paid
-model calls.
+Taskfeed needs `git` and GitHub credentials (`GITHUB_TOKEN`, `GH_TOKEN` or a
+Git credential helper) for real operation. Unit and integration tests use
+fakes and temporary Git repositories and make no paid model calls.
 
 ## Test commands
 

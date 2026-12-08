@@ -325,11 +325,15 @@ export class NativeExecutor implements Executor {
       return { kind: "unknown", message: "No native session matches the admitted request; inactivity cannot be proven" }
     }
     const messages = await this.bridge.messages(session.id)
-    const prompt = this.taskfeedPrompt(messages, input.jobID, input.attempt)
-    return {
-      kind: "found",
-      handle: { sessionID: session.id, ...(prompt === undefined ? {} : { promptMessageID: prompt.id }) },
+    const admitted = messages.find((message) => message.id === input.requestID)
+    const metadata = admitted?.metadata?.taskfeed
+    if (!admitted || metadata === null || typeof metadata !== "object" ||
+        (metadata as Record<string, unknown>).jobID !== input.jobID ||
+        (metadata as Record<string, unknown>).attempt !== input.attempt ||
+        !["primary", "rework"].includes(String((metadata as Record<string, unknown>).kind))) {
+      return { kind: "unknown", message: "The exact admitted request was not found in the matching native session" }
     }
+    return { kind: "found", handle: { sessionID: session.id, promptMessageID: admitted.id } }
   }
 
   private matchingSessions(
@@ -345,23 +349,6 @@ export class NativeExecutor implements Executor {
         (metadata as Record<string, unknown>).managed === true &&
         (metadata as Record<string, unknown>).jobID === input.jobID &&
         (metadata as Record<string, unknown>).attempt === input.attempt
-      )
-    })
-  }
-
-  private taskfeedPrompt(
-    messages: readonly NativeMessage[],
-    jobID: string,
-    attempt: number,
-  ): NativeMessage | undefined {
-    return [...messages].reverse().find((message) => {
-      const metadata = message.metadata?.taskfeed
-      return (
-        metadata !== null &&
-        typeof metadata === "object" &&
-        (metadata as Record<string, unknown>).jobID === jobID &&
-        (metadata as Record<string, unknown>).attempt === attempt &&
-        ((metadata as Record<string, unknown>).kind === "primary" || (metadata as Record<string, unknown>).kind === "rework")
       )
     })
   }

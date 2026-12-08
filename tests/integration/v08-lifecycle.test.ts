@@ -83,12 +83,13 @@ class FakeSource implements WorkSource {
 
 class FakeWorkspace implements WorkspaceProvider {
   head = baseSHA
+  cleanups = 0
   async prepare(input: { issueNumber: number; title?: string; jobID?: string }): Promise<Workspace> {
     return { directory: `/tmp/taskfeed-worktree-${input.issueNumber}`, branch: `taskfeed/issue-${input.issueNumber}`, baseBranch: "main", baseSHA, strategy: "git", createdAt: 1 }
   }
   async state() { return { exists: true, clean: true, headSHA: this.head, dirtyFiles: [] } }
   async candidateSHA() { return this.head }
-  async cleanup() {}
+  async cleanup() { this.cleanups++ }
 }
 
 class FakeExecutor implements Executor {
@@ -99,11 +100,13 @@ class FakeExecutor implements Executor {
   states = new Map<string, ExecutionObservation>()
   context: ExecutionContext = { configHash: "c".repeat(64), agents: { build: "d".repeat(64), integrator: "e".repeat(64) }, plugins: {} }
   approvalCandidate = candidateSHA
+  integrationState?: ExecutionObservation
+  cancelConfirmed = true
   async validate() { return this.context }
   async start(input: { jobID: string; readOnly?: boolean }) {
     this.starts++
     if (input.jobID.endsWith("-approval")) {
-      this.states.set(input.jobID, {
+      this.states.set(input.jobID, this.integrationState ?? {
         state: "completed",
         summary: JSON.stringify({ headSHA: this.approvalCandidate, decision: "approve", rationale: "Verified the exact candidate." }),
         evidence: [],
@@ -118,7 +121,7 @@ class FakeExecutor implements Executor {
     this.continues++
     return { sessionID: `session-${input.jobID}`, promptMessageID: `rework-${this.continues}` }
   }
-  async cancel() { return { confirmed: true } }
+  async cancel() { return { confirmed: this.cancelConfirmed } }
   async recover(input: { jobID: string }) {
     const state = this.states.get(input.jobID)
     return this.starts > 0 || state
@@ -184,7 +187,7 @@ async function harness(autonomous = false, autonomousMerge = false) {
     provider, logger: new MemoryLogger(), decisionPollMs: 0, now: () => clock.now,
   })
   const advance = (ms: number) => { clock.now += ms }
-  return { engine, source, workspace, executor, publisher, delivery, store, capacity, advance }
+  return { engine, source, workspace, executor, publisher, delivery, store, capacity, loaded, advance }
 }
 
 async function waitFor(
@@ -234,6 +237,31 @@ describe("v0.8 lifecycle", () => {
     job = await waitFor(h, (candidate) => candidate.status === "completed")
     expect(job.externalOutcome?.kind).toBe("merged")
     expect(job.capacity).toBeNull()
+    expect(h.workspace.cleanups).toBe(1)
+  })
+
+  it("blocks a timed-out approval agent without releasing unconfirmed capacity", async () => {
+    const h = await harness(true)
+    h.loaded.config.limits.execution_timeout_seconds = 60
+    h.executor.integrationState = { state: "running" }
+    h.executor.cancelConfirmed = false
+    await waitFor(h, (candidate) => candidate.status === "running")
+    h.workspace.head = candidateSHA
+    h.executor.state = { state: "completed", summary: "Implemented", evidence: [] }
+    const awaiting = await waitFor(h, (candidate) => candidate.status === "awaiting_approval")
+    let job = (await h.store.get(awaiting.jobID))!
+    for (let index = 0; index < 10 && job.integration?.status !== "running"; index++) {
+      h.advance(6_000)
+      await h.engine.tick()
+      job = (await h.store.get(awaiting.jobID))!
+    }
+    expect(job.integration?.status).toBe("running")
+    h.advance(61_000)
+    await h.engine.tick()
+    const blocked = (await h.store.get(job.jobID))!
+    expect(blocked.status).toBe("blocked")
+    expect(blocked.blocker?.code).toBe("integration_timeout_unconfirmed")
+    expect(blocked.capacity).not.toBeNull()
   })
 
   it("keeps capacity while the provider is waiting and resumes automatically", async () => {

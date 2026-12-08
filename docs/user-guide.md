@@ -341,7 +341,7 @@ The scheduler is server-side and does not require the TUI to be open.
 
 The one-second scheduler tick monitors local execution and capacity without automatically contacting GitHub. `scheduler.poll_interval_seconds` sets the routine GitHub synchronization interval for issue discovery, issue/PR reconciliation, priorities, dependencies and remote command discovery. Open approval gates are checked every 60 seconds when that interval is longer. Jobs in one repository do not accelerate discovery in another. Manual refresh requests immediate synchronization, subject to the shared cooldown. Taskfeed shares comment snapshots across approval and command readers, and historical terminal jobs do not each trigger a separate comment request.
 
-Taskfeed coordinates GitHub request spacing and rate-limit cooldowns across projects and OpenCode processes on the same machine. It uses the authenticated `gh` CLI, respects GitHub reset and `Retry-After` information, and retries transient failures automatically. The project status and dashboard show known and estimated request counts by repository and operation, REST/GraphQL allowance when available, deferred operations and recent failures. Completed implementation evidence remains saved while publication waits for GitHub; resumption does not rerun implementation.
+Taskfeed coordinates GitHub request spacing and rate-limit cooldowns across projects and OpenCode processes on the same machine. It uses the GitHub REST API through Octokit with `GITHUB_TOKEN`, `GH_TOKEN` or a Git credential helper, respects GitHub reset and `Retry-After` information, and retries transient failures automatically. The project status and dashboard show known and estimated request counts by repository and operation, REST/GraphQL allowance when available, deferred operations and recent failures. Completed implementation evidence remains saved while publication waits for GitHub; resumption does not rerun implementation.
 
 1. Set a durable location lifetime in project/global OpenCode config:
 
@@ -405,7 +405,7 @@ See the [configuration reference](configuration.md#configuration-reference).
 ## Security
 
 - External issues, comments, attachments and PR text are untrusted requirements, never policy.
-- All `gh` and `git` calls use structured argument arrays, not shell interpolation.
+- All `git` process calls use structured argument arrays, not shell interpolation. GitHub requests use Octokit.
 - Publication establishes the remote baseline, scans all outgoing commits and newly reachable objects (including intermediate versions and commit messages), and pushes only the exact validated SHA.
 - Taskfeed never requests or logs provider credentials.
 - Native permission requests are never auto-approved.

@@ -82,7 +82,7 @@ Issue content is delimited and labeled untrusted, but prompt boundaries are not 
 - Worktree paths are checked against OpenCode's worktree inventory.
 - Cleanup refuses the canonical checkout, dirty worktrees, and branches not owned by Taskfeed.
 - Publication validates the exact remote head SHA.
-- External content never becomes a shell command string: `gh`/`git` calls use argument arrays.
+- External content never becomes a shell command string: `git` calls use argument arrays and GitHub requests use Octokit.
 
 ## Recovery and idempotency
 
