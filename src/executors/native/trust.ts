@@ -61,6 +61,10 @@ export function trustedAgentsKey(projectKey: string, context?: ExecutionContext)
   return `${projectKey}/trusted-agents${digest}`
 }
 
+export function trustedAgentsReadyKey(projectKey: string, jobID: string): string {
+  return `${projectKey}/trusted-agents-ready/${jobID}`
+}
+
 /** Hashes project-controlled executable policy before a worktree location is activated. */
 export async function executionConfigDigests(directory: string): Promise<{ configHash: string; legacyConfigHash: string }> {
   const entries: Array<{ path: string; kind: string; mode: number; value: string }> = []

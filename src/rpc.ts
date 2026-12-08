@@ -72,7 +72,11 @@ export const TaskfeedRpc = Rpc.define({
     },
     retry: {
       input: z
-        .object({ jobID: z.string().min(1), authorizeExtraAttempt: z.boolean().optional() })
+        .object({
+          jobID: z.string().min(1),
+          authorizeExtraAttempt: z.boolean().optional(),
+          refreshExecutionPolicy: z.boolean().optional(),
+        })
         .strict(),
       output: TaskfeedOperationSchema,
       errors: { not_found: DeclaredError, unavailable: DeclaredError },

@@ -3,11 +3,12 @@ import { lstat, realpath } from "node:fs/promises"
 import type { CommandRunner } from "../util/process.js"
 import { CommandFailure } from "../util/process.js"
 import type { Logger } from "../util/logger.js"
-import type { Workspace, WorkspacePlan } from "../core/types.js"
+import type { PolicyFiles, Workspace, WorkspacePlan } from "../core/types.js"
 import type { WorkspaceProvider, WorkspaceState } from "../core/ports.js"
 import { WorkspacePreparationError } from "../core/ports.js"
 import { stableHash, slug } from "../util/ids.js"
 import { redact } from "../util/redact.js"
+import { isPolicyFile, policyRoots, readPolicyFiles, syncPolicyFiles } from "./execution-policy.js"
 
 export interface NativeWorktreeApi {
   create(input: { projectID: string; name?: string; branch?: string; from?: string }): Promise<{ directory: string }>
@@ -141,6 +142,33 @@ export class NativeWorkspaceProvider implements WorkspaceProvider {
         .map((line) => line.slice(3).trim())
         .filter(Boolean),
     }
+  }
+
+  async capturePolicyFiles(workflow: boolean): Promise<PolicyFiles> {
+    const files = await readPolicyFiles(this.options.canonicalDirectory, workflow)
+    return Object.fromEntries([...files].map(([file, value]) => [file, value.digest]))
+  }
+
+  async syncPolicyFiles(workspace: Workspace, workflow: boolean, previous: PolicyFiles | undefined, expected: PolicyFiles): Promise<void> {
+    await this.assertOwned(workspace.directory, workspace.branch)
+    await this.assertCommitExists(workspace.baseSHA)
+    const roots = policyRoots(workflow)
+    const entries = async (ref: string) => {
+      const result = await this.git(workspace.directory, ["ls-tree", "-rz", ref, "--", ...roots])
+      return Object.fromEntries(result.split("\0").flatMap((record) => {
+        const match = /^(\d+) \w+ ([0-9a-f]{40})\t([\s\S]+)$/u.exec(record)
+        return match && isPolicyFile(match[3]!, workflow) ? [[match[3]!, `${match[1]}:${match[2]}`]] : []
+      }))
+    }
+    const [base, head, staged] = await Promise.all([
+      entries(workspace.baseSHA), entries("HEAD"),
+      this.git(workspace.directory, ["diff", "--cached", "--name-only", "-z", "--", ...roots]),
+    ])
+    await syncPolicyFiles({
+      canonical: this.options.canonicalDirectory,
+      worktree: workspace.directory, workflow, base, head, previous, expected,
+      staged: new Set(staged.split("\0").filter((file) => isPolicyFile(file, workflow))),
+    })
   }
 
   async restore(workspace: Workspace, reviewedSHA: string): Promise<Workspace> {

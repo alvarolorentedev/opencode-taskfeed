@@ -156,6 +156,69 @@ afterEach(async () => {
 })
 
 describe("native worktree isolation", () => {
+  it("refreshes canonical agents and workflows in the assigned worktree while preserving implementation work", async () => {
+    const { prepare, provider, repo } = await fixture({ remote: false, localOnly: true })
+    const agent = ".opencode/agents/build.md"
+    const workflow = ".flowgraph/workflows/development.yaml"
+    for (const file of [agent, workflow]) {
+      await mkdir(path.dirname(path.join(repo, file)), { recursive: true })
+      await writeFile(path.join(repo, file), "old definition\n")
+    }
+    await git(repo, "add", ".")
+    await git(repo, "commit", "-qm", "original policy")
+    const workspace = await prepare({ jobID: "refresh", issueNumber: 8, title: "Keep implementation" })
+    await writeFile(path.join(workspace.directory, "implementation.txt"), "committed implementation\n")
+    await git(workspace.directory, "add", "implementation.txt")
+    await git(workspace.directory, "commit", "-qm", "implementation")
+    const head = await git(workspace.directory, "rev-parse", "HEAD")
+    await writeFile(path.join(workspace.directory, "implementation.txt"), "staged edit\n")
+    await git(workspace.directory, "add", "implementation.txt")
+    await writeFile(path.join(workspace.directory, "implementation.txt"), "unstaged edit\n")
+    await writeFile(path.join(workspace.directory, "notes.txt"), "untracked edit\n")
+
+    await writeFile(path.join(repo, agent), "new canonical agent\n")
+    await writeFile(path.join(repo, workflow), "new canonical workflow\n")
+    const refreshed = await provider.capturePolicyFiles(true)
+    await provider.syncPolicyFiles(workspace, true, undefined, refreshed)
+    expect(await readFile(path.join(workspace.directory, agent), "utf8")).toBe("new canonical agent\n")
+    expect(await readFile(path.join(workspace.directory, workflow), "utf8")).toBe("new canonical workflow\n")
+    expect(await git(workspace.directory, "rev-parse", "HEAD")).toBe(head)
+    expect(await git(workspace.directory, "branch", "--show-current")).toBe(workspace.branch)
+    expect(await git(workspace.directory, "show", ":implementation.txt")).toBe("staged edit")
+    expect(await readFile(path.join(workspace.directory, "implementation.txt"), "utf8")).toBe("unstaged edit\n")
+    expect(await readFile(path.join(workspace.directory, "notes.txt"), "utf8")).toBe("untracked edit\n")
+
+    await writeFile(path.join(repo, agent), "another canonical agent\n")
+    await rm(path.join(repo, workflow))
+    const latest = await provider.capturePolicyFiles(true)
+    await provider.syncPolicyFiles(workspace, true, refreshed, latest)
+    expect(await readFile(path.join(workspace.directory, agent), "utf8")).toBe("another canonical agent\n")
+    await expect(readFile(path.join(workspace.directory, workflow))).rejects.toMatchObject({ code: "ENOENT" })
+  })
+
+  it.each(["unstaged", "staged", "committed"] as const)("reports %s worktree policy changes before writing any file", async (kind) => {
+    const { prepare, provider, repo } = await fixture({ remote: false, localOnly: true })
+    const workflow = ".flowgraph/development.yaml"
+    const agent = ".opencode/agents/build.md"
+    for (const file of [agent, workflow]) {
+      await mkdir(path.dirname(path.join(repo, file)), { recursive: true })
+      await writeFile(path.join(repo, file), "original\n")
+    }
+    await git(repo, "add", ".")
+    await git(repo, "commit", "-qm", "original policy")
+    const workspace = await prepare({ jobID: "conflict", issueNumber: 8, title: "Keep policy edit" })
+    await writeFile(path.join(repo, workflow), "updated workflow\n")
+    await writeFile(path.join(repo, agent), "updated agent\n")
+    await writeFile(path.join(workspace.directory, agent), "intentional local agent\n")
+    if (kind !== "unstaged") await git(workspace.directory, "add", agent)
+    if (kind === "committed") await git(workspace.directory, "commit", "-qm", "custom agent")
+
+    await expect(provider.syncPolicyFiles(workspace, true, undefined, await provider.capturePolicyFiles(true)))
+      .rejects.toThrow(new RegExp(`${kind === "unstaged" ? "local" : kind} changes at ${agent}`, "u"))
+    expect(await readFile(path.join(workspace.directory, agent), "utf8")).toBe("intentional local agent\n")
+    expect(await readFile(path.join(workspace.directory, workflow), "utf8")).toBe("original\n")
+  })
+
   it("restores a missing checkout from the exact reviewed branch without moving it", async () => {
     const { prepare, provider, repo } = await fixture()
     const workspace = await prepare({ jobID: "review", issueNumber: 7, title: "Rework" })

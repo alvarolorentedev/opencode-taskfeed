@@ -953,7 +953,7 @@ export class TaskfeedEngine {
     const backend = this.backend
     if (!backend || job.task.repository !== backend.config.repository) throw new Refusal("Restore the configured repository to retry this job")
     if (refreshExecutionPolicy && (job.executionRef || job.pendingDecision || job.capacity || job.completion ||
-        job.launch === "admitting" || job.gate?.status === "open")) {
+        job.launch || job.cancellation || job.gate?.status === "open" || await this.projectCapacitySlot(jobID))) {
       throw new Refusal("Reconcile active execution or finish the pending review before refreshing policy for a new attempt")
     }
     if (manual && job.status === "awaiting_approval" && job.gate?.status === "open" && job.gate.noticeFailure) {
@@ -1041,10 +1041,17 @@ export class TaskfeedEngine {
     }
     let refreshedContext: Job["executionContext"]
     if (refreshExecutionPolicy) {
+      if (!backend.workspace.capturePolicyFiles || !backend.workspace.syncPolicyFiles) {
+        throw new Refusal("The configured workspace does not support execution policy refresh")
+      }
+      const workflow = job.execution.type === "workflow"
+      const policyFiles = await backend.workspace.capturePolicyFiles(workflow)
+      await backend.refreshCanonicalAgents?.()
       const executor = backend.executors[job.execution.type]
       await executor.validate({ name: job.execution.name, canonicalDirectory: this.options.canonicalDirectory })
       refreshedContext = executor.captureContext?.(job.execution.name)
       if (!refreshedContext) throw new Refusal("The executor did not provide an updated canonical policy")
+      refreshedContext = { ...refreshedContext, policyFiles }
       await this.requireLeader("refresh execution policy")
     }
     if (routeRetry) await this.requireLeader("retry a workflow route")
@@ -1057,13 +1064,13 @@ export class TaskfeedEngine {
         throw new Refusal("The job changed while verifying the previous Flowgraph execution")
       }
       if (refreshedContext && (current.revision !== job.revision || current.executionRef || current.pendingDecision ||
-          current.capacity || current.completion || current.launch === "admitting")) {
+          current.capacity || current.completion || current.launch || current.cancellation || current.gate?.status === "open")) {
         throw new Refusal("The job changed while refreshing its canonical execution policy")
       }
       return transition(current, "queued", refreshedContext ? "Retry queued with updated canonical execution policy" :
         "Retry queued in the assigned worktree", this.now(), {
         ...this.retireExecution(current),
-        ...(refreshedContext ? { executionContext: refreshedContext } : {}),
+        ...(refreshedContext ? { pendingExecutionContext: refreshedContext } : {}),
         dependencies: undefined,
         blocker: null,
         retryAt: undefined,
@@ -2970,6 +2977,26 @@ export class TaskfeedEngine {
       if (!workspace || !(await backend.workspace.state(workspace)).exists) {
         throw new Error("The assigned worktree is missing; restore it before retrying execution")
       }
+      const refreshed = current.pendingExecutionContext
+      if (refreshed) {
+        await this.verifyAdmission(current)
+        if (!refreshed.policyFiles || !backend.workspace.syncPolicyFiles) {
+          throw new WorkspacePreparationError("execution_preflight", "The requested execution policy cannot be synchronized")
+        }
+        await backend.workspace.syncPolicyFiles(
+          workspace, current.execution.type === "workflow", current.executionContext?.policyFiles, refreshed.policyFiles,
+        )
+        await this.verifyAdmission(current)
+        current = await this.options.store.mutate(current.jobID, (value) => ({
+          ...value, executionContext: refreshed, pendingExecutionContext: undefined, updatedAt: this.now(),
+        }))
+      }
+      if (current.executionContext?.policyFiles) {
+        await backend.prepareRefreshedContext?.({
+          jobID: current.jobID, directory: workspace.directory, context: current.executionContext,
+          capacity, workflow: current.execution.type === "workflow",
+        })
+      }
       const task = await this.loadTask(current, backend)
       const objective = current.execution.type === "workflow" && current.recovery
         ? workflowObjective(task, await this.workflowRetryFeedback(current, backend), this.recoveryInstructions(current, task))
@@ -3053,7 +3080,9 @@ export class TaskfeedEngine {
         }))
       }
       current = await this.options.store.mutate(current.jobID, (value) =>
-        transition(value, "running", `Attempt ${attempt} running`, this.now(), { executionRef: value.executionRef }),
+        transition(value, "running", `Attempt ${attempt} running`, this.now(), {
+          executionRef: value.executionRef, preparationFailures: undefined,
+        }),
       )
       await this.syncLabels(current, backend)
       return true
@@ -3061,16 +3090,20 @@ export class TaskfeedEngine {
       if (!(await this.options.leader.isLeader())) return false
       this.rememberRemoteDeferral(error)
       const message = errorMessage(error)
-      if (error instanceof WorkspacePreparationError && current.workspace === null) {
-        await this.handleWorkspacePreparationFailure(current, error, backend)
+      const preAdmission = error instanceof PreAdmissionError && current.executionRef === null
+      const preparationError = error instanceof WorkspacePreparationError && !admissionPossible ? error :
+        preAdmission ? new WorkspacePreparationError(
+          "execution_preflight", message, /timeout|network|rate|temporar|unavailable|ECONN|ENOTFOUND|503|429/iu.test(message),
+        ) : undefined
+      if (preparationError) {
+        await this.handleWorkspacePreparationFailure(current, preparationError, backend, job.attempts)
         this.addWarning(`Workspace preparation failed for ${current.taskKey}: ${message}`)
-        this.options.logger.warn("workspace preparation failed", { jobID: current.jobID, code: error.code, error: message })
+        this.options.logger.warn("workspace preparation failed", { jobID: current.jobID, code: preparationError.code, error: message })
         const failed = await this.options.store.get(current.jobID)
         if (failed) await this.isolateJob(failed, () => this.publishBlocker(failed, backend))
         return false
       }
-      const preAdmission = error instanceof PreAdmissionError
-      const partial = !preAdmission && (current.executionRef !== null || admissionPossible)
+      const partial = current.executionRef !== null || admissionPossible
       if (partial) {
         await this.markAmbiguous(current)
         await this.options.store.mutate(current.jobID, (value) =>
@@ -3156,7 +3189,6 @@ export class TaskfeedEngine {
       ...value,
       workspace,
       workspacePlan: undefined,
-      preparationFailures: undefined,
       updatedAt: this.now(),
     }))
   }
@@ -3170,6 +3202,7 @@ export class TaskfeedEngine {
     current: Job,
     error: WorkspacePreparationError,
     backend: ReadyBackends,
+    attempts: number,
   ): Promise<void> {
     const failures = (current.preparationFailures ?? 0) + 1
     if (!(await this.releaseCapacity(current))) {
@@ -3177,6 +3210,7 @@ export class TaskfeedEngine {
       await this.options.store.mutate(current.jobID, (value) =>
         transition(value, "blocked", "Workspace preparation failed and capacity release is unconfirmed", this.now(), {
           launch: undefined,
+          attempts,
           preparationFailures: failures,
           capacity: current.capacity,
           blocker: {
@@ -3191,18 +3225,20 @@ export class TaskfeedEngine {
       return
     }
     const transient = error.transient && failures < MAX_WORKSPACE_PREPARATION_FAILURES
+    const executionPreflight = error.code === "execution_preflight"
     const retryAt = transient
       ? this.now() + Math.min(3_600, backend.config.config.limits.retry_backoff_seconds * 2 ** (failures - 1)) * 1_000
       : undefined
     await this.options.store.mutate(current.jobID, (value) =>
-      transition(value, transient ? "failed" : "blocked", `Workspace preparation failed (${error.code})`, this.now(), {
+      transition(value, transient || executionPreflight ? "failed" : "blocked", `Workspace preparation failed (${error.code})`, this.now(), {
         capacity: null,
         launch: undefined,
+        attempts,
         preparationFailures: failures,
         retryAt,
         lastError: error.message,
         blocker: {
-          code: transient ? "workspace_fetch_failed" : "workspace_preparation_failed",
+          code: executionPreflight ? "launch_failed" : transient ? "workspace_fetch_failed" : "workspace_preparation_failed",
           message: error.message,
           at: this.now(),
           action: transient
@@ -3214,6 +3250,9 @@ export class TaskfeedEngine {
   }
 
   private workspacePreparationAction(error: WorkspacePreparationError): string {
+    if (error.code === "execution_preflight") {
+      return "Correct the reported problem, then retry from the canonical checkout. No execution was admitted."
+    }
     if (error.code === "base_unrecorded" || error.code === "workspace_conflict" || error.code === "base_mismatch") {
       return "Inspect the assigned branch and worktree manually. Taskfeed preserves the existing work and will not delete, rebase, merge or reset it."
     }

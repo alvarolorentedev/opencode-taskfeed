@@ -31,11 +31,14 @@ export const ExecutionModeSchema = z.object({
 export type ExecutionMode = z.infer<typeof ExecutionModeSchema>
 
 const ContextDigest = z.string().regex(/^[0-9a-f]{64}$/u)
+const PolicyFilesSchema = z.record(z.string(), z.string().regex(/^100(?:644|755):[0-9a-f]{40}$/u))
+export type PolicyFiles = z.infer<typeof PolicyFilesSchema>
 export const ExecutionContextSchema = z.object({
   configHash: ContextDigest,
   agents: z.record(z.string(), ContextDigest),
   plugins: z.record(z.string(), ContextDigest),
   workflowHash: z.string().min(1).max(256).optional(),
+  policyFiles: PolicyFilesSchema.optional(),
 }).strict()
 export type ExecutionContext = z.infer<typeof ExecutionContextSchema>
 
@@ -302,6 +305,8 @@ export const JobSchema = z.object({
   idempotencyKey: z.string().min(1),
   execution: ExecutionModeSchema,
   executionContext: ExecutionContextSchema.optional(),
+  /** Explicit retry policy waiting for synchronization in the assigned worktree. */
+  pendingExecutionContext: ExecutionContextSchema.optional(),
   workspace: WorkspaceSchema.nullable(),
   /** Durable base decision written before any worktree side effect. */
   workspacePlan: WorkspacePlanSchema.optional(),

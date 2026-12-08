@@ -1427,8 +1427,7 @@ describe("scheduler and approval flows", () => {
     const { engine, store, capacity, source } = await setup({ execution: "agent", executor })
     await engine.tick()
     const job = (await store.list())[0]!
-    expect(job.status).toBe("failed")
-    expect(job.capacity).toBeNull()
+    expect(job).toMatchObject({ status: "failed", attempts: 0, preparationFailures: 1, capacity: null, executionRef: null })
     expect((await capacity.snapshot()).used).toBe(0)
     expect((await capacity.snapshot()).ambiguous).toBe(0)
     await engine.tick()
@@ -1440,15 +1439,22 @@ describe("scheduler and approval flows", () => {
   })
 
   it("refreshes canonical policy only on an explicit local retry at a safe boundary", async () => {
-    const { engine, store, executor } = await setup({ execution: "agent" })
+    const policyFiles = { ".opencode/agents/build.md": `100644:${"d".repeat(40)}`, ".flowgraph/development.yaml": `100644:${"e".repeat(40)}` }
+    const workspace = new class extends FakeWorkspace {
+      capturePolicyFiles = vi.fn(async () => policyFiles)
+      syncPolicyFiles = vi.fn(async () => {})
+    }()
+    const executor = new FakeExecutor("workflow")
+    const start = vi.spyOn(executor, "start")
+    const { engine, store } = await setup({ execution: "workflow", workspace, executor })
     const configHash = "a".repeat(64)
     executor.context = { agents: { build: "b".repeat(64) }, plugins: {}, configHash }
     executor.startError = new PreAdmissionError("Executable policy required correction")
     await engine.tick()
     const before = (await store.list())[0]!
-    expect(before).toMatchObject({ status: "failed", attempts: 1, capacity: null, executionContext: { configHash } })
+    expect(before).toMatchObject({ status: "failed", attempts: 0, capacity: null, executionContext: { configHash } })
 
-    const updated = { ...executor.context, configHash: "c".repeat(64) }
+    const updated = { ...executor.context, agents: { build: "c".repeat(64) }, workflowHash: "new-workflow" }
     executor.context = updated
     executor.startError = undefined
     const request = await engine.requestControl({
@@ -1456,10 +1462,30 @@ describe("scheduler and approval flows", () => {
     })
     await engine.tick()
     expect(await engine.controlOutcome(request.id)).toMatchObject({ outcome: "succeeded" })
+    expect(workspace.syncPolicyFiles).toHaveBeenCalledOnce()
+    expect(workspace.syncPolicyFiles).toHaveBeenCalledWith(before.workspace, true, undefined, policyFiles)
+    expect(workspace.syncPolicyFiles.mock.invocationCallOrder[0]).toBeLessThan(start.mock.invocationCallOrder[1]!)
     expect(await store.get(before.jobID)).toMatchObject({
-      status: "running", attempts: 2, workspace: before.workspace, executionContext: updated,
+      status: "running", attempts: 1, workspace: before.workspace, executionContext: { ...updated, policyFiles },
     })
     await expect(engine.retry(before.jobID, false, false, true, true)).rejects.toThrow(/Reconcile active execution/)
+    expect(workspace.syncPolicyFiles).toHaveBeenCalledOnce()
+    expect(await store.get(before.jobID)).toMatchObject({ executionContext: { ...updated, policyFiles } })
+  })
+
+  it("bounds transient provider refusals independently of execution attempts", async () => {
+    let now = 100_000
+    const executor = new FakeExecutor("workflow")
+    executor.startError = new PreAdmissionError("Flowgraph temporarily unavailable")
+    const { engine, store } = await setup({ execution: "workflow", executor, now: () => now })
+    for (let failure = 1; failure <= 4; failure++) {
+      await engine.tick()
+      expect((await store.list())[0]).toMatchObject({ attempts: 0, preparationFailures: failure, capacity: null })
+      now += 10_000
+    }
+    expect((await store.list())[0]?.retryAt).toBeUndefined()
+    await engine.tick()
+    expect(executor.startInputs.map((input) => input.attempt)).toEqual([1, 1, 1, 1])
   })
 
   it("validates a repaired candidate through full publication and preserves the original evidence", async () => {

@@ -1910,6 +1910,67 @@ describe.skipIf(!enabled)("real OpenCode runtime", () => {
     }
   }, 180_000)
 
+  it("refreshes the authorized policy at an already loaded Flowgraph worktree", async () => {
+    const modelServer = mockModelServer()
+    const model = await modelServer.start(await freePort())
+    const repo = await makeRepo({
+      execution: "workflow", publication: false, workflow: true, workflowKind: "inventory",
+      modelBaseUrl: model.url, agentName: "inventory-scout",
+    })
+    const workflow = ".flowgraph/workflows/inventory.yaml"
+    const agent = ".opencode/agents/inventory-scout.md"
+    const workflowSource = await readFile(path.join(repo.project, workflow), "utf8")
+    const agentSource = await readFile(path.join(repo.project, agent), "utf8")
+    await writeFile(path.join(repo.project, workflow), workflowSource + "\n# canonical change before admission\n")
+    const server = await startServer({
+      root: repo.root, project: repo.project, xdg: repo.xdg, fakeRoot: repo.fake.fakeRoot, port: await freePort(),
+    })
+    try {
+      await server.session(repo.project)
+      const readJob = async () => (await server.rpc("taskfeed", "getSnapshot", {}, repo.project)).jobs[0]
+      const failed = await waitFor(async () => {
+        const job = await readJob()
+        return job?.blocker?.code === "launch_failed" ? job : undefined
+      }, 50_000, "workflow policy refusal before admission")
+      expect(failed).toMatchObject({ attempts: 0, capacity: null, runID: null })
+      expect(failed.blocker.message).toContain("workflow in the worktree does not match")
+      expect(model.calls()).toBe(0)
+
+      const worktree = failed.workspaceDirectory as string
+      const head = await git(worktree, "rev-parse", "HEAD")
+      const updatedAgent = agentSource + "\nReport the current inventory clearly.\n"
+      const updatedWorkflow = workflowSource + "\n# canonical change on explicit retry\n"
+      await writeFile(path.join(worktree, "local-work.txt"), "preserve this work\n")
+      await writeFile(path.join(repo.project, agent), updatedAgent)
+      await writeFile(path.join(repo.project, workflow), updatedWorkflow)
+      model.delay(15_000)
+      const retry = await server.rpc("taskfeed", "retry", { jobID: failed.jobID, refreshExecutionPolicy: true }, repo.project)
+      expect(retry.outcome).not.toBe("refused")
+      const running = await waitFor(async () => {
+        const job = await readJob()
+        if (job?.blocker?.code === "launch_failed") throw new Error(job.blocker.message)
+        return job?.status === "running" && job.runID && model.calls() > 0 ? job : undefined
+      }, 65_000, "Flowgraph admitted the refreshed execution")
+      const [canonical, effective] = await Promise.all([repo.project, worktree].map((directory) =>
+        server.rpc("flowgraph", "listWorkflows", {}, directory)))
+      expect(effective.workflows.find((value: { id: string }) => value.id === "inventory")?.hash)
+        .toBe(canonical.workflows.find((value: { id: string }) => value.id === "inventory")?.hash)
+      expect(running).toMatchObject({ attempts: 1, branch: failed.branch, workspaceDirectory: worktree })
+      expect(await git(worktree, "rev-parse", "HEAD")).toBe(head)
+      expect(await readFile(path.join(worktree, agent), "utf8")).toBe(updatedAgent)
+      expect(await readFile(path.join(worktree, workflow), "utf8")).toBe(updatedWorkflow)
+      expect(await readFile(path.join(worktree, "local-work.txt"), "utf8")).toBe("preserve this work\n")
+      await writeFile(path.join(repo.project, agent), agentSource)
+      const rejected = await server.rpc("taskfeed", "retry", { jobID: running.jobID, refreshExecutionPolicy: true }, repo.project)
+      expect(rejected).toMatchObject({ outcome: "refused" })
+      expect(await readFile(path.join(worktree, agent), "utf8")).toBe(updatedAgent)
+      expect((await readJob()).runID).toBe(running.runID)
+    } finally {
+      await server.close()
+      await modelServer.close()
+    }
+  }, 160_000)
+
   it("recovers a real Flowgraph job whose worktree used a stale relative plugin config", async () => {
     const modelServer = mockModelServer()
     const model = await modelServer.start(await freePort())
@@ -1950,6 +2011,7 @@ nodes:
       expect(failed.blocker.message).toContain("before location activation")
       expect(failed.capacity).toBeNull()
       expect(failed.runID).toBeNull()
+      expect(failed.attempts).toBe(0)
       const diagnostics = await waitFor(async () => {
         const raw = await readFile(path.join(repo.fake.fakeRoot, "comments.json"), "utf8")
         const comments = JSON.parse(raw) as Array<{ body: string }>
@@ -1971,7 +2033,7 @@ nodes:
         return job?.status === "awaiting_approval" ? job : undefined
       }, 70_000, "recovered Flowgraph job reached pull request review")
       expect(review).toMatchObject({
-        jobID: failed.jobID, workspaceDirectory: worktree, branch: failed.branch, attempts: 2,
+        jobID: failed.jobID, workspaceDirectory: worktree, branch: failed.branch, attempts: 1,
         pullRequestNumber: 9, capacity: null,
       })
       expect(review.runID).toBeTruthy()

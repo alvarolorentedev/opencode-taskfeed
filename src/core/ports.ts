@@ -11,6 +11,7 @@ import type {
   IssueContext,
   IssueTask,
   LinkedPullRequest,
+  PolicyFiles,
   PublicationResult,
   RemoteSourceStatus,
   PublishedComment,
@@ -36,6 +37,7 @@ export type WorkspacePreparationCode =
   | "base_mismatch"
   | "workspace_conflict"
   | "worktree_invalid"
+  | "execution_preflight"
 
 export class WorkspacePreparationError extends Error {
   constructor(
@@ -138,6 +140,8 @@ export interface WorkspaceProvider {
     onPlan?: (plan: WorkspacePlan) => Promise<void>
   }): Promise<Workspace>
   state(workspace: Workspace): Promise<WorkspaceState>
+  capturePolicyFiles?(workflow: boolean): Promise<PolicyFiles>
+  syncPolicyFiles?(workspace: Workspace, workflow: boolean, previous: PolicyFiles | undefined, expected: PolicyFiles): Promise<void>
   restore?(workspace: Workspace, reviewedSHA: string): Promise<Workspace>
   cleanup(workspace: Workspace): Promise<void>
 }

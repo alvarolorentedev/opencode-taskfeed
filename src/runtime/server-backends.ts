@@ -6,17 +6,18 @@ import type { CommandRunner } from "../util/process.js"
 import type { OpenCodePluginContext, NativeBridge } from "../executors/native/bridge.js"
 import { NativeExecutor } from "../executors/native/executor.js"
 import { FlowgraphExecutor, type FlowgraphClient } from "../executors/flowgraph/executor.js"
-import { trustedAgentsKey } from "../executors/native/trust.js"
+import { changedKeys, policyDifferences, trustedAgentsKey, trustedAgentsReadyKey } from "../executors/native/trust.js"
 import { WorkerFlowgraphClient } from "../executors/flowgraph/worker.js"
 import { FlowgraphRpc } from "../executors/flowgraph/rpc.js"
 import { JobSchema } from "../core/types.js"
-import type { CapacityPort } from "../core/ports.js"
+import { WorkspacePreparationError, type CapacityPort } from "../core/ports.js"
 import type { KVPort } from "../storage/jobs.js"
 import { GitHubClient } from "../sources/github/client.js"
 import { GitHubSource } from "../sources/github/source.js"
 import { GitHubRateLimitStore, githubRateLimitPath } from "../storage/github-rate-limit.js"
 import { GitHubPublisher } from "../workspaces/publication.js"
 import { NativeWorkspaceProvider } from "../workspaces/native.js"
+import { readPolicyFiles } from "../workspaces/execution-policy.js"
 
 export interface ServerBackendsOptions {
   readonly ctx: OpenCodePluginContext
@@ -167,6 +168,32 @@ export class ServerBackendsProvider implements BackendsProvider {
       executors,
       workspace,
       publisher,
+      refreshCanonicalAgents: () => this.options.ctx.agent.reload(),
+      prepareRefreshedContext: async ({ jobID, directory, context, capacity, workflow }) => {
+        const files = Object.fromEntries([...await readPolicyFiles(directory, workflow)].map(([file, value]) => [file, value.digest]))
+        const changed = changedKeys(context.policyFiles ?? {}, files)
+        if (changed.length) {
+          throw new WorkspacePreparationError("workspace_conflict", `Worktree execution policy changed at ${changed.join(", ")}`)
+        }
+        if (await trust.configSnapshot(directory, context.configHash) !== context.configHash) {
+          throw new WorkspacePreparationError("execution_preflight", "Worktree executable policy differs from the authorized snapshot before location activation")
+        }
+        await this.options.bridge.ensureLocation(directory)
+        const deadline = Date.now() + 10_000
+        const readyKey = trustedAgentsReadyKey(this.options.projectKey, jobID)
+        let mismatches = ["worktree agent registry readiness"]
+        for (;;) {
+          if (await this.options.kv.get(readyKey) === capacity.token) {
+            const differences = policyDifferences(context, await trust.snapshot(directory))
+            mismatches = [...differences.agents, ...differences.plugins, ...(differences.config ? ["OpenCode configuration"] : [])]
+            if (!mismatches.length) return
+          }
+          if (Date.now() >= deadline) {
+            throw new WorkspacePreparationError("execution_preflight", `Effective worktree policy differs from the authorized definitions (${mismatches.join(", ")})`)
+          }
+          await new Promise((resolve) => setTimeout(resolve, 200))
+        }
+      },
     }
   }
 }

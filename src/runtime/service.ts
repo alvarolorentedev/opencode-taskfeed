@@ -6,7 +6,7 @@ import type { OpenCodePluginContext } from "../executors/native/bridge.js"
 import { OpenCodeNativeBridge } from "../executors/native/bridge.js"
 import { CapacityManager } from "../storage/capacity.js"
 import { ProjectStore, projectKeyFor } from "../storage/jobs.js"
-import { FileLease, FileMutex, projectLockPath } from "../storage/locks.js"
+import { FileLease, FileMutex, isLockOwnerCurrent, projectLockPath } from "../storage/locks.js"
 import { NodeCommandRunner } from "../util/process.js"
 import { TaskfeedEngine } from "./engine.js"
 import { Refusal } from "./job-controls.js"
@@ -14,8 +14,7 @@ import { ServerBackendsProvider } from "./server-backends.js"
 import { PLUGIN_NAME, PLUGIN_VERSION } from "../version.js"
 import { FlowgraphRpc } from "../executors/flowgraph/rpc.js"
 import { FlowgraphWorker } from "../executors/flowgraph/worker.js"
-import { applyTrustedAgents, trustedAgentsKey, type AgentEditorLike } from "../executors/native/trust.js"
-import { isTerminal } from "../core/state.js"
+import { applyTrustedAgents, trustedAgentsKey, trustedAgentsReadyKey, type AgentEditorLike } from "../executors/native/trust.js"
 import { ProjectCatalog } from "./project-catalog.js"
 import type { ProjectRef, ProjectInspection } from "../project-contract.js"
 import type { GlobalCapacity, ProjectOverview } from "../project-contract.js"
@@ -53,6 +52,7 @@ export class TaskfeedService {
   private readonly canLead: boolean
   private readonly worker?: FlowgraphWorker
   private readonly disposeTrust?: () => Promise<void>
+  private readonly refreshTrust?: () => Promise<void>
 
   static async create(options: TaskfeedServiceOptions): Promise<TaskfeedService> {
     const projectID = options.ctx.location.project.id
@@ -83,7 +83,8 @@ export class TaskfeedService {
     const limit =
       typeof rawLimit === "number" && Number.isInteger(rawLimit) && rawLimit >= 1 && rawLimit <= 64 ? rawLimit : 1
     const capacity = new CapacityManager(limit)
-    const lease = new FileLease(await projectLockPath(projectKey, "scheduler"), 30_000)
+    const leasePath = await projectLockPath(projectKey, "scheduler")
+    const lease = new FileLease(leasePath, 30_000)
     const leader = {
       isLeader: () => lease.isLeader(),
       heartbeat: () => lease.heartbeat(),
@@ -126,20 +127,44 @@ export class TaskfeedService {
           logger: options.logger,
         })
     let disposeTrust: (() => Promise<void>) | undefined
+    let refreshTrust: (() => Promise<void>) | undefined
     const jobAtLocation = !canLead ? (await store.list()).find((job) =>
-      !isTerminal(job.status) &&
+      job.status !== "completed" &&
       job.workspace !== null &&
       path.resolve(job.workspace.directory) === path.resolve(options.ctx.location.directory),
     ) : undefined
-    if (jobAtLocation?.executionContext) {
-      const definitions = await kv.get(trustedAgentsKey(projectKey, jobAtLocation.executionContext)).catch(() => undefined)
-      if (definitions !== null && typeof definitions === "object" && !Array.isArray(definitions)) {
-        const registration = await options.ctx.agent.transform((editor) =>
-          applyTrustedAgents(editor as unknown as AgentEditorLike, definitions as Record<string, unknown>),
-        )
-        disposeTrust = () => registration.dispose()
-      } else {
-        options.logger.debug("Taskfeed worktree has no pinned canonical agent definitions; execution checks will verify the resolved definitions")
+    if (jobAtLocation) {
+      let key = jobAtLocation.executionContext && trustedAgentsKey(projectKey, jobAtLocation.executionContext)
+      let preparedToken: string | undefined
+      const readDefinitions = async (storageKey: string) => {
+        const value = await kv.get(storageKey)
+        return value !== null && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : undefined
+      }
+      let definitions = key ? await readDefinitions(key) : undefined
+      const registration = await options.ctx.agent.transform((editor) => {
+        if (definitions) applyTrustedAgents(editor as unknown as AgentEditorLike, definitions)
+      })
+      disposeTrust = () => registration.dispose()
+      refreshTrust = async () => {
+        const job = await store.get(jobAtLocation.jobID)
+        if (!job?.executionContext?.policyFiles || job.status !== "starting" || job.launch !== "preparing" ||
+            job.pendingExecutionContext || job.executionRef || job.cancellation || !job.capacity ||
+            job.workspace?.directory !== jobAtLocation.workspace?.directory || job.capacity.token === preparedToken) return
+        const nextKey = trustedAgentsKey(projectKey, job.executionContext)
+        const next = await readDefinitions(nextKey)
+        const generation = await store.schedulerGeneration()
+        if (!next || !generation || !await isLockOwnerCurrent(leasePath, generation)) return
+        const live = await store.get(job.jobID)
+        if (live?.revision !== job.revision || live.launch !== "preparing" ||
+            live.capacity?.token !== job.capacity.token || live.cancellation) return
+        if (nextKey !== key || !definitions) {
+          definitions = next
+          await options.ctx.agent.reload()
+          key = nextKey
+        }
+        // The scheduler waits for the registry refresh for this capacity reservation.
+        await kv.set(trustedAgentsReadyKey(projectKey, job.jobID), job.capacity.token as never)
+        preparedToken = job.capacity.token
       }
     }
     return new TaskfeedService({
@@ -153,6 +178,7 @@ export class TaskfeedService {
       canLead,
       ...(worker === undefined ? {} : { worker }),
       ...(disposeTrust === undefined ? {} : { disposeTrust }),
+      ...(refreshTrust === undefined ? {} : { refreshTrust }),
       ...(options.onChange === undefined ? {} : { onChange: options.onChange }),
     })
   }
@@ -168,6 +194,7 @@ export class TaskfeedService {
     canLead: boolean
     worker?: FlowgraphWorker
     disposeTrust?: () => Promise<void>
+    refreshTrust?: () => Promise<void>
     onChange?: (snapshot: TaskfeedSnapshot) => void | Promise<void>
   }) {
     this.engine = input.engine
@@ -180,6 +207,7 @@ export class TaskfeedService {
     this.canLead = input.canLead
     this.worker = input.worker
     this.disposeTrust = input.disposeTrust
+    this.refreshTrust = input.refreshTrust
     this.onChange = input.onChange
   }
 
@@ -189,6 +217,10 @@ export class TaskfeedService {
     this.started = true
     if (!this.canLead) {
       await this.worker?.start()
+      if (this.refreshTrust) {
+        this.timer = setInterval(() => this.backgroundTick(), 1_000)
+        this.timer.unref?.()
+      }
       this.logger.info("Taskfeed loaded as a worktree observer; scheduler ownership remains in the canonical checkout")
       return
     }
@@ -383,9 +415,11 @@ export class TaskfeedService {
   }
 
   private async tick(): Promise<void> {
-    if (this.closed || !this.canLead) return
+    if (this.closed) return
     if (this.tickPromise) return await this.tickPromise
-    this.tickPromise = this.performTick().finally(() => {
+    const work = this.canLead ? this.performTick() : this.refreshTrust?.()
+    if (!work) return
+    this.tickPromise = work.finally(() => {
       this.tickPromise = undefined
     })
     return await this.tickPromise

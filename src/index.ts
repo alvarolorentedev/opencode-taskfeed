@@ -48,6 +48,7 @@ export default Plugin.define({
         await current.requestControl({
           action: "retry",
           jobID: input.jobID,
+          ...(input.refreshExecutionPolicy ? { refreshExecutionPolicy: true } : {}),
           ...(input.authorizeExtraAttempt === undefined
             ? {}
             : { authorizeExtraAttempt: input.authorizeExtraAttempt }),
