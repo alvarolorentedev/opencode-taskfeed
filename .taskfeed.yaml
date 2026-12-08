@@ -15,9 +15,8 @@ execution:
   name: development
 
 scheduler:
-  # Keep automation off until the v0.8.0 upgrade is explicitly authorized.
   enabled: false
-  poll_interval_seconds: 900
+  poll_interval_seconds: 300
   concurrency: 2
 
 workspace:
@@ -27,8 +26,8 @@ workspace:
 limits:
   max_attempts: 3
   max_feedback_iterations: 5
-  execution_timeout_seconds: 25200
-  retry_backoff_seconds: 30
+  execution_timeout_seconds: 172800
+  retry_backoff_seconds: 120
 
 approvals:
   mode: human
@@ -38,7 +37,8 @@ approvals:
     - alvarolorentedev
 
 delivery:
-  mode: manual
+  mode: autonomous
+  integration_agent: integration
 
 publication:
   enabled: true
