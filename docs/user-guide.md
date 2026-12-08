@@ -295,12 +295,12 @@ execution:
 
 Taskfeed uses Flowgraph's documented location-scoped RPC. It does not read Flowgraph storage or interpret the graph.
 
-- The workflow is validated from the canonical checkout.
-- The worktree must contain the same workflow hash; Taskfeed fails closed if it differs.
+- The workflow is resolved and validated through Flowgraph at the assigned worktree, using the fetched remote base commit.
+- Taskfeed pins the resolved workflow hash; retries and rework keep that pinned policy instead of following later main changes.
 - Taskfeed activates the worktree location through the public OpenCode plugin/session APIs.
 - A non-canonical Taskfeed observer proxy invokes Flowgraph RPC at that exact location, because server-plugin RPC is location-bound.
 - The run session and every agent step session are checked against the worktree. Any mismatch cancels the run and blocks the job.
-- Human gates are relayed through `respondRun` with the current revision and declared outcome.
+- Human gates and pauses are provider-owned. Taskfeed observes progression and never forwards a decision.
 - If Flowgraph is unavailable, workflow jobs fail clearly; native execution is unaffected.
 
 If the Flowgraph plugin or worktree workflow files are not visible from the worktree, Flowgraph execution fails closed with a clear error. This is a host configuration requirement, not a Taskfeed fallback.
@@ -412,7 +412,7 @@ See the [configuration reference](configuration.md#configuration-reference).
 - Worktrees are not a security sandbox. Shell tools run with the host user's filesystem and network authority; prompt instructions are not a security boundary.
 - Automation is disabled by default. A ready label is insufficient without an authorized enqueue actor.
 - External side effects (push, PR, comments, workflow decisions) are gated by trusted configuration and explicit authorization.
-- A worktree is not trusted to change the execution policy of subsequent jobs. Configuration, agents and workflow validation come from the canonical checkout.
+- New jobs baseline execution policy on their fetched remote base commit; existing jobs keep their pinned context. Task-authored policy changes cannot grant additional execution permissions.
 
 See [docs/security.md](security.md) for the full model.
 

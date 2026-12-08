@@ -2,7 +2,7 @@ import { mkdtemp, rm } from "node:fs/promises"
 import os from "node:os"
 import path from "node:path"
 import { afterEach, describe, expect, it } from "vitest"
-import { approvalCommand } from "../../src/core/approval.js"
+import { approvalCommand, changesCommand } from "../../src/core/approval.js"
 import type {
   CapacityPort,
   DeliveryObservation,
@@ -101,10 +101,19 @@ class FakeExecutor implements Executor {
   context: ExecutionContext = { configHash: "c".repeat(64), agents: { build: "d".repeat(64), integrator: "e".repeat(64) }, plugins: {} }
   approvalCandidate = candidateSHA
   integrationState?: ExecutionObservation
+  integrationAvailable = true
   cancelConfirmed = true
-  async validate() { return this.context }
-  async start(input: { jobID: string; readOnly?: boolean }) {
+  validated: Array<{ name: string; directory: string; expected?: ExecutionContext }> = []
+  startedContexts: Array<ExecutionContext | undefined> = []
+  async validate(input: { name: string; directory: string; expected?: ExecutionContext }) {
+    this.validated.push(input)
+    if (input.directory === "/tmp/canonical") throw new Error("the canonical checkout is not an execution baseline")
+    if (input.name === "integrator" && !this.integrationAvailable) throw new Error("integration agent is not available yet")
+    return input.expected ?? this.context
+  }
+  async start(input: { jobID: string; readOnly?: boolean; context?: ExecutionContext }) {
     this.starts++
+    this.startedContexts.push(input.context)
     if (input.jobID.endsWith("-approval")) {
       this.states.set(input.jobID, this.integrationState ?? {
         state: "completed",
@@ -353,5 +362,78 @@ describe("v0.8 lifecycle", () => {
     expect(job.gate?.decidedBy).toBe("agent:integrator")
     expect(h.executor.starts).toBeGreaterThanOrEqual(2)
     expect(h.delivery.merges).toBe(0)
+  })
+
+  it("validates execution at the prepared worktree instead of the canonical checkout", async () => {
+    const h = await harness()
+    const job = await waitFor(h, (candidate) => candidate.status === "running")
+    expect(h.executor.validated[0]).toMatchObject({
+      name: "build",
+      directory: "/tmp/taskfeed-worktree-1",
+    })
+    expect(h.executor.startedContexts[0]).toEqual(h.executor.context)
+    expect(job.capacity).not.toBeNull()
+  })
+
+  it("retries an existing worktree with its pinned context after the latest configuration changes", async () => {
+    const h = await harness()
+    const running = await waitFor(h, (candidate) => candidate.status === "running")
+    const pinned = h.executor.context
+    h.executor.state = { state: "failed", evidence: [], error: { code: "agent_failed", message: "failed" } }
+    await waitFor(h, (candidate) => candidate.status === "failed")
+    h.executor.context = {
+      ...pinned,
+      configHash: "f".repeat(64),
+      agents: { ...pinned.agents, build: "9".repeat(64) },
+    }
+    await h.engine.retry(running.jobID)
+    await waitFor(h, (candidate) => candidate.status === "running" && candidate.attempts === 2)
+    expect(h.executor.validated.at(-1)?.expected).toEqual(pinned)
+    expect(h.executor.startedContexts.at(-1)).toEqual(pinned)
+    expect((await h.store.get(running.jobID))?.executionContext).toEqual(pinned)
+  })
+
+  it("resolves the integration agent at delivery rather than execution admission", async () => {
+    const h = await harness(true)
+    h.source.pulls.set(1, {
+      number: 1, url: `https://github.com/${repository}/pull/1`, state: "open", draft: false,
+      headSHA: candidateSHA, headRef: "taskfeed/issue-1", baseRef: "main", baseRepository: repository, headRepository: repository,
+    })
+    await waitFor(h, (candidate) => candidate.status === "running")
+    h.workspace.head = candidateSHA
+    h.executor.state = { state: "completed", summary: "Implemented", evidence: [] }
+    await waitFor(h, (candidate) => candidate.status === "awaiting_approval")
+    expect(h.executor.validated.some((input) => input.name === "integrator")).toBe(false)
+    await waitFor(h, (candidate) => candidate.status === "integrating")
+    expect(h.executor.validated.find((input) => input.name === "integrator")).toMatchObject({
+      directory: "/tmp/taskfeed-worktree-1",
+    })
+  })
+
+  it("reworks with the pinned context after configuration changes", async () => {
+    const h = await harness()
+    h.source.pulls.set(1, {
+      number: 1, url: `https://github.com/${repository}/pull/1`, state: "open", draft: false,
+      headSHA: candidateSHA, headRef: "taskfeed/issue-1", baseRef: "main", baseRepository: repository, headRepository: repository,
+    })
+    await waitFor(h, (candidate) => candidate.status === "running")
+    h.workspace.head = candidateSHA
+    h.executor.state = { state: "completed", summary: "Implemented", evidence: [] }
+    let job = await waitFor(h, (candidate) => candidate.status === "awaiting_approval")
+    const pinned = h.executor.context
+    h.executor.context = {
+      ...pinned,
+      configHash: "f".repeat(64),
+      agents: { ...pinned.agents, build: "9".repeat(64) },
+    }
+    const gate = job.gate!
+    const at = new Date(gate.createdAt + 1_000).toISOString()
+    h.source.decisions = [{
+      id: 503, author: "alice", body: changesCommand(gate.id, gate.revision), createdAt: at, updatedAt: at,
+    }]
+    h.source.comments.set(503, h.source.decisions[0]!)
+    job = await waitFor(h, (candidate) => h.executor.continues === 1 && candidate.status === "running")
+    expect(h.executor.validated.at(-1)?.expected).toEqual(pinned)
+    expect((await h.store.get(job.jobID))?.executionContext).toEqual(pinned)
   })
 })

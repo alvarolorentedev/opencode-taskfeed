@@ -1559,6 +1559,9 @@ describe.skipIf(!enabled)("real OpenCode runtime", () => {
     const repo = await makeRepo({
       execution: "workflow", publication: true, workflow: true, workflowKind: "no-change", modelBaseUrl: model.url,
     })
+    // The canonical checkout is stale; the workflow exists only on the fetched
+    // remote base used to create the worktree.
+    await rm(path.join(repo.project, ".flowgraph", "workflows", "no-change.yaml"), { force: true })
     const server = await startServer({
       root: repo.root, project: repo.project, xdg: repo.xdg, fakeRoot: repo.fake.fakeRoot, port: await freePort(),
     })

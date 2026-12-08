@@ -110,8 +110,11 @@ function requestIdentity(input: unknown): RegExpExecArray | null {
 }
 
 function sameTrust(expected: TrustedContextSnapshot, actual: TrustedContextSnapshot): boolean {
+  // Agents resolve from OpenCode's project policy and may change independently
+  // of the worktree. The worktree-scoped executable policy and plugins remain
+  // pinned so task-authored changes cannot grant additional execution rights.
   const differences = policyDifferences(expected, actual)
-  return !differences.config && differences.agents.length === 0 && differences.plugins.length === 0
+  return !differences.config && differences.plugins.length === 0
 }
 
 /**
@@ -253,7 +256,7 @@ export class FlowgraphWorker {
         }
         const currentTrust = await this.options.trust().catch(() => undefined)
         if (!currentTrust || !sameTrust(claimed.trust, currentTrust)) {
-          await this.respond(key, claimed, this.failure(claimed, "untrusted_context", "Worktree agent or plugin definitions no longer match the job's authorized snapshot", admitted ? "uncertain" : "rejected"))
+          await this.respond(key, claimed, this.failure(claimed, "untrusted_context", "Worktree executable policy or plugin definitions no longer match the job's authorized snapshot", admitted ? "uncertain" : "rejected"))
           return
         }
       }

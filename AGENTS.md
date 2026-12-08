@@ -35,7 +35,7 @@ Taskfeed is an OpenCode V2 automation plugin. Read this before changing code.
 - All external process calls use argument arrays and no shell interpolation.
 - Never log credentials or include them in GitHub comments.
 - Strictly validate config, repository IDs, labels, job IDs, gate IDs, revisions, SHAs, paths and worktree ownership.
-- Configuration, agents and Flowgraph workflows are resolved from the canonical checkout. A worktree must not change trusted policy.
+- `.taskfeed.yaml` and repository identity resolve from the canonical checkout. New jobs use the fetched remote base commit checked out in their worktree as the execution-policy baseline; existing jobs retain their pinned execution context. A worktree cannot grant additional execution policy.
 - Enqueue authorization is independent of the ready label; approval authorization is independent of enqueue authorization. Re-read current labels and the active timeline event immediately before creating a job, and persist admission evidence. Context reload after admission must not require the consumed label.
 - Approval decisions bind to the exact gate, revision, candidate SHA and authorized GitHub account. Reject edited/replayed/stale/malformed commands. Re-fetch the live PR immediately before accepting, forwarding or merging.
 - Capacity is released only after confirmed completion/cancellation or proven pre-admission rejection. Missing sessions/runs, timeouts and lost responses retain ambiguous capacity.

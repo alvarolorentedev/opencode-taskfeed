@@ -109,7 +109,6 @@ export class ServerBackendsProvider implements BackendsProvider {
     const localFlowgraph = this.options.ctx.rpc(FlowgraphRpc) as never
     const trust = {
       snapshot: (directory: string) => this.options.bridge.trustedContext(directory),
-      configSnapshot: (directory: string, expected?: string) => this.options.bridge.executionConfig(directory, expected),
     }
     const workerFlowgraph = new WorkerFlowgraphClient({
       kv: this.options.kv,

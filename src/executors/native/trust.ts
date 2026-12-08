@@ -21,7 +21,6 @@ export function executionPluginDigests(plugins: Readonly<Record<string, string>>
 
 export interface TrustedContextProvider {
   snapshot(directory: string): Promise<TrustedContextSnapshot>
-  configSnapshot(directory: string, expected?: string): Promise<string>
 }
 
 export function policyDifferences(expected: TrustedContextSnapshot, actual: TrustedContextSnapshot): {
@@ -99,8 +98,4 @@ export async function executionConfigDigests(directory: string): Promise<{ confi
     return [{ file, mode: mode & 0o111, value }]
   })
   return { configHash: stableHash(JSON.stringify(policy), 64) }
-}
-
-export async function hashExecutionConfig(directory: string, _expected?: string): Promise<string> {
-  return (await executionConfigDigests(directory)).configHash
 }

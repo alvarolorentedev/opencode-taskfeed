@@ -5,7 +5,7 @@ import type { Plugin as PluginType } from "@opencode/plugin"
 import type { Agent } from "@opencode/schema/agent"
 import type { Logger } from "../../util/logger.js"
 import { stableHash } from "../../util/ids.js"
-import { executionConfigDigests, hashExecutionConfig, type TrustedContextSnapshot } from "./trust.js"
+import { executionConfigDigests, type TrustedContextSnapshot } from "./trust.js"
 export type { TrustedContextSnapshot } from "./trust.js"
 
 function errorText(error: unknown): string {
@@ -175,7 +175,6 @@ export interface NativeBridge {
     readOnlyReview?: true
   }): Promise<NativeSession>
   ensureLocation(directory: string): Promise<void>
-  executionConfig(directory: string, expected?: string): Promise<string>
   trustedContext(directory: string): Promise<TrustedContextSnapshot>
   prompt(input: {
     sessionID: string
@@ -311,10 +310,6 @@ export class OpenCodeNativeBridge implements NativeBridge {
         `Prompt message ID ${input.requestID} is already used by a different durable record; refusing to replay.`,
       )
     }
-  }
-
-  async executionConfig(directory: string, expected?: string): Promise<string> {
-    return await hashExecutionConfig(directory, expected)
   }
 
   async trustedContext(directory: string): Promise<TrustedContextSnapshot> {

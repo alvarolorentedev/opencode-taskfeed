@@ -54,7 +54,7 @@ Changes requested at the Taskfeed review gate continue the same native session a
 Flowgraph execution is opt-in and experimental. Agent execution does not require Flowgraph. Taskfeed uses only Flowgraph's public location-scoped RPC:
 
 - `capabilities`
-- `listWorkflows` (canonical validation and worktree hash match)
+- `listWorkflows` (worktree validation and pinned workflow hash)
 - `startRun`, `getRun`, `getRunStep`
 - `listRuns`
 - `cancelRun`
@@ -67,9 +67,9 @@ Flowgraph `human_input` gates, pauses, permission waits and node-recovery states
 
 ### Worktree and policy
 
-OpenCode server-plugin RPC is bound to the location where the plugin is loaded. Taskfeed activates the worktree location and uses a storage-backed observer there for Flowgraph RPC. The canonical Taskfeed instance verifies:
+OpenCode server-plugin RPC is bound to the location where the plugin is loaded. Taskfeed activates the worktree location and uses a storage-backed observer there for Flowgraph RPC. Flowgraph resolves and validates the workflow at the assigned worktree, which was created from the fetched remote base commit. Taskfeed pins that workflow hash and verifies:
 
-- the workflow hash at the worktree matches the canonical validated workflow;
+- a retry or rework still resolves the pinned workflow hash;
 - the Flowgraph run session is at the worktree;
 - every subsequent/parallel step session is at the worktree.
 

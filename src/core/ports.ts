@@ -66,8 +66,12 @@ export interface ExecutionInspectionInput {
 
 export interface Executor {
   readonly mode: ExecutionMode["type"]
-  /** Validates a new execution and returns the context to pin for it. */
-  validate(input: { name: string; canonicalDirectory: string }): Promise<ExecutionContext | undefined>
+  /** Validates an execution at its assigned location and returns the context to pin for it. */
+  validate(input: {
+    name: string
+    directory: string
+    expected?: ExecutionContext
+  }): Promise<ExecutionContext | undefined>
   /** Creates and admits an execution. Returns only after admission. */
   start(input: {
     jobID: string

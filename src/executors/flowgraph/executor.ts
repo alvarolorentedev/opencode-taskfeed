@@ -19,7 +19,7 @@ import type {
 } from "../../core/types.js"
 import type { Logger } from "../../util/logger.js"
 import { stableHash } from "../../util/ids.js"
-import { contextDigests, type TrustedContextProvider, type TrustedContextSnapshot } from "../native/trust.js"
+import { contextDigests, policyDifferences, type TrustedContextProvider, type TrustedContextSnapshot } from "../native/trust.js"
 import { FlowgraphRpc, type FlowgraphRpcDefinition, type FlowgraphRunDetail, type FlowgraphStep } from "./rpc.js"
 
 export type FlowgraphClient = RpcClient<FlowgraphRpcDefinition>
@@ -100,14 +100,18 @@ export class FlowgraphExecutor implements Executor {
     this.verificationTimeoutMs = options.verificationTimeoutMs ?? 20_000
   }
 
-  async validate(input: { name: string; canonicalDirectory: string }): Promise<ExecutionContext | undefined> {
+  async validate(input: {
+    name: string
+    directory: string
+    expected?: ExecutionContext
+  }): Promise<ExecutionContext | undefined> {
     try {
-      const trusted = await this.captureTrusted(input.canonicalDirectory, this.verificationTimeoutMs)
-      const capabilities = await this.client.capabilities(undefined, callOptions(input.canonicalDirectory))
+      const trusted = await this.captureTrusted(input.directory, this.verificationTimeoutMs)
+      const capabilities = await this.client.capabilities(undefined, callOptions(input.directory))
       if (capabilities.rpc.id !== "flowgraph" || capabilities.rpc.version !== 1) {
         throw new FlowgraphUnavailableError("Flowgraph RPC contract version is not compatible with Taskfeed")
       }
-      const workflows = await this.client.listWorkflows(undefined, callOptions(input.canonicalDirectory))
+      const workflows = await this.client.listWorkflows(undefined, callOptions(input.directory))
       const workflow = workflows.workflows.find((item) => item.id === input.name)
       if (!workflow) throw new FlowgraphUnavailableError(`Flowgraph workflow "${input.name}" was not found`)
       if (!workflow.valid || !workflow.hash) {
@@ -115,9 +119,23 @@ export class FlowgraphExecutor implements Executor {
           `Flowgraph workflow "${input.name}" is invalid: ${workflow.errors.map((item) => item.message).join("; ")}`,
         )
       }
+      if (input.expected) {
+        const differences = policyDifferences(input.expected, trusted)
+        const changed = [
+          ...(differences.config ? ["opencode configuration"] : []),
+          ...differences.plugins.map((key) => `plugin:${key}`),
+          ...(input.expected.workflowHash === workflow.hash ? [] : ["workflow definition"]),
+        ]
+        if (changed.length > 0) {
+          throw new FlowgraphIsolationError(
+            `The worktree execution policy changed since admission (${changed.slice(0, 8).join(", ")})`,
+          )
+        }
+        return input.expected
+      }
       return { ...contextDigests(trusted), workflowHash: workflow.hash }
     } catch (error) {
-      if (error instanceof FlowgraphUnavailableError) throw error
+      if (error instanceof FlowgraphUnavailableError || error instanceof FlowgraphIsolationError) throw error
       throw new FlowgraphUnavailableError(`Flowgraph is unavailable: ${errorText(error)}`)
     }
   }
@@ -137,10 +155,7 @@ export class FlowgraphExecutor implements Executor {
     const context = input.context
     if (!context?.workflowHash) throw new PreAdmissionError("Flowgraph execution has no authorized workflow identity")
     try {
-      await this.assertTrustedLocation(input.workspace.directory, context)
-      if (await this.workflowHashAt(input.workspace.directory, input.execution.name) !== context.workflowHash) {
-        throw new FlowgraphIsolationError("The worktree Flowgraph provider did not resolve the authorized workflow")
-      }
+      await this.sessions.ensureLocation(input.workspace.directory)
       await input.verifyAdmission?.()
     } catch (error) {
       if (error instanceof PreAdmissionError) throw error
@@ -498,12 +513,6 @@ export class FlowgraphExecutor implements Executor {
     )
   }
 
-  private async workflowHashAt(directory: string, name: string): Promise<string | undefined> {
-    const workflows = await this.client.listWorkflows(undefined, callOptions(directory))
-    const workflow = workflows.workflows.find((item) => item.id === name)
-    return workflow?.valid ? workflow.hash : undefined
-  }
-
   private async captureTrusted(directory: string, waitMs: number): Promise<TrustedContextSnapshot> {
     const deadline = Date.now() + waitMs
     for (;;) {
@@ -514,18 +523,6 @@ export class FlowgraphExecutor implements Executor {
       }
       await new Promise((resolve) => setTimeout(resolve, 250))
     }
-  }
-
-  private async assertTrustedLocation(directory: string, context: ExecutionContext): Promise<void> {
-    if (await this.trust.configSnapshot(directory, context.configHash) !== context.configHash) {
-      throw new FlowgraphIsolationError(
-        "Worktree executable policy differs from the authorized snapshot before location activation. Compare opencode.json, opencode.jsonc and .opencode files with the canonical checkout.",
-      )
-    }
-    // The worktree worker rechecks the exact job context immediately before any
-    // Flowgraph side effect; only the pre-activation policy and workflow are
-    // verified here so an untrusted location is never activated.
-    await this.sessions.ensureLocation(directory)
   }
 
   private observationLocation(directory: string) {

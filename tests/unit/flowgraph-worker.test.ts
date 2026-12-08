@@ -179,7 +179,7 @@ describe("Flowgraph worker lifecycle", () => {
     const untrusted = await request(kv, {
       id: "untrusted",
       generation: "gen2",
-      trust: { agents: { build: "changed" }, plugins: { taskfeed: "p" }, configHash: "config" },
+      trust: { agents: { build: "a" }, plugins: { taskfeed: "p" }, configHash: "changed" },
     })
     const instance = await worker({ kv, calls, claimRoot: root, capacity, leaseGeneration: () => "gen2" })
     await instance.tick()

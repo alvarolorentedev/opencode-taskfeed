@@ -16,21 +16,12 @@ import type {
 } from "../../core/types.js"
 import type { Logger } from "../../util/logger.js"
 import type { NativeBridge, NativeMessage, NativeSession } from "./bridge.js"
-import { contextDigests, policyDifferences, type TrustedContextProvider, type TrustedContextSnapshot } from "./trust.js"
+import { contextDigests, policyDifferences, type TrustedContextProvider } from "./trust.js"
 
 const AGENT_READY_TIMEOUT_MS = 10_000
 
 function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
-}
-
-function snapshotDifference(active: TrustedContextSnapshot, trusted: ExecutionContext): string[] {
-  const differences = policyDifferences(trusted, active)
-  return [
-    ...(differences.config ? ["executable OpenCode configuration"] : []),
-    ...differences.agents.map((key) => `agent:${key}`),
-    ...differences.plugins.map((key) => `plugin:${key}`),
-  ]
 }
 
 export class NativeExecutor implements Executor {
@@ -42,12 +33,30 @@ export class NativeExecutor implements Executor {
     private readonly trust?: TrustedContextProvider,
   ) {}
 
-  async validate(input: { name: string; canonicalDirectory: string }): Promise<ExecutionContext | undefined> {
-    const agent = await this.bridge.validateAgent(input.name, input.canonicalDirectory)
+  async validate(input: {
+    name: string
+    directory: string
+    expected?: ExecutionContext
+  }): Promise<ExecutionContext | undefined> {
+    const agent = await this.bridge.waitForAgent(input.name, input.directory, AGENT_READY_TIMEOUT_MS)
     if (!this.trust) return undefined
-    const snapshot = await this.trust.snapshot(input.canonicalDirectory)
+    const snapshot = await this.trust.snapshot(input.directory)
     if (!snapshot.agents[agent.id]) {
-      throw new Error(`Trusted canonical snapshot does not include agent "${agent.id}"`)
+      throw new Error(`The trusted execution location does not include agent "${agent.id}"`)
+    }
+    if (input.expected) {
+      // Agents resolve through OpenCode's project policy, not the worktree.
+      // Compare the worktree-scoped executable policy only; retries keep their
+      // pinned agent/workflow context while unrelated canonical changes land.
+      const differences = policyDifferences(input.expected, snapshot)
+      const changed = [
+        ...(differences.config ? ["opencode configuration"] : []),
+        ...differences.plugins.map((key) => `plugin:${key}`),
+      ]
+      if (changed.length > 0) {
+        throw new Error(`The worktree execution policy changed since admission (${changed.slice(0, 8).join(", ")})`)
+      }
+      return input.expected
     }
     return contextDigests(snapshot)
   }
@@ -66,15 +75,8 @@ export class NativeExecutor implements Executor {
   }): Promise<ExecutionHandle> {
     if (!input.prompt.trim()) throw new PreAdmissionError("native execution prompt is empty")
     try {
-      if (this.trust && input.context) {
-        const worktreeConfig = await this.trust.configSnapshot(input.workspace.directory, input.context.configHash)
-        if (worktreeConfig !== input.context.configHash) {
-          throw new Error("Worktree executable policy differs from the authorized execution context")
-        }
-      }
       await this.bridge.ensureLocation(input.workspace.directory)
       await this.bridge.waitForAgent(input.execution.name, input.workspace.directory, AGENT_READY_TIMEOUT_MS)
-      if (this.trust && input.context) await this.waitForContext(input.workspace.directory, input.context)
       await input.verifyAdmission?.()
     } catch (error) {
       throw new PreAdmissionError(errorText(error), { cause: error })
@@ -108,23 +110,6 @@ export class NativeExecutor implements Executor {
       return { ...handle, promptMessageID: admitted.messageID }
     } catch (error) {
       throw new ExecutionAdmissionError(errorText(error), handle, { cause: error })
-    }
-  }
-
-  private async waitForContext(directory: string, trusted: ExecutionContext): Promise<void> {
-    const trust = this.trust
-    if (!trust) return
-    const deadline = Date.now() + AGENT_READY_TIMEOUT_MS
-    for (;;) {
-      const active = await trust.snapshot(directory)
-      const differences = snapshotDifference(active, trusted)
-      if (differences.length === 0) return
-      if (Date.now() >= deadline) {
-        throw new Error(
-          `Native worktree execution context no longer matches its authorized snapshot (${differences.slice(0, 8).join(", ")})`,
-        )
-      }
-      await new Promise((resolve) => setTimeout(resolve, 100))
     }
   }
 

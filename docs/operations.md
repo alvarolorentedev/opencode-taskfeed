@@ -89,7 +89,7 @@ On restart Taskfeed observes rather than replays:
 
 #### Execution policy and recovery
 
-New executions save the authorized OpenCode configuration, agent and plugin fingerprints, and the Flowgraph workflow hash when applicable. Advancing canonical main or changing its configuration affects new admissions. Existing executions are observed by their recorded provider handles; unrelated configuration edits do not invalidate them. A continuation re-pins the policy at its own admission boundary. A worktree policy or executable plugin drift fails closed.
+New executions save the OpenCode configuration, agent and plugin fingerprints resolved at their fetched remote base worktree, and the Flowgraph workflow hash when applicable. Advancing canonical main or editing the canonical checkout does not affect them; only a new job's fetched base does. Existing executions keep their pinned context across retries and rework. Task-authored policy or executable plugin drift fails closed.
 
 A failed preparation uses its own retry budget. After implementation completes, Taskfeed retries transient publication and review notice errors from their saved checkpoints. Status shows the next retry time and exhausted notice attempts. Use `/taskfeed-continue <issue>` to retry a stopped delivery stage. If a repair changed the commit, explicitly adopt it with `/taskfeed-adopt-candidate <issue> <old-sha> <new-sha>`. Taskfeed preserves the earlier evidence, scans the complete outgoing history and requests fresh review. Check application-specific test results in that review. The previous approval is tied to the previous artifact.
 
@@ -132,7 +132,7 @@ A blocked job publishes a single diagnostic comment per job. Taskfeed updates th
 
 An external merge of the associated PR at the reviewed SHA records a completed external outcome and invalidates the old gate. Closing or deleting the issue stops outstanding execution through the provider and retains ambiguous capacity until inactivity is confirmed. A closed unmerged or changed PR invalidates its gate; a draft-state change alone does not. Restore the associated open PR if review should continue, then retry publication from the saved candidate. Taskfeed publishes an actionable result comment for merged or closed issues once terminal reconciliation is confirmed. Deleted/missing issues are reconciled locally and reported through status without a GitHub result comment. Transient GitHub API failures are retried and never treated as a closed, merged or deleted resource.
 
-New authorized attempts use current canonical OpenCode agent definitions and workflow files committed in the repository. Taskfeed does not install or mutate workflow policy; a worktree workflow hash that differs from canonical fails closed. Active executions retain their recorded context.
+New jobs resolve OpenCode agents and Flowgraph workflows at the worktree created from the fetched remote base commit. Existing jobs retain their pinned context, so retries and rework do not require the latest main. Taskfeed does not install or mutate workflow policy; a workflow hash that differs from the pinned context fails closed.
 
 ## Job removal
 
@@ -191,7 +191,7 @@ The reset does not rewrite GitHub labels or comments. Remove stale Taskfeed stat
 | `remote_sha_mismatch` | Update the PR or rerun explicitly. |
 | `decision_stale` | Wait for a fresh gate and decide the new revision. |
 | `review_artifact_changed` | The PR state/head, worktree HEAD or original approval comment changed. Review the current candidate and start a fresh review; the old decision is not replayed. |
-| `trusted_context_changed` | Worktree executable policy, agent definitions, plugins or the Flowgraph workflow hash no longer match the canonical snapshot. Restore them and start a fresh execution; the run is cancelled. |
+| `trusted_context_changed` | Worktree executable policy, agent definitions, plugins or the Flowgraph workflow hash no longer match the job's pinned execution context. Restore the pinned policy; task-authored changes cannot grant additional execution permissions. |
 | `decision_precheck_failed` | No provider side effect occurred. Taskfeed rechecks the persisted decision/artifact before forwarding. |
 | `decision_forward_ambiguous` | The provider may have admitted the decision. Capacity is retained; inspect the provider and do not replay automatically. |
 | `workflow_rework_ambiguous` | Taskfeed retries the same persisted Flowgraph request ID and objective. Capacity remains reserved until admission is confirmed or rejected; the previous completed run is not used to resolve the replacement. |

@@ -5,7 +5,7 @@
 - OpenCode owns agents, sessions, permissions, models and tools.
 - Taskfeed owns GitHub discovery, authorization evidence, job state, worktree isolation, publication, approval validation and recovery.
 - GitHub is the source of truth for requirements and external decisions. Native Taskfeed storage owns execution ownership and recovery.
-- Only `.taskfeed.yaml` version 3 is read from the canonical checkout. A worktree cannot change trusted policy.
+- Only `.taskfeed.yaml` version 3 is read from the canonical checkout. New jobs capture execution policy from their fetched remote base commit; existing jobs keep their pinned context. A worktree cannot grant additional execution policy.
 - The canonical checkout owns the scheduler. Worktree locations are observers and optional Flowgraph RPC workers.
 - Flowgraph is optional and experimental. The native agent workflow must install and run without it.
 
@@ -75,9 +75,9 @@ actually exercised; it does not claim real-model quality.
 ### Experimental Flowgraph integration
 
 Flowgraph coverage resolves the plugin from `../opencode-flowgraph` or
-`FLOWGRAPH_PLUGIN`. Real Flowgraph verification is required before the v0.8.0
-release: workflow execution, provider-owned human gates, waiting capacity,
-automatic continuation, interruptions and no-change completion.
+`FLOWGRAPH_PLUGIN`. Real Flowgraph verification is required before a release:
+workflow execution, provider-owned human gates, waiting capacity, automatic
+continuation, interruptions and no-change completion.
 
 ```sh
 FLOWGRAPH_PLUGIN=/path/to/opencode-flowgraph bun run test:real:flowgraph
@@ -86,8 +86,8 @@ FLOWGRAPH_PLUGIN=/path/to/opencode-flowgraph bun run test:real:flowgraph
 ### Real disposable GitHub repository
 
 This suite is opt-in, requires a disposable repository allowlist, and must never
-target a production repository. It is required evidence before the v0.8.0
-release; it is not run automatically by CI.
+target a production repository. It is required evidence before a release; it
+is not run automatically by CI.
 
 ```sh
 RUN_REAL_GITHUB=1 \

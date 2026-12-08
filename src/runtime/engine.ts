@@ -1471,10 +1471,6 @@ export class TaskfeedEngine {
         ...Object.values(backend.config.config.source.status_labels),
       ]
       await backend.source.ensureLabels(labels)
-      await backend.executors[backend.config.config.execution.type].validate({
-        name: backend.config.config.execution.name,
-        canonicalDirectory: this.options.canonicalDirectory,
-      })
       this.preparedHash = backend.config.contentHash
       this.prepared = true
       this.lastError = null
@@ -2351,7 +2347,11 @@ export class TaskfeedEngine {
       }
       const task = await this.loadTask(current, backend)
       const executor = this.executorFor(backend, current)
-      const context = await executor.validate({ name: current.execution.name, canonicalDirectory: this.options.canonicalDirectory })
+      const context = await executor.validate({
+        name: current.execution.name,
+        directory: workspace.directory,
+        ...(current.executionContext === undefined ? {} : { expected: current.executionContext }),
+      })
       current = await this.options.store.mutate(current.jobID, (value) => ({
         ...value,
         ...(context === undefined ? {} : { executionContext: context }),
@@ -3079,7 +3079,9 @@ export class TaskfeedEngine {
     const task = await this.loadTask(job, backend)
     let context
     try {
-      context = await backend.executors.agent.validate({ name: agent, canonicalDirectory: this.options.canonicalDirectory })
+      // Delivery resolves the configured integration agent lazily at the assigned
+      // worktree so an existing job can use an agent added after its admission.
+      context = await backend.executors.agent.validate({ name: agent, directory: workspace.directory })
     } catch (error) {
       await this.deliveryBlock(job, "integration_agent_unavailable", `The configured integration agent is unavailable: ${errorMessage(error)}`)
       return
@@ -3915,7 +3917,11 @@ export class TaskfeedEngine {
     }
     let context
     try {
-      context = await this.executorFor(backend, job).validate({ name: job.execution.name, canonicalDirectory: this.options.canonicalDirectory })
+      context = await this.executorFor(backend, job).validate({
+        name: job.execution.name,
+        directory: workspace.directory,
+        ...(job.executionContext === undefined ? {} : { expected: job.executionContext }),
+      })
     } catch (error) {
       await this.releaseCapacity(job)
       await this.deliveryBlock(job, "rework_unavailable", `The configured execution is unavailable: ${errorMessage(error)}`)
@@ -3926,6 +3932,7 @@ export class TaskfeedEngine {
     const admittedAt = this.now()
     let current = await this.options.store.mutate(job.jobID, (value) => ({
       ...value,
+      ...(context === undefined ? {} : { executionContext: context }),
       pendingDecision: value.pendingDecision ? {
         ...value.pendingDecision,
         admission: {

@@ -30,6 +30,71 @@ function nativeBridge(messages: readonly NativeMessage[]): NativeBridge {
   } as unknown as NativeBridge
 }
 
+describe("execution policy baseline", () => {
+  it("validates the native agent at the assigned worktree", async () => {
+    const directories: string[] = []
+    const bridge = {
+      async waitForAgent(_name: string, directory: string) {
+        directories.push(directory)
+        return { id: "build", name: "build", mode: "primary", hidden: false }
+      },
+    } as unknown as NativeBridge
+    const executor = new NativeExecutor(bridge, new MemoryLogger(), {
+      async snapshot() {
+        return { agents: { build: "agent" }, plugins: {}, configHash: "config" }
+      },
+    })
+    await expect(executor.validate({ name: "build", directory: workspace.directory })).resolves.toEqual({
+      agents: { build: "agent" },
+      plugins: {},
+      configHash: "config",
+    })
+    expect(directories).toEqual([workspace.directory])
+  })
+
+  it("fails closed when worktree executable policy changed since admission", async () => {
+    const bridge = {
+      async waitForAgent() {
+        return { id: "build", name: "build", mode: "primary", hidden: false }
+      },
+    } as unknown as NativeBridge
+    const executor = new NativeExecutor(bridge, new MemoryLogger(), {
+      async snapshot() {
+        return { agents: { build: "agent" }, plugins: {}, configHash: "changed" }
+      },
+    })
+    await expect(executor.validate({
+      name: "build",
+      directory: workspace.directory,
+      expected: { agents: { build: "agent" }, plugins: {}, configHash: "config" },
+    })).rejects.toThrow(/changed since admission/u)
+  })
+
+  it("keeps the pinned context when only OpenCode-owned agent definitions change", async () => {
+    const bridge = {
+      async waitForAgent() {
+        return { id: "build", name: "build", mode: "primary", hidden: false }
+      },
+    } as unknown as NativeBridge
+    const executor = new NativeExecutor(bridge, new MemoryLogger(), {
+      async snapshot() {
+        return { agents: { build: "updated" }, plugins: {}, configHash: "config" }
+      },
+    })
+    const expected = { agents: { build: "agent" }, plugins: {}, configHash: "config" }
+    await expect(executor.validate({ name: "build", directory: workspace.directory, expected })).resolves.toEqual(expected)
+  })
+
+  it("fails closed when a Flowgraph workflow changed since admission", async () => {
+    const executor = flowgraph(routePause([]))
+    await expect(executor.validate({
+      name: "development",
+      directory: workspace.directory,
+      expected: { agents: { build: "agent" }, plugins: { flowgraph: "plugin" }, configHash: "config", workflowHash: "other" },
+    })).rejects.toThrow(/workflow definition/u)
+  })
+})
+
 describe("native recovery identity", () => {
   it("requires the exact admitted request, not a later prompt for the same job and attempt", async () => {
     const bridge = nativeBridge([{
@@ -78,7 +143,6 @@ function flowgraph(detail: FlowgraphRunDetail) {
       async snapshot() {
         return { agents: { build: "agent" }, plugins: { flowgraph: "plugin" }, configHash: "config" }
       },
-      async configSnapshot() { return "config" },
     },
     logger: new MemoryLogger(),
     verificationTimeoutMs: 50,
@@ -105,7 +169,7 @@ function routePause(currentSteps: FlowgraphRunDetail["currentSteps"]): Flowgraph
 describe("Flowgraph route pauses", () => {
   it("ends a quiescent route pause as a terminal outcome instead of retaining capacity", async () => {
     const executor = flowgraph(routePause([]))
-    await executor.validate({ name: "development", canonicalDirectory: canonical })
+    await executor.validate({ name: "development", directory: workspace.directory })
     const observation = await executor.inspect({
       jobID,
       attempt: 1,
@@ -121,7 +185,7 @@ describe("Flowgraph route pauses", () => {
 
   it("keeps native cleanup unconfirmed while a route pause still has active steps", async () => {
     const executor = flowgraph(routePause([{ stepID: "active", sessionID: "session_1", status: "running" }]))
-    await executor.validate({ name: "development", canonicalDirectory: canonical })
+    await executor.validate({ name: "development", directory: workspace.directory })
     const observation = await executor.inspect({
       jobID,
       attempt: 1,
