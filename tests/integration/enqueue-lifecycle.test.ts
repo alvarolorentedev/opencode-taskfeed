@@ -17,6 +17,7 @@ import { GitHubSource } from "../../src/sources/github/source.js"
 import { GitHubClient } from "../../src/sources/github/client.js"
 import { MemoryLogger } from "../helpers/memory.js"
 import { StatefulGitHub } from "../helpers/stateful-github.js"
+import { ghTransport } from "../helpers/github-transport.js"
 
 const dirs: string[] = []
 async function temp(): Promise<string> {
@@ -34,20 +35,19 @@ class FakeExecutor implements ExecutorPort {
   submits = 0
   responds: string[] = []
   state: ExecutionObservation = { state: "running" }
-  async validate() {}
+  async validate() {
+    return undefined
+  }
   async start() {
     this.starts++
-    return { sessionID: "sess_1" }
-  }
-  async submit() {
-    this.submits++
-    return { promptMessageID: "msg_1" }
+    this.state = { state: "running", sessionID: "sess_1" }
+    return { sessionID: "sess_1", promptMessageID: "msg_1" }
   }
   async inspect() {
     return this.state
   }
-  async respond(input: { decision: { kind: string } }) {
-    this.responds.push(input.decision.kind)
+  async continue() {
+    this.responds.push("continue")
     this.state = { state: "running", sessionID: "sess_1" }
     return { sessionID: "sess_1", promptMessageID: "msg_2" }
   }
@@ -55,7 +55,9 @@ class FakeExecutor implements ExecutorPort {
     return { confirmed: true }
   }
   async recover() {
-    return this.starts > 0 ? { sessionID: "sess_1", promptMessageID: "msg_1" } : undefined
+    return this.starts > 0
+      ? { kind: "found" as const, handle: { sessionID: "sess_1", promptMessageID: "msg_1" } }
+      : { kind: "unknown" as const, message: "no session" }
   }
 }
 
@@ -90,11 +92,11 @@ class FakePublisher implements PublisherPort {
 
 function loaded(): LoadedConfig {
   const config = TaskfeedConfigSchema.parse({
-    version: 1,
-    source: { type: "github", repository: "owner/repo", labels: ["agent-ready"] },
+    version: 3,
+    source: { repository: "owner/repo", labels: ["agent-ready"] },
     execution: { type: "agent", name: "build" },
     scheduler: { enabled: true, poll_interval_seconds: 5, concurrency: 1 },
-    approvals: { authorized_users: ["alice"], enqueue_users: ["alice"] },
+    approvals: { mode: "human", authorized_users: ["alice"], enqueue_users: ["alice"] },
     publication: { enabled: true },
   })
   return {
@@ -116,7 +118,7 @@ async function setup(input: {
   now?: () => number
 }) {
   const source = new GitHubSource({
-    client: new GitHubClient({ runner: input.github, cwd: "/tmp" }),
+    client: new GitHubClient({ runner: input.github, cwd: "/tmp", transport: ghTransport(input.github) }),
     repository: "owner/repo",
     logger: new MemoryLogger(),
     ...(input.now ? { now: input.now } : {}),
@@ -167,7 +169,6 @@ describe("enqueue authorization lifecycle", () => {
     const context = await setup({ github })
     await context.engine.tick()
     expect(context.executor.starts).toBe(1)
-    expect(context.executor.submits).toBe(1)
     expect(github.issue.labels.some((label) => label.name === "agent-ready")).toBe(false)
     expect((await context.engine.snapshot()).jobs[0]?.status).toBe("running")
   })
@@ -224,7 +225,7 @@ describe("enqueue authorization lifecycle", () => {
     })
     now += 6_000
     await context.engine.tick()
-    expect(context.executor.responds.at(-1)).toBe("changes_requested")
+    expect(context.executor.responds.at(-1)).toBe("continue")
     expect((await context.engine.snapshot()).jobs[0]?.status).toBe("running")
 
     const restartedExecutor = new FakeExecutor()
@@ -269,6 +270,7 @@ describe("enqueue authorization lifecycle", () => {
     })
     now += 6_000
     await context.engine.tick()
-    expect((await context.engine.snapshot()).jobs[0]?.status).toBe("completed")
+    expect((await context.engine.snapshot()).jobs[0]?.status).toBe("integrating")
+    expect((await context.engine.snapshot()).jobs[0]?.gate?.status).toBe("approved")
   })
 })

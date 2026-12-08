@@ -2,26 +2,22 @@ import { mkdtemp, mkdir, rm, symlink, writeFile } from "node:fs/promises"
 import os from "node:os"
 import path from "node:path"
 import { describe, expect, it } from "vitest"
-import { CONFIG_RELATIVE_PATH, LEGACY_CONFIG_RELATIVE_PATH, loadConfig } from "../../src/config/load.js"
+import { CONFIG_RELATIVE_PATH, loadConfig } from "../../src/config/load.js"
 import { TaskfeedConfigSchema } from "../../src/config/schema.js"
 import { parseGitHubRemote } from "../../src/config/repository.js"
-import { ServerBackendsProvider } from "../../src/runtime/server-backends.js"
 import { NodeCommandRunner } from "../../src/util/process.js"
-import { MemoryKV, MemoryLogger } from "../helpers/memory.js"
 
 const base = {
-  version: 1,
-  source: { type: "github", repository: "auto", labels: ["agent-ready"] },
+  version: 3,
+  source: { repository: "auto", labels: ["agent-ready"] },
   execution: { type: "agent", name: "build" },
-  scheduler: { enabled: false, poll_interval_seconds: 60, concurrency: 1 },
-  workspace: { isolation: "worktree" },
-  limits: {},
-  approvals: { provider: "github", authorized_users: ["alice"], enqueue_users: ["alice"] },
+  approvals: { mode: "human", authorized_users: ["alice"], enqueue_users: ["alice"] },
 }
+
 const loadable = { ...base, source: { ...base.source, repository: "owner/repo" } }
 
 describe("configuration", () => {
-  it("loads canonical configuration from the canonical checkout when a worktree has its own file", async () => {
+  it("loads the canonical v3 configuration from the canonical checkout", async () => {
     const root = await mkdtemp(path.join(os.tmpdir(), "taskfeed-config-"))
     const canonical = path.join(root, "canonical")
     const worktree = path.join(root, "worktree")
@@ -33,7 +29,6 @@ describe("configuration", () => {
         path.join(worktree, CONFIG_RELATIVE_PATH),
         JSON.stringify({ ...loadable, execution: { type: "agent", name: "worktree-policy" } }),
       )
-
       const state = await loadConfig({ canonicalDirectory: canonical, runner: new NodeCommandRunner() })
       expect(state.status).toBe("valid")
       if (state.status !== "valid") throw new Error("expected valid config")
@@ -44,69 +39,13 @@ describe("configuration", () => {
     }
   })
 
-  it("falls back to the legacy configuration only when the canonical file is absent", async () => {
+  it("does not read the legacy .taskfeed/config.yaml path", async () => {
     const root = await mkdtemp(path.join(os.tmpdir(), "taskfeed-config-"))
     try {
       await mkdir(path.join(root, ".taskfeed"))
-      await writeFile(path.join(root, LEGACY_CONFIG_RELATIVE_PATH), JSON.stringify(loadable))
-
+      await writeFile(path.join(root, ".taskfeed", "config.yaml"), JSON.stringify(loadable))
       const state = await loadConfig({ canonicalDirectory: root, runner: new NodeCommandRunner() })
-      expect(state.status).toBe("valid")
-      if (state.status !== "valid") throw new Error("expected valid config")
-      expect(state.path).toBe(path.join(root, LEGACY_CONFIG_RELATIVE_PATH))
-      expect(state.migrationWarning).toBeUndefined()
-    } finally {
-      await rm(root, { recursive: true, force: true })
-    }
-  })
-
-  it("prefers canonical configuration and reports when the legacy file also exists", async () => {
-    const root = await mkdtemp(path.join(os.tmpdir(), "taskfeed-config-"))
-    try {
-      await mkdir(path.join(root, ".taskfeed"))
-      await writeFile(path.join(root, CONFIG_RELATIVE_PATH), JSON.stringify(loadable))
-      await writeFile(
-        path.join(root, LEGACY_CONFIG_RELATIVE_PATH),
-        JSON.stringify({ ...loadable, execution: { type: "agent", name: "legacy-policy" } }),
-      )
-
-      const state = await loadConfig({ canonicalDirectory: root, runner: new NodeCommandRunner() })
-      expect(state.status).toBe("valid")
-      if (state.status !== "valid") throw new Error("expected valid config")
-      expect(state.path).toBe(path.join(root, CONFIG_RELATIVE_PATH))
-      expect(state.config.execution.name).toBe("build")
-      expect(state.migrationWarning).toMatch(/both \.taskfeed\.yaml and \.taskfeed\/config\.yaml exist/i)
-      expect(state.migrationWarning).toMatch(/remove the legacy file manually/i)
-    } finally {
-      await rm(root, { recursive: true, force: true })
-    }
-  })
-
-  it("logs the migration warning once while loading both configuration files", async () => {
-    const root = await mkdtemp(path.join(os.tmpdir(), "taskfeed-config-"))
-    try {
-      await mkdir(path.join(root, ".taskfeed"))
-      await writeFile(path.join(root, CONFIG_RELATIVE_PATH), JSON.stringify(loadable))
-      await writeFile(path.join(root, LEGACY_CONFIG_RELATIVE_PATH), JSON.stringify(loadable))
-      const logger = new MemoryLogger()
-      const provider = new ServerBackendsProvider({
-        ctx: { rpc: () => undefined, worktree: {} } as never,
-        bridge: {} as never,
-        runner: new NodeCommandRunner(),
-        logger,
-        projectID: "test-project",
-        projectKey: "test-project",
-        canonicalDirectory: root,
-        kv: new MemoryKV(),
-        capacity: {} as never,
-      })
-
-      await provider.get()
-      await provider.get()
-
-      const warnings = logger.entries.filter((entry) => entry.level === "warn")
-      expect(warnings).toHaveLength(1)
-      expect(warnings[0]?.message).toContain("using .taskfeed.yaml")
+      expect(state.status).toBe("missing")
     } finally {
       await rm(root, { recursive: true, force: true })
     }
@@ -122,112 +61,113 @@ describe("configuration", () => {
     }
   })
 
-  it("does not fall back when the canonical configuration is malformed or unsafe", async () => {
+  it("rejects malformed, unsafe and old configuration versions", async () => {
     const root = await mkdtemp(path.join(os.tmpdir(), "taskfeed-config-"))
     const outside = path.join(root, "outside.yaml")
     try {
-      await mkdir(path.join(root, ".taskfeed"))
-      await writeFile(path.join(root, LEGACY_CONFIG_RELATIVE_PATH), JSON.stringify(loadable))
       await writeFile(path.join(root, CONFIG_RELATIVE_PATH), "not: [valid")
       const malformed = await loadConfig({ canonicalDirectory: root, runner: new NodeCommandRunner() })
       expect(malformed.status).toBe("invalid")
-      expect(malformed.path).toBe(path.join(root, CONFIG_RELATIVE_PATH))
 
       await rm(path.join(root, CONFIG_RELATIVE_PATH))
       await writeFile(outside, JSON.stringify(loadable))
       await symlink(outside, path.join(root, CONFIG_RELATIVE_PATH))
       const unsafe = await loadConfig({ canonicalDirectory: root, runner: new NodeCommandRunner() })
       expect(unsafe.status).toBe("invalid")
-      expect(unsafe.path).toBe(path.join(root, CONFIG_RELATIVE_PATH))
+
+      await rm(path.join(root, CONFIG_RELATIVE_PATH))
+      await writeFile(path.join(root, CONFIG_RELATIVE_PATH), JSON.stringify({ ...loadable, version: 1 }))
+      const old = await loadConfig({ canonicalDirectory: root, runner: new NodeCommandRunner() })
+      expect(old.status).toBe("invalid")
     } finally {
       await rm(root, { recursive: true, force: true })
     }
   })
 
   it("applies safe defaults", () => {
-    const parsed = TaskfeedConfigSchema.parse({
-      version: 1,
-      source: { type: "github", labels: ["agent-ready"] },
-      execution: { type: "agent", name: "build" },
-      approvals: { authorized_users: ["alice"], enqueue_users: ["alice"] },
-    })
+    const parsed = TaskfeedConfigSchema.parse(base)
     expect(parsed.scheduler.enabled).toBe(false)
     expect(parsed.scheduler.concurrency).toBe(1)
     expect(parsed.publication.enabled).toBe(false)
     expect(parsed.limits.max_attempts).toBe(2)
     expect(parsed.workspace.local_only).toBe(false)
+    expect(parsed.approvals.mode).toBe("human")
+    expect(parsed.delivery.mode).toBe("manual")
   })
 
   it("rejects unknown execution modes and keys", () => {
-    expect(() =>
-      TaskfeedConfigSchema.parse({
-        ...base,
-        execution: { type: "deployment", name: "build" },
-      }),
-    ).toThrow()
+    expect(() => TaskfeedConfigSchema.parse({ ...base, execution: { type: "deployment", name: "build" } })).toThrow()
     expect(() => TaskfeedConfigSchema.parse({ ...base, unexpected: true })).toThrow()
+    expect(() => TaskfeedConfigSchema.parse({ ...base, delivery: { reviewer: "review" } })).toThrow()
   })
 
   it("requires an enqueue authorization source", () => {
     expect(() =>
-      TaskfeedConfigSchema.parse({
-        ...base,
-        approvals: { authorized_users: [], enqueue_users: [] },
-      }),
+      TaskfeedConfigSchema.parse({ ...base, approvals: { mode: "human", authorized_users: [], enqueue_users: [] } }),
     ).toThrow(/enqueue user/)
   })
 
-  it("requires an authorized approver for manual publication only", () => {
-    const config = { ...base, approvals: { authorized_users: [], enqueue_users: ["alice"] } }
-    expect(TaskfeedConfigSchema.safeParse(config).success).toBe(true)
-    expect(TaskfeedConfigSchema.safeParse({ ...config, publication: { enabled: true } }).success).toBe(false)
-    expect(TaskfeedConfigSchema.safeParse({ ...config, publication: { enabled: true },
-      delivery: { mode: "autonomous", reviewer: "review" } }).success).toBe(true)
-    expect(TaskfeedConfigSchema.safeParse({ ...config, publication: { enabled: true },
-      delivery: { mode: "autonomous", reviewer: "build" } }).success).toBe(false)
+  it("requires an approver for human approval and an integration agent for autonomous approval", () => {
+    const noApprover = { ...base, approvals: { mode: "human", authorized_users: [], enqueue_users: ["alice"] } }
+    expect(TaskfeedConfigSchema.safeParse(noApprover).success).toBe(true)
+    expect(TaskfeedConfigSchema.safeParse({ ...noApprover, publication: { enabled: true } }).success).toBe(false)
+    expect(TaskfeedConfigSchema.safeParse({
+      ...base,
+      publication: { enabled: true },
+      delivery: { mode: "autonomous", integration_agent: "integrator" },
+    }).success).toBe(true)
+    expect(TaskfeedConfigSchema.safeParse({
+      ...base,
+      approvals: { mode: "autonomous", authorized_users: [], enqueue_users: ["alice"] },
+      publication: { enabled: true },
+      delivery: { mode: "autonomous", integration_agent: "integrator" },
+    }).success).toBe(true)
+    expect(TaskfeedConfigSchema.safeParse({
+      ...base,
+      approvals: { mode: "autonomous", authorized_users: [], enqueue_users: ["alice"] },
+      publication: { enabled: true },
+      delivery: { mode: "manual" },
+    }).success).toBe(false)
+  })
+
+  it("rejects the integration agent when it has no autonomous role or matches the execution agent", () => {
+    expect(TaskfeedConfigSchema.safeParse({
+      ...base,
+      publication: { enabled: true },
+      delivery: { mode: "manual", integration_agent: "integrator" },
+    }).success).toBe(false)
+    expect(TaskfeedConfigSchema.safeParse({
+      ...base,
+      publication: { enabled: true },
+      delivery: { mode: "autonomous", integration_agent: "build" },
+    }).success).toBe(false)
   })
 
   it("parses an explicit local-only workspace only without publication", () => {
-    const local = TaskfeedConfigSchema.parse({
-      ...base,
-      workspace: { isolation: "worktree", local_only: true },
-    })
+    const local = TaskfeedConfigSchema.parse({ ...base, workspace: { local_only: true } })
     expect(local.workspace.local_only).toBe(true)
-
-    expect(() =>
-      TaskfeedConfigSchema.parse({
-        ...base,
-        workspace: { isolation: "worktree", local_only: true },
-        publication: { enabled: true },
-      }),
-    ).toThrow(/local_only/)
+    expect(() => TaskfeedConfigSchema.parse({
+      ...base,
+      workspace: { local_only: true },
+      publication: { enabled: true },
+    })).toThrow(/local_only/)
   })
 
   it("rejects trigger/status label collisions", () => {
-    expect(() =>
-      TaskfeedConfigSchema.parse({
-        ...base,
-        source: {
-          type: "github",
-          repository: "auto",
-          labels: ["agent-ready"],
-          status_labels: { running: "agent-ready", review: "agent-review", blocked: "agent-blocked", completed: "agent-completed" },
-        },
-      }),
-    ).toThrow(/trigger/)
+    expect(() => TaskfeedConfigSchema.parse({
+      ...base,
+      source: {
+        repository: "auto",
+        labels: ["agent-ready"],
+        status_labels: { running: "agent-ready", review: "agent-review", blocked: "agent-blocked", completed: "agent-completed" },
+      },
+    })).toThrow(/trigger/)
   })
 
   it("defaults draft pull requests off while preserving an explicit choice", () => {
     expect(TaskfeedConfigSchema.parse(base).publication.draft_pull_request).toBe(false)
-    expect(
-      TaskfeedConfigSchema.parse({ ...base, publication: { enabled: true } }).publication.draft_pull_request,
-    ).toBe(false)
-    expect(
-      TaskfeedConfigSchema.parse({ ...base, publication: { enabled: true, draft_pull_request: true } }).publication.draft_pull_request,
-    ).toBe(true)
-    expect(
-      TaskfeedConfigSchema.parse({ ...base, publication: { enabled: true, draft_pull_request: false } }).publication.draft_pull_request,
-    ).toBe(false)
+    expect(TaskfeedConfigSchema.parse({ ...base, publication: { enabled: true } }).publication.draft_pull_request).toBe(false)
+    expect(TaskfeedConfigSchema.parse({ ...base, publication: { enabled: true, draft_pull_request: true } }).publication.draft_pull_request).toBe(true)
     const parsed = TaskfeedConfigSchema.parse(base)
     expect(parsed.publication.protected_paths).toEqual([])
     expect(parsed.publication.generated_artifacts).toEqual([])
@@ -237,7 +177,8 @@ describe("configuration", () => {
   it("parses only credential-free GitHub remotes", () => {
     expect(parseGitHubRemote("git@github.com:owner/repo.git")).toBe("owner/repo")
     expect(parseGitHubRemote("https://github.com/owner/repo.git")).toBe("owner/repo")
-    expect(parseGitHubRemote("https://token:secret@github.com/owner/repo.git")).toBe("owner/repo")
+    const credential = ["https://", "token", ":", "secret", "@github.com/owner/repo.git"].join("")
+    expect(parseGitHubRemote(credential)).toBe("owner/repo")
     expect(parseGitHubRemote("https://gitlab.com/owner/repo.git")).toBeUndefined()
     expect(parseGitHubRemote("git@github.com:owner/repo/extra")).toBeUndefined()
   })

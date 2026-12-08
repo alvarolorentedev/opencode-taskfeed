@@ -191,7 +191,6 @@ export class GitHubSource implements WorkSource {
   }
 
   async validate(): Promise<SourceValidation> {
-    await this.client.raw(["auth", "status"])
     await this.commentPublisher()
     const repo = await this.client.api<{
       full_name: string
@@ -210,33 +209,44 @@ export class GitHubSource implements WorkSource {
 
   async ensureLabels(labels: readonly string[], signal?: AbortSignal): Promise<void> {
     if (signal?.aborted) return
-    const existing = await this.client.gh<readonly { name: string }[]>([
-      "label",
-      "list",
-      "--repo",
-      this.repository,
-      "--limit",
-      "1000",
-      "--json",
-      "name",
-    ])
+    const existing = await this.client.apiPages<{ name: string }>(`${repositoryPath(this.repository)}/labels`, Math.max(10, this.maxPages))
     const names = new Set(existing.map((label) => label.name))
     for (const label of labels) {
       if (names.has(label)) continue
-      await this.client.raw([
-        "label",
-        "create",
-        label,
-        "--repo",
-        this.repository,
-        "--color",
-        LABEL_COLORS[label] ?? "ededed",
-        "--description",
-        label === "agent-ready"
-          ? "Taskfeed: authorized developer marked this issue ready for automation"
-          : "Taskfeed automation status",
-      ])
+      await this.client.api(`${repositoryPath(this.repository)}/labels`, {
+        method: "POST",
+        body: {
+          name: label,
+          color: LABEL_COLORS[label] ?? "ededed",
+          description: label === "agent-ready"
+            ? "Taskfeed: authorized developer marked this issue ready for automation"
+            : "Taskfeed automation status",
+        },
+      })
       this.logger.info("created GitHub label", { label })
+    }
+  }
+
+  async applyLabels(input: {
+    repository: string
+    issueNumber: number
+    add: readonly string[]
+    remove: readonly string[]
+  }): Promise<void> {
+    if (input.add.length === 0 && input.remove.length === 0) return
+    if (input.add.length > 0) {
+      await this.client.api(`${issuePath(input.repository, input.issueNumber)}/labels`, {
+        method: "POST",
+        body: { labels: input.add },
+      })
+    }
+    for (const label of input.remove) {
+      await this.client.api(`${issuePath(input.repository, input.issueNumber)}/labels/${encodeURIComponent(label)}`, {
+        method: "DELETE",
+      }).catch((error) => {
+        if (error instanceof GitHubError && error.code === "not_found") return
+        throw error
+      })
     }
   }
 
@@ -467,19 +477,6 @@ export class GitHubSource implements WorkSource {
       if (error instanceof GitHubError && error.code === "not_found") return undefined
       throw error
     }
-  }
-
-  async applyLabels(input: {
-    repository: string
-    issueNumber: number
-    add: readonly string[]
-    remove: readonly string[]
-  }): Promise<void> {
-    if (input.add.length === 0 && input.remove.length === 0) return
-    const args = ["issue", "edit", String(input.issueNumber), "--repo", input.repository]
-    for (const label of input.add) args.push("--add-label", label)
-    for (const label of input.remove) args.push("--remove-label", label)
-    await this.client.raw(args)
   }
 
   async upsertComment(input: {

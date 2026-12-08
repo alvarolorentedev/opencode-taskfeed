@@ -27,10 +27,8 @@ export class DecisionError extends Error {
 export type ParsedCommand =
   | { kind: "approve"; gateID: string; revision: number; feedback: string }
   | { kind: "request_changes"; gateID: string; revision: number; feedback: string }
-  | { kind: "outcome"; gateID: string; revision: number; outcome: string; feedback: string }
 
-const COMMAND = /^\/taskfeed\s+(approve|request-changes|outcome)\s+(\S+)\s+(\d+)(?:\s+(\S+))?\s*$/iu
-const OUTCOME = /^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$/u
+const COMMAND = /^\/taskfeed\s+(approve|request-changes)\s+(\S+)\s+(\d+)\s*$/iu
 
 export interface DecisionContext {
   readonly job: Job
@@ -38,7 +36,6 @@ export interface DecisionContext {
   readonly comment: DecisionComment
   readonly authorizedUsers: readonly string[]
   readonly currentPullRequest: PullRequestInfo | undefined
-  readonly currentContentHash?: string
   readonly processedCommentIDs?: readonly number[]
 }
 
@@ -57,42 +54,13 @@ export function parseApprovalComment(
   if (!Number.isSafeInteger(revision) || revision < 0) return undefined
   const feedback = lines.slice(1).join("\n").trim().slice(0, 8_000)
   if (verb === "approve") return { kind: "approve", gateID, revision, feedback }
-  if (verb === "request-changes") {
-    if (!feedback) return undefined
-    return { kind: "request_changes", gateID, revision, feedback }
-  }
-  const outcome = match[4]
-  if (!outcome || !OUTCOME.test(outcome)) return undefined
-  return { kind: "outcome", gateID, revision, outcome, feedback }
-}
-
-export function decisionFromCommand(
-  command: ParsedCommand,
-  gate: Gate,
-): { kind: "approved" | "changes_requested" | "outcome"; outcome?: string; feedback: string } | undefined {
-  if (command.kind === "approve") {
-    if (gate.kind === "native_review") return { kind: "approved", feedback: command.feedback }
-    if (gate.outcomes?.includes("approved")) return { kind: "approved", outcome: "approved", feedback: command.feedback }
-    return undefined
-  }
-  if (command.kind === "request_changes") {
-    if (gate.kind === "native_review") return { kind: "changes_requested", feedback: command.feedback }
-    if (gate.outcomes?.includes("changes_requested")) {
-      return { kind: "changes_requested", outcome: "changes_requested", feedback: command.feedback }
-    }
-    return undefined
-  }
-  if (!gate.outcomes?.includes(command.outcome)) return undefined
-  return { kind: "outcome", outcome: command.outcome, feedback: command.feedback }
+  if (!feedback) return undefined
+  return { kind: "request_changes", gateID, revision, feedback }
 }
 
 export function validateDecision(context: DecisionContext): {
   command: ParsedCommand
-  decision: {
-    kind: "approved" | "changes_requested" | "outcome"
-    outcome?: string
-    feedback: string
-  }
+  decision: { kind: "approved" | "changes_requested"; feedback: string }
 } {
   const { job, gate, comment } = context
   const command = parseApprovalComment(comment)
@@ -123,51 +91,38 @@ export function validateDecision(context: DecisionContext): {
   if (gate.decisionCommentID !== undefined) {
     throw new DecisionError("duplicate", "A decision has already been recorded for this gate.")
   }
-  if (gate.artifact?.type === "content") {
-    if (!gate.artifact.commentID || !gate.artifact.url || !gate.artifact.contentHash) {
-      throw new DecisionError("missing_remote_artifact", "The content review artifact has no GitHub representation.")
-    }
-    if (!context.currentContentHash || context.currentContentHash !== gate.artifact.contentHash) {
-      throw new DecisionError("artifact_changed", "The published review content no longer matches the approved artifact.")
-    }
-  } else {
-    if (!gate.pullRequestNumber || !gate.pullRequestURL || !gate.remoteHeadSHA || !gate.commitSHA) {
-      throw new DecisionError(
-        "missing_remote_artifact",
-        "This gate has no remotely accessible pull request and reviewed commit, so it cannot be approved externally.",
-      )
-    }
-    const pull = context.currentPullRequest
-    if (!pull) {
-      throw new DecisionError(
-        "artifact_changed",
-        "Taskfeed could not verify the current GitHub pull request, so the decision is not accepted.",
-      )
-    }
-    if (pull.number !== gate.pullRequestNumber || pull.url !== gate.pullRequestURL) {
-      throw new DecisionError("artifact_changed", "The review gate no longer points at the current pull request.")
-    }
-    if (pull.state !== "open") {
-      throw new DecisionError("artifact_changed", "The reviewed pull request is no longer open.")
-    }
-    if (gate.commitSHA !== gate.remoteHeadSHA) {
-      throw new DecisionError("artifact_changed", "The recorded local and remote reviewed commits disagree.")
-    }
-    if (pull.headSHA !== gate.remoteHeadSHA) {
-      throw new DecisionError("artifact_changed", "The GitHub pull request head no longer matches the reviewed commit.")
-    }
-  }
-  const decision = decisionFromCommand(command, gate)
-  if (!decision) {
-    const available = gate.outcomes?.length ? ` Declared outcomes: ${gate.outcomes.join(", ")}.` : ""
+  if (!gate.pullRequestNumber || !gate.pullRequestURL || !gate.remoteHeadSHA || !gate.commitSHA) {
     throw new DecisionError(
-      "forbidden",
-      command.kind === "outcome"
-        ? `The declared workflow outcome "${command.outcome}" is not available.${available}`
-        : `This workflow gate does not declare the requested outcome.${available}`,
+      "missing_remote_artifact",
+      "This gate has no remotely accessible pull request and reviewed commit, so it cannot be approved externally.",
     )
   }
-  return { command, decision }
+  if (gate.commitSHA !== gate.remoteHeadSHA) {
+    throw new DecisionError("artifact_changed", "The gate candidate is not the approved review commit.")
+  }
+  const pull = context.currentPullRequest
+  if (!pull) {
+    throw new DecisionError(
+      "artifact_changed",
+      "Taskfeed could not verify the current GitHub pull request, so the decision is not accepted.",
+    )
+  }
+  if (pull.number !== gate.pullRequestNumber || pull.url !== gate.pullRequestURL) {
+    throw new DecisionError("artifact_changed", "The review gate no longer points at the current pull request.")
+  }
+  if (pull.state !== "open") {
+    throw new DecisionError("artifact_changed", "The reviewed pull request is no longer open.")
+  }
+  if (pull.headSHA !== gate.remoteHeadSHA) {
+    throw new DecisionError("artifact_changed", "The GitHub pull request head no longer matches the reviewed commit.")
+  }
+  return {
+    command,
+    decision: {
+      kind: command.kind === "approve" ? "approved" : "changes_requested",
+      feedback: command.feedback,
+    },
+  }
 }
 
 export function approvalCommand(gateID: string, revision: number): string {
@@ -176,8 +131,4 @@ export function approvalCommand(gateID: string, revision: number): string {
 
 export function changesCommand(gateID: string, revision: number): string {
   return `/taskfeed request-changes ${gateID} ${revision}\n\nFeedback explaining the required changes.`
-}
-
-export function outcomeCommand(gateID: string, revision: number, outcome: string): string {
-  return `/taskfeed outcome ${gateID} ${revision} ${outcome}`
 }

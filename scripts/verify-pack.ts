@@ -66,12 +66,10 @@ async function verifyOpenCodeLoad(installed: string): Promise<void> {
   const xdg = path.join(smoke, "xdg")
   for (const name of ["config", "data", "state", "cache"]) mkdirSync(path.join(xdg, name), { recursive: true })
   mkdirSync(path.join(smoke, "runtime"), { recursive: true, mode: 0o700 })
-  mkdirSync(path.join(smoke, ".taskfeed"), { recursive: true })
   writeFileSync(
-    path.join(smoke, ".taskfeed", "config.yaml"),
-    `version: 1
+    path.join(smoke, ".taskfeed.yaml"),
+    `version: 3
 source:
-  type: github
   repository: owner/repo
 execution:
   type: agent
@@ -79,7 +77,10 @@ execution:
 scheduler:
   enabled: false
 approvals:
+  mode: human
   authorized_users: [alice]
+delivery:
+  mode: manual
 publication:
   enabled: false
 `,
@@ -258,7 +259,7 @@ try {
       `if (TaskfeedRpc.id !== "taskfeed") throw new Error("RPC contract missing")\n` +
       `if (!JobSchema || !parseApprovalComment) throw new Error("core exports missing")\n` +
       `if (typeof taskfeed !== "object" || taskfeed === null) throw new Error("server entry missing")\n` +
-      `const defaults = schema.TaskfeedConfigSchema.parse({ version: 1, source: { type: "github", repository: "owner/repo" }, execution: { type: "agent", name: "build" }, approvals: { authorized_users: ["alice"] } })\n` +
+      `const defaults = schema.TaskfeedConfigSchema.parse({ version: 3, source: { repository: "owner/repo" }, execution: { type: "agent", name: "build" }, approvals: { mode: "human", authorized_users: ["alice"] } })\n` +
       `if (defaults.scheduler.enabled !== false) throw new Error("automation is not disabled by default")\n` +
       `if (defaults.publication.enabled !== false) throw new Error("publication is not disabled by default")\n` +
       `console.log(JSON.stringify({ ok: true, version: ${JSON.stringify(pkg.version)}, rpc: TaskfeedRpc.id }))\n`,

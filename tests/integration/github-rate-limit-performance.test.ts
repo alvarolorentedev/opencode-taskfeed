@@ -3,6 +3,7 @@ import type { CommandOptions, CommandResult, CommandRunner } from "../../src/uti
 import { GitHubClient, issuePath, repositoryPath } from "../../src/sources/github/client.js"
 import { GitHubSource } from "../../src/sources/github/source.js"
 import { MemoryLogger } from "../helpers/memory.js"
+import { ghTransport } from "../helpers/github-transport.js"
 
 const START = 1_800_000_000_000
 const HOUR = 3_600_000
@@ -98,7 +99,7 @@ async function measuredCurrentWorkload(): Promise<{ runners: InstrumentedRunner[
   let now = START
   const runners = REPOSITORIES.map(() => new InstrumentedRunner())
   const sources = REPOSITORIES.map((repository, index) => new GitHubSource({
-    client: new GitHubClient({ runner: runners[index]!, cwd: "/tmp", repository }),
+    client: new GitHubClient({ runner: runners[index]!, cwd: "/tmp", repository, transport: ghTransport(runners[index]!) }),
     repository,
     logger: new MemoryLogger(),
     snapshotCacheMs: ROUTINE,
@@ -138,7 +139,7 @@ async function measuredCurrentWorkload(): Promise<{ runners: InstrumentedRunner[
 async function measuredPreviousCadence(): Promise<InstrumentedRunner[]> {
   const runners = REPOSITORIES.map(() => new InstrumentedRunner())
   const clients = REPOSITORIES.map((repository, index) => new GitHubClient({
-    runner: runners[index]!, cwd: "/tmp", repository,
+    runner: runners[index]!, cwd: "/tmp", repository, transport: ghTransport(runners[index]!),
   }))
   const jobs = workload()
   const terminals = terminalJobs()

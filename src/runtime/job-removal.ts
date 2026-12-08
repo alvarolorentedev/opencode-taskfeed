@@ -19,15 +19,7 @@ export async function verifyJobInactive(input: {
   executorFor: (backend: ReadyBackends, job: Pick<Job, "execution">) => Executor
 }): Promise<RemovalVerification> {
   const { job, backend, strict, now, executorFor } = input
-  if (job.execution.type === "workflow" && job.pendingDecision?.admission?.kind === "workflow_rework") {
-    return {
-      active: true,
-      verifiedInactive: false,
-      ambiguous: true,
-      reason: "A replacement Flowgraph run is admitted or its admission is still being reconciled",
-    }
-  }
-  if (job.status === "starting" || job.status === "running" || job.status === "paused") {
+  if (job.status === "starting" || job.status === "running" || job.status === "integrating") {
     return { active: true, verifiedInactive: false, ambiguous: false, reason: `The job is ${job.status}` }
   }
   if (!job.executionRef && !job.capacity) {
@@ -56,38 +48,45 @@ export async function verifyJobInactive(input: {
   }
   const executor = executorFor(backend, job)
   let reference = job.executionRef
-  if (!reference && job.execution.type === "agent" && job.workspace && executor.recover) {
+  if (!reference && job.workspace) {
     try {
       const recovered = await withTimeout(
         executor.recover({
           jobID: job.jobID,
           workspace: job.workspace,
           attempt: job.attempts,
+          requestID: job.execution.type === "workflow" ? `tf:${job.jobID}:${job.attempts}:primary` : `msg_tf-${job.jobID}`,
         }),
         PROVIDER_TIMEOUT_MS,
         "Execution recovery",
       )
-      if (recovered) {
-        reference = { mode: "agent", ...recovered, startedAt: now(), lastObservedAt: now() }
+      if (recovered.kind === "found") {
+        reference = { mode: job.execution.type, ...recovered.handle, startedAt: now(), lastObservedAt: now() }
+      } else if (recovered.kind === "not_admitted") {
+        return {
+          active: false,
+          verifiedInactive: true,
+          ambiguous: false,
+          reason: "The provider confirmed that no execution was admitted",
+        }
+      } else {
+        return {
+          active: false,
+          verifiedInactive: false,
+          ambiguous: true,
+          reason: recovered.message,
+        }
       }
     } catch (error) {
       return {
         active: false,
         verifiedInactive: false,
         ambiguous: true,
-        reason: `Could not search for the recorded native session: ${errorMessage(error)}`,
+        reason: `Could not search for the recorded execution: ${errorMessage(error)}`,
       }
     }
   }
   if (!reference) {
-    if (job.execution.type === "agent" && job.workspace && executor.recover) {
-      return {
-        active: false,
-        verifiedInactive: true,
-        ambiguous: true,
-        reason: "No native session for this job and attempt is discoverable",
-      }
-    }
     return strict
       ? {
           active: false,
@@ -114,12 +113,7 @@ export async function verifyJobInactive(input: {
       PROVIDER_TIMEOUT_MS,
       "Execution inspection",
     )
-    if (
-      observation.state === "completed" ||
-      observation.state === "failed" ||
-      observation.state === "interrupted" ||
-      observation.state === "cancelled"
-    ) {
+    if (observation.state === "completed" || observation.state === "failed" || observation.state === "cancelled") {
       return {
         active: false,
         verifiedInactive: true,
@@ -127,73 +121,19 @@ export async function verifyJobInactive(input: {
         reason: `The execution provider reports ${observation.state}`,
       }
     }
-    if (observation.state === "blocked" && observation.error?.code === "outcome_unknown") {
-      return {
-        active: false,
-        verifiedInactive: true,
-        ambiguous: true,
-        reason: "The execution provider reports an idle execution with no active prompt, background work or permission",
-      }
-    }
-    if (
-      observation.state === "blocked" &&
-      observation.error?.code === "session_missing" &&
-      job.execution.type === "agent"
-    ) {
-      if (!executor.inspectOrphan || !job.workspace || !reference.sessionID) {
-        return strict
-          ? {
-              active: false,
-              verifiedInactive: false,
-              ambiguous: true,
-              reason: "The native session is missing but other sessions for this job and attempt cannot be searched",
-            }
-          : {
-              active: false,
-              verifiedInactive: true,
-              ambiguous: true,
-              reason: "The native session is missing and no worktree reference exists to search for other sessions",
-            }
-      }
-      try {
-        await withTimeout(
-          executor.inspectOrphan({
-            jobID: job.jobID,
-            sessionID: reference.sessionID,
-            workspace: job.workspace,
-            attempt: job.attempts,
-          }),
-          PROVIDER_TIMEOUT_MS,
-          "Orphan inspection",
-        )
-      } catch (error) {
-        return {
-          active: false,
-          verifiedInactive: false,
-          ambiguous: true,
-          reason: `The native session is missing but inactivity could not be verified: ${errorMessage(error)}`,
-        }
-      }
-      return {
-        active: false,
-        verifiedInactive: true,
-        ambiguous: true,
-        reason: "The native session is missing and no other active execution for this job and attempt is discoverable",
-      }
-    }
-    if (observation.state === "blocked" && observation.error?.code === "run_missing" && job.execution.type === "workflow") {
+    if (observation.state === "blocked" && ["session_missing", "run_missing", "outcome_unknown"].includes(observation.error?.code ?? "")) {
       return strict
         ? {
             active: false,
             verifiedInactive: false,
             ambiguous: true,
-            reason: "The Flowgraph run reference is missing and inactivity cannot be verified",
+            reason: "The execution can no longer be inspected and inactivity cannot be verified",
           }
         : {
             active: false,
             verifiedInactive: true,
             ambiguous: true,
-            reason: "The Flowgraph run reference is missing; administrative override required",
+            reason: "The execution can no longer be inspected; administrative override required",
           }
     }
     return {

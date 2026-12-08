@@ -42,7 +42,7 @@ Taskfeed never calls an LLM to poll, schedule, prioritize, synchronize, validate
 ## Requirements
 
 - OpenCode V2 (`opencode` 2.3.x or later) with OpenCode's own provider/model access.
-- `git` and an authenticated GitHub CLI (`gh auth login`).
+- `git`, a GitHub token (`GITHUB_TOKEN` or `GH_TOKEN`), or a Git credential helper for `github.com`. No GitHub CLI is required.
 - Bun for plugin development and packaging. OpenCode loads TypeScript plugin source with Bun.
 - Node.js 20.19+ to run the Vitest suite (the plugin itself runs inside OpenCode).
 - Optional experimental: `@alvarolorentedev/opencode-flowgraph` for workflow execution. It is not required.
@@ -86,17 +86,16 @@ Restart OpenCode after changing plugin configuration. The TUI part is loaded fro
 1. Authenticate GitHub:
 
 ```sh
-gh auth login
-gh auth status
+export GITHUB_TOKEN=...
+# or configure a Git credential helper for https://github.com
 ```
 
 2. Add Taskfeed configuration at the repository root:
 
 ```yaml title=".taskfeed.yaml"
-version: 1
+version: 3
 
 source:
-  type: github
   repository: auto
   labels:
     - agent-ready
@@ -111,7 +110,7 @@ scheduler:
   concurrency: 1
 
 workspace:
-  isolation: worktree
+  base_branch: main
 
 limits:
   max_attempts: 2
@@ -120,11 +119,14 @@ limits:
   retry_backoff_seconds: 30
 
 approvals:
-  provider: github
+  mode: human
   authorized_users:
     - your-github-login
   enqueue_users:
     - your-github-login
+
+delivery:
+  mode: manual
 
 publication:
   enabled: false
@@ -275,9 +277,9 @@ When enabled, Taskfeed:
 
 `draft_pull_request` defaults to `false`. Explicit `true` creates drafts; explicit `false` and omitted values create regular pull requests. The setting controls initial creation only. Taskfeed preserves the draft state of an existing PR. Autonomous delivery waits for an open, non-draft PR.
 
-Both execution modes complete locally when publication is disabled. Delivery failures preserve the candidate for retry. Manual delivery is the default. Autonomous delivery requires explicit configuration, a separate reviewer, and GitHub branch protection and required checks.
+Both execution modes complete locally when publication is disabled. Delivery failures preserve the candidate for retry. Manual delivery is the default. `delivery.mode: autonomous` makes Taskfeed perform the merge after approval and integration. Without an integration agent, only ready PRs merge; behind/conflicted PRs block. Autonomous approval requires `approvals.mode: autonomous` and the configured integration agent.
 
-For Flowgraph execution, Taskfeed publishes a successful completed run through the same publisher and final review gate used by native execution. If the workflow already created a pull request on the assigned Taskfeed branch, Taskfeed validates and reuses it. Internal Flowgraph human gates remain owned by the workflow; only final Taskfeed review feedback uses `limits.max_feedback_iterations` and starts the configured workflow again with the original requirements and review feedback.
+For Flowgraph execution, Taskfeed publishes a successful completed run through the same publisher and final review gate used by native execution. If the workflow already created a pull request on the assigned Taskfeed branch, Taskfeed validates and reuses it. Flowgraph owns its human gates, pauses, routing and deadlines; Taskfeed observes progression automatically. Final Taskfeed review feedback uses `limits.max_feedback_iterations` and continues the configured workflow with the original requirements and review feedback.
 
 ## Flowgraph integration (experimental)
 
@@ -324,11 +326,9 @@ Keys:
 | `x` | Cancel a job with confirmation |
 | `t` | Retry safely; exhausted limits require the explicit one-extra-attempt confirmation and never reset the counter |
 | `g` | Recover a blocked native job after proving no prompt, background work or permission is active |
-| `o` | Explicitly accept orphan recovery when the recorded native session was deleted; releases only that job's capacity after re-confirming the missing session and checking for other active executions |
 | `z` | Delete a job record after showing its state, issue, session, worktree and retained capacity; ambiguous executions require a second administrative override |
 | `e` | Explicitly re-enqueue a ready GitHub issue after its prior job record was removed |
 | `c` | Clean up a clean, terminal worktree; branch/commits are kept |
-| `w` | Pause/resume a Flowgraph run where supported |
 | `r` | Refresh |
 
 `/taskfeed on`, `/taskfeed off`, `/taskfeed pause`, `/taskfeed resume` and `/taskfeed refresh` are also available. Administrative commands are `/taskfeed maintenance`, `/taskfeed enqueue <issue-number>`, `/taskfeed reset preview` and `/taskfeed reset`. In headless or server sessions, OpenCode's location-scoped command catalog exposes `/taskfeed-status [issue-number]`, `/taskfeed-on`, `/taskfeed-off`, `/taskfeed-pause`, `/taskfeed-resume`, `/taskfeed-refresh`, `/taskfeed-resume-job <issue-number>`, `/taskfeed-recover <issue-number>`, `/taskfeed-retry <issue-number>`, `/taskfeed-cancel <issue-number>` and `/taskfeed-enqueue <issue-number>`. They return synthetic responses without model prompts; `/taskfeed` remains the interactive dashboard.
@@ -386,7 +386,7 @@ State is durable in OpenCode's native plugin storage; scheduler/state locks and 
 - marks unproven executions blocked with an actionable message;
 - never treats a deleted native session as inactive automatically; the explicit `o` TUI action re-confirms the missing session, checks the exact job/attempt for other discoverable executions and records that the developer accepted the remaining uncertainty;
 - keeps dirty worktrees and branches;
-- releases capacity only after explicit completion, cancellation, a proven inactive state, or the explicit orphan recovery action.
+- releases capacity only after confirmed completion/cancellation, confirmed cancellation, or proven pre-admission rejection. Provider waiting retains capacity.
 
 ## Job removal, maintenance and reset
 
@@ -396,7 +396,7 @@ A durable removal tombstone prevents the scheduler from recreating a deleted job
 
 `/taskfeed maintenance` is read-only until a finding is selected. It reports missing native sessions, missing worktrees, unreferenced or orphaned capacity reservations, dangling issue indexes and controls, and jobs whose GitHub issue is closed or deleted. Temporary provider, filesystem or GitHub failures are warnings, not confirmed findings. Selecting a finding offers explicit removal, with a separate override for orphaned capacity.
 
-`/taskfeed reset preview` shows exactly which jobs, indexes, controls, tombstones, runtime settings and capacity reservations would be removed. `/taskfeed reset` requires confirmation and disabled automation, and refuses while an execution is active or inactivity is unverified. It removes only the current project's Taskfeed state and releases only that project's verified inactive capacity reservations. Git branches, commits, worktrees, `.taskfeed.yaml`, legacy `.taskfeed/config.yaml`, pull requests, native OpenCode sessions and other Taskfeed projects are untouched. Reset does not rewrite GitHub labels or comments; use job deletion for Taskfeed status-label cleanup. Because reset clears runtime settings, `scheduler.enabled` must already be `false` in configuration; a runtime-only disable is not enough.
+`/taskfeed reset preview` shows exactly which jobs, indexes, controls, tombstones, runtime settings and capacity reservations would be removed. `/taskfeed reset` requires confirmation and disabled automation, and refuses while an execution is active or inactivity is unverified. It removes only the current project's Taskfeed state and releases only that project's verified inactive capacity reservations. Git branches, commits, worktrees, `.taskfeed.yaml`, pull requests, native OpenCode sessions and other Taskfeed projects are untouched. Reset does not rewrite GitHub labels or comments; use job deletion for Taskfeed status-label cleanup. Because reset clears runtime settings, `scheduler.enabled` must already be `false` in configuration; a runtime-only disable is not enough.
 
 ## Configuration reference
 

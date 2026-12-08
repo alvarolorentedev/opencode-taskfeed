@@ -3,8 +3,8 @@ import type { JobView, JobStatus } from "../core/types.js"
 export const TASKFEED_LANES = [
   { id: "queued", label: "Queued", statuses: ["discovered", "queued"] },
   { id: "running", label: "Running", statuses: ["starting", "running"] },
-  { id: "review", label: "Review", statuses: ["awaiting_approval"] },
-  { id: "attention", label: "Needs attention", statuses: ["paused", "blocked", "failed"] },
+  { id: "review", label: "Review", statuses: ["awaiting_approval", "integrating"] },
+  { id: "attention", label: "Needs attention", statuses: ["blocked", "failed"] },
   { id: "done", label: "Done", statuses: ["completed", "cancelled"] },
 ] as const satisfies readonly {
   id: string
@@ -72,7 +72,7 @@ export function jobCardSummary(job: JobView): string {
   if (job.status === "starting" || job.status === "running") {
     return `Attempt ${job.attempts}`
   }
-  return job.status === "paused" ? "Paused" : job.status
+  return job.status
 }
 
 /** GitHub issue text is untrusted and must not inject terminal controls. */

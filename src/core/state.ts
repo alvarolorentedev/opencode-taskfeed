@@ -5,13 +5,13 @@ import { parsePriority } from "./priority.js"
 const ALLOWED: Readonly<Record<JobStatus, readonly JobStatus[]>> = {
   discovered: ["queued", "blocked", "cancelled"],
   queued: ["starting", "blocked", "cancelled"],
-  starting: ["queued", "completed", "running", "awaiting_approval", "paused", "blocked", "failed", "cancelled"],
-  running: ["awaiting_approval", "paused", "blocked", "failed", "completed", "cancelled"],
-  awaiting_approval: ["paused", "running", "blocked", "failed", "completed", "cancelled"],
-  paused: ["running", "queued", "awaiting_approval", "blocked", "failed", "completed", "cancelled"],
-  blocked: ["starting", "queued", "running", "awaiting_approval", "paused", "failed", "cancelled", "completed"],
+  starting: ["queued", "completed", "running", "awaiting_approval", "blocked", "failed", "cancelled"],
+  running: ["awaiting_approval", "blocked", "failed", "completed", "cancelled"],
+  awaiting_approval: ["running", "integrating", "blocked", "failed", "completed", "cancelled"],
+  integrating: ["awaiting_approval", "blocked", "failed", "completed", "cancelled"],
+  blocked: ["starting", "queued", "running", "awaiting_approval", "integrating", "failed", "cancelled", "completed"],
   completed: [],
-  failed: ["awaiting_approval", "completed", "starting", "queued", "blocked", "cancelled"],
+  failed: ["awaiting_approval", "integrating", "completed", "starting", "queued", "blocked", "cancelled"],
   cancelled: ["queued"],
 }
 
@@ -74,7 +74,7 @@ export function createJob(input: {
 }): Job {
   const taskKey = taskKeyFor(input.issue.repository, input.issue.number)
   return JobSchema.parse({
-    schemaVersion: 1,
+    schemaVersion: 2,
     jobID: input.jobID,
     projectKey: input.projectKey,
     taskKey,
@@ -120,9 +120,9 @@ export function desiredStatusLabel(status: JobStatus, labels: StatusLabels): str
       return undefined
     case "starting":
     case "running":
-    case "paused":
       return labels.running
     case "awaiting_approval":
+    case "integrating":
       return labels.review
     case "blocked":
     case "failed":
@@ -176,13 +176,14 @@ export function toJobView(job: Job, queueReason: string | null = null): JobView 
     pullRequestURL: job.gate?.pullRequestURL ?? job.publication?.pullRequestURL ?? null,
     pullRequestNumber: job.gate?.pullRequestNumber ?? job.publication?.pullRequestNumber ?? null,
     publication: job.publication,
-    sessionID: job.executionRef?.sessionID ?? job.executionRef?.rootSessionID ?? null,
-    runID: job.executionRef?.runID ?? null,
+    sessionID: job.executionRef?.sessionID ?? job.executionRef?.rootSessionID ?? job.integration?.executionRef.sessionID ?? null,
+    runID: job.executionRef?.runID ?? job.integration?.executionRef.runID ?? null,
     workspaceDirectory: job.workspace?.directory ?? null,
     capacity: job.capacity,
     gate: job.gate,
     pendingDecision: job.pendingDecision,
-    ...(job.integrationReview ? { integrationStatus: job.integrationReview.status } : {}),
+    ...(job.integration ? { integrationStatus: job.integration.status } : {}),
+    waiting: job.waiting ?? null,
     blocker: job.blocker,
     cancellation: job.cancellation,
     queueReason,

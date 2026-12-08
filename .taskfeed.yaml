@@ -1,8 +1,6 @@
-
-version: 1
+version: 3
 
 source:
-  type: github
   repository: auto
   labels:
     - agent-ready
@@ -17,12 +15,12 @@ execution:
   name: development
 
 scheduler:
-  enabled: true
+  # Keep automation off until the v0.8.0 upgrade is explicitly authorized.
+  enabled: false
   poll_interval_seconds: 900
   concurrency: 2
 
 workspace:
-  isolation: worktree
   base_branch: main
   local_only: false
 
@@ -33,27 +31,18 @@ limits:
   retry_backoff_seconds: 30
 
 approvals:
-  provider: github
+  mode: human
   authorized_users:
     - alvarolorentedev
   enqueue_users:
     - alvarolorentedev
 
+delivery:
+  mode: manual
+
 publication:
   enabled: true
-  provider: github
   remote: origin
   base_branch: main
   draft_pull_request: false
   branch_prefix: taskfeed/
-  secret_exceptions:
-    - path: tests/unit/config.test.ts
-      blob_sha: 43de059d19c8566bce3b2dcae7c3c016b92e01fb
-      rule: "@secretlint/secretlint-rule-basicauth"
-      line: 248
-      reason: Synthetic credentials for remote URL parsing test
-    - path: tests/unit/config.test.ts
-      blob_sha: 9ac933397faf54215dc9348e769711058a042ee9
-      rule: "@secretlint/secretlint-rule-basicauth"
-      line: 260
-      reason: Synthetic credentials for remote URL parsing test

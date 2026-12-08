@@ -157,19 +157,29 @@ afterEach(async () => {
 
 describe("native worktree isolation", () => {
 
-  it("restores a missing checkout from the exact reviewed branch without moving it", async () => {
+  it("verifies a clean base merge and rejects extra commits as unverifiable", async () => {
     const { prepare, provider, repo } = await fixture()
-    const workspace = await prepare({ jobID: "review", issueNumber: 7, title: "Rework" })
-    await writeFile(path.join(workspace.directory, "implementation.txt"), "reviewed work\n")
-    await git(workspace.directory, "add", "implementation.txt")
-    await git(workspace.directory, "commit", "-qm", "implementation")
-    const head = await git(workspace.directory, "rev-parse", "HEAD")
-    await git(repo, "worktree", "remove", workspace.directory)
-    await expect(provider.restore(workspace, workspace.baseSHA)).rejects.toThrow(/must point at the reviewed commit/)
-    const restored = await provider.restore(workspace, head)
-    expect(restored).toMatchObject({ branch: workspace.branch, baseSHA: workspace.baseSHA })
-    expect(await provider.state(restored)).toMatchObject({ exists: true, clean: true, headSHA: head })
-    expect(await readFile(path.join(restored.directory, "implementation.txt"), "utf8")).toBe("reviewed work\n")
+    const workspace = await prepare({ jobID: "merge-check", issueNumber: 8, title: "Merge check" })
+    await writeFile(path.join(workspace.directory, "candidate.txt"), "candidate\n")
+    await git(workspace.directory, "add", "candidate.txt")
+    await git(workspace.directory, "commit", "-qm", "candidate")
+    const candidate = await git(workspace.directory, "rev-parse", "HEAD")
+
+    await writeFile(path.join(repo, "base.txt"), "base\n")
+    await git(repo, "add", "base.txt")
+    await git(repo, "commit", "-qm", "base advance")
+    await git(repo, "push", "-q", "origin", "main")
+    const baseSHA = await git(repo, "rev-parse", "HEAD")
+
+    await git(workspace.directory, "fetch", "-q", "origin", "main")
+    await git(workspace.directory, "merge", "--no-edit", baseSHA)
+    const merged = await git(workspace.directory, "rev-parse", "HEAD")
+    expect(await provider.verifyCleanBaseMerge(workspace, candidate, "main")).toEqual({ baseSHA, candidateSHA: merged })
+
+    await writeFile(path.join(workspace.directory, "extra.txt"), "unverified\n")
+    await git(workspace.directory, "add", "extra.txt")
+    await git(workspace.directory, "commit", "-qm", "extra change")
+    expect(await provider.verifyCleanBaseMerge(workspace, candidate, "main")).toBeUndefined()
   })
 
   it.each(["canonical path", "canonical symlink alias"])("rejects OpenCode returning the %s without removing it", async (kind) => {

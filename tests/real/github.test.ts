@@ -50,20 +50,18 @@ class FakeExecutor implements ExecutorPort {
   responses = 0
   state: ExecutionObservation = { state: "running" }
   constructor(private readonly worktree: string) {}
-  async validate() {}
+  async validate() {
+    return undefined
+  }
   async start() {
     this.starts++
     this.state = { state: "running" }
-    return { sessionID: `ses_real_github_${this.starts}` }
-  }
-  async submit() {
-    this.submits++
-    return { promptMessageID: "msg_real_github" }
+    return { sessionID: `ses_real_github_${this.starts}`, promptMessageID: "msg_real_github" }
   }
   async inspect() {
     return this.state
   }
-  async respond() {
+  async continue() {
     this.responses++
     await writeFile(path.join(this.worktree, "rework.txt"), "real GitHub rework\n")
     await git(this.worktree, "add", "rework.txt")
@@ -73,6 +71,11 @@ class FakeExecutor implements ExecutorPort {
   }
   async cancel() {
     return { confirmed: true }
+  }
+  async recover() {
+    return this.starts > 0
+      ? { kind: "found" as const, handle: { sessionID: `ses_real_github_${this.starts}`, promptMessageID: "msg_real_github" } }
+      : { kind: "unknown" as const, message: "no session" }
   }
 }
 
@@ -121,29 +124,18 @@ describe.skipIf(!enabled)("real GitHub disposable repository", () => {
         createdAt: Date.now(),
       }
       const runner = new NodeCommandRunner()
-      let rejectedReviewNotice = false
-      const client = new GitHubClient({
-        cwd: clone,
-        runner: {
-          async run(command, args, options) {
-            if (!rejectedReviewNotice && command === "gh" && args.includes("POST") &&
-                options?.stdin?.includes("<!-- taskfeed:gate:")) {
-              rejectedReviewNotice = true
-              return { command, args, exitCode: 1, stdout: "", stderr: "gh: HTTP 502" }
-            }
-            return await runner.run(command, args, options)
-          },
-        },
-      })
+      const token = process.env.GITHUB_TOKEN ?? process.env.GH_TOKEN ?? await gh("auth", "token")
+      const client = new GitHubClient({ cwd: clone, runner, token })
       const source = new GitHubSource({ client, repository: repository!, logger: new MemoryLogger() })
       const executor = new FakeExecutor(worktree)
       const config = TaskfeedConfigSchema.parse({
-        version: 1,
-        source: { type: "github", repository, labels: [trigger] },
+        version: 3,
+        source: { repository, labels: [trigger] },
         execution: { type: "agent", name: "build" },
         scheduler: { enabled: true, poll_interval_seconds: 5, concurrency: 1 },
-        approvals: { authorized_users: [actor], enqueue_users: [actor] },
+        approvals: { mode: "human", authorized_users: [actor], enqueue_users: [actor] },
         publication: { enabled: true, branch_prefix: "taskfeed/" },
+        delivery: { mode: "manual" },
       })
       const loaded: LoadedConfig = {
         status: "valid",
@@ -253,7 +245,6 @@ describe.skipIf(!enabled)("real GitHub disposable repository", () => {
       expect(executor.starts).toBe(2)
       const pendingReview = afterRetry.jobs[0]!
       expect(pendingReview.status, JSON.stringify({ job: pendingReview, controls: afterRetry.controls, warnings: afterRetry.warnings })).toBe("awaiting_approval")
-      expect(rejectedReviewNotice).toBe(true)
       expect(pendingReview.gate?.noticeFailure).toMatchObject({ attempts: 1, retryAt: expect.any(Number) })
       // Give the scheduled notice retry time to mature while the PR and gate stay saved.
       for (let attempt = 0; attempt < 12 && !afterRetry.jobs[0]?.gate?.commentID; attempt++) {
@@ -307,6 +298,13 @@ describe.skipIf(!enabled)("real GitHub disposable repository", () => {
       await command(approval)
       engine = new TaskfeedEngine(engineOptions)
       await engine.tick()
+      expect((await engine.snapshot()).jobs[0]?.status).toBe("integrating")
+      await gh("pr", "merge", String(pullNumber), "--repo", repository!, "--merge")
+      for (let attempt = 0; attempt < 10; attempt++) {
+        await engine.tick()
+        if ((await engine.snapshot()).jobs[0]?.status === "completed") break
+        await new Promise((resolve) => setTimeout(resolve, 750))
+      }
       expect((await engine.snapshot()).jobs[0]?.status).toBe("completed")
 
       await writeFile(path.join(worktree, "after-approval.txt"), "must invalidate the old gate\n")

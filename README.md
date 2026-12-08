@@ -48,7 +48,7 @@ In GitHub, reapply `agent-ready` from an authorized account or post `/taskfeed s
 
 ## Quick start
 
-Requires OpenCode V2 (2.3.x or later), Git, an authenticated GitHub CLI, and an existing selectable agent.
+Requires OpenCode V2 (2.3.x or later), Git, a GitHub token or Git credential helper, and an existing selectable agent.
 
 ### 1. Install
 
@@ -60,17 +60,16 @@ Add Taskfeed to your global OpenCode configuration or your project's committed `
 }
 ~~~
 
-Restart OpenCode. Authenticate GitHub with `gh auth login`, and confirm access with `gh auth status`.
+Restart OpenCode. Taskfeed authenticates with `GITHUB_TOKEN` or `GH_TOKEN`, or a Git credential helper for `github.com`. No GitHub CLI is required.
 
 ### 2. Connect your backlog
 
 Create `.taskfeed.yaml` at the repository root:
 
 ~~~yaml
-version: 1
+version: 3
 
 source:
-  type: github
   repository: auto
   labels: [agent-ready]
 
@@ -83,12 +82,15 @@ scheduler:
   concurrency: 1
 
 workspace:
-  isolation: worktree
+  base_branch: main
 
 approvals:
-  provider: github
+  mode: human
   authorized_users: [your-github-login]
   enqueue_users: [your-github-login]
+
+delivery:
+  mode: manual
 
 publication:
   enabled: false
@@ -106,7 +108,7 @@ Open OpenCode in the canonical checkout, run `/taskfeed` (or open the Taskfeed v
 
 Create a small GitHub issue with an objective and acceptance criteria. Apply `agent-ready` from an authorized account. Taskfeed takes it from there.
 
-Review the pull request, then copy the exact approval or request-changes command from the originating issue. Approve while the pull request is still open; merge separately after the Taskfeed job completes.
+Review the pull request, then copy the exact approval or request-changes command from the originating issue. Approve while the pull request is still open. With `delivery.mode: manual`, merge separately; with `autonomous`, Taskfeed integrates and merges under the configured protection.
 
 ## Use multi-agent workflows with Flowgraph
 
@@ -168,7 +170,7 @@ Each project can be used independently; the table describes complementary produc
 
 ## Control stays with you
 
-Automation and remote publication are opt-in. Authorized GitHub identities control enqueueing and review decisions. Taskfeed never auto-approves permissions, merges PRs or deploys.
+Automation and remote publication are opt-in. Authorized GitHub identities control enqueueing and review decisions unless autonomous approval is explicitly configured. Taskfeed never auto-approves native permissions or deploys. It merges only under explicit autonomous delivery and verified branch protection.
 
 Taskfeed runs inside your OpenCode environment; no separate hosted runner is required. GitHub receives the issue updates and published artifacts, and your configured model provider handles inference. Worktrees isolate project files, **not** host permissions or network access. Read the [security model](docs/security.md) before enabling automation on a sensitive repository.
 

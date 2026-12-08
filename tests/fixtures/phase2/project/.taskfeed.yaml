@@ -1,6 +1,5 @@
-version: 1
+version: 3
 source:
-  type: github
   repository: owner/disposable-repo
   labels: [agent-ready]
 execution:
@@ -11,10 +10,12 @@ scheduler:
   poll_interval_seconds: 5
   concurrency: 1
 workspace:
-  isolation: worktree
   base_branch: main
 approvals:
+  mode: human
   enqueue_users: [fixture-enqueuer]
   authorized_users: [fixture-reviewer-login]
+delivery:
+  mode: manual
 publication:
   enabled: false

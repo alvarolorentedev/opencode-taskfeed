@@ -130,44 +130,6 @@ export class TaskfeedDesktopActions {
     await this.apply("Recover job", () => this.rpc().recover({ jobID: job.jobID }, this.location()))
   }
 
-  async recoverOrphan(job: JobView): Promise<void> {
-    if (job.status !== "blocked") return
-    if (!(await this.ui.confirm({
-      title: "Accept orphan recovery",
-      description: `Taskfeed must confirm that the native session for #${job.task.issueNumber} no longer exists and that no other execution for this job and attempt is discoverable and active. Taskfeed cannot prove that nothing else is running. Continuing means you accept responsibility for that remaining uncertainty. Only this job's capacity reservation is released; the worktree, branch, commits, admission evidence and attempt history are kept, and the job is marked failed so the normal retry action can start the same issue again.`,
-      confirm: "Accept orphan recovery",
-      danger: true,
-    }))) return
-    await this.apply("Accept orphan recovery", () =>
-      this.rpc().recoverOrphan({ jobID: job.jobID }, this.location()),
-    )
-  }
-
-  async deleteJob(job: JobView): Promise<void> {
-    const details = [
-      `State: ${job.status} · attempt ${job.attempts}`,
-      `GitHub issue: ${job.task.repository}#${job.task.issueNumber}`,
-      `Session/run: ${job.sessionID ?? job.runID ?? "none"}`,
-      `Worktree: ${job.workspaceDirectory ?? "none"}`,
-      `Branch: ${job.branch ?? "none"}`,
-      `Retained capacity: ${job.capacity ? `${job.capacity.state} (generation ${job.capacity.generation})` : "none"}`,
-      "",
-      "The job record, issue index, pending decisions and controls, review gate and Taskfeed-owned status labels are removed. Git branches, commits, worktrees, pull requests and native OpenCode sessions are preserved.",
-    ].join("\n")
-    if (!(await this.ui.confirm({ title: "Delete Taskfeed job", description: details, confirm: "Delete job", danger: true }))) return
-    const ambiguous = job.status === "blocked" || job.capacity !== null
-    if (ambiguous && !(await this.ui.confirm({
-      title: "Administrative override",
-      description: `Execution inactivity for #${job.task.issueNumber} is ambiguous. Taskfeed will first check the exact job and attempt for a discoverable active execution and will refuse if one may still be running. If it proceeds, you accept responsibility for any execution it cannot discover.`,
-      confirm: "Accept override",
-      danger: true,
-    }))) return
-    await this.apply("Delete job", () => this.rpc().deleteJob(
-      { jobID: job.jobID, ...(ambiguous ? { authorizeAmbiguous: true } : {}) },
-      this.location(),
-    ))
-  }
-
   async cleanupWorkspace(job: JobView): Promise<void> {
     if (!job.workspaceDirectory) return
     if (!(await this.ui.confirm({
@@ -181,15 +143,24 @@ export class TaskfeedDesktopActions {
     )
   }
 
-  workflow(job: JobView): Promise<void> {
-    if (job.execution.type !== "workflow") return Promise.resolve()
-    if (job.status === "paused") {
-      return this.apply("Resume workflow", () => this.rpc().resumeWorkflow({ jobID: job.jobID }, this.location()))
+  async deleteJob(job: JobView): Promise<void> {
+    if (!(await this.ui.confirm({
+      title: "Delete Taskfeed job",
+      description: `Delete the Taskfeed job for #${job.task.issueNumber}? The worktree, branch and commits are kept.`,
+      confirm: "Delete job",
+      danger: true,
+    }))) return
+    if (job.capacity?.state === "ambiguous") {
+      if (!(await this.ui.confirm({
+        title: "Delete ambiguous execution",
+        description: "The provider did not prove that this execution is inactive. Deleting the record does not stop any work that may still be running. Accept this override?",
+        confirm: "Delete with override",
+        danger: true,
+      }))) return
+      await this.apply("Delete job", () => this.rpc().deleteJob({ jobID: job.jobID, authorizeAmbiguous: true }, this.location()))
+      return
     }
-    if (job.status === "running") {
-      return this.apply("Pause workflow", () => this.rpc().pauseWorkflow({ jobID: job.jobID }, this.location()))
-    }
-    return Promise.resolve()
+    await this.apply("Delete job", () => this.rpc().deleteJob({ jobID: job.jobID }, this.location()))
   }
 
   async enqueue(): Promise<void> {

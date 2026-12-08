@@ -13,12 +13,9 @@ export class Refusal extends Error {
 export interface ControlActions {
   dispatch(jobID: string): Promise<void>
   cancel(jobID: string): Promise<void>
-  retry(jobID: string, authorizeExtraAttempt: boolean, refreshExecutionPolicy?: boolean): Promise<void>
+  retry(jobID: string, authorizeExtraAttempt: boolean): Promise<void>
   recover(jobID: string): Promise<void>
-  recoverOrphan(jobID: string): Promise<void>
   cleanupWorkspace(jobID: string): Promise<void>
-  pauseWorkflow(jobID: string): Promise<void>
-  resumeWorkflow(jobID: string): Promise<void>
   resumeJob(jobID: string): Promise<void>
 }
 
@@ -33,17 +30,11 @@ export function executeControl(control: ControlRequest, actions: ControlActions)
     case "cancel":
       return actions.cancel(requireJobID("cancel"))
     case "retry":
-      return actions.retry(requireJobID("retry"), control.authorizeExtraAttempt === true, !control.remote && control.refreshExecutionPolicy === true)
+      return actions.retry(requireJobID("retry"), control.authorizeExtraAttempt === true)
     case "recover":
       return actions.recover(requireJobID("recover"))
-    case "recover_orphan":
-      return actions.recoverOrphan(requireJobID("orphan recovery"))
     case "cleanup_workspace":
       return actions.cleanupWorkspace(requireJobID("cleanup"))
-    case "pause_workflow":
-      return actions.pauseWorkflow(requireJobID("pause"))
-    case "resume_workflow":
-      return actions.resumeWorkflow(requireJobID("resume"))
     case "resume_job":
       return actions.resumeJob(requireJobID("resume"))
     default:

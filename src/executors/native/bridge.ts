@@ -331,24 +331,16 @@ export class OpenCodeNativeBridge implements NativeBridge {
         const digest = (value: unknown) => stableHash(stableJson({ source: value }), 64)
         if (source.type === "package") {
           const { outdated: _outdated, updating: _updating, ...resolved } = source
-          const flowgraph = /^@alvarolorentedev\/opencode-flowgraph(?:@[^/]+)?$/u.test(source.target) && id === "flowgraph"
-          const aliases = [
-            digest(resolved), digest({ ...resolved, outdated: true }),
-            digest({ ...resolved, updating: true }), digest({ ...resolved, outdated: true, updating: true }),
-          ]
-          return { id, hash: digest(flowgraph ? { type: source.type, target: source.target } : resolved), aliases, compatibleRuntime: flowgraph }
+          return { id, hash: digest(resolved) }
         }
         if (source.type === "local") {
           const content = await hashLocalSource(source.path)
           const relative = path.relative(directory, source.path)
           const entry = relative && !relative.startsWith(`..${path.sep}`) && relative !== ".." && !path.isAbsolute(relative)
             ? `project:${relative}` : source.path
-          return {
-            id, hash: digest({ type: source.type, entry, content }),
-            aliases: [digest({ type: source.type, content })],
-          }
+          return { id, hash: digest({ type: source.type, entry, content }) }
         }
-        return { id, hash: digest(source), aliases: [] }
+        return { id, hash: digest(source) }
       }),
     )
     return {
@@ -358,12 +350,7 @@ export class OpenCodeNativeBridge implements NativeBridge {
           .sort(([left], [right]) => left.localeCompare(right)),
       ),
       plugins: Object.fromEntries(pluginEntries.map(({ id, hash }) => [id, hash])),
-      pluginAliases: Object.fromEntries(pluginEntries.map(({ id, aliases }) => [id, aliases])),
-      compatibleRuntimePlugins: pluginEntries.filter((entry) => entry.compatibleRuntime).map(({ id }) => id),
       ...config,
-      agentDefinitions: Object.fromEntries(
-        agents.data.map((agent) => [agent.id, normalizeAgent(agent)]),
-      ),
     }
   }
 

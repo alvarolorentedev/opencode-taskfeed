@@ -66,7 +66,7 @@ export class GitHubJobControls {
     const comments = await backend.source.readDecisions(job, "control")
     for (const comment of comments) {
       const first = comment.body.trim().split(/\s+/u)
-      if (first[0] !== "/taskfeed" || ["approve", "request-changes", "outcome"].includes(first[1] ?? "")) continue
+      if (first[0] !== "/taskfeed" || ["approve", "request-changes"].includes(first[1] ?? "")) continue
       const at = Date.parse(comment.createdAt)
       if (!Number.isSafeInteger(comment.id) || comment.id <= 0 || !Number.isFinite(at)) continue
       const actions = { status: "status", resume: "resume_job", recover: "recover", retry: "retry", cancel: "cancel" } as const

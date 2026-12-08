@@ -1,0 +1,329 @@
+import { mkdtemp, rm } from "node:fs/promises"
+import os from "node:os"
+import path from "node:path"
+import { afterEach, describe, expect, it } from "vitest"
+import { approvalCommand } from "../../src/core/approval.js"
+import type {
+  CapacityPort,
+  DeliveryObservation,
+  DeliveryPort,
+  Executor,
+  PublicationInput,
+  Publisher,
+  WorkSource,
+  WorkspaceProvider,
+} from "../../src/core/ports.js"
+import type {
+  DecisionComment,
+  ExecutionContext,
+  ExecutionObservation,
+  IssueContext,
+  IssueState,
+  IssueSummary,
+  IssueTask,
+  LinkedPullRequest,
+  PullRequestInfo,
+  PublishedComment,
+  RemoteSourceStatus,
+  Workspace,
+} from "../../src/core/types.js"
+import { TaskfeedConfigSchema } from "../../src/config/schema.js"
+import { createJob } from "../../src/core/state.js"
+import type { LoadedConfig } from "../../src/config/load.js"
+import { TaskfeedEngine } from "../../src/runtime/engine.js"
+import type { BackendsProvider, ReadyBackends } from "../../src/runtime/backends.js"
+import { CapacityManager } from "../../src/storage/capacity.js"
+import { ProjectStore } from "../../src/storage/jobs.js"
+import { MemoryKV, MemoryLogger } from "../helpers/memory.js"
+
+const repository = "owner/repo"
+const baseSHA = "a".repeat(40)
+const candidateSHA = "b".repeat(40)
+const issueNumber = 1
+
+const dirs: string[] = []
+afterEach(async () => {
+  await Promise.all(dirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true })))
+})
+
+class FakeSource implements WorkSource {
+  readonly repository = repository
+  labels: string[] = []
+  decisions: DecisionComment[] = []
+  comments = new Map<number, DecisionComment>()
+  pulls = new Map<number, PullRequestInfo>()
+  async validate() { return { repository, defaultBranch: "main" } }
+  async ensureLabels(labels: readonly string[]) { this.labels = [...labels] }
+  async listReady(): Promise<{ issues: IssueSummary[]; skipped: [] }> {
+    return { issues: [{ repository, number: issueNumber, title: "Test issue", url: `https://github.com/${repository}/issues/${issueNumber}`, updatedAt: new Date().toISOString(), labels: ["agent-ready"] }], skipped: [] }
+  }
+  async authorizeAdmission(summary: IssueSummary) {
+    return { repository, issueNumber: summary.number, issueURL: summary.url, actor: "alice", admittedAt: Date.now(), labels: [] }
+  }
+  async loadContext(): Promise<IssueContext> {
+    return {
+      repository, number: issueNumber, title: "Test issue", url: `https://github.com/${repository}/issues/${issueNumber}`,
+      body: "Implement it.", labels: ["agent-ready"], updatedAt: new Date().toISOString(), comments: [], linkedPullRequests: [], bodyHash: "hash",
+    }
+  }
+  async getIssueState(): Promise<IssueState> { return { state: "open", labels: ["agent-ready"] } }
+  async readDecisions(): Promise<readonly DecisionComment[]> { return this.decisions }
+  async getComment(_repository: string, _issueNumber: number, commentID: number) { return this.comments.get(commentID) }
+  async applyLabels() {}
+  async upsertComment(input: { marker: string; body: string; commentID?: number }): Promise<PublishedComment> {
+    const id = input.commentID ?? 500
+    this.comments.set(id, { id, author: "taskfeed", body: input.body, createdAt: new Date().toISOString(), updatedAt: new Date().toISOString() })
+    return { commentID: id }
+  }
+  async getDependencyIssue(_repository: string, number: number) { return { repository, number, state: "open" as const, stateReason: null, body: "" } }
+  async listLinkedPullRequests(): Promise<readonly LinkedPullRequest[]> { return [] }
+  async getPullRequest(_repository: string, number: number): Promise<PullRequestInfo | undefined> { return this.pulls.get(number) }
+  async remoteStatus(): Promise<RemoteSourceStatus> { return { available: true, diagnostics: { host: "github.com", cliInvocations: 0, knownApiRequests: 0, estimatedApiRequests: 0, unmeasuredApiInvocations: 0, resources: {}, repositories: {}, recentFailures: [] } } }
+}
+
+class FakeWorkspace implements WorkspaceProvider {
+  head = baseSHA
+  async prepare(input: { issueNumber: number; title?: string; jobID?: string }): Promise<Workspace> {
+    return { directory: `/tmp/taskfeed-worktree-${input.issueNumber}`, branch: `taskfeed/issue-${input.issueNumber}`, baseBranch: "main", baseSHA, strategy: "git", createdAt: 1 }
+  }
+  async state() { return { exists: true, clean: true, headSHA: this.head, dirtyFiles: [] } }
+  async candidateSHA() { return this.head }
+  async cleanup() {}
+}
+
+class FakeExecutor implements Executor {
+  readonly mode = "agent" as const
+  starts = 0
+  continues = 0
+  state: ExecutionObservation = { state: "running" }
+  states = new Map<string, ExecutionObservation>()
+  context: ExecutionContext = { configHash: "c".repeat(64), agents: { build: "d".repeat(64), integrator: "e".repeat(64) }, plugins: {} }
+  approvalCandidate = candidateSHA
+  async validate() { return this.context }
+  async start(input: { jobID: string; readOnly?: boolean }) {
+    this.starts++
+    if (input.jobID.endsWith("-approval")) {
+      this.states.set(input.jobID, {
+        state: "completed",
+        summary: JSON.stringify({ headSHA: this.approvalCandidate, decision: "approve", rationale: "Verified the exact candidate." }),
+        evidence: [],
+      })
+    } else if (input.jobID.endsWith("-integration")) {
+      this.states.set(input.jobID, { state: "completed", summary: "Integration verified", evidence: [] })
+    }
+    return { sessionID: `session-${input.jobID}`, promptMessageID: `prompt-${this.starts}` }
+  }
+  async inspect(input: { jobID: string }) { return this.states.get(input.jobID) ?? this.state }
+  async continue(input: { jobID: string }) {
+    this.continues++
+    return { sessionID: `session-${input.jobID}`, promptMessageID: `rework-${this.continues}` }
+  }
+  async cancel() { return { confirmed: true } }
+  async recover(input: { jobID: string }) {
+    const state = this.states.get(input.jobID)
+    return this.starts > 0 || state
+      ? { kind: "found" as const, handle: { sessionID: `session-${input.jobID}`, promptMessageID: `prompt-${this.starts}` } }
+      : { kind: "unknown" as const, message: "No matching session" }
+  }
+}
+
+class FakePublisher implements Publisher {
+  readonly enabled = true
+  published = 0
+  async publish(input: PublicationInput) {
+    this.published++
+    return { status: "published" as const, branch: input.branch, pullRequestNumber: 1, pullRequestURL: `https://github.com/${repository}/pull/1`, headSHA: input.headSHA }
+  }
+}
+
+class FakeDelivery implements DeliveryPort {
+  observation: DeliveryObservation = { kind: "ready" }
+  merges = 0
+  async inspect(): Promise<DeliveryObservation> { return this.observation }
+  async protectedTarget() { return true }
+  async merge() { this.merges++ }
+}
+
+function loadedConfig(autonomous = false, autonomousMerge = false): LoadedConfig {
+  const config = TaskfeedConfigSchema.parse({
+    version: 3,
+    source: { repository, labels: ["agent-ready"] },
+    execution: { type: "agent", name: "build" },
+    workspace: { base_branch: "main" },
+    scheduler: { enabled: true, poll_interval_seconds: 5, concurrency: 1 },
+    approvals: { mode: autonomous ? "autonomous" : "human", authorized_users: autonomous ? [] : ["alice"], enqueue_users: ["alice"] },
+    publication: { enabled: true, branch_prefix: "taskfeed/" },
+    delivery: autonomousMerge ? { mode: "autonomous", integration_agent: "integrator" } : autonomous ? { mode: "manual", integration_agent: "integrator" } : { mode: "manual" },
+  })
+  return {
+    status: "valid", path: "/tmp/.taskfeed.yaml", canonicalDirectory: "/tmp/canonical", contentHash: "config",
+    repository, config, enqueueUsers: ["alice"],
+  }
+}
+
+async function harness(autonomous = false, autonomousMerge = false) {
+  const root = await mkdtemp(path.join(os.tmpdir(), "taskfeed-v08-"))
+  dirs.push(root)
+  const source = new FakeSource()
+  const workspace = new FakeWorkspace()
+  const executor = new FakeExecutor()
+  const publisher = new FakePublisher()
+  const delivery = new FakeDelivery()
+  const loaded = loadedConfig(autonomous, autonomousMerge)
+  const backends: ReadyBackends = {
+    config: loaded, source, workspace, publisher, delivery,
+    executors: { agent: executor, workflow: executor },
+  }
+  const provider: BackendsProvider = { async get() { return { kind: "ready", configState: loaded, backends } } }
+  const capacity = new CapacityManager(2, path.join(root, "capacity"))
+  const store = new ProjectStore({ kv: new MemoryKV(), projectKey: "project" })
+  const clock = { now: Date.now() }
+  const engine = new TaskfeedEngine({
+    projectID: "project", canonicalDirectory: "/tmp/canonical", projectKey: "project", store, capacity,
+    leader: { async isLeader() { return true }, async heartbeat() { return true } },
+    provider, logger: new MemoryLogger(), decisionPollMs: 0, now: () => clock.now,
+  })
+  const advance = (ms: number) => { clock.now += ms }
+  return { engine, source, workspace, executor, publisher, delivery, store, capacity, advance }
+}
+
+async function waitFor(
+  harnessValue: Awaited<ReturnType<typeof harness>>,
+  predicate: (job: Awaited<ReturnType<typeof harnessValue.engine.snapshot>>["jobs"][number]) => boolean,
+  attempts = 20,
+): Promise<Awaited<ReturnType<typeof harnessValue.engine.snapshot>>["jobs"][number]> {
+  let job = (await harnessValue.engine.snapshot()).jobs[0]
+  for (let index = 0; index < attempts; index++) {
+    harnessValue.advance(6_000)
+    await harnessValue.engine.tick()
+    const snapshot = await harnessValue.engine.snapshot()
+    job = snapshot.jobs[0]
+    if (job && predicate(job)) return job
+    await new Promise((resolve) => setTimeout(resolve, 5))
+  }
+  if (!job) throw new Error("job was never created")
+  return job
+}
+
+describe("v0.8 lifecycle", () => {
+  it("runs discover → publish → human approval → manual merge → complete", async () => {
+    const h = await harness()
+    h.source.pulls.set(1, {
+      number: 1, url: `https://github.com/${repository}/pull/1`, state: "open", draft: false,
+      headSHA: candidateSHA, headRef: "taskfeed/issue-1", baseRef: "main", baseRepository: repository, headRepository: repository,
+    })
+    let job = await waitFor(h, (candidate) => candidate.status === "running")
+    h.workspace.head = candidateSHA
+    h.executor.state = { state: "completed", summary: "Implemented", evidence: [] }
+    job = await waitFor(h, (candidate) => candidate.status === "awaiting_approval")
+    expect(h.executor.starts).toBe(1)
+    expect(h.publisher.published).toBe(1)
+    expect(job.gate?.status).toBe("open")
+    expect(job.publication?.pullRequestNumber).toBe(1)
+
+    const gate = job.gate!
+    const at = new Date(gate.createdAt + 1_000).toISOString()
+    h.source.decisions = [{
+      id: 501, author: "alice", body: approvalCommand(gate.id, gate.revision), createdAt: at, updatedAt: at,
+    }]
+    h.source.comments.set(501, h.source.decisions[0]!)
+    job = await waitFor(h, (candidate) => candidate.status === "integrating")
+    expect(job.gate?.status).toBe("approved")
+
+    h.delivery.observation = { kind: "merged", sha: candidateSHA, at: Date.now() }
+    job = await waitFor(h, (candidate) => candidate.status === "completed")
+    expect(job.externalOutcome?.kind).toBe("merged")
+    expect(job.capacity).toBeNull()
+  })
+
+  it("keeps capacity while the provider is waiting and resumes automatically", async () => {
+    const h = await harness()
+    h.executor.state = { state: "waiting", error: { code: "flowgraph_human", message: "Respond in Flowgraph" } }
+    const job = await waitFor(h, (candidate) => candidate.waiting != null)
+    expect(job.status).toBe("running")
+    expect(job.capacity).not.toBeNull()
+    expect(job.blocker).toBeNull()
+  })
+
+  it("completes an explicit no-change result without publishing", async () => {
+    const h = await harness()
+    h.executor.state = { state: "completed", summary: "No changes required", evidence: [], noChanges: true }
+    const job = await waitFor(h, (candidate) => candidate.status === "completed")
+    expect(job.publication).toBeNull()
+    expect(h.publisher.published).toBe(0)
+  })
+
+  it("blocks an unknown admission instead of starting a replacement execution", async () => {
+    const h = await harness()
+    const issue = {
+      repository, number: 7, title: "Uncertain", url: `https://github.com/${repository}/issues/7`,
+      body: "body", bodyHash: "hash", labels: ["agent-ready"], updatedAt: new Date().toISOString(),
+      enqueuedBy: "alice", enqueuedAt: Date.now(), comments: [], linkedPullRequests: [],
+    }
+    const job = createJob({
+      projectKey: "project", issue, execution: { type: "agent", name: "build" }, idempotencyKey: "uncertain",
+      statusLabels: { running: "agent-running", review: "agent-review", blocked: "agent-blocked", completed: "agent-completed" },
+      now: Date.now(), jobID: "tf_uncertain",
+    })
+    const slot = await h.capacity.acquire({ projectKey: "project", jobID: job.jobID, state: "active" })
+    if (!slot) throw new Error("capacity unavailable")
+    const workspace = await h.workspace.prepare({ issueNumber: 7, title: "Uncertain", jobID: job.jobID })
+    await h.store.create({
+      ...job,
+      status: "starting",
+      launch: "admitting",
+      launchAttempt: 1,
+      attempts: 0,
+      workspace,
+      capacity: { token: slot.token, generation: slot.generation, state: "active" },
+    })
+    h.executor.starts = 0
+    await h.engine.tick()
+    const blocked = (await h.engine.snapshot()).jobs.find((item) => item.jobID === job.jobID)!
+    expect(blocked.status).toBe("blocked")
+    expect(blocked.blocker?.code).toBe("admission_unknown")
+    expect(blocked.capacity?.state).toBe("ambiguous")
+    expect(h.executor.starts).toBe(0)
+  })
+
+  it("integrates and merges an approved candidate under autonomous delivery", async () => {
+    const h = await harness(false, true)
+    h.source.pulls.set(1, {
+      number: 1, url: `https://github.com/${repository}/pull/1`, state: "open", draft: false,
+      headSHA: candidateSHA, headRef: "taskfeed/issue-1", baseRef: "main", baseRepository: repository, headRepository: repository,
+    })
+    let job = await waitFor(h, (candidate) => candidate.status === "running")
+    h.workspace.head = candidateSHA
+    h.executor.state = { state: "completed", summary: "Implemented", evidence: [] }
+    job = await waitFor(h, (candidate) => candidate.status === "awaiting_approval")
+    const gate = job.gate!
+    const at = new Date(gate.createdAt + 1_000).toISOString()
+    h.source.decisions = [{ id: 502, author: "alice", body: approvalCommand(gate.id, gate.revision), createdAt: at, updatedAt: at }]
+    h.source.comments.set(502, h.source.decisions[0]!)
+    job = await waitFor(h, (candidate) => candidate.status === "integrating")
+    for (let index = 0; index < 6 && h.delivery.merges === 0; index++) {
+      h.advance(6_000)
+      await h.engine.tick()
+    }
+    expect(h.delivery.merges).toBe(1)
+    h.delivery.observation = { kind: "merged", sha: candidateSHA, at: Date.now() }
+    job = await waitFor(h, (candidate) => candidate.status === "completed")
+    expect(job.externalOutcome?.kind).toBe("merged")
+  })
+
+  it("uses the integration agent for autonomous approval and keeps the merge manual", async () => {
+    const h = await harness(true)
+    h.source.pulls.set(1, {
+      number: 1, url: `https://github.com/${repository}/pull/1`, state: "open", draft: false,
+      headSHA: candidateSHA, headRef: "taskfeed/issue-1", baseRef: "main", baseRepository: repository, headRepository: repository,
+    })
+    let job = await waitFor(h, (candidate) => candidate.status === "running")
+    h.workspace.head = candidateSHA
+    h.executor.state = { state: "completed", summary: "Implemented", evidence: [] }
+    job = await waitFor(h, (candidate) => candidate.status === "integrating")
+    expect(job.gate?.status).toBe("approved")
+    expect(job.gate?.decidedBy).toBe("agent:integrator")
+    expect(h.executor.starts).toBeGreaterThanOrEqual(2)
+    expect(h.delivery.merges).toBe(0)
+  })
+})

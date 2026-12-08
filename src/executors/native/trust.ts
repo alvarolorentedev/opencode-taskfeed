@@ -5,14 +5,9 @@ import type { ExecutionContext } from "../../core/types.js"
 import { stableHash } from "../../util/ids.js"
 import { PLUGIN_ID, PLUGIN_NAME } from "../../version.js"
 
-export interface TrustedContextSnapshot extends Omit<ExecutionContext, "workflowHash"> {
-  readonly legacyConfigHash?: string
-  readonly pluginAliases?: Readonly<Record<string, readonly string[]>>
-  readonly compatibleRuntimePlugins?: readonly string[]
-  readonly agentDefinitions?: Readonly<Record<string, unknown>>
-}
+export interface TrustedContextSnapshot extends ExecutionContext {}
 
-export function contextDigests(snapshot: TrustedContextSnapshot): Omit<ExecutionContext, "workflowHash"> {
+export function contextDigests(snapshot: TrustedContextSnapshot): ExecutionContext {
   return { agents: snapshot.agents, plugins: executionPluginDigests(snapshot.plugins), configHash: snapshot.configHash }
 }
 
@@ -32,19 +27,10 @@ export interface TrustedContextProvider {
 export function policyDifferences(expected: TrustedContextSnapshot, actual: TrustedContextSnapshot): {
   config: boolean; agents: string[]; plugins: string[]
 } {
-  const policy = executionPluginDigests(actual.plugins)
-  const plugins = executionPluginDigests(expected.plugins)
-  const legacy = expected.configHash === actual.legacyConfigHash
   return {
-    config: expected.configHash !== actual.configHash && expected.configHash !== actual.legacyConfigHash,
+    config: expected.configHash !== actual.configHash,
     agents: changedKeys(expected.agents, actual.agents),
-    plugins: changedKeys(plugins, policy).filter((key) => {
-      const pin = plugins[key]
-      if (!pin) return true
-      if (actual.pluginAliases?.[key]?.includes(pin)) return false
-      // Legacy pins included runtime versions. Only the verified distribution can use this migration.
-      return !(legacy && actual.compatibleRuntimePlugins?.includes(key))
-    }),
+    plugins: changedKeys(executionPluginDigests(expected.plugins), executionPluginDigests(actual.plugins)),
   }
 }
 
@@ -56,17 +42,8 @@ export function changedKeys(
   return [...keys].filter((key) => expected[key] !== actual[key])
 }
 
-export function trustedAgentsKey(projectKey: string, context?: ExecutionContext): string {
-  const digest = context ? `/${stableHash(JSON.stringify(Object.entries(context.agents).sort()), 64)}` : ""
-  return `${projectKey}/trusted-agents${digest}`
-}
-
-export function trustedAgentsReadyKey(projectKey: string, jobID: string): string {
-  return `${projectKey}/trusted-agents-ready/${jobID}`
-}
-
 /** Hashes project-controlled executable policy before a worktree location is activated. */
-export async function executionConfigDigests(directory: string): Promise<{ configHash: string; legacyConfigHash: string }> {
+export async function executionConfigDigests(directory: string): Promise<{ configHash: string }> {
   const entries: Array<{ path: string; kind: string; mode: number; value: string }> = []
   let bytes = 0
   let count = 0
@@ -107,7 +84,6 @@ export async function executionConfigDigests(directory: string): Promise<{ confi
     await visit(root, ".opencode")
   }
   entries.sort((left, right) => left.path.localeCompare(right.path))
-  const legacyConfigHash = stableHash(JSON.stringify(entries), 64)
   const policy = entries.flatMap(({ path: file, mode, value }) => {
     // OpenCode resolves agent definitions and Taskfeed checks the pinned registry before admission.
     if (/^\.opencode\/agents?\/.*\.md$/u.test(file)) return []
@@ -122,50 +98,9 @@ export async function executionConfigDigests(directory: string): Promise<{ confi
     }
     return [{ file, mode: mode & 0o111, value }]
   })
-  return { configHash: stableHash(JSON.stringify(policy), 64), legacyConfigHash }
+  return { configHash: stableHash(JSON.stringify(policy), 64) }
 }
 
-export async function hashExecutionConfig(directory: string, expected?: string): Promise<string> {
-  const { configHash, legacyConfigHash } = await executionConfigDigests(directory)
-  return expected === legacyConfigHash ? legacyConfigHash : configHash
-}
-
-export interface AgentEditorLike {
-  list(): readonly unknown[]
-  get(id: string): unknown
-  update(id: string, update: (agent: Record<string, unknown>) => void): void
-  remove(id: string): void
-}
-
-function idOf(value: unknown): string | undefined {
-  if (value === null || typeof value !== "object") return undefined
-  const id = (value as Record<string, unknown>).id
-  return typeof id === "string" ? id : undefined
-}
-
-/**
- * Replaces every resolved agent with the canonical definition, materializes a
- * canonical agent that the worktree location did not discover, and removes
- * agents that do not exist canonically. Definitions come from the trusted
- * canonical snapshot; the worktree never supplies this policy.
- */
-export function applyTrustedAgents(
-  editor: AgentEditorLike,
-  definitions: Readonly<Record<string, unknown>>,
-): void {
-  const allowed = new Set(Object.keys(definitions))
-  for (const agent of editor.list()) {
-    const id = idOf(agent)
-    if (id && !allowed.has(id)) editor.remove(id)
-  }
-  for (const id of allowed) {
-    const definition = definitions[id]
-    if (definition === null || typeof definition !== "object" || Array.isArray(definition)) continue
-    editor.update(id, (agent) => {
-      for (const key of Object.keys(agent)) {
-        if (!(key in (definition as Record<string, unknown>))) delete agent[key]
-      }
-      Object.assign(agent, definition)
-    })
-  }
+export async function hashExecutionConfig(directory: string, _expected?: string): Promise<string> {
+  return (await executionConfigDigests(directory)).configHash
 }

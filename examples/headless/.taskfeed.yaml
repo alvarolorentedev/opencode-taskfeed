@@ -1,6 +1,5 @@
-version: 1
+version: 3
 source:
-  type: github
   repository: owner/repository
   labels:
     - agent-ready
@@ -12,10 +11,13 @@ scheduler:
   poll_interval_seconds: 60
   concurrency: 1
 approvals:
-  provider: github
+  mode: human
   authorized_users:
     - your-login
   enqueue_users:
     - your-login
+delivery:
+  mode: manual
+
 publication:
   enabled: false

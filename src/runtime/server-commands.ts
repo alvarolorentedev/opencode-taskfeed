@@ -71,7 +71,7 @@ function githubStatus(snapshot: TaskfeedSnapshot): string | undefined {
   const deferred = Object.values(remote.diagnostics.resources).reduce((sum, item) => sum + item.deferredOperations, 0)
   const cooldown = remote.retryAt === undefined ? "available" : `deferred until ${new Date(remote.retryAt).toISOString()}`
   return [
-    `GitHub ${repository}: ${cooldown} · ${counts.known} known requests, ${counts.estimated} estimated, ${counts.unmeasured} unmeasured API invocations across ${counts.cli} CLI calls`,
+    `GitHub ${repository}: ${cooldown} · ${counts.known} known requests, ${counts.estimated} estimated, ${counts.unmeasured} unmeasured API invocations across ${counts.cli} requests`,
     `GitHub allowance: ${resource("core")} · ${resource("graphql")} · ${deferred} deferred attempts`,
     top.length === 0 ? undefined : `GitHub top operations: ${top.join(" · ")}`,
     remote.diagnostics.recentFailures.length === 0 ? undefined : `Recent GitHub failures: ${remote.diagnostics.recentFailures.slice(-3).map((failure) => `${failure.kind} ${failure.resource} until ${new Date(failure.retryAt).toISOString()}`).join(" · ")}`,
@@ -94,11 +94,10 @@ function projectStatus(snapshot: TaskfeedSnapshot): string {
 
 async function execute(service: TaskfeedService, name: Name, text: string): Promise<string> {
   const argument = text.trim()
-  const refreshExecutionPolicy = name === "taskfeed-retry" && /^[1-9]\d*\s+--refresh-policy$/u.test(argument)
   const adoption = name === "taskfeed-adopt-candidate" ? /^([1-9]\d*) ([0-9a-f]{40}) ([0-9a-f]{40})$/u.exec(argument) : undefined
   if (name === "taskfeed-adopt-candidate" && !adoption) return "Usage /taskfeed-adopt-candidate <issue-number> <saved-sha> <replacement-sha>"
   const needsIssue = name === "taskfeed-enqueue" || adoption || Object.hasOwn(jobActions, name)
-  const issueNumber = adoption?.[1] ?? (refreshExecutionPolicy ? argument.split(/\s+/u)[0]! : argument)
+  const issueNumber = adoption?.[1] ?? argument
   const issue = /^[1-9]\d*$/u.test(issueNumber) ? Number(issueNumber) : undefined
   if (needsIssue || (name === SERVER_STATUS_COMMAND && argument)) {
     if (!issue || !Number.isSafeInteger(issue)) return `Usage /${name} <issue-number>`
@@ -125,7 +124,6 @@ async function execute(service: TaskfeedService, name: Name, text: string): Prom
     const action = jobActions[name as keyof typeof jobActions]
     const operation = await service.requestControl({
       action, jobID: job.jobID, requestedBy: "server-command",
-      ...(refreshExecutionPolicy ? { refreshExecutionPolicy: true } : {}),
     })
     const after = operation.snapshot.jobs.find((item) => item.jobID === job.jobID)
     return [`Taskfeed ${operation.outcome === "pending" ? "queued" : operation.outcome}. ${operation.message ?? "Request queued"}`, after ? jobStatus(after) : undefined].filter(Boolean).join("\n")

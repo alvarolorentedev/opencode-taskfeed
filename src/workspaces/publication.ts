@@ -479,7 +479,7 @@ export class GitHubPublisher implements Publisher {
         throw new GitHubError("GitHub pull request head is temporarily behind the validated commit", "network", true)
       }
       const body = this.body(input, found.number)
-      if (!input.preserveExistingPullRequestBody && found.body !== body) {
+      if (input.existingPullRequest && found.body !== body) {
         await this.requireLeader()
         await this.updatePullRequestBody(found.number, body)
       }

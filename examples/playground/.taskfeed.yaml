@@ -1,7 +1,6 @@
-version: 1
+version: 3
 
 source:
-  type: github
   repository: auto
   labels:
     - agent-ready
@@ -17,7 +16,7 @@ scheduler:
   concurrency: 1
 
 workspace:
-  isolation: worktree
+  base_branch: main
 
 limits:
   max_attempts: 2
@@ -26,11 +25,14 @@ limits:
   retry_backoff_seconds: 30
 
 approvals:
-  provider: github
+  mode: human
   authorized_users:
     - your-github-login
   enqueue_users:
     - your-github-login
+
+delivery:
+  mode: manual
 
 publication:
   # Pull requests are regular by default; set draft_pull_request: true to open drafts.

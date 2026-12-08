@@ -51,9 +51,7 @@ export async function buildMaintenanceReport(input: MaintenanceContext & { now: 
           problems.push("Native session is missing")
         } else if (
           observation.state === "running" ||
-          observation.state === "starting" ||
-          observation.state === "paused" ||
-          observation.state === "awaiting_approval" ||
+          observation.state === "waiting" ||
           (observation.state === "blocked" && observation.error?.code === "permission_pending")
         ) {
           active = true
@@ -71,12 +69,7 @@ export async function buildMaintenanceReport(input: MaintenanceContext & { now: 
         })
         if (observation.state === "blocked" && observation.error?.code === "run_missing") {
           problems.push("Flowgraph run reference is missing")
-        } else if (
-          observation.state === "running" ||
-          observation.state === "starting" ||
-          observation.state === "paused" ||
-          observation.state === "awaiting_approval"
-        ) {
+        } else if (observation.state === "running" || observation.state === "waiting") {
           active = true
           problems.push(`Flowgraph run may be active (${observation.state})`)
         }

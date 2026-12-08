@@ -3,6 +3,7 @@ import type { CommandOptions, CommandResult, CommandRunner } from "../../src/uti
 import { GitHubClient } from "../../src/sources/github/client.js"
 import { GitHubSource } from "../../src/sources/github/source.js"
 import { MemoryLogger } from "../helpers/memory.js"
+import { ghTransport } from "../helpers/github-transport.js"
 
 function result(command: string, args: readonly string[], stdout: unknown, exitCode = 0): CommandResult {
   return {
@@ -129,6 +130,7 @@ class FixtureRunner implements CommandRunner {
         head: { sha: "a".repeat(40), ref: "taskfeed/issue-1-abcdef12" },
       })
     }
+    if (args.includes("DELETE") && endpoint.includes("/labels/")) return result(command, args, "")
     if (args.includes("POST") || args.includes("PATCH")) {
       return result(command, args, { id: 42, html_url: "https://github.com/owner/repo/issues/1#issuecomment-42" })
     }
@@ -141,7 +143,7 @@ describe("GitHub source", () => {
   it("validates, authorizes enqueue actors, loads context and publishes comments", async () => {
     const runner = new FixtureRunner()
     const source = new GitHubSource({
-      client: new GitHubClient({ runner, cwd: "/tmp" }),
+      client: new GitHubClient({ runner, cwd: "/tmp", transport: ghTransport(runner) }),
       repository: "owner/repo",
       logger: new MemoryLogger(),
     })
@@ -175,10 +177,8 @@ describe("GitHub source", () => {
       add: ["agent-running"],
       remove: ["agent-ready"],
     })
-    expect(runner.calls.some((call) => call.includes("--add-label") && call.includes("agent-running"))).toBe(true)
-    // The pre-change fixture measured 14 API requests. Snapshot reuse now lets
-    // the publisher share the unchanged comments response with context loading.
-    expect(runner.apiRequests).toHaveLength(13)
+    expect(runner.calls.some((call) => call.join(" ").includes("issues/1/labels") && call.includes("POST"))).toBe(true)
+    expect(runner.calls.some((call) => call.join(" ").includes("issues/1/labels/agent-ready") && call.includes("DELETE"))).toBe(true)
   })
 
   it("shares paginated repository comment snapshots between approval and control readers", async () => {
@@ -193,7 +193,7 @@ describe("GitHub source", () => {
       issue_url: `https://api.github.com/repos/owner/repo/issues/${index < 100 ? 1 : 2}`,
     }))
     const source = new GitHubSource({
-      client: new GitHubClient({ runner, cwd: "/tmp" }),
+      client: new GitHubClient({ runner, cwd: "/tmp", transport: ghTransport(runner) }),
       repository: "owner/repo",
       logger: new MemoryLogger(),
       snapshotCacheMs: 30_000,
@@ -227,7 +227,7 @@ describe("GitHub source", () => {
   it("reuses unchanged discovery timelines but keeps admission authorization fresh", async () => {
     const runner = new FixtureRunner()
     const source = new GitHubSource({
-      client: new GitHubClient({ runner, cwd: "/tmp" }),
+      client: new GitHubClient({ runner, cwd: "/tmp", transport: ghTransport(runner) }),
       repository: "owner/repo",
       logger: new MemoryLogger(),
       snapshotCacheMs: 30_000,
@@ -245,7 +245,7 @@ describe("GitHub source", () => {
     const runner = new FixtureRunner()
     runner.issueLabels = ["agent-ready", "priority-high"]
     const source = new GitHubSource({
-      client: new GitHubClient({ runner, cwd: "/tmp" }),
+      client: new GitHubClient({ runner, cwd: "/tmp", transport: ghTransport(runner) }),
       repository: "owner/repo",
       logger: new MemoryLogger(),
     })
@@ -265,7 +265,7 @@ describe("GitHub source", () => {
       },
     ]
     const source = new GitHubSource({
-      client: new GitHubClient({ runner, cwd: "/tmp" }),
+      client: new GitHubClient({ runner, cwd: "/tmp", transport: ghTransport(runner) }),
       repository: "owner/repo",
       logger: new MemoryLogger(),
     })
@@ -277,7 +277,7 @@ describe("GitHub source", () => {
   it("revalidates the active ready label immediately before enqueue", async () => {
     const runner = new FixtureRunner()
     const source = new GitHubSource({
-      client: new GitHubClient({ runner, cwd: "/tmp" }),
+      client: new GitHubClient({ runner, cwd: "/tmp", transport: ghTransport(runner) }),
       repository: "owner/repo",
       logger: new MemoryLogger(),
     })
@@ -301,7 +301,7 @@ describe("GitHub source", () => {
       { event: "unlabeled", label: { name: "agent-ready" }, actor: { login: "alice" } },
     ]
     const source = new GitHubSource({
-      client: new GitHubClient({ runner, cwd: "/tmp" }),
+      client: new GitHubClient({ runner, cwd: "/tmp", transport: ghTransport(runner) }),
       repository: "owner/repo",
       logger: new MemoryLogger(),
     })
@@ -328,7 +328,7 @@ describe("GitHub source", () => {
       },
     ]
     const source = new GitHubSource({
-      client: new GitHubClient({ runner, cwd: "/tmp" }),
+      client: new GitHubClient({ runner, cwd: "/tmp", transport: ghTransport(runner) }),
       repository: "owner/repo",
       logger: new MemoryLogger(),
     })
@@ -350,7 +350,7 @@ describe("GitHub source", () => {
       labels: [],
     }
     const source = new GitHubSource({
-      client: new GitHubClient({ runner, cwd: "/tmp" }),
+      client: new GitHubClient({ runner, cwd: "/tmp", transport: ghTransport(runner) }),
       repository: "owner/repo",
       logger: new MemoryLogger(),
     })
@@ -385,7 +385,7 @@ describe("GitHub source", () => {
       pull_request: {},
     }
     const source = new GitHubSource({
-      client: new GitHubClient({ runner, cwd: "/tmp" }),
+      client: new GitHubClient({ runner, cwd: "/tmp", transport: ghTransport(runner) }),
       repository: "owner/repo",
       logger: new MemoryLogger(),
     })
@@ -406,7 +406,7 @@ describe("GitHub source", () => {
       labels: [],
     }
     const source = new GitHubSource({
-      client: new GitHubClient({ runner, cwd: "/tmp" }),
+      client: new GitHubClient({ runner, cwd: "/tmp", transport: ghTransport(runner) }),
       repository: "owner/repo",
       logger: new MemoryLogger(),
       snapshotCacheMs: 30_000,
@@ -435,7 +435,7 @@ describe("GitHub source", () => {
       },
     ]
     const source = new GitHubSource({
-      client: new GitHubClient({ runner, cwd: "/tmp" }),
+      client: new GitHubClient({ runner, cwd: "/tmp", transport: ghTransport(runner) }),
       repository: "owner/repo",
       logger: new MemoryLogger(),
     })

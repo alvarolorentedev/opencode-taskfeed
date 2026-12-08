@@ -5,7 +5,7 @@
 - OpenCode owns agents, sessions, permissions, models and tools.
 - Taskfeed owns GitHub discovery, authorization evidence, job state, worktree isolation, publication, approval validation and recovery.
 - GitHub is the source of truth for requirements and external decisions. Native Taskfeed storage owns execution ownership and recovery.
-- `.taskfeed.yaml` is read from the canonical checkout, with `.taskfeed/config.yaml` as a legacy fallback. A worktree cannot change trusted policy.
+- Only `.taskfeed.yaml` version 3 is read from the canonical checkout. A worktree cannot change trusted policy.
 - The canonical checkout owns the scheduler. Worktree locations are observers and optional Flowgraph RPC workers.
 - Flowgraph is optional and experimental. The native agent workflow must install and run without it.
 
@@ -60,8 +60,9 @@ The native suite starts a real `opencode serve` against a temporary repository
 and a deterministic OpenAI-compatible mock provider. It exercises issue
 discovery, authorization, label consumption, an isolated worktree, real file
 edits and commits, pull request publication, changes requested, rework in the same
-session, approval of the exact new commit, and restart recovery without
-duplicate execution. It uses no Flowgraph installation and no paid model quota.
+session, approval of the exact new commit, restart recovery without duplicate
+execution, waiting states and the manual/autonomous delivery combinations that
+do not require Flowgraph. It uses no paid model quota.
 
 ```sh
 bun run test:real:native
@@ -74,8 +75,9 @@ actually exercised; it does not claim real-model quality.
 ### Experimental Flowgraph integration
 
 Flowgraph coverage resolves the plugin from `../opencode-flowgraph` or
-`FLOWGRAPH_PLUGIN`. Flowgraph failures are not a release dependency for the
-native-only alpha.
+`FLOWGRAPH_PLUGIN`. Real Flowgraph verification is required before the v0.8.0
+release: workflow execution, provider-owned human gates, waiting capacity,
+automatic continuation, interruptions and no-change completion.
 
 ```sh
 FLOWGRAPH_PLUGIN=/path/to/opencode-flowgraph bun run test:real:flowgraph
@@ -84,7 +86,8 @@ FLOWGRAPH_PLUGIN=/path/to/opencode-flowgraph bun run test:real:flowgraph
 ### Real disposable GitHub repository
 
 This suite is opt-in, requires a disposable repository allowlist, and must never
-target a production repository. It is not run by CI or by the release workflow.
+target a production repository. It is required evidence before the v0.8.0
+release; it is not run automatically by CI.
 
 ```sh
 RUN_REAL_GITHUB=1 \
@@ -320,13 +323,9 @@ Do not rewrite tags. The workflow publishes exactly the tagged commit.
 
 ## Scope restriction
 
-This release does not implement the Flowgraph typed content-artifact contract or
-a per-node admission guard. Those remain upstream requirements:
-
-- a public Flowgraph human-gate artifact that can carry typed plan/content text
-  and a stable content digest;
-- a per-node policy hook that lets Taskfeed revalidate trusted context before
-  each node side effect.
-
-Until both exist, Flowgraph plan-only external review fails closed and its
-complete SDLC integration is not advertised as production-ready.
+Taskfeed does not install or mutate Flowgraph workflow source. Workflow files
+must be committed and available in the worktree; a hash mismatch fails closed.
+Taskfeed has no per-node policy admission hook inside Flowgraph, so executable
+policy is verified before location activation and at start/observation/
+cancellation boundaries. Flowgraph human gates, routing and deadlines remain
+provider-owned.

@@ -7,9 +7,9 @@ import { FileMutex, isLockOwnerCurrent, projectLockPath, taskfeedRoot } from "..
 import { stableHash, uuid } from "../../util/ids.js"
 import type { TrustedContextSnapshot } from "../native/bridge.js"
 import { PreAdmissionError, type CapacityPort } from "../../core/ports.js"
-import { contextDigests, policyDifferences, trustedAgentsReadyKey } from "../native/trust.js"
+import { contextDigests, policyDifferences } from "../native/trust.js"
 import { PRE_ADMISSION_START_ERRORS } from "./executor.js"
-import { StoredJobReader } from "../../storage/job-record.js"
+import { JobSchema } from "../../core/types.js"
 
 const TrustSnapshot = z
   .object({
@@ -30,8 +30,6 @@ export const WorkerRequestSchema = z
       "startRun",
       "getRun",
       "getRunStep",
-      "respondRun",
-      "pauseRun",
       "resumeRun",
       "cancelRun",
     ]),
@@ -72,13 +70,11 @@ const METHODS: readonly Method[] = [
   "startRun",
   "getRun",
   "getRunStep",
-  "respondRun",
-  "pauseRun",
   "resumeRun",
   "cancelRun",
 ]
 
-const SIDE_EFFECTS = new Set<Method>(["startRun", "respondRun", "pauseRun", "resumeRun", "cancelRun"])
+const SIDE_EFFECTS = new Set<Method>(["startRun", "resumeRun", "cancelRun"])
 
 function workerKey(projectKey: string, directory: string): string {
   return stableHash(`${projectKey}\0${directory}`, 40)
@@ -248,9 +244,9 @@ export class FlowgraphWorker {
         return
       }
       const jobID = requestIdentity(claimed.input)?.[1]
-      const job = jobID ? StoredJobReader.safeParse(await this.options.kv.get(`${this.options.projectKey}/jobs/${jobID}`)) : undefined
+      const job = jobID ? JobSchema.safeParse(await this.options.kv.get(`${this.options.projectKey}/jobs/${jobID}`)) : undefined
       if (SIDE_EFFECTS.has(claimed.method) && claimed.method !== "cancelRun" &&
-          (!job?.success || job.data.executionContext?.policyVersion !== 2)) {
+          (!job?.success || !job.data.executionContext)) {
         if (!claimed.trust || !this.options.trust) {
           await this.respond(key, claimed, this.failure(claimed, "untrusted_context", "Flowgraph side effects require a trusted context snapshot", admitted ? "uncertain" : "rejected"))
           return
@@ -313,13 +309,12 @@ export class FlowgraphWorker {
     }
     if (!SIDE_EFFECTS.has(request.method)) return undefined
     const input = request.input !== null && typeof request.input === "object" ? (request.input as Record<string, unknown>) : {}
-    const requestID = typeof input.requestID === "string" ? input.requestID : ""
     const match = requestIdentity(request.input)
     if (!match) return this.failure(request, "job_mismatch", "Flowgraph side effect has no Taskfeed job identity")
     const jobID = match[1]!
     const attempt = Number(match[2])
     const stored = await this.options.kv.get(`${this.options.projectKey}/jobs/${jobID}`)
-    const job = StoredJobReader.safeParse(stored)
+    const job = JobSchema.safeParse(stored)
     if (!job.success || job.data.workspace?.directory !== request.directory) {
       return this.failure(request, "job_mismatch", "Flowgraph request does not match the admitted job and worktree")
     }
@@ -327,11 +322,6 @@ export class FlowgraphWorker {
         (!request.trust || !latest.trust || !sameTrust(request.trust, latest.trust) ||
          !sameTrust(job.data.executionContext, request.trust))) {
       return this.failure(request, "untrusted_context", "Flowgraph request does not match the authorized execution context")
-    }
-    if (request.method === "startRun" && job.data.executionContext?.policyVersion === 2 &&
-        !(requestID.includes(":decision:")) &&
-        (!job.data.capacity || await this.options.kv.get(trustedAgentsReadyKey(this.options.projectKey, jobID)) !== job.data.capacity.token)) {
-      return this.failure(request, "untrusted_context", "The canonical agent view is not installed for this admission")
     }
     if (request.method === "startRun" && job.data.executionContext &&
         (job.data.execution.type !== "workflow" || input.workflowID !== job.data.execution.name)) {
@@ -342,23 +332,6 @@ export class FlowgraphWorker {
     }
     if (request.method !== "startRun" && input.runID !== job.data.executionRef?.runID) {
       return this.failure(request, "job_mismatch", "Flowgraph request does not match the recorded run")
-    }
-    if (request.method === "startRun" && requestID.includes(":decision:")) {
-      const admission = job.data.pendingDecision?.admission
-      if (
-        !admission ||
-        admission.kind !== "workflow_rework" ||
-        admission.requestID !== requestID ||
-        job.data.pendingDecision?.kind !== "changes_requested" ||
-        job.data.gate?.kind !== "native_review" ||
-        job.data.gate.status !== "changes_requested" ||
-        job.data.execution.type !== "workflow" ||
-        input.workflowID !== job.data.execution.name ||
-        typeof input.objective !== "string" ||
-        input.objective !== admission.objective
-      ) {
-        return this.failure(request, "job_mismatch", "Flowgraph rework start does not match the admitted final review decision")
-      }
     }
     if (request.method === "startRun" && !["starting", "running"].includes(job.data.status)) {
       return this.failure(request, "job_mismatch", "Flowgraph start is not admissible for the current job state")
@@ -512,7 +485,7 @@ export class WorkerFlowgraphClient {
     let trust: WorkerRequest["trust"]
     if (SIDE_EFFECTS.has(method) && method !== "cancelRun") {
       const jobID = requestIdentity(input)?.[1]
-      const job = jobID ? StoredJobReader.safeParse(await this.kv.get(`${this.projectKey}/jobs/${jobID}`)) : undefined
+      const job = jobID ? JobSchema.safeParse(await this.kv.get(`${this.projectKey}/jobs/${jobID}`)) : undefined
       const snapshot = (job?.success ? job.data.executionContext : undefined) ?? await this.trust?.()
       if (!snapshot) throw new PreAdmissionError("Taskfeed has no authorized context for the Flowgraph worker")
       trust = contextDigests(snapshot)
@@ -586,12 +559,6 @@ export class WorkerFlowgraphClient {
   }
   async getRunStep(input: unknown, options?: { location?: { directory?: string } }): Promise<unknown> {
     return await this.call("getRunStep", input, options?.location?.directory)
-  }
-  async respondRun(input: unknown, options?: { location?: { directory?: string } }): Promise<unknown> {
-    return await this.call("respondRun", input, options?.location?.directory)
-  }
-  async pauseRun(input: unknown, options?: { location?: { directory?: string } }): Promise<unknown> {
-    return await this.call("pauseRun", input, options?.location?.directory)
   }
   async resumeRun(input: unknown, options?: { location?: { directory?: string } }): Promise<unknown> {
     return await this.call("resumeRun", input, options?.location?.directory)

@@ -1,4 +1,3 @@
-import path from "node:path"
 import type { BackendsProvider, BackendsResult, ReadyBackends } from "./backends.js"
 import { loadConfig, type ConfigState } from "../config/load.js"
 import type { Logger } from "../util/logger.js"
@@ -6,11 +5,10 @@ import type { CommandRunner } from "../util/process.js"
 import type { OpenCodePluginContext, NativeBridge } from "../executors/native/bridge.js"
 import { NativeExecutor } from "../executors/native/executor.js"
 import { FlowgraphExecutor, type FlowgraphClient } from "../executors/flowgraph/executor.js"
-import { trustedAgentsKey, trustedAgentsReadyKey } from "../executors/native/trust.js"
 import { WorkerFlowgraphClient } from "../executors/flowgraph/worker.js"
 import { FlowgraphRpc } from "../executors/flowgraph/rpc.js"
-import { StoredJobReader } from "../storage/job-record.js"
-import { WorkspacePreparationError, type CapacityPort } from "../core/ports.js"
+import type { CapacityPort } from "../core/ports.js"
+import { JobSchema } from "../core/types.js"
 import type { KVPort } from "../storage/jobs.js"
 import { GitHubClient } from "../sources/github/client.js"
 import { GitHubDelivery } from "../sources/github/delivery.js"
@@ -35,7 +33,6 @@ export interface ServerBackendsOptions {
 
 export class ServerBackendsProvider implements BackendsProvider {
   private cached?: { hash: string; backends: ReadyBackends }
-  private lastMigrationWarning?: string
 
   constructor(private readonly options: ServerBackendsOptions) {}
 
@@ -44,11 +41,6 @@ export class ServerBackendsProvider implements BackendsProvider {
       canonicalDirectory: this.options.canonicalDirectory,
       runner: this.options.runner,
     })
-    const migrationWarning = "migrationWarning" in state ? state.migrationWarning : undefined
-    if (migrationWarning !== this.lastMigrationWarning) {
-      if (migrationWarning) this.options.logger.warn(migrationWarning)
-      this.lastMigrationWarning = migrationWarning
-    }
     if (state.status !== "valid") {
       this.cached = undefined
       return { kind: "unavailable", configState: state }
@@ -116,19 +108,7 @@ export class ServerBackendsProvider implements BackendsProvider {
     })
     const localFlowgraph = this.options.ctx.rpc(FlowgraphRpc) as never
     const trust = {
-      snapshot: async (directory: string) => {
-        const snapshot = await this.options.bridge.trustedContext(directory)
-        // Only the canonical checkout may publish executable policy. A worktree
-        // snapshot is compared, never adopted as the trusted source.
-        if (
-          snapshot.agentDefinitions &&
-          path.resolve(directory) === path.resolve(this.options.canonicalDirectory)
-        ) {
-          await this.options.kv.set(trustedAgentsKey(this.options.projectKey, snapshot), snapshot.agentDefinitions as never)
-
-        }
-        return snapshot
-      },
+      snapshot: (directory: string) => this.options.bridge.trustedContext(directory),
       configSnapshot: (directory: string, expected?: string) => this.options.bridge.executionConfig(directory, expected),
     }
     const workerFlowgraph = new WorkerFlowgraphClient({
@@ -146,7 +126,7 @@ export class ServerBackendsProvider implements BackendsProvider {
         client: workerFlowgraph,
         canonicalDirectory: this.options.canonicalDirectory,
         verifyCancellation: async (input) => {
-          const job = StoredJobReader.parse(await this.options.kv.get(`${this.options.projectKey}/jobs/${input.jobID}`))
+          const job = JobSchema.parse(await this.options.kv.get(`${this.options.projectKey}/jobs/${input.jobID}`))
           if (job.workspace?.directory !== input.workspaceDirectory ||
               job.executionRef?.runID !== input.runID || !job.cancellation ||
               (job.capacity && !await this.options.capacity.heartbeat({
@@ -170,21 +150,6 @@ export class ServerBackendsProvider implements BackendsProvider {
       workspace,
       publisher,
       delivery: new GitHubDelivery(client, state.repository),
-      refreshCanonicalAgents: () => this.options.ctx.agent.reload(),
-      prepareCanonicalContext: async ({ jobID, directory, context, capacity }) => {
-        if (await trust.configSnapshot(directory, context.configHash) !== context.configHash) {
-          throw new WorkspacePreparationError("execution_preflight", "Worktree executable policy differs from canonical OpenCode configuration before location activation")
-        }
-        await this.options.bridge.ensureLocation(directory)
-        const deadline = Date.now() + 10_000
-        const readyKey = trustedAgentsReadyKey(this.options.projectKey, jobID)
-        while (await this.options.kv.get(readyKey) !== capacity.token) {
-          if (Date.now() >= deadline) {
-            throw new WorkspacePreparationError("execution_preflight", "OpenCode has not installed the canonical agent definitions at the assigned location", true)
-          }
-          await new Promise((resolve) => setTimeout(resolve, 200))
-        }
-      },
     }
   }
 }

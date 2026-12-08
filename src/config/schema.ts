@@ -35,9 +35,9 @@ export const StatusLabelsSchema = z
   })
   .strict()
 
-const CurrentConfig = z
+export const TaskfeedConfigSchema = z
   .object({
-    version: z.union([z.literal(1), z.literal(2)]),
+    version: z.literal(3),
     source: z
       .object({
         repository: z.union([z.literal("auto"), Repository]).default("auto"),
@@ -75,10 +75,6 @@ const CurrentConfig = z
     workspace: z
       .object({
         base_branch: Ref.optional(),
-        /**
-         * Explicit opt-in for repositories without a remote. Remote-backed is
-         * the default so losing the remote cannot silently downgrade freshness.
-         */
         local_only: z.boolean().default(false),
       })
       .strict()
@@ -87,28 +83,24 @@ const CurrentConfig = z
       .object({
         max_attempts: z.number().int().min(1).max(10).default(2),
         max_feedback_iterations: z.number().int().min(1).max(20).default(3),
-        native_execution_timeout_seconds: z.number().int().min(60).max(7 * 24 * 60 * 60).default(4 * 60 * 60),
+        execution_timeout_seconds: z.number().int().min(60).max(7 * 24 * 60 * 60).default(4 * 60 * 60),
         retry_backoff_seconds: z.number().int().min(1).max(3_600).default(30),
       })
       .strict()
       .default({
         max_attempts: 2,
         max_feedback_iterations: 3,
-        native_execution_timeout_seconds: 4 * 60 * 60,
+        execution_timeout_seconds: 4 * 60 * 60,
         retry_backoff_seconds: 30,
       }),
     approvals: z
       .object({
+        mode: z.enum(["human", "autonomous"]).default("human"),
         authorized_users: z.array(Login).max(100).default([]),
-        /** Who may apply the ready label. Defaults to authorized_users. */
         enqueue_users: z.array(Login).max(100).optional(),
       })
       .strict()
-      .default({ authorized_users: [] }),
-    delivery: z.object({
-      mode: z.enum(["manual", "autonomous"]).default("manual"),
-      reviewer: z.string().min(1).max(100).optional(),
-    }).strict().default({ mode: "manual" }),
+      .default({ mode: "human", authorized_users: [] }),
     publication: z
       .object({
         enabled: z.boolean().default(false),
@@ -116,40 +108,50 @@ const CurrentConfig = z
         base_branch: Ref.optional(),
         draft_pull_request: z.boolean().default(false),
         branch_prefix: BranchPrefix.default("taskfeed/"),
-        protected_paths: z
-          .array(z.string().min(1).max(300))
-          .max(200)
-          .default([]),
-        generated_artifacts: z
-          .array(z.string().min(1).max(300))
-          .max(200)
-          .default([]),
+        protected_paths: z.array(z.string().min(1).max(300)).max(200).default([]),
+        generated_artifacts: z.array(z.string().min(1).max(300)).max(200).default([]),
         max_file_bytes: z.number().int().min(1_024).max(100 * 1024 * 1024).optional(),
-        secret_exceptions: z.array(z.object({
-          path: z.string().min(1).max(1024).refine((value) =>
-            !/[\\\x00-\x1f]/u.test(value) && value.split("/").every((part) => part && part !== "." && part !== "..")),
-          blob_sha: z.string().regex(/^[0-9a-f]{40}$/u),
-          rule: z.string().regex(/^@secretlint\/secretlint-rule-[a-z0-9-]+$/u),
-          line: z.number().int().positive(),
-          reason: z.string().trim().min(1).max(300),
-        }).strict()).max(100).default([]),
+        secret_exceptions: z
+          .array(
+            z
+              .object({
+                path: z.string().min(1).max(1024).refine((value) =>
+                  !/[\\\x00-\x1f]/u.test(value) && value.split("/").every((part) => part && part !== "." && part !== "..")),
+                blob_sha: z.string().regex(/^[0-9a-f]{40}$/u),
+                rule: z.string().regex(/^@secretlint\/secretlint-rule-[a-z0-9-]+$/u),
+                line: z.number().int().positive(),
+                reason: z.string().trim().min(1).max(300),
+              })
+              .strict(),
+          )
+          .max(100)
+          .default([]),
       })
       .strict()
       .default({
-        secret_exceptions: [],
         enabled: false,
         remote: "origin",
         draft_pull_request: false,
         branch_prefix: "taskfeed/",
         protected_paths: [],
         generated_artifacts: [],
+        secret_exceptions: [],
       }),
+    delivery: z
+      .object({
+        mode: z.enum(["manual", "autonomous"]).default("manual"),
+        integration_agent: z.string().min(1).max(100).optional(),
+      })
+      .strict()
+      .default({ mode: "manual" }),
   })
   .strict()
   .superRefine((value, context) => {
     const trigger = new Set(value.source.labels)
     for (const [name, label] of Object.entries(value.source.status_labels)) {
-      if (trigger.has(label)) context.addIssue({ code: "custom", path: ["source", "status_labels", name], message: `status label "${label}" is also a trigger label` })
+      if (trigger.has(label)) {
+        context.addIssue({ code: "custom", path: ["source", "status_labels", name], message: `status label "${label}" is also a trigger label` })
+      }
     }
     const statuses = Object.values(value.source.status_labels)
     if (new Set(statuses).size !== statuses.length) {
@@ -163,16 +165,46 @@ const CurrentConfig = z
         message: "configure at least one enqueue user; a ready label alone is never sufficient authorization",
       })
     }
-    if (value.publication.enabled && value.delivery.mode === "manual" && value.approvals.authorized_users.length === 0) {
+    if (value.publication.enabled && value.approvals.mode === "human" && value.approvals.authorized_users.length === 0) {
       context.addIssue({
         code: "custom",
         path: ["approvals", "authorized_users"],
-        message: "manual publication requires at least one authorized approval user",
+        message: "human approval requires at least one authorized user",
       })
     }
-    if (value.delivery.mode === "autonomous" && (!value.publication.enabled || !value.delivery.reviewer ||
-        (value.execution.type === "agent" && value.execution.name === value.delivery.reviewer))) {
-      context.addIssue({ code: "custom", path: ["delivery"], message: "autonomous delivery requires publication and a distinct OpenCode reviewer" })
+    if (value.approvals.mode === "autonomous") {
+      if (!value.publication.enabled) {
+        context.addIssue({ code: "custom", path: ["approvals", "mode"], message: "autonomous approval requires publication" })
+      }
+      if (!value.delivery.integration_agent) {
+        context.addIssue({
+          code: "custom",
+          path: ["delivery", "integration_agent"],
+          message: "autonomous approval requires the configured integration agent",
+        })
+      }
+    }
+    if (value.delivery.mode === "autonomous" && !value.publication.enabled) {
+      context.addIssue({ code: "custom", path: ["delivery", "mode"], message: "autonomous delivery requires publication" })
+    }
+    if (value.delivery.integration_agent) {
+      if (!value.publication.enabled) {
+        context.addIssue({ code: "custom", path: ["delivery", "integration_agent"], message: "the integration agent requires publication" })
+      }
+      if (value.approvals.mode === "human" && value.delivery.mode === "manual") {
+        context.addIssue({
+          code: "custom",
+          path: ["delivery", "integration_agent"],
+          message: "the integration agent is unused when approval and delivery are not autonomous",
+        })
+      }
+      if (value.execution.type === "agent" && value.execution.name === value.delivery.integration_agent) {
+        context.addIssue({
+          code: "custom",
+          path: ["delivery", "integration_agent"],
+          message: "the integration agent must be distinct from the execution agent",
+        })
+      }
     }
     if (value.workspace.local_only && value.publication.enabled) {
       context.addIssue({
@@ -189,31 +221,6 @@ const CurrentConfig = z
       })
     }
   })
-
-export const TaskfeedConfigSchema = z.preprocess((input) => {
-  if (!input || typeof input !== "object" || Array.isArray(input) || !("version" in input) || input.version !== 1) return input
-  const config: Record<string, unknown> = { ...input }
-  const fields = [
-    ["source", "type", "github"], ["workspace", "isolation", "worktree"],
-    ["approvals", "provider", "github"], ["publication", "provider", "github"],
-  ] as const
-  for (const [section, key, legacy] of fields) {
-    const value = config[section]
-    if (!value || typeof value !== "object" || Array.isArray(value)) continue
-    const object: Record<string, unknown> = { ...value }
-    if (object[key] === legacy) delete object[key]
-    config[section] = object
-  }
-  if (config.limits && typeof config.limits === "object" && !Array.isArray(config.limits)) {
-    const limits: Record<string, unknown> = { ...config.limits }
-    if (Object.hasOwn(limits, "execution_timeout_seconds") && !Object.hasOwn(limits, "native_execution_timeout_seconds")) {
-      limits.native_execution_timeout_seconds = limits.execution_timeout_seconds
-      delete limits.execution_timeout_seconds
-    }
-    config.limits = limits
-  }
-  return config
-}, CurrentConfig)
 
 export type TaskfeedConfig = z.infer<typeof TaskfeedConfigSchema>
 export type PublicationConfig = TaskfeedConfig["publication"]

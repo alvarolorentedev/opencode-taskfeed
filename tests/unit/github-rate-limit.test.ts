@@ -3,8 +3,8 @@ import os from "node:os"
 import path from "node:path"
 import { afterEach, describe, expect, it } from "vitest"
 import { GitHubRateLimitStore } from "../../src/storage/github-rate-limit.js"
-import { GitHubClient, GitHubError } from "../../src/sources/github/client.js"
-import type { CommandOptions, CommandResult, CommandRunner } from "../../src/util/process.js"
+import { GitHubClient, GitHubError, type GitHubTransport } from "../../src/sources/github/client.js"
+import type { CommandResult, CommandRunner } from "../../src/util/process.js"
 
 const roots: string[] = []
 
@@ -18,22 +18,44 @@ afterEach(async () => {
   await Promise.all(roots.splice(0).map((root) => rm(root, { recursive: true, force: true })))
 })
 
-class ResponseRunner implements CommandRunner {
-  readonly calls: string[][] = []
+class NoToolRunner implements CommandRunner {
+  async run(command: string, args: readonly string[]): Promise<CommandResult> {
+    return { command, args, exitCode: 1, stdout: "", stderr: "not used" }
+  }
+}
 
-  constructor(private readonly responses: Array<{ stdout: string; exitCode?: number; stderr?: string }>) {}
+function httpError(status: number, headers: Record<string, string>, message: string): Error {
+  return Object.assign(new Error(message), { status, response: { headers } })
+}
 
-  async run(command: string, args: readonly string[], _options?: CommandOptions): Promise<CommandResult> {
-    this.calls.push([command, ...args])
-    const response = this.responses.shift() ?? { stdout: "{}" }
+class ResponseTransport implements GitHubTransport {
+  readonly requests: Array<{ method: string; endpoint: string }> = []
+  constructor(private readonly responses: Array<{
+    data?: unknown
+    headers?: Record<string, string>
+    status?: number
+    error?: Error
+  }>) {}
+  async request<T>(input: { method: string; endpoint: string }): Promise<{ data: T; headers: Record<string, string>; status: number }> {
+    this.requests.push({ method: input.method, endpoint: input.endpoint })
+    const response = this.responses.shift() ?? { data: {} }
+    if (response.error) throw response.error
     return {
-      command,
-      args,
-      exitCode: response.exitCode ?? 0,
-      stdout: response.stdout,
-      stderr: response.stderr ?? "",
+      data: response.data as T,
+      headers: response.headers ?? {},
+      status: response.status ?? 200,
     }
   }
+}
+
+function clientFor(store: GitHubRateLimitStore, transport: GitHubTransport): GitHubClient {
+  return new GitHubClient({
+    runner: new NoToolRunner(),
+    cwd: "/tmp",
+    repository: "owner/repo",
+    rateLimit: store,
+    transport,
+  })
 }
 
 describe("shared GitHub rate-limit coordination", () => {
@@ -46,7 +68,6 @@ describe("shared GitHub rate-limit coordination", () => {
     await first.reserve("one/repo", "GET issues", "core", true, false, false)
     await first.recordResponse("core", { limit: 5_000, remaining: 0, used: 5_000, resetAt, resource: "core" })
 
-    // A second instance represents a different project or OpenCode process.
     const restarted = new GitHubRateLimitStore("github.com", file, () => now, 0)
     await expect(restarted.reserve("two/repo", "GET issues", "core", true, false, false)).resolves.toMatchObject({ retryAt: resetAt })
     await expect(restarted.reserve("two/repo", "graphql", "graphql", true, false, false)).resolves.toEqual({})
@@ -67,20 +88,20 @@ describe("shared GitHub rate-limit coordination", () => {
     const file = await statePath()
     const store = new GitHubRateLimitStore("github.com", file, () => now, 0)
     const resetSeconds = Math.ceil((now + 10_000) / 1_000)
-    const runner = new ResponseRunner([
-      { stdout: `HTTP/2 200 OK\r\nx-ratelimit-limit: 5000\r\nx-ratelimit-remaining: 0\r\nx-ratelimit-used: 5000\r\nx-ratelimit-reset: ${resetSeconds}\r\nx-ratelimit-resource: core\r\n\r\n[]` },
-      { stdout: "[]" },
+    const transport = new ResponseTransport([
+      { data: [], headers: { "x-ratelimit-limit": "5000", "x-ratelimit-remaining": "0", "x-ratelimit-used": "5000", "x-ratelimit-reset": String(resetSeconds), "x-ratelimit-resource": "core" } },
+      { data: [] },
     ])
-    const client = new GitHubClient({ runner, cwd: "/tmp", repository: "owner/repo", rateLimit: store })
+    const client = clientFor(store, transport)
 
     await expect(client.api("repos/owner/repo/issues")).resolves.toEqual([])
-    expect(runner.calls[0]).toContain("--include")
+    expect(transport.requests).toHaveLength(1)
     await expect(client.api("repos/owner/repo/issues")).rejects.toMatchObject({ code: "rate_limit" })
-    expect(runner.calls).toHaveLength(1)
+    expect(transport.requests).toHaveLength(1)
 
     now = resetSeconds * 1_000 + 1
     await expect(client.api("repos/owner/repo/issues")).resolves.toEqual([])
-    expect(runner.calls).toHaveLength(2)
+    expect(transport.requests).toHaveLength(2)
     const diagnostics = await client.diagnostics()
     expect(diagnostics.repositories["owner/repo"]?.["GET repos/owner/repo/issues"]?.knownRequests).toBe(2)
     expect(diagnostics.resources.core?.remaining).toBe(0)
@@ -90,12 +111,13 @@ describe("shared GitHub rate-limit coordination", () => {
     const now = 1_800_000_000_000
     const file = await statePath()
     const store = new GitHubRateLimitStore("github.com", file, () => now, 0)
-    const runner = new ResponseRunner([{
-      stdout: "HTTP/2 200 OK\r\nx-ratelimit-limit: 5000\r\nx-ratelimit-remaining: 4999\r\nx-ratelimit-used: 1\r\nx-ratelimit-reset: 1800003600\r\nx-ratelimit-resource: graphql\r\n\r\n{\"data\":{\"viewer\":{\"login\":\"taskfeed\"}}}",
+    const transport = new ResponseTransport([{
+      data: { data: { viewer: { login: "taskfeed" } } },
+      headers: { "x-ratelimit-limit": "5000", "x-ratelimit-remaining": "4999", "x-ratelimit-used": "1", "x-ratelimit-reset": "1800003600", "x-ratelimit-resource": "graphql" },
     }])
-    const client = new GitHubClient({ runner, cwd: "/tmp", repository: "owner/repo", rateLimit: store })
+    const client = clientFor(store, transport)
 
-    await expect(client.gh(["api", "graphql", "-f", "query=query { viewer { login } }"]))
+    await expect(client.api("graphql", { method: "POST", body: { query: "query { viewer { login } }" } }))
       .resolves.toEqual({ data: { viewer: { login: "taskfeed" } } })
     const diagnostics = await client.diagnostics()
     expect(diagnostics.resources.graphql).toMatchObject({ remaining: 4_999, knownRequests: 1 })
@@ -106,11 +128,10 @@ describe("shared GitHub rate-limit coordination", () => {
     const now = 1_800_000_000_000
     const file = await statePath()
     const store = new GitHubRateLimitStore("github.com", file, () => now, 0)
-    const runner = new ResponseRunner([{
-      stdout: "HTTP/2 429 Too Many Requests\r\nretry-after: 8\r\nx-ratelimit-resource: core\r\n\r\n{\"message\":\"You have exceeded a secondary rate limit\"}",
-      exitCode: 1,
+    const transport = new ResponseTransport([{
+      error: httpError(429, { "retry-after": "8", "x-ratelimit-resource": "core" }, "You have exceeded a secondary rate limit"),
     }])
-    const client = new GitHubClient({ runner, cwd: "/tmp", repository: "owner/repo", rateLimit: store })
+    const client = clientFor(store, transport)
 
     let failure: unknown
     try {
@@ -131,26 +152,22 @@ describe("shared GitHub rate-limit coordination", () => {
     const now = Date.now()
     const file = await statePath()
     const store = new GitHubRateLimitStore("github.com", file, () => now, 0)
-    const runner = new ResponseRunner([{
-      stdout: "HTTP/2 403 Forbidden\r\nx-ratelimit-remaining: 0\r\nx-ratelimit-resource: core\r\n\r\n{\"message\":\"Resource not accessible by integration\"}",
-      exitCode: 1,
+    const transport = new ResponseTransport([{
+      error: httpError(403, { "x-ratelimit-remaining": "0", "x-ratelimit-resource": "core" }, "Resource not accessible by integration"),
     }])
-    const client = new GitHubClient({ runner, cwd: "/tmp", repository: "owner/repo", rateLimit: store })
+    const client = clientFor(store, transport)
 
     await expect(client.api("repos/owner/repo/issues")).rejects.toMatchObject({ code: "forbidden", retryable: false })
     await expect(client.assertAvailable()).resolves.toBeUndefined()
-    expect(runner.calls).toHaveLength(1)
+    expect(transport.requests).toHaveLength(1)
   })
 
   it("coordinates transient server failures across REST and GraphQL, then recovers", async () => {
     let now = 1_800_000_000_000
     const file = await statePath()
     const store = new GitHubRateLimitStore("github.com", file, () => now, 0)
-    const runner = new ResponseRunner([{
-      stdout: "HTTP/2 502 Bad Gateway\r\n\r\n{\"message\":\"temporary outage\"}",
-      exitCode: 1,
-    }])
-    const client = new GitHubClient({ runner, cwd: "/tmp", repository: "owner/repo", rateLimit: store })
+    const transport = new ResponseTransport([{ error: httpError(502, {}, "temporary outage") }])
+    const client = clientFor(store, transport)
     let failure: unknown
     try {
       await client.api("repos/owner/repo/issues")

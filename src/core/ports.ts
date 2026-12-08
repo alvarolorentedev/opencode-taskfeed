@@ -11,7 +11,6 @@ import type {
   IssueContext,
   IssueTask,
   LinkedPullRequest,
-  PolicyFiles,
   PublicationResult,
   RemoteSourceStatus,
   PublishedComment,
@@ -20,7 +19,7 @@ import type {
   WorkspacePlan,
 } from "./types.js"
 
-/** A provider failure proven to happen before session creation or prompt submission. */
+/** A provider failure proven to happen before any execution side effect. */
 export class PreAdmissionError extends Error {
   readonly transient: boolean
 
@@ -29,6 +28,81 @@ export class PreAdmissionError extends Error {
     this.name = "PreAdmissionError"
     this.transient = options?.transient ?? false
   }
+}
+
+/** The provider may have created an execution or submitted work. */
+export class ExecutionAdmissionError extends Error {
+  constructor(
+    message: string,
+    readonly handle: ExecutionHandle | undefined,
+    options?: { cause?: unknown },
+  ) {
+    super(message, options)
+    this.name = "ExecutionAdmissionError"
+  }
+}
+
+export interface ExecutionHandle {
+  readonly sessionID?: string
+  readonly runID?: string
+  readonly runRevision?: number
+  readonly promptMessageID?: string
+  readonly rootSessionID?: string
+}
+
+export type ExecutionRecovery =
+  | { readonly kind: "found"; readonly handle: ExecutionHandle }
+  | { readonly kind: "not_admitted"; readonly evidence?: string }
+  | { readonly kind: "unknown"; readonly message: string; readonly handle?: ExecutionHandle }
+
+export interface ExecutionInspectionInput {
+  readonly jobID: string
+  readonly attempt?: number
+  readonly rootSessionID?: string
+  readonly sessionID?: string
+  readonly runID?: string
+  readonly workspaceDirectory?: string
+}
+
+export interface Executor {
+  readonly mode: ExecutionMode["type"]
+  /** Validates a new execution and returns the context to pin for it. */
+  validate(input: { name: string; canonicalDirectory: string }): Promise<ExecutionContext | undefined>
+  /** Creates and admits an execution. Returns only after admission. */
+  start(input: {
+    jobID: string
+    task: IssueTask
+    workspace: Workspace
+    execution: ExecutionMode
+    prompt: string
+    attempt: number
+    requestID: string
+    context?: ExecutionContext
+    readOnly?: boolean
+    verifyAdmission?: () => Promise<void>
+  }): Promise<ExecutionHandle>
+  inspect(input: ExecutionInspectionInput & { promptMessageID?: string }): Promise<ExecutionObservation>
+  /** Continues the same job with review feedback. */
+  continue?(input: {
+    jobID: string
+    task: IssueTask
+    workspace: Workspace
+    execution: ExecutionMode
+    sessionID?: string
+    runID?: string
+    prompt: string
+    requestID: string
+    attempt: number
+    context?: ExecutionContext
+    verifyAdmission?: () => Promise<void>
+  }): Promise<ExecutionHandle>
+  cancel(input: ExecutionInspectionInput): Promise<{ confirmed: boolean; observation?: ExecutionObservation }>
+  recover(input: {
+    jobID: string
+    workspace: Workspace
+    attempt: number
+    requestID: string
+  }): Promise<ExecutionRecovery>
 }
 
 export type WorkspacePreparationCode =
@@ -64,14 +138,11 @@ export interface ReadyListing {
   readonly skipped: readonly { number: number; reason: string }[]
 }
 
-/** Why a job's issue comments are being read, so adapters and tests can tell
- *  approval decisions apart from remote-control commands. */
 export type DecisionReadPurpose = "approval" | "control"
 
 export type DependencyIssueState = "open" | "closed" | "missing" | "invalid"
 export type DependencyIssueStateReason = "completed" | "not_planned" | "duplicate" | "reopened" | "unknown" | null
 
-/** A fresh, same-repository snapshot used only for dependency eligibility. */
 export interface DependencyIssueSnapshot {
   readonly repository: string
   readonly number: number
@@ -80,7 +151,6 @@ export interface DependencyIssueSnapshot {
   readonly body: string
 }
 
-/** The bounded read surface dependency evaluation needs. */
 export interface DependencySource {
   getDependencyIssue(repository: string, issueNumber: number, signal?: AbortSignal): Promise<DependencyIssueSnapshot>
   listLinkedPullRequests(repository: string, issueNumber: number, signal?: AbortSignal): Promise<readonly LinkedPullRequest[]>
@@ -131,112 +201,28 @@ export interface WorkspaceState {
   readonly trackedDirtyFiles?: readonly string[]
 }
 
+export interface PreservedIntegration {
+  readonly baseSHA: string
+  readonly candidateSHA: string
+}
+
 export interface WorkspaceProvider {
   prepare(input: {
     jobID: string
     issueNumber: number
     title: string
-    /** Explicit configured base; omitted means the configured remote's default. */
     baseBranch?: string
-    /** Persisted plan from an interrupted preparation; never recalculated. */
     plan?: WorkspacePlan
-    /** Persists the plan before the first worktree side effect. */
     onPlan?: (plan: WorkspacePlan) => Promise<void>
   }): Promise<Workspace>
-  state(workspace: Workspace, workflowPolicy?: PolicyFiles): Promise<WorkspaceState>
-  workflowPolicy?(): Promise<PolicyFiles>
-  installWorkflowPolicy?(workspace: Workspace, previous: PolicyFiles | undefined, expected: PolicyFiles): Promise<void>
+  state(workspace: Workspace): Promise<WorkspaceState>
   candidateSHA?(workspace: Workspace): Promise<string | undefined>
-  integrateBase?(workspace: Workspace, headSHA: string, baseBranch: string, baseSHA: string): Promise<string>
-  restore?(workspace: Workspace, reviewedSHA: string): Promise<Workspace>
+  /**
+   * Proves that HEAD is exactly a clean merge of the approved candidate and the
+   * current target branch. No general history inspection.
+   */
+  verifyCleanBaseMerge?(workspace: Workspace, candidateSHA: string, baseBranch: string): Promise<PreservedIntegration | undefined>
   cleanup(workspace: Workspace): Promise<void>
-}
-
-export interface ExecutionStart {
-  readonly sessionID?: string
-  readonly runID?: string
-  readonly runRevision?: number
-  readonly promptMessageID?: string
-  readonly rootSessionID?: string
-}
-
-export interface ExecutionInspectionInput {
-  readonly jobID: string
-  readonly attempt?: number
-  readonly rootSessionID?: string
-  readonly sessionID?: string
-  readonly runID?: string
-  readonly workspaceDirectory?: string
-}
-
-export interface OrphanRecoveryEvidence {
-  /** Session the provider explicitly reported as not found. */
-  readonly missingSessionID: string
-  /** Other sessions for the exact job, attempt and worktree that were inspected. */
-  readonly inspectedSessionIDs: readonly string[]
-}
-
-export interface Executor {
-  readonly mode: ExecutionMode["type"]
-  validate(input: { name: string; canonicalDirectory: string }): Promise<void>
-  captureContext?(name: string): ExecutionContext | undefined
-  forContext?(context: ExecutionContext, name: string): Executor
-  start(input: {
-    jobID: string
-    task: IssueTask
-    workspace: Workspace
-    prompt: string
-    idempotencyKey: string
-    execution: ExecutionMode
-    attempt: number
-    requestID?: string
-    objective?: string
-    readOnlyReview?: true
-    verifyAdmission?: () => Promise<void>
-  }): Promise<ExecutionStart>
-  /** Native execution creates a session first, then admits its prompt. */
-  submit?(input: {
-    jobID: string
-    task: IssueTask
-    workspace: Workspace
-    sessionID?: string
-    prompt: string
-    requestID: string
-    attempt: number
-    verifyAdmission?: () => Promise<void>
-  }): Promise<{ promptMessageID?: string }>
-  inspect(input: ExecutionInspectionInput & { promptMessageID?: string }): Promise<ExecutionObservation>
-  respond(input: {
-    jobID: string
-    task: IssueTask
-    sessionID?: string
-    runID?: string
-    workspaceDirectory: string
-    gate: Gate
-    decision: { kind: "approved" | "changes_requested" | "outcome"; outcome?: string; feedback: string }
-    requestID: string
-    attempt: number
-    verifyAdmission?: () => Promise<void>
-  }): Promise<ExecutionStart>
-  cancel(input: ExecutionInspectionInput): Promise<{ confirmed: boolean; observation?: ExecutionObservation }>
-  recover?(input: {
-    jobID: string
-    workspace: Workspace
-    attempt: number
-    rework?: { requestID: string; objective: string }
-  }): Promise<ExecutionStart | undefined>
-  /** Explicit developer override for a session the provider confirms no longer exists. */
-  inspectOrphan?(input: {
-    jobID: string
-    sessionID: string
-    workspace: Workspace
-    attempt: number
-  }): Promise<OrphanRecoveryEvidence>
-  pause?(input: ExecutionInspectionInput): Promise<void>
-  resume?(input: ExecutionInspectionInput & {
-    interruptedRevision?: number
-    verifyAdmission?: () => Promise<void>
-  }): Promise<void>
 }
 
 export interface PublicationInput {
@@ -247,14 +233,12 @@ export interface PublicationInput {
   readonly issueURL: string
   readonly branch: string
   readonly baseSHA: string
-  /** Selected base branch name; omitted only for jobs recorded before it existed. */
   readonly baseBranch?: string
   readonly headSHA: string
   readonly workspace: Workspace
   readonly summary: string
   readonly evidence: readonly ExecutionEvidence[]
   readonly existingPullRequest?: { number: number; url: string; headSHA: string }
-  readonly preserveExistingPullRequestBody?: boolean
 }
 
 export interface DeliveryArtifact {

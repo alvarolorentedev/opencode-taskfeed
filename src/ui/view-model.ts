@@ -43,15 +43,15 @@ function countsFor(overview: ProjectOverview | null): ProjectCounts {
     queued: overview.counts.discovered + overview.counts.queued,
     running: overview.counts.starting + overview.counts.running,
     review: overview.counts.awaiting_approval,
-    intervention: overview.counts.blocked + overview.counts.paused,
+    intervention: overview.counts.blocked,
     completed: overview.counts.completed,
   }
 }
 
 function attentionRank(status: AttentionJob["status"]): number {
   if (status === "blocked") return 0
-  if (status === "paused") return 1
-  if (status === "awaiting_approval") return 2
+  if (status === "awaiting_approval") return 1
+  if (status === "integrating") return 2
   return 3
 }
 

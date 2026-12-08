@@ -1,5 +1,5 @@
 import type { ExecutionEvidence, Gate, Job } from "./types.js"
-import { approvalCommand, changesCommand, outcomeCommand } from "./approval.js"
+import { approvalCommand, changesCommand } from "./approval.js"
 
 function quote(value: string, max = 6_000): string {
   return value.trim().slice(0, max) || "No summary was supplied."
@@ -21,36 +21,6 @@ export function resultMarker(jobID: string): string {
   return `<!-- taskfeed:result:${jobID} -->`
 }
 
-export function artifactMarker(gateID: string): string {
-  return `<!-- taskfeed:artifact:${gateID} -->`
-}
-
-export function contentArtifactBody(input: {
-  job: Job
-  gate: Gate
-  content: string
-}): string {
-  const { job, gate } = input
-  return [
-    `## Taskfeed content review for #${job.task.issueNumber}`,
-    "",
-    `**${job.task.title}**`,
-    "",
-    `- Gate: \`${gate.id}\``,
-    `- Revision: \`${gate.revision}\``,
-    ...(gate.runID ? [`- Run: \`${gate.runID}\``] : []),
-    "",
-    "<taskfeed-artifact>",
-    input.content,
-    "</taskfeed-artifact>",
-  ].join("\n")
-}
-
-export function extractContentArtifact(body: string): string | undefined {
-  const match = /<taskfeed-artifact>\n([\s\S]*?)\n<\/taskfeed-artifact>/u.exec(body)
-  return match?.[1]
-}
-
 export function gateComment(input: {
   job: Job
   gate: Gate
@@ -58,19 +28,6 @@ export function gateComment(input: {
   evidence: readonly ExecutionEvidence[]
 }): string {
   const { job, gate } = input
-  const commands =
-    gate.kind === "native_review"
-      ? [
-          "```text",
-          approvalCommand(gate.id, gate.revision),
-          "```",
-          "",
-          "Request a rework:",
-          "```text",
-          changesCommand(gate.id, gate.revision),
-          "```",
-        ]
-      : workflowCommands(gate)
   return [
     `## Taskfeed review requested for #${job.task.issueNumber}`,
     "",
@@ -78,19 +35,8 @@ export function gateComment(input: {
     "",
     `- Execution: ${job.execution.type} \`${job.execution.name}\``,
     ...(job.workspace ? [`- Branch: \`${job.workspace.branch}\``] : []),
-    ...(gate.artifact?.type === "content"
-      ? [
-          `- Content review artifact: ${gate.artifact.url ?? "publishing"}`,
-          `- Content digest: \`${gate.artifact.contentHash}\``,
-        ]
-      : gate.pullRequestURL
-        ? [`- Pull request: ${gate.pullRequestURL}`]
-        : ["- Remote review artifact: **unavailable**"]),
-    ...(gate.remoteHeadSHA
-      ? [`- Reviewed commit: \`${gate.remoteHeadSHA}\``]
-      : gate.commitSHA
-        ? [`- Worktree commit: \`${gate.commitSHA}\``]
-        : []),
+    ...(gate.pullRequestURL ? [`- Pull request: ${gate.pullRequestURL}`] : []),
+    ...(gate.remoteHeadSHA ? [`- Reviewed commit: \`${gate.remoteHeadSHA}\``] : []),
     "",
     "### Summary",
     "",
@@ -102,32 +48,17 @@ export function gateComment(input: {
     "",
     "### Decision",
     "",
-    ...commands,
+    "```text",
+    approvalCommand(gate.id, gate.revision),
+    "```",
+    "",
+    "Request a rework:",
+    "```text",
+    changesCommand(gate.id, gate.revision),
+    "```",
     "",
     "Only configured Taskfeed approvers can decide this gate. Stale revisions, edited/replayed commands and unauthorized users are rejected.",
-    "Taskfeed does not merge or deploy.",
   ].join("\n")
-}
-
-function workflowCommands(gate: Gate): string[] {
-  const outcomes = gate.outcomes ?? []
-  const lines: string[] = []
-  if (outcomes.includes("approved")) {
-    lines.push("```text", approvalCommand(gate.id, gate.revision), "```", "")
-  }
-  if (outcomes.includes("changes_requested")) {
-    lines.push("Request changes:", "```text", changesCommand(gate.id, gate.revision), "```", "")
-  }
-  if (lines.length === 0) {
-    lines.push(
-      "This Flowgraph gate has no standard approved/changes_requested outcome. Use one of its declared outcomes:",
-      "```text",
-      outcomes.map((outcome) => outcomeCommand(gate.id, gate.revision, outcome)).join("\n") || "(none declared)",
-      "```",
-      "",
-    )
-  }
-  return lines
 }
 
 export function resultComment(input: {
@@ -141,12 +72,8 @@ export function resultComment(input: {
     "",
     `**${job.task.title}**`,
     "",
-    ...(job.gate?.pullRequestURL ? [`- Pull request: ${job.gate.pullRequestURL}`] : []),
-    ...(job.gate?.remoteHeadSHA
-      ? [`- Reviewed commit: \`${job.gate.remoteHeadSHA}\``]
-      : job.gate?.commitSHA
-        ? [`- Worktree commit: \`${job.gate.commitSHA}\``]
-        : []),
+    ...(job.publication?.pullRequestURL ? [`- Pull request: ${job.publication.pullRequestURL}`] : []),
+    ...(job.publication?.headSHA ? [`- Candidate commit: \`${job.publication.headSHA}\``] : []),
     ...(job.workspace ? [`- Branch: \`${job.workspace.branch}\``] : []),
     "",
     "### Result",
@@ -156,8 +83,6 @@ export function resultComment(input: {
     "### Evidence",
     "",
     evidenceLines(input.evidence),
-    "",
-    "Taskfeed does not merge or deploy. Any merge remains a human decision.",
   ].join("\n")
 }
 

@@ -96,10 +96,6 @@ async function worker(input: {
         input.calls.push("startRun")
         return { runID: "run_1", status: "running", revision: 1 }
       },
-      respondRun: async () => {
-        input.calls.push("respondRun")
-        return { run: { runID: "run_1", status: "running", revision: 2 } }
-      },
       cancelRun: async () => {
         input.calls.push("cancelRun")
         return { run: { runID: "run_1", status: "cancelled", revision: 2 } }
@@ -311,7 +307,7 @@ describe("Flowgraph worker lifecycle", () => {
       const queued = await request(kv, {
         id: scenario,
         ...(scenario === "attempt" ? { input: { workflowID: "wf", objective: "x", requestID: "tf:job_1:2" } } : {}),
-        ...(scenario === "run" ? { method: "respondRun", input: { runID: "other", requestID: "tf:job_1:1", expectedRevision: 1, outcome: "approved" } } : {}),
+        ...(scenario === "run" ? { method: "cancelRun", input: { runID: "other", requestID: "tf:job_1:1", expectedRevision: 1 } } : {}),
       })
       if (scenario === "capacity") {
         const slot = (await capacity.snapshot()).slots[0]!

@@ -48,6 +48,6 @@ The disposable GitHub test verified issue admission, authorized ready-label reco
 ## Remaining limits
 
 - OpenCode must activate the canonical location. Native clients can restore registered projects. An unattended headless server still depends on OpenCode location activation and disabling idle eviction.
-- A deleted Flowgraph run without usable public identity, an old unproven native admission, and an unavailable provider can retain capacity. Provider inspection or the explicit local legacy orphan procedure is required where automation lacks proof.
+- A deleted Flowgraph run without usable public identity, an unproven native admission, and an unavailable provider can retain capacity. Provider inspection is required where automation cannot prove inactivity; unknown admission blocks rather than starting a replacement.
 - An agent or workflow can decline to commit, or unrelated files can keep the worktree dirty. Taskfeed reports the publication blocker and preserves the files.
 - Live GitHub used a deterministic execution fixture. Real OpenCode used fixture GitHub responses and a mock model endpoint. A combined paid-provider run and mobile-client validation were outside the verified boundary.

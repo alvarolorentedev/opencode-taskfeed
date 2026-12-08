@@ -1,8 +1,10 @@
 import {
+  ExecutionAdmissionError,
   PreAdmissionError,
+  type ExecutionHandle,
   type ExecutionInspectionInput,
+  type ExecutionRecovery,
   type Executor,
-  type OrphanRecoveryEvidence,
 } from "../../core/ports.js"
 import type {
   ExecutionContext,
@@ -14,8 +16,7 @@ import type {
 } from "../../core/types.js"
 import type { Logger } from "../../util/logger.js"
 import type { NativeBridge, NativeMessage, NativeSession } from "./bridge.js"
-import { buildNativePrompt } from "./prompt.js"
-import { contextDigests, executionPluginDigests, policyDifferences, type TrustedContextProvider, type TrustedContextSnapshot } from "./trust.js"
+import { contextDigests, policyDifferences, type TrustedContextProvider, type TrustedContextSnapshot } from "./trust.js"
 
 const AGENT_READY_TIMEOUT_MS = 10_000
 
@@ -23,7 +24,7 @@ function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
 }
 
-function snapshotDifference(active: TrustedContextSnapshot, trusted: TrustedContextSnapshot): string[] {
+function snapshotDifference(active: TrustedContextSnapshot, trusted: ExecutionContext): string[] {
   const differences = policyDifferences(trusted, active)
   return [
     ...(differences.config ? ["executable OpenCode configuration"] : []),
@@ -34,7 +35,6 @@ function snapshotDifference(active: TrustedContextSnapshot, trusted: TrustedCont
 
 export class NativeExecutor implements Executor {
   readonly mode = "agent" as const
-  private trusted?: TrustedContextSnapshot
 
   constructor(
     private readonly bridge: NativeBridge,
@@ -42,103 +42,76 @@ export class NativeExecutor implements Executor {
     private readonly trust?: TrustedContextProvider,
   ) {}
 
-  async validate(input: { name: string; canonicalDirectory: string }): Promise<void> {
+  async validate(input: { name: string; canonicalDirectory: string }): Promise<ExecutionContext | undefined> {
     const agent = await this.bridge.validateAgent(input.name, input.canonicalDirectory)
-    if (this.trust) {
-      const snapshot = await this.trust.snapshot(input.canonicalDirectory)
-      if (!snapshot.agents[agent.id]) {
-        throw new Error(`Trusted canonical snapshot does not include agent "${agent.id}"`)
-      }
-      this.trusted = snapshot
+    if (!this.trust) return undefined
+    const snapshot = await this.trust.snapshot(input.canonicalDirectory)
+    if (!snapshot.agents[agent.id]) {
+      throw new Error(`Trusted canonical snapshot does not include agent "${agent.id}"`)
     }
-  }
-
-  captureContext(): ExecutionContext | undefined {
-    return this.trusted && contextDigests(this.trusted)
-  }
-
-  forContext(context: ExecutionContext): NativeExecutor {
-    const executor = new NativeExecutor(this.bridge, this.logger, this.trust)
-    executor.trusted = { ...context, plugins: executionPluginDigests(context.plugins) }
-    return executor
+    return contextDigests(snapshot)
   }
 
   async start(input: {
     jobID: string
     task: IssueTask
     workspace: Workspace
-    prompt: string
-    idempotencyKey: string
     execution: ExecutionMode
+    prompt: string
     attempt: number
-    readOnlyReview?: true
+    requestID: string
+    context?: ExecutionContext
+    readOnly?: boolean
     verifyAdmission?: () => Promise<void>
-  }): Promise<{ sessionID: string }> {
-    const trusted = this.trusted
+  }): Promise<ExecutionHandle> {
+    if (!input.prompt.trim()) throw new PreAdmissionError("native execution prompt is empty")
     try {
-      if (this.trust && trusted?.policyVersion !== 2) {
-        if (!trusted) throw new Error("Native execution has no canonical trusted configuration snapshot")
-        const worktreeConfig = await this.trust.configSnapshot(input.workspace.directory, trusted.configHash)
-        if (worktreeConfig !== trusted.configHash) {
-          throw new Error("Worktree executable policy differs from the canonical trusted configuration")
+      if (this.trust && input.context) {
+        const worktreeConfig = await this.trust.configSnapshot(input.workspace.directory, input.context.configHash)
+        if (worktreeConfig !== input.context.configHash) {
+          throw new Error("Worktree executable policy differs from the authorized execution context")
         }
       }
-      // A fresh worktree location starts with no resolved agents. Activate it and
-      // wait for the pinned canonical agent before any session is created.
       await this.bridge.ensureLocation(input.workspace.directory)
       await this.bridge.waitForAgent(input.execution.name, input.workspace.directory, AGENT_READY_TIMEOUT_MS)
-      if (this.trust && trusted && trusted.policyVersion !== 2) {
-        await this.waitForTrustedContext(input.workspace.directory, trusted)
-      }
+      if (this.trust && input.context) await this.waitForContext(input.workspace.directory, input.context)
       await input.verifyAdmission?.()
     } catch (error) {
       throw new PreAdmissionError(errorText(error), { cause: error })
     }
-    // From here on a provider-side session may exist; failures are ambiguous.
-    const session = await this.bridge.createSession({
-      jobID: input.jobID,
-      title: `Taskfeed #${input.task.number} ${input.task.title}`.slice(0, 200),
-      directory: input.workspace.directory,
-      agent: input.execution.name,
-      readOnlyReview: input.readOnlyReview,
-      attempt: input.attempt,
-    })
-    return { sessionID: session.id }
-  }
 
-  async submit(input: {
-    jobID: string
-    task: IssueTask
-    workspace: Workspace
-    sessionID?: string
-    prompt: string
-    requestID: string
-    attempt: number
-    verifyAdmission?: () => Promise<void>
-  }): Promise<{ promptMessageID?: string }> {
+    let session: NativeSession
     try {
-      if (!input.prompt.trim()) throw new Error("native execution prompt is empty")
-      if (!input.sessionID) throw new Error("native session reference is missing")
-      if (!input.requestID) throw new Error("native execution request ID is missing")
-      if (this.trust && this.trusted && this.trusted.policyVersion !== 2) {
-        await this.waitForTrustedContext(input.workspace.directory, this.trusted)
-      }
-      await input.verifyAdmission?.()
+      session = await this.bridge.createSession({
+        jobID: input.jobID,
+        title: `Taskfeed #${input.task.number} ${input.task.title}`.slice(0, 200),
+        directory: input.workspace.directory,
+        agent: input.execution.name,
+        readOnlyReview: input.readOnly ? true : undefined,
+        attempt: input.attempt,
+      })
     } catch (error) {
       throw new PreAdmissionError(errorText(error), { cause: error })
     }
-    const admitted = await this.bridge.prompt({
-      sessionID: input.sessionID,
-      text: input.prompt,
-      jobID: input.jobID,
-      attempt: input.attempt,
-      kind: "primary",
-      requestID: input.requestID,
-    })
-    return { promptMessageID: admitted.messageID }
+
+    const handle: ExecutionHandle = { sessionID: session.id }
+    try {
+      await input.verifyAdmission?.()
+      const admitted = await this.bridge.prompt({
+        sessionID: session.id,
+        text: input.prompt,
+        jobID: input.jobID,
+        attempt: input.attempt,
+        kind: "primary",
+        requestID: input.requestID,
+      })
+      return { ...handle, promptMessageID: admitted.messageID }
+    } catch (error) {
+      throw new ExecutionAdmissionError(errorText(error), handle, { cause: error })
+    }
   }
 
-  private async waitForTrustedContext(directory: string, trusted: TrustedContextSnapshot): Promise<void> {
+  private async waitForContext(directory: string, trusted: ExecutionContext): Promise<void> {
     const trust = this.trust
     if (!trust) return
     const deadline = Date.now() + AGENT_READY_TIMEOUT_MS
@@ -174,8 +147,13 @@ export class NativeExecutor implements Executor {
       return { state: "blocked", error: { code: "workspace_isolation_failed", message: "Native session belongs to a different Taskfeed job" } }
     }
     const allMessages = input.promptMessageID ? await this.bridge.messages(session.id) : undefined
-    const promptObserved = allMessages?.some((message) => message.id === input.promptMessageID)
-    const ref = { sessionID: session.id, ...(promptObserved === undefined ? {} : { promptObserved }) }
+    const promptObserved = input.promptMessageID
+      ? allMessages?.some((message) => message.id === input.promptMessageID)
+      : undefined
+    const ref = {
+      sessionID: session.id,
+      ...(promptObserved === undefined ? {} : { admitted: promptObserved }),
+    }
     const permissions = await this.bridge.permissions(input.sessionID)
     if (permissions.length > 0) {
       const first = permissions[0]!
@@ -214,7 +192,7 @@ export class NativeExecutor implements Executor {
     const promptIndex = input.promptMessageID
       ? messagesInSession.findIndex((message) => message.id === input.promptMessageID)
       : -1
-    if (input.promptMessageID && promptIndex < 0) return { state: "running", ...ref }
+    if (input.promptMessageID && promptIndex < 0) return { state: "waiting", ...ref }
     const messages = promptIndex >= 0 ? messagesInSession.slice(promptIndex + 1) : messagesInSession
     if (input.promptMessageID && session.outcome === "succeeded" &&
         !messages.some((message) => message.type === "assistant" || message.type === "idle")) {
@@ -239,7 +217,14 @@ export class NativeExecutor implements Executor {
       }
     }
     if (session.outcome === "interrupted") {
-      return { state: "interrupted", ...ref, summary: text, evidence, usage }
+      return {
+        state: "failed",
+        ...ref,
+        summary: text,
+        evidence,
+        usage,
+        error: { code: "interrupted", message: "Native session was interrupted" },
+      }
     }
     if (session.outcome === "failed") {
       return {
@@ -268,49 +253,45 @@ export class NativeExecutor implements Executor {
     }
   }
 
-  async respond(input: {
+  async continue(input: {
     jobID: string
     task: IssueTask
+    workspace: Workspace
     sessionID?: string
-    workspaceDirectory: string
-    gate: { id: string }
-    decision: { kind: "approved" | "changes_requested" | "outcome"; outcome?: string; feedback: string }
+    runID?: string
+    prompt: string
     requestID: string
     attempt: number
     verifyAdmission?: () => Promise<void>
-  }): Promise<{ sessionID: string; promptMessageID?: string }> {
+  }): Promise<ExecutionHandle> {
     if (!input.sessionID) throw new Error("native continuation requires an existing session")
-    if (input.decision.kind === "approved") {
-      return { sessionID: input.sessionID }
+    if (!input.prompt.trim()) throw new Error("native continuation prompt is empty")
+    const session = await this.bridge.getSession(input.sessionID)
+    if (!session || session.location.directory !== input.workspace.directory) {
+      throw new Error("The native session no longer matches the assigned worktree")
     }
-    const feedback = input.decision.feedback.trim()
-    if (!feedback) throw new Error("native changes request requires feedback")
-    const prompt = buildNativePrompt(input.task, { feedback, attempt: input.attempt })
+    const metadata = session.metadata?.taskfeed as { jobID?: string; attempt?: number } | undefined
+    if (metadata?.jobID && metadata.jobID !== input.jobID) {
+      throw new Error("The native session belongs to a different Taskfeed job")
+    }
     try {
-      const session = await this.bridge.getSession(input.sessionID)
-      if (!session || !this.ownsSession(session, input)) {
-        throw new Error("The native session no longer matches the recorded Taskfeed job and worktree")
-      }
-      if (this.trust && this.trusted?.policyVersion !== 2) {
-        if (!this.trusted) throw new Error("Native rework requires an authorized execution context")
-        if (await this.trust.configSnapshot(input.workspaceDirectory, this.trusted.configHash) !== this.trusted.configHash) {
-          throw new Error("Worktree executable policy differs from the authorized snapshot")
-        }
-        await this.waitForTrustedContext(input.workspaceDirectory, this.trusted)
-      }
       await input.verifyAdmission?.()
     } catch (error) {
       throw new PreAdmissionError(errorText(error), { cause: error })
     }
-    const admitted = await this.bridge.prompt({
-      sessionID: input.sessionID,
-      text: prompt,
-      jobID: input.jobID,
-      attempt: input.attempt,
-      kind: "rework",
-      requestID: input.requestID,
-    })
-    return { sessionID: input.sessionID, promptMessageID: admitted.messageID }
+    try {
+      const admitted = await this.bridge.prompt({
+        sessionID: input.sessionID,
+        text: input.prompt,
+        jobID: input.jobID,
+        attempt: input.attempt,
+        kind: "rework",
+        requestID: input.requestID,
+      })
+      return { sessionID: input.sessionID, promptMessageID: admitted.messageID }
+    } catch (error) {
+      throw new ExecutionAdmissionError(errorText(error), { sessionID: input.sessionID }, { cause: error })
+    }
   }
 
   async cancel(input: ExecutionInspectionInput): Promise<{ confirmed: boolean }> {
@@ -331,52 +312,24 @@ export class NativeExecutor implements Executor {
     jobID: string
     workspace: Workspace
     attempt: number
-  }): Promise<{ sessionID: string; promptMessageID?: string } | undefined> {
+    requestID: string
+  }): Promise<ExecutionRecovery> {
     const sessions = await this.bridge.findJobSessions(input.workspace.directory, input.jobID)
     const matching = this.matchingSessions(sessions, input)
     if (matching.length > 1) {
-      throw new Error("multiple native sessions match this Taskfeed attempt; refusing to guess")
+      return { kind: "unknown", message: "multiple native sessions match this Taskfeed attempt; refusing to guess" }
     }
     const session = matching[0]
-    if (!session) return undefined
+    if (!session) {
+      // Session absence after a possible admission is not proof that no work happened.
+      return { kind: "unknown", message: "No native session matches the admitted request; inactivity cannot be proven" }
+    }
     const messages = await this.bridge.messages(session.id)
     const prompt = this.taskfeedPrompt(messages, input.jobID, input.attempt)
-    return { sessionID: session.id, ...(prompt === undefined ? {} : { promptMessageID: prompt.id }) }
-  }
-
-  async inspectOrphan(input: {
-    jobID: string
-    sessionID: string
-    workspace: Workspace
-    attempt: number
-  }): Promise<OrphanRecoveryEvidence> {
-    // getSession returns undefined only for a confirmed SessionNotFoundError;
-    // connectivity and other inspection failures are thrown to the caller.
-    if (await this.bridge.getSession(input.sessionID)) {
-      throw new Error(`Native session ${input.sessionID} still exists; use normal recovery or cancellation`)
+    return {
+      kind: "found",
+      handle: { sessionID: session.id, ...(prompt === undefined ? {} : { promptMessageID: prompt.id }) },
     }
-    const sessions = this.matchingSessions(
-      await this.bridge.findJobSessions(input.workspace.directory, input.jobID),
-      input,
-    )
-    const inspectedSessionIDs: string[] = []
-    for (const session of sessions) {
-      inspectedSessionIDs.push(session.id)
-      const messages = await this.bridge.messages(session.id)
-      const prompt = this.taskfeedPrompt(messages, input.jobID, input.attempt)
-      const observation = await this.inspect({
-        jobID: input.jobID,
-        sessionID: session.id,
-        workspaceDirectory: input.workspace.directory,
-        ...(prompt === undefined ? {} : { promptMessageID: prompt.id }),
-      })
-      if (!this.orphanInactive(observation)) {
-        throw new Error(
-          `Native session ${session.id} still shows ${observation.state}; refusing orphan recovery while a discoverable execution may be active`,
-        )
-      }
-    }
-    return { missingSessionID: input.sessionID, inspectedSessionIDs }
   }
 
   private matchingSessions(
@@ -411,22 +364,6 @@ export class NativeExecutor implements Executor {
         ((metadata as Record<string, unknown>).kind === "primary" || (metadata as Record<string, unknown>).kind === "rework")
       )
     })
-  }
-
-  private orphanInactive(observation: ExecutionObservation): boolean {
-    if (
-      observation.state === "completed" ||
-      observation.state === "failed" ||
-      observation.state === "interrupted" ||
-      observation.state === "cancelled"
-    ) {
-      return true
-    }
-    // A session that disappeared during the search is no longer discoverable.
-    return (
-      observation.state === "blocked" &&
-      (observation.error?.code === "outcome_unknown" || observation.error?.code === "session_missing")
-    )
   }
 
   private hasAdmittedTaskfeedPrompt(messages: readonly NativeMessage[], jobID: string): boolean {

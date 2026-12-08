@@ -1,5 +1,5 @@
+import { Octokit } from "@octokit/rest"
 import type { CommandRunner } from "../../util/process.js"
-import { CommandFailure, jsonCommand, runRequired } from "../../util/process.js"
 import { redact } from "../../util/redact.js"
 import type { Logger } from "../../util/logger.js"
 import { GitHubRateLimitStore, type GitHubApiDiagnostics, type RateLimitHeaders } from "../../storage/github-rate-limit.js"
@@ -9,18 +9,23 @@ export class GitHubError extends Error {
   readonly code: "auth" | "rate_limit" | "not_found" | "forbidden" | "network" | "unknown"
   readonly retryAt?: number
 
-  constructor(
-    message: string,
-    code: GitHubError["code"],
-    retryable = false,
-    retryAt?: number,
-  ) {
+  constructor(message: string, code: GitHubError["code"], retryable = false, retryAt?: number) {
     super(redact(message))
     this.name = "GitHubError"
     this.code = code
     this.retryable = retryable
     this.retryAt = retryAt
   }
+}
+
+export interface GitHubTransport {
+  request<T>(input: {
+    method: string
+    endpoint: string
+    body?: unknown
+    headers?: Record<string, string>
+    signal?: AbortSignal
+  }): Promise<{ data: T; headers: Record<string, string>; status: number }>
 }
 
 export interface GitHubClientOptions {
@@ -30,6 +35,11 @@ export interface GitHubClientOptions {
   readonly repository?: string
   readonly logger?: Logger
   readonly rateLimit?: GitHubRateLimitStore
+  /** Explicit token; otherwise GITHUB_TOKEN/GH_TOKEN or git credential fill. */
+  readonly token?: string
+  readonly baseUrl?: string
+  /** Test/integration transport. Production uses Octokit. */
+  readonly transport?: GitHubTransport
 }
 
 export interface RequestOptions {
@@ -38,53 +48,33 @@ export interface RequestOptions {
   readonly headers?: Record<string, string>
 }
 
+const DEFAULT_BASE_URL = "https://api.github.com"
+
 export class GitHubClient {
   private readonly counts = { cliInvocations: 0, knownApiRequests: 0, estimatedApiRequests: 0, unmeasuredApiInvocations: 0 }
+  private transport?: GitHubTransport
+  private token?: string
+  private authAttempted = false
 
   constructor(private readonly options: GitHubClientOptions) {}
 
-  async gh<T = unknown>(args: readonly string[], input?: string): Promise<T> {
-    const operation = operationName(args)
-    const endpoint = args.find((item) => item === "graphql" || item.startsWith("repos/") || item === "user") ?? ""
-    const resource = args.includes("graphql") ? "graphql" : endpoint.startsWith("search/") ? "search" : "core"
-    await this.reserve(
-      operation,
-      resource,
-      args[0] === "api" && !args.includes("--paginate"),
-      estimatedRemoteCli(args),
-      unmeasuredRemoteCli(args),
-    )
-    try {
-      const requestArgs = args[0] === "api" && !args.includes("--include") ? [...args.slice(0, 1), "--include", ...args.slice(1)] : [...args]
-      const result = await this.options.runner.run("gh", requestArgs, {
-        cwd: this.options.cwd,
-        timeoutMs: this.options.timeoutMs ?? 30_000,
-        ...(input === undefined ? {} : { stdin: input }),
-      })
-      const response = parseIncludedResponse(result.stdout)
-      const headers = parseRateLimitHeaders(response.headers)
-      if (args[0] === "api" && result.exitCode === 0) await this.options.rateLimit?.recordResponse(resource, headers)
-      if (result.exitCode !== 0) {
-        const error = classify(new CommandFailure({ ...result, stdout: response.body }), headers, response.status)
-        throw await this.withCooldown(error, resource, headers, operation)
-      }
-      if (response.body.trim() === "") return undefined as T
-      return jsonCommand<T>(response.body, "gh")
-    } catch (error) {
-      if (error instanceof GitHubError) throw error
-      const classified = classify(error)
-      throw await this.withCooldown(classified, resource, {}, operation)
-    }
-  }
-
   async api<T>(endpoint: string, options: RequestOptions = {}): Promise<T> {
-    const args = ["api", "--method", options.method ?? "GET", endpoint, "-H", "Accept: application/vnd.github+json"]
-    if (options.headers) for (const [key, value] of Object.entries(options.headers)) args.push("-H", `${key}: ${value}`)
-    if (options.body !== undefined) {
-      args.push("--input", "-")
-      return await this.gh<T>(args, JSON.stringify(options.body))
+    const method = options.method ?? "GET"
+    const path = endpoint.startsWith("/") ? endpoint : `/${endpoint}`
+    const operation = `${method} ${endpoint.split("?")[0]!.replace(/\/\d+(?=\/|$)/gu, "/:number")}`.slice(0, 160)
+    const resource = endpoint.startsWith("search/") ? "search" : endpoint === "graphql" ? "graphql" : "core"
+    await this.reserve(operation, resource)
+    try {
+      const response = await this.request<T>({ method, endpoint: path, ...(options.body === undefined ? {} : { body: options.body }), ...(options.headers === undefined ? {} : { headers: options.headers }) })
+      await this.options.rateLimit?.recordResponse(resource, parseRateLimitHeaders(response.headers))
+      return response.data
+    } catch (error) {
+      const rawHeaders = errorHeaders(error)
+      const headers = parseRateLimitHeaders(rawHeaders)
+      const status = errorStatus(error)
+      const classified = classify(error, headers, status)
+      throw await this.withCooldown(classified, resource, headers, operation)
     }
-    return await this.gh<T>(args)
   }
 
   async apiPages<T>(endpoint: string, maxPages = 100): Promise<readonly T[]> {
@@ -102,20 +92,6 @@ export class GitHubClient {
       if (batch.length < 100) return values
     }
     throw new GitHubError(`GitHub pagination exceeded the configured safety limit of ${maxPages} pages`, "unknown")
-  }
-
-  async raw(args: readonly string[], timeoutMs = 120_000): Promise<string> {
-    const operation = operationName(args)
-    await this.reserve(operation, "unknown", false, estimatedRemoteCli(args), unmeasuredRemoteCli(args))
-    try {
-      return await runRequired(this.options.runner, "gh", [...args], {
-        cwd: this.options.cwd,
-        timeoutMs,
-      })
-    } catch (error) {
-      const classified = classify(error)
-      throw await this.withCooldown(classified, "unknown", {}, operation)
-    }
   }
 
   async assertAvailable(): Promise<void> {
@@ -136,31 +112,100 @@ export class GitHubClient {
     }
   }
 
-  private async reserve(
-    operation: string,
-    resource: string,
-    knownApiRequest: boolean,
-    estimatedApiRequest: boolean,
-    unmeasuredApiInvocation: boolean,
-  ): Promise<void> {
-    const countInvocation = () => {
-      this.counts.cliInvocations++
-      if (knownApiRequest) this.counts.knownApiRequests++
-      if (estimatedApiRequest) this.counts.estimatedApiRequests++
-      if (unmeasuredApiInvocation) this.counts.unmeasuredApiInvocations++
+  private async request<T>(input: {
+    method: string
+    endpoint: string
+    body?: unknown
+    headers?: Record<string, string>
+  }): Promise<{ data: T; headers: Record<string, string>; status: number }> {
+    const transport = await this.getTransport()
+    const controller = new AbortController()
+    const timeout = setTimeout(() => controller.abort(), this.options.timeoutMs ?? 30_000)
+    try {
+      return await transport.request<T>({ ...input, signal: controller.signal })
+    } finally {
+      clearTimeout(timeout)
     }
-    if (!this.options.rateLimit) {
-      countInvocation()
-      return
+  }
+
+  private async getTransport(): Promise<GitHubTransport> {
+    if (this.transport) return this.transport
+    if (this.options.transport) {
+      this.transport = this.options.transport
+      return this.transport
     }
+    const token = await this.getToken()
+    const octokit = new Octokit({
+      auth: token,
+      baseUrl: this.options.baseUrl ?? process.env.GITHUB_API_URL ?? DEFAULT_BASE_URL,
+      userAgent: "taskfeed",
+    })
+    this.transport = {
+      request: async <T>(input: { method: string; endpoint: string; body?: unknown; headers?: Record<string, string>; signal?: AbortSignal }) => {
+        const payload = input.body !== null && typeof input.body === "object" && !Array.isArray(input.body)
+          ? input.body as Record<string, unknown>
+          : {}
+        const response = await octokit.request(`${input.method} ${input.endpoint}`, {
+          ...payload,
+          ...(input.headers === undefined ? {} : { headers: input.headers }),
+          request: { signal: input.signal },
+        })
+        return {
+          data: response.data as T,
+          headers: Object.fromEntries(Object.entries(response.headers).map(([key, value]) => [key.toLowerCase(), String(value)])),
+          status: response.status,
+        }
+      },
+    }
+    return this.transport
+  }
+
+  private async getToken(): Promise<string> {
+    if (this.token) return this.token
+    const environment = this.options.token ?? process.env.GITHUB_TOKEN ?? process.env.GH_TOKEN
+    if (environment && environment.trim()) {
+      this.token = environment.trim()
+      return this.token
+    }
+    if (!this.authAttempted) {
+      this.authAttempted = true
+      try {
+        const result = await this.options.runner.run("git", ["credential", "fill"], {
+          cwd: this.options.cwd,
+          timeoutMs: 5_000,
+          stdin: "protocol=https\nhost=github.com\n\n",
+        })
+        if (result.exitCode === 0 && !result.truncated) {
+          const password = result.stdout.split(/\r?\n/u)
+            .find((line) => line.startsWith("password="))
+            ?.slice("password=".length)
+          if (password?.trim()) this.token = password.trim()
+        }
+      } catch {
+        // Fall through to the actionable authentication error.
+      }
+    }
+    if (!this.token) {
+      throw new GitHubError(
+        "GitHub authentication is not configured. Set GITHUB_TOKEN or GH_TOKEN, or configure a Git credential helper for github.com.",
+        "auth",
+      )
+    }
+    return this.token
+  }
+
+  private async reserve(operation: string, resource: string): Promise<void> {
+    this.counts.cliInvocations++
+    this.counts.knownApiRequests++
+    if (!this.options.rateLimit) return
     for (;;) {
       const wait = await this.options.rateLimit.reserve(
         this.options.repository ?? "unknown/unknown",
         operation,
         resource,
-        knownApiRequest,
-        estimatedApiRequest,
-        unmeasuredApiInvocation,
+        true,
+        false,
+        false,
       )
       if (wait.retryAt !== undefined) {
         this.options.logger?.warn("GitHub operation deferred by shared cooldown", {
@@ -171,10 +216,7 @@ export class GitHubClient {
         })
         throw new GitHubError(`GitHub operations are deferred until ${new Date(wait.retryAt).toISOString()}`, "rate_limit", true, wait.retryAt)
       }
-      if (!wait.waitMs) {
-        countInvocation()
-        return
-      }
+      if (!wait.waitMs) return
       await new Promise((resolve) => setTimeout(resolve, Math.min(wait.waitMs!, 1_000)))
     }
   }
@@ -200,68 +242,47 @@ export class GitHubClient {
   }
 }
 
+function errorStatus(error: unknown): number | undefined {
+  if (typeof error !== "object" || error === null) return undefined
+  const status = "status" in error ? error.status : undefined
+  return typeof status === "number" ? status : undefined
+}
+
+function errorHeaders(error: unknown): Record<string, string> {
+  if (typeof error !== "object" || error === null || !("response" in error)) return {}
+  const response = error.response
+  if (typeof response !== "object" || response === null || !("headers" in response)) return {}
+  const headers = response.headers
+  if (headers === null || typeof headers !== "object") return {}
+  return Object.fromEntries(Object.entries(headers as Record<string, unknown>).map(([key, value]) => [key.toLowerCase(), String(value)]))
+}
+
 function classify(error: unknown, headers: RateLimitHeaders = {}, status?: number): GitHubError {
   if (error instanceof GitHubError) return error
-  const result = error instanceof CommandFailure ? error.result : undefined
   const message = error instanceof Error ? error.message : String(error)
-  const detail = `${message}\n${status === undefined ? "" : `HTTP ${status}`}\n${result?.stdout ?? ""}`
+  const detail = `${message}${status === undefined ? "" : `\nHTTP ${status}`}`
   const explicitRateLimit = /HTTP 429\b|secondary rate limit|API rate limit exceeded|rate limit exceeded/iu.test(detail)
   const permissionFailure = /resource not accessible|insufficient permission|permission denied|forbidden/iu.test(detail)
   if (
+    status === 429 ||
     explicitRateLimit ||
     (headers.retryAfterMs !== undefined && !permissionFailure) ||
     (headers.remaining === 0 && !permissionFailure)
   ) {
     return new GitHubError(`GitHub request was rate limited: ${message}`, "rate_limit", true)
   }
-  if (/HTTP (?:408|50[0234])\b/iu.test(detail)) {
-    return new GitHubError(`GitHub is temporarily unavailable: ${message}`, "network", true)
-  }
-  if (/auth|login|credential|token/iu.test(detail)) {
+  if (status === 401 || /auth|login|credential|token/iu.test(detail)) {
     return new GitHubError(`GitHub authentication failed: ${message}`, "auth", false)
   }
-  if (/not found|404/iu.test(detail)) return new GitHubError(message, "not_found", false)
-  if (/forbidden|403/iu.test(detail)) return new GitHubError(message, "forbidden", false)
-  if (/timed out|network|socket|ECONN|ENOTFOUND/iu.test(detail)) {
+  if (status === 403 || /forbidden|403/iu.test(detail)) {
+    return new GitHubError(message, "forbidden", false)
+  }
+  if (status === 404 || /not found|404/iu.test(detail)) return new GitHubError(message, "not_found", false)
+  if (status === 408 || (status !== undefined && status >= 500 && status <= 504) ||
+      /timed out|network|socket|ECONN|ENOTFOUND|abort/iu.test(detail)) {
     return new GitHubError(message, "network", true)
   }
   return new GitHubError(message, "unknown", false)
-}
-
-function operationName(args: readonly string[]): string {
-  if (args[0] === "api") {
-    const endpoint = args.find((item) => item === "graphql" || item.startsWith("repos/") || item === "user") ?? "api"
-    const method = args.includes("--method") ? args[args.indexOf("--method") + 1] : "GET"
-    return `${method ?? "GET"} ${endpoint.split("?")[0]!.replace(/\/\d+(?=\/|$)/gu, "/:number")}`.slice(0, 160)
-  }
-  return args.slice(0, 2).join(" ").slice(0, 80)
-}
-
-function estimatedRemoteCli(args: readonly string[]): boolean {
-  return args[0] === "issue" && args[1] === "edit" || args[0] === "label" && args[1] === "create"
-}
-
-function unmeasuredRemoteCli(args: readonly string[]): boolean {
-  return args[0] === "label" && args[1] === "list"
-}
-
-function parseIncludedResponse(stdout: string): { status?: number; headers: Record<string, string>; body: string } {
-  const firstLineEnd = stdout.indexOf("\n")
-  const statusLine = stdout.slice(0, firstLineEnd < 0 ? stdout.length : firstLineEnd).trim()
-  const statusMatch = /^HTTP\/\S+\s+(\d{3})/iu.exec(statusLine)
-  if (!statusMatch) {
-    return { headers: {}, body: stdout }
-  }
-  const boundary = /\r?\n\r?\n/u.exec(stdout)
-  if (!boundary || boundary.index === undefined) return { headers: {}, body: stdout }
-  const lines = stdout.slice(firstLineEnd + 1, boundary.index).split(/\r?\n/u)
-  const headers: Record<string, string> = {}
-  for (const line of lines) {
-    const separator = line.indexOf(":")
-    if (separator <= 0) continue
-    headers[line.slice(0, separator).trim().toLowerCase()] = line.slice(separator + 1).trim()
-  }
-  return { status: Number(statusMatch[1]), headers, body: stdout.slice(boundary.index + boundary[0].length) }
 }
 
 function parseRateLimitHeaders(headers: Record<string, string>): RateLimitHeaders {

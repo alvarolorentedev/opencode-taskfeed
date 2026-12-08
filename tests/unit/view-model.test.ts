@@ -47,7 +47,7 @@ function overview(id: string, canonical: string, values: Partial<ProjectOverview
       starting: 0,
       running: 0,
       awaiting_approval: 0,
-      paused: 0,
+      integrating: 0,
       blocked: 0,
       completed: 0,
       failed: 0,

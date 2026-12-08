@@ -9,7 +9,7 @@ import {
 } from "../project-contract.js"
 import type { CapacitySnapshot } from "../storage/capacity.js"
 
-const ATTENTION = new Set(["starting", "running", "awaiting_approval", "blocked", "paused"])
+const ATTENTION = new Set(["starting", "running", "awaiting_approval", "integrating", "blocked"])
 
 export function projectOverview(snapshot: TaskfeedSnapshot): ProjectOverview {
   const project = ProjectRefSchema.parse({

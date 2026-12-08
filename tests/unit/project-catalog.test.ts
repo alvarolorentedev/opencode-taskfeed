@@ -11,9 +11,8 @@ import type { IssueTask } from "../../src/core/types.js"
 import { stableHash } from "../../src/util/ids.js"
 
 const config = [
-  "version: 1",
+  "version: 3",
   "source:",
-  "  type: github",
   "  repository: owner/repo",
   "  labels: [agent-ready]",
   "execution:",
@@ -23,9 +22,8 @@ const config = [
   "  enabled: false",
   "  poll_interval_seconds: 60",
   "  concurrency: 1",
-  "workspace:",
-  "  isolation: worktree",
   "approvals:",
+  "  mode: human",
   "  enqueue_users: [alice]",
   "  authorized_users: [alice]",
 ].join("\n")
@@ -141,13 +139,12 @@ describe("ProjectCatalog", () => {
       nativeDirectory = moved
       expect((await catalog.inspect({ ...ref, canonical: moved })).issue).toBe("moved_project")
 
-      const outside = path.join(root, "outside")
-      await mkdir(outside)
-      await writeFile(path.join(outside, "config.yaml"), config)
+      const outside = path.join(root, "outside.yaml")
+      await writeFile(outside, config)
       const linkedDirectory = path.join(root, "linked")
       await mkdir(linkedDirectory)
       await new NodeCommandRunner().run("git", ["init", "--quiet", linkedDirectory])
-      await symlink(outside, path.join(linkedDirectory, ".taskfeed"), "dir")
+      await symlink(outside, path.join(linkedDirectory, ".taskfeed.yaml"))
       const linkCatalog = new ProjectCatalog({
         listWorktrees: async () => [{ directory: linkedDirectory }],
         kv: new MemoryKV(),

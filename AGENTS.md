@@ -4,7 +4,7 @@ Taskfeed is an OpenCode V2 automation plugin. Read this before changing code.
 
 ## Architecture invariants
 
-- `src/core` is portable: it must not import `@opencode/plugin`, GitHub/`gh`, Flowgraph, TUI, Git or Node process implementations.
+- `src/core` is portable: it must not import `@opencode/plugin`, GitHub SDK, Flowgraph, TUI, Git or Node process implementations.
 - Adapters depend on core contracts. Core never depends on adapter implementation.
 - GitHub is the source of truth for requirements and external decisions. Native Taskfeed storage is the source of truth for execution ownership and recovery.
 - Taskfeed does not define agents, models, prompts, provider credentials, a workflow graph or an SDLC.
@@ -12,6 +12,9 @@ Taskfeed is an OpenCode V2 automation plugin. Read this before changing code.
 - Flowgraph is optional and used only through its public, location-scoped RPC. Never read or modify Flowgraph storage or internals.
 - Only the canonical checkout owns the scheduler. Worktree locations are observers/RPC workers.
 - One scheduler owner per project/canonical checkout; global capacity is shared across projects in the local server boundary.
+- One execution port, one admission helper, one execution runner and one delivery state machine. Do not add a second execution, approval or integration path.
+- The only extra agent Taskfeed orchestrates is the optional configured integration agent, used read-only for autonomous approval and write-enabled for integration.
+- Configuration version 3 is the only supported format. Do not add historical job upcasting or configuration migration paths.
 
 ## Execution safety
 
@@ -20,9 +23,11 @@ Taskfeed is an OpenCode V2 automation plugin. Read this before changing code.
 - Do not silently replay ambiguous execution.
 - Do not remove/dirty a user's checkout or a worktree containing unpreserved work.
 - Do not auto-commit every dirty file, bypass hooks, or reset branches.
-- Taskfeed pushes only with publication enabled and never force-pushes or deploys. Automated GitHub merge requires canonical `delivery.mode: autonomous`, independent review of the exact PR head, and GitHub-enforced strict required checks with administrator enforcement.
+- Taskfeed pushes only with publication enabled and never force-pushes or deploys. Autonomous merge requires current canonical `delivery.mode: autonomous`, an approval bound to the exact candidate, and GitHub-enforced strict required checks with administrator enforcement.
 - Approval resumption acquires execution capacity before forwarding to the provider.
-- Ambiguous executions retain capacity until proven inactive.
+- Provider waiting is observed, not treated as inactivity. Waiting and continuable provider blocks retain capacity; release only on confirmed terminal/cancelled, confirmed cancellation or proven pre-admission rejection.
+- Recovery is tri-state: `found`, `not_admitted`, `unknown`. Unknown admission blocks and retains capacity; it never permits a replacement execution.
+- Flowgraph human gates and deadlines are provider-owned. Taskfeed observes progression and does not synthesize or forward provider gates.
 
 ## Trust and security
 
@@ -32,14 +37,14 @@ Taskfeed is an OpenCode V2 automation plugin. Read this before changing code.
 - Strictly validate config, repository IDs, labels, job IDs, gate IDs, revisions, SHAs, paths and worktree ownership.
 - Configuration, agents and Flowgraph workflows are resolved from the canonical checkout. A worktree must not change trusted policy.
 - Enqueue authorization is independent of the ready label; approval authorization is independent of enqueue authorization. Re-read current labels and the active timeline event immediately before creating a job, and persist admission evidence. Context reload after admission must not require the consumed label.
-- Approval decisions must bind to the exact gate, revision, review artifact and authorized GitHub account. Reject edited/replayed/stale/malformed commands. Re-fetch the live PR or published content and compare the artifact immediately before accepting and forwarding.
+- Approval decisions bind to the exact gate, revision, candidate SHA and authorized GitHub account. Reject edited/replayed/stale/malformed commands. Re-fetch the live PR immediately before accepting, forwarding or merging.
 - Capacity is released only after confirmed completion/cancellation or proven pre-admission rejection. Missing sessions/runs, timeouts and lost responses retain ambiguous capacity.
 - Worker side effects require a live request, cancellation check, scheduler lease/generation, claim, job/run identity and capacity reservation immediately before admission. Preserve deterministic provider request IDs.
 - Publication scans complete outgoing history from the trusted remote baseline and pushes only the exact validated SHA. Existing PR draft/branch/base state is checked before push.
 - Only the canonical checkout may acquire scheduler ownership or run controls. Worktree observers reject mutations.
 - Lease and capacity mutations are token+generation fenced under a local mutex; never let a former owner release or heartbeat a replacement.
-- Native prompt IDs are deterministic OpenCode message IDs. Recovery requires exact job/attempt/worktree metadata; never adopt an arbitrary session.
-- Flowgraph side effects require a live trusted-context snapshot, scheduler generation and unexpired request. Worktree agent definitions are pinned from canonical; plugin/local-source drift fails closed.
+- Native prompt IDs are deterministic OpenCode message IDs. Recovery requires exact job/attempt/worktree metadata; never adopt an arbitrary session. Approval-agent sessions use supported OpenCode read-only permissions, not prompt instructions alone.
+- Flowgraph side effects require a live trusted-context snapshot, scheduler generation and unexpired request. Worktree workflow and plugin drift fails closed; Taskfeed does not install or mutate workflow policy.
 - Publication creates regular pull requests by default; drafts are opt-in. Inspect every committed changed path and file; reject outbound or sensitive symlinks, submodule changes, configured protected/generated paths, oversized objects and scanner findings without exact trusted exceptions.
 
 ## Engineering rules
@@ -54,8 +59,8 @@ Taskfeed is an OpenCode V2 automation plugin. Read this before changing code.
 
 ## Testing
 
-- Unit tests for config, state transitions, concurrency, approvals, authorization, stale/duplicate handling, path safety, retries/timeouts and idempotency.
-- Integration tests for GitHub, native execution, Flowgraph RPC, workspace creation/cleanup, scheduler ownership, restart recovery and approval loops.
+- Unit tests for config v3, state transitions, concurrency, approvals, authorization, stale/duplicate handling, path safety, waiting capacity, tri-state recovery, retries/timeouts and idempotency.
+- Integration tests for GitHub, native execution, Flowgraph RPC, workspace creation/cleanup, scheduler ownership, restart recovery, approval preservation after clean integration and no-change completion.
 - Real OpenCode tests are opt-in, use a mock model provider and temporary repositories, and must not consume paid model quota or mutate unrelated repositories.
 - Never present mocked tests as real-environment verification.
 - Architecture tests enforce the core/adapter boundary.

@@ -1,16 +1,13 @@
 # Configuration
 
-Configuration lives at `.taskfeed.yaml` in the canonical checkout. It is strict YAML validated with Zod. Unknown keys are rejected. Worktree copies are ignored by the scheduler.
-
-Existing installations can continue using `.taskfeed/config.yaml` as a legacy fallback. If both files exist, Taskfeed uses `.taskfeed.yaml` and logs a migration warning; it never merges them. Copy any needed settings into `.taskfeed.yaml` and remove the old file yourself. Taskfeed does not move or delete configuration files. An existing but malformed or unsafe `.taskfeed.yaml` fails closed instead of falling back to the legacy file.
+Configuration lives at `.taskfeed.yaml` in the canonical checkout. It is strict YAML validated with Zod. Unknown keys are rejected. Worktree copies are ignored by the scheduler. Only version 3 is supported.
 
 ## Full example
 
 ```yaml
-version: 1
+version: 3
 
 source:
-  type: github
   repository: auto
   labels: [agent-ready]
   status_labels:
@@ -29,9 +26,8 @@ scheduler:
   concurrency: 1
 
 workspace:
-  isolation: worktree
+  base_branch: main
   # local_only: false   # only for repositories that never fetch
-  # base_branch: main
 
 limits:
   max_attempts: 2
@@ -40,20 +36,23 @@ limits:
   retry_backoff_seconds: 30
 
 approvals:
-  provider: github
+  mode: human           # human | autonomous
   authorized_users: [alice]
   enqueue_users: [alice]
 
+delivery:
+  mode: manual          # manual | autonomous: who merges
+  # integration_agent: integrator
+
 publication:
   enabled: true
-  provider: github
   remote: origin
-  # base_branch: main
-  draft_pull_request: false   # true opens a draft PR instead
+  base_branch: main
+  draft_pull_request: false
   branch_prefix: taskfeed/
 ```
 
-## Configuration reference
+## Reference
 
 | Key | Default | Notes |
 |---|---|---|
@@ -62,129 +61,53 @@ publication:
 | `source.status_labels` | documented labels | Taskfeed-owned status labels. |
 | `execution.type` | required | `agent` or `workflow`. No fallback. |
 | `execution.name` | required | Existing native agent or Flowgraph workflow ID. |
-| `scheduler.enabled` | `false` | Durable TUI override can change at runtime. |
-| `scheduler.poll_interval_seconds` | `60` | Minimum 5. Routine GitHub synchronization interval; approval decisions use up to 60 seconds when this value is longer. |
+| `scheduler.enabled` | `false` | Durable override can change at runtime. |
+| `scheduler.poll_interval_seconds` | `60` | Routine GitHub synchronization interval. |
 | `scheduler.concurrency` | `1` | Project cap; global cap also applies. |
-| `workspace.isolation` | `worktree` | Only worktree isolation is supported. |
-| `workspace.base_branch` | remote default | Starting branch for new worktrees. Taskfeed fetches this exact branch on the configured publication remote immediately before creating a task worktree. With `local_only: true` it defaults to the canonical checkout's current branch. |
-| `workspace.local_only` | `false` | Explicit local-only base: never fetches from a remote and uses `workspace.base_branch` or the canonical checkout's current branch. Cannot be combined with `publication.enabled`. |
-| `limits.max_attempts` | `2` | Bounded attempts. |
-| `limits.max_feedback_iterations` | `3` | Bounded native-agent rework decisions. Flowgraph applies limits from its configured workflow. |
-| `limits.native_execution_timeout_seconds` | `14400` | Cancels overrunning execution. |
+| `workspace.base_branch` | remote default | Starting branch for new worktrees. |
+| `workspace.local_only` | `false` | Never fetch; cannot be combined with publication. |
+| `limits.max_attempts` | `2` | Bounded implementation attempts. |
+| `limits.max_feedback_iterations` | `3` | Bounded changes-requested rework. |
+| `limits.execution_timeout_seconds` | `14400` | Taskfeed deadline for standalone agent runs only. Flowgraph owns workflow deadlines. |
 | `limits.retry_backoff_seconds` | `30` | Retry backoff. |
-| `approvals.authorized_users` | `[]` | Required for native approval; a GitHub account allowlist. |
-| `approvals.enqueue_users` | authorized users | Who may apply the ready label. |
-| `publication.enabled` | `false` | Explicit opt-in for push/pull request. |
+| `approvals.mode` | `human` | Who approves the published candidate. |
+| `approvals.authorized_users` | `[]` | GitHub accounts allowed to approve; required for human approval with publication. |
+| `approvals.enqueue_users` | authorized users | Who may apply a ready label. |
+| `delivery.mode` | `manual` | Who merges: the human or Taskfeed. |
+| `delivery.integration_agent` | unset | Optional agent used read-only for autonomous approval and write-enabled for integration. Required for `approvals.mode: autonomous`. Must differ from the execution agent. |
+| `publication.enabled` | `false` | Explicit opt-in for push and pull request. |
 | `publication.remote` | `origin` | Git remote. |
-| `publication.base_branch` | repository default | Pull-request base and fallback for the new-worktree base when `workspace.base_branch` is unset. |
-| `publication.draft_pull_request` | `false` | Create the pull request as a draft. Applies only to initial creation; existing PRs are never converted. |
+| `publication.base_branch` | repository default | Pull-request base and workspace base fallback. |
+| `publication.draft_pull_request` | `false` | Initial creation only; existing PRs keep their draft state. |
 | `publication.branch_prefix` | `taskfeed/` | Taskfeed-owned branches only. |
-| `publication.protected_paths` | `[]` | Additional paths blocked in the final PR diff. Sensitive host paths are checked independently. |
-| `publication.generated_artifacts` | `[]` | Generated paths blocked in the final PR diff when explicitly listed. |
-| `publication.max_file_bytes` | unset | Optional per-file limit for the final PR diff. GitHub’s 100 MiB regular Git blob limit still applies. |
-
-Unknown keys and unsupported modes are rejected. Configuration is read only from the canonical checkout; edits made by an agent inside a worktree cannot change scheduler permissions or trusted configuration.
-
-## Repository resolution
-
-`repository: auto` looks at Git remotes, preferring `origin`. One unique GitHub remote is required. Multiple/ambiguous remotes are an error; set `repository: owner/repo` explicitly. Credentials embedded in remotes are discarded.
-
-## Workspace base freshness
-
-Every new Taskfeed task branch in a remote-backed project starts at the exact commit of its configured remote base branch, fetched immediately before the worktree is created. Precedence is `workspace.base_branch`, then `publication.base_branch`, then the remote's own default branch (resolved live with `git ls-remote --symref <remote> HEAD`). A stale local `main`, the canonical checkout's `HEAD`, an existing `main`/`master` tracking ref, or a guessed name is never used for a remote-backed project. The fetched commit SHA is persisted in the job's workspace plan before any worktree side effect and recorded as the workspace `baseSHA` and `baseBranch` for diagnostics and recovery.
-
-If the configured remote does not exist, the repository has no remote while `workspace.local_only` is false, the branch is missing on the remote, the remote default cannot be resolved, or the fetch fails, preparation fails before any worktree or branch is created. Taskfeed never admits execution from stale refs. Transient fetch/network/authentication failures release capacity, leave the implementation attempt count unchanged, and retry with bounded exponential backoff (at most four preparation failures). Permanent failures and exhausted retries block with `workspace_preparation_failed`; transient retries use `workspace_fetch_failed`. Fix the remote, branch, credentials or network, then retry explicitly.
-
-Fetching only updates remote-tracking refs. The canonical checkout's `HEAD`, index and working files are never modified, so a dirty or behind canonical checkout does not prevent fresh worktree creation. Publication still uses the canonical checkout for its Git inspection.
-
-An interrupted preparation reuses the persisted original base SHA and never recalculates it from a mutable ref or the task branch HEAD. Recovery adopts an existing assigned branch only when the recorded base is an ancestor of its tip; a branch that exists without a recorded plan blocks with `base_unrecorded` instead of inventing a base. Taskfeed does not delete, rebase, merge, reset or overwrite an existing branch or worktree to refresh it.
-
-Remote-backed operation is the default. Taskfeed only skips fetching when `workspace.local_only: true` is set explicitly. In that mode it uses `workspace.base_branch` or the canonical checkout's current branch, ignores the configured remote and never fetches. `local_only: true` is rejected together with `publication.enabled`. A local-only repository is still GitHub-backed for issue discovery: `source.repository: auto` needs a GitHub remote, so use an explicit `owner/repo` when the repository has no remotes. When `local_only` is false and the repository has no Git remotes, preparation fails closed with `remote_unavailable` even if publication is disabled; it never silently falls back to local refs. Existing installations that relied on implicit local-only behavior must add `workspace.local_only: true` explicitly.
-
-When fresh evidence shows an existing task branch is behind or has diverged from its own remote branch, publication fails with an actionable `publication_failed` message. A task branch that forked before newer remote base commits is still published from its recorded original base; Taskfeed does not rebase, merge, reset or force-push existing work. Reconcile such a branch manually.
+| `publication.protected_paths` | `[]` | Additional paths blocked in the final PR diff. |
+| `publication.generated_artifacts` | `[]` | Generated paths blocked when explicitly listed. |
+| `publication.max_file_bytes` | unset | Optional per-file limit for the final PR diff. |
 
 ## Execution
 
-`agent` names an existing OpenCode agent. `workflow` names an existing Flowgraph workflow. There is no fallback between them and Taskfeed never defines an agent, model or workflow.
+`agent` names an existing OpenCode agent. `workflow` names an existing Flowgraph workflow. There is no fallback and Taskfeed never defines an agent, model or workflow.
 
-The configured execution is validated at prepare time. Jobs pin their execution provider; a later configuration change does not silently switch an existing job.
+The configured execution is validated before new work. A job pins its execution provider at creation; later configuration changes do not silently switch that job. Existing executions are observed by their recorded handles and are not invalidated by unrelated configuration edits.
 
-## Automation and concurrency
+## Approval and delivery
 
-`enabled` defaults to false. The TUI can persist a runtime override without editing the trusted YAML.
+Human approval is the default. `approvals.mode: autonomous` requires `publication.enabled` and `delivery.integration_agent`; the same agent is used for approval (read-only) and integration (write-enabled).
 
-`concurrency` is a project cap. A server-wide cap is configured through the plugin option `globalConcurrency` (default 1). Both must allow a new execution.
+`delivery.mode: autonomous` means Taskfeed performs the final merge after approval and integration. Without an integration agent, Taskfeed merges only PRs GitHub reports as ready and blocks behind/conflicted PRs. With an integration agent, it prepares the branch, resolves ordinary conflicts and verifies the combined changes.
 
-Awaiting-approval jobs do not consume execution capacity. Pending native permissions and ambiguous executions retain capacity until resolved.
+A base integration that provably preserves the approved candidate keeps the approval. Conflict resolution, extra commits or an unverifiable result requires fresh approval. See [architecture](architecture.md).
 
-## GitHub synchronization and rate limits
+## Workspace base freshness
 
-The local scheduler keeps its one-second tick for execution monitoring, capacity and local controls. That tick does not imply a GitHub request. `scheduler.poll_interval_seconds` is the routine remote synchronization interval for issue discovery, issue/PR reconciliation, priority and dependency refresh, and remote command discovery. Queued or running jobs and an approval gate do not accelerate discovery in unrelated repositories.
+Every new Taskfeed task branch in a remote-backed project starts at the exact commit of its configured remote base branch, fetched immediately before worktree creation. Precedence is `workspace.base_branch`, then `publication.base_branch`, then the remote's default branch. A stale local ref is never used. The fetched SHA is persisted before any worktree side effect.
 
-Open approval gates check for a decision every 60 seconds when the configured routine interval is longer. A manual refresh requests immediate synchronization. Both use the same shared rate-limit coordinator and wait through an active cooldown.
+`workspace.local_only: true` explicitly uses the canonical checkout's branch without fetching and cannot be combined with publication.
 
-The authenticated `gh` CLI remains the transport. Taskfeed records response rate-limit headers in local shared state, coordinates request spacing and cooldowns across projects and OpenCode processes for the same host, and resumes automatically after the retry/reset time. REST resource budgets remain separate where GitHub reports them; retry-after and transient host failures defer all resources. Permission-related HTTP 403 responses remain errors rather than cooldowns. Publication completion evidence is retained and its saved stage retries after the shared cooldown; implementation attempts and feedback iterations are not spent on a temporary GitHub outage.
+## Publication and security
 
-The existing project status and dashboard expose known and estimated requests grouped by repository and operation, REST/GraphQL allowance when available, the shared retry time, deferred operations and recent failures. Counts marked known are observed `gh api` requests; CLI mutations are estimated and invocations with unobservable request counts are reported separately.
+Publication scans the complete outgoing history from the trusted remote baseline, including intermediate file versions and commit messages. It pushes only the validated SHA. Sensitive host paths, private keys and common credentials are checked; `publication.secret_exceptions` requires an exact `path`, `blob_sha`, `rule`, `line` and `reason`.
 
-## Approvals and enqueue authorization
+## Upgrade from earlier versions
 
-At least one `enqueue_users` entry is required. It defaults to `authorized_users`. An issue ready label is accepted only when the latest active application of every configured ready label was made by an allowed account. Label removal withdraws authorization; removal and reapplication are evaluated from the current issue labels and timeline immediately before a durable job is created. The actor, label event IDs and timestamps are stored with the job. After admission, Taskfeed consumes the label and reloads context without requiring it again. A label alone is never authorization.
-
-`authorized_users` is the allowlist for approval commands and must be non-empty for Taskfeed’s manual publication review. Approval requires an unedited comment that matches the gate ID/revision. Commit-based review additionally requires a live open PR on the expected repository and branch at the gate's exact reviewed SHA. Content-based review binds to an immutable published content digest and needs no PR. The artifact and original comment are rechecked immediately before forwarding. Continuations that use a reviewed checkout also verify the necessary local state. GitHub cannot distinguish two users sharing one authenticated identity; delegation is explicit.
-
-## Publication
-
-Publication is disabled by default. Enabling it authorizes Taskfeed to push a Taskfeed-owned branch and create/reuse a pull request. It never force-pushes, merges, deploys or writes a non-Taskfeed branch.
-
-The agent must commit its intended changes. Uncommitted tracked changes require attention before publication. Untracked and ignored output stays local. Publication creates a regular pull request by default when `draft_pull_request` is omitted or `false`; set it to `true` to create a draft. The setting affects initial creation only: an existing open PR is reused in its current draft state and is never promoted or demoted. Publication establishes the remote baseline, verifies fast-forward ancestry, scans every outgoing commit and newly reachable object (including intermediate file versions and commit messages), and pushes only the exact validated SHA. Failure blocks external review.
-
-```yaml
-publication:
-  enabled: true
-  protected_paths:
-    - "**/.env"
-    - "**/.env.*"
-    - "**/.npmrc"
-    - "**/.pypirc"
-    - "**/.aws/**"
-    - "**/.ssh/**"
-    - "**/*.pem"
-    - "**/*.key"
-  generated_artifacts:
-    - "**/dist/**"
-    - "**/coverage/**"
-    - "**/*.tgz"
-  max_file_bytes: 1048576
-```
-
-Explicit publication settings are preserved on upgrade. The implicit protected and generated path lists are empty, and there is no implicit 1 MiB review limit. Configuration changes, public certificate files, environment templates, dependency manifests, and generated assets can appear in review. Sensitive host paths, private keys, and common credentials are still checked throughout the outgoing history. Repository-specific path and file-size limits apply to the final PR diff.
-
-## Global defaults
-
-OpenCode does not provide a native per-repository Taskfeed defaults mechanism. Repository configuration is the trusted source. The only global setting is the plugin option:
-
-```jsonc
-{
-  "plugins": [
-    {
-      "package": "@alvarolorentedev/opencode-taskfeed@0.7.1",
-      "options": { "globalConcurrency": 2 }
-    }
-  ]
-}
-```
-
-## Rejecting configuration
-
-Missing, non-regular or oversized files, symlinks, invalid YAML, unknown keys, invalid labels, unavailable agents/workflows and incomplete authorization are surfaced in the TUI and stop new work. They never cause a silent fallback.
-
-New executions use canonical agent definitions through OpenCode. Executable configuration provenance is checked before worktree activation. Flowgraph 1.3.2 resolves workflow files from the execution worktree, so Taskfeed applies canonical workflow updates when the existing files can be safely replaced. An upgraded installation keeps its explicit `draft_pull_request` value; omitted settings now mean regular pull requests.
-
-## Delivery and scanner migration
-
-`delivery.mode` defaults to `manual`. `autonomous` requires `publication.enabled` and a distinct, read-only canonical OpenCode agent named in `delivery.reviewer`. The target must have readable classic GitHub branch protection with strict required checks and administrator enforcement. Required GitHub reviews still apply. Branches requiring a merge queue use manual delivery.
-
-Configuration version 2 omits `source.type`, `workspace.isolation`, `approvals.provider` and `publication.provider`. Version 1 accepts their previous values and maps `limits.execution_timeout_seconds` to `limits.native_execution_timeout_seconds`. Flowgraph owns its own deadlines. Remove `blocker_validation` from older configuration.
-
-Publication uses Secretlint locally and keeps the saved commit when scanning fails. Each optional `publication.secret_exceptions` entry requires `path`, `blob_sha`, `rule`, `line` and `reason`. Review exceptions in the canonical checkout and use them only for verified synthetic fixtures. Node package use requires Node 22 or later.
+Configuration version 3 is required. There is no v1/v2 migration code. Follow the [v0.8.0 upgrade procedure](operations.md#upgrade-to-v080) to stop admissions, finish or cancel executions, verify capacity, back up, reset Taskfeed state only, install v0.8.0 and the v3 configuration, then resume admission.

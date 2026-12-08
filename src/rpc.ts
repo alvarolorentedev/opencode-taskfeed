@@ -75,7 +75,6 @@ export const TaskfeedRpc = Rpc.define({
         .object({
           jobID: z.string().min(1),
           authorizeExtraAttempt: z.boolean().optional(),
-          refreshExecutionPolicy: z.boolean().optional(),
         })
         .strict(),
       output: TaskfeedOperationSchema,
@@ -93,11 +92,6 @@ export const TaskfeedRpc = Rpc.define({
       errors: { unavailable: DeclaredError },
     },
     recover: {
-      input: z.object({ jobID: z.string().min(1) }).strict(),
-      output: TaskfeedOperationSchema,
-      errors: { not_found: DeclaredError, unavailable: DeclaredError },
-    },
-    recoverOrphan: {
       input: z.object({ jobID: z.string().min(1) }).strict(),
       output: TaskfeedOperationSchema,
       errors: { not_found: DeclaredError, unavailable: DeclaredError },
@@ -134,16 +128,6 @@ export const TaskfeedRpc = Rpc.define({
       errors: { not_found: DeclaredError, unavailable: DeclaredError },
     },
     cleanupWorkspace: {
-      input: z.object({ jobID: z.string().min(1) }).strict(),
-      output: TaskfeedOperationSchema,
-      errors: { not_found: DeclaredError, unavailable: DeclaredError },
-    },
-    pauseWorkflow: {
-      input: z.object({ jobID: z.string().min(1) }).strict(),
-      output: TaskfeedOperationSchema,
-      errors: { not_found: DeclaredError, unavailable: DeclaredError },
-    },
-    resumeWorkflow: {
       input: z.object({ jobID: z.string().min(1) }).strict(),
       output: TaskfeedOperationSchema,
       errors: { not_found: DeclaredError, unavailable: DeclaredError },

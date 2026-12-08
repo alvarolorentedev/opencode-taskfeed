@@ -1,6 +1,5 @@
 import { Rpc } from "@opencode/plugin/rpc"
 import { z } from "zod"
-import { ReviewArtifactSchema } from "../../core/types.js"
 
 const Empty = z.object({}).strict()
 
@@ -51,13 +50,6 @@ const Blocker = z
     type: z.string(),
     message: z.string(),
     nodeID: z.string().optional(),
-    outcomes: z.array(z.string()).optional(),
-    artifact: ReviewArtifactSchema.optional(),
-    review: z.object({
-      gateID: z.string().min(1).max(64),
-      type: z.enum(["content", "commit"]),
-      content: z.string().optional(),
-    }).strict().optional(),
   })
   .passthrough()
 
@@ -70,10 +62,6 @@ const RunDetail = z
     currentSteps: z.array(Step).optional(),
     blockers: z.array(Blocker).optional(),
     pendingPermissions: z.array(z.any()).optional(),
-    resumable: z.boolean().optional(),
-    executionElapsedMs: z.number().int().nonnegative().optional(),
-    executionBudgetMs: z.number().int().nonnegative().optional(),
-    recoveryRequiresConfirmation: z.literal(true).optional(),
     readOnly: z.literal(true).optional(),
   })
   .passthrough()
@@ -131,20 +119,6 @@ export const FlowgraphRpc = Rpc.define({
             .optional(),
         })
         .passthrough(),
-    },
-    respondRun: {
-      input: Control.extend({
-        gateID: z.string().min(1).max(64).optional(),
-        nodeID: z.string().optional(),
-        outcome: z.string(),
-        summary: z.string().optional(),
-        feedback: z.string().optional(),
-      }).strict(),
-      output: z.object({ run: RunSummary }).passthrough(),
-    },
-    pauseRun: {
-      input: Control,
-      output: z.object({ run: RunSummary }).passthrough(),
     },
     resumeRun: {
       input: Control.extend({ confirmRetry: z.boolean().optional() }).strict(),

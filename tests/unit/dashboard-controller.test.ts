@@ -29,7 +29,7 @@ function overview(id: string, canonical: string): ProjectOverview {
       starting: 0,
       running: id === "b" ? 1 : 0,
       awaiting_approval: 0,
-      paused: 0,
+      integrating: 0,
       blocked: 0,
       completed: 0,
       failed: 0,

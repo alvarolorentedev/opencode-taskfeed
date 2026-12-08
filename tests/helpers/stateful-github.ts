@@ -124,8 +124,29 @@ export class StatefulGitHub implements CommandRunner {
     if (args[0] !== "api") return result("", 1)
     const endpoint = args.find((arg) => arg.startsWith("repos/")) ?? ""
     const method = args.includes("--method") ? args[args.indexOf("--method") + 1]! : "GET"
+    if (endpoint === "repos/owner/repo/labels" || endpoint.startsWith("repos/owner/repo/labels?")) {
+      if (method === "POST") return result({})
+      return result(["agent-ready", "agent-running", "agent-review", "agent-blocked", "agent-completed"].map((name) => ({ name })))
+    }
     if (endpoint === "repos/owner/repo") {
       return result({ full_name: "owner/repo", default_branch: "main", permissions: { push: true, admin: true } })
+    }
+    if (endpoint === "repos/owner/repo/issues/1/labels" && method === "POST") {
+      const body = JSON.parse(options?.stdin ?? "{}") as { labels?: string[] }
+      for (const name of body.labels ?? []) {
+        if (!this.issue.labels.some((label) => label.name === name)) {
+          this.issue.labels.push({ name })
+          this.timeline.push({ id: this.nextEvent++, event: "labeled", label: { name }, actor: { login: "taskfeed" }, created_at: new Date().toISOString() })
+        }
+      }
+      return result(this.issue.labels)
+    }
+    const labelMatch = /^repos\/owner\/repo\/issues\/1\/labels\/(.+)$/u.exec(endpoint)
+    if (labelMatch && method === "DELETE") {
+      const name = decodeURIComponent(labelMatch[1]!)
+      this.issue.labels = this.issue.labels.filter((label) => label.name !== name)
+      this.timeline.push({ id: this.nextEvent++, event: "unlabeled", label: { name }, actor: { login: "taskfeed" }, created_at: new Date().toISOString() })
+      return result("")
     }
     if (endpoint.startsWith("repos/owner/repo/issues?")) {
       const labels = new URLSearchParams(endpoint.split("?")[1]).get("labels")?.split(",") ?? []

@@ -35,9 +35,7 @@ function stateColor(theme: ReturnType<typeof usePlugin>["theme"], job: JobView) 
 function gateCommand(job: JobView): string | undefined {
   if (!job.gate || job.gate.status !== "open") return undefined
   if (!job.gate.pullRequestURL) return "Remote review artifact unavailable"
-  if (job.gate.kind === "native_review") return `/taskfeed approve ${job.gate.id} ${job.gate.revision}`
-  if (job.gate.outcomes?.includes("approved")) return `/taskfeed approve ${job.gate.id} ${job.gate.revision}`
-  return `/taskfeed outcome ${job.gate.id} ${job.gate.revision} <declared-outcome>`
+  return `/taskfeed approve ${job.gate.id} ${job.gate.revision}`
 }
 
 function jobRemovalDetails(job: JobView): string {
@@ -297,23 +295,6 @@ function TaskfeedPage(props: { data?: Record<string, unknown> }) {
     )
   }
 
-  const recoverOrphan = () => {
-    const job = selected()
-    if (!job) return
-    if (job.status !== "blocked") {
-      toast("Manual orphan recovery is only available for blocked jobs", "warning")
-      return
-    }
-    void action(
-      "Accept orphan recovery",
-      () => rpc().recoverOrphan({ jobID: job.jobID }, { location: { directory: scopeDirectory() } }),
-      {
-        title: "Accept orphan recovery",
-        message: `Taskfeed must confirm that the native session for #${job.task.issueNumber} no longer exists and that no other execution for this job and attempt is discoverable and active. Taskfeed cannot prove that nothing else is running. Continuing means you accept responsibility for that remaining uncertainty. Only this job's capacity reservation is released; the worktree, branch, commits, admission evidence and attempt history are kept, and the job is marked failed so the normal retry action can start the same issue again.`,
-      },
-    )
-  }
-
   const deleteJob = () => {
     const job = selected()
     if (!job || busy()) return
@@ -402,20 +383,6 @@ function TaskfeedPage(props: { data?: Record<string, unknown> }) {
     )
   }
 
-  const toggleWorkflow = () => {
-    const job = selected()
-    if (!job || job.execution.type !== "workflow") return
-    if (job.status === "paused") {
-      void action("Resume workflow", () =>
-        rpc().resumeWorkflow({ jobID: job.jobID }, { location: { directory: scopeDirectory() } }),
-      )
-    } else if (job.status === "running") {
-      void action("Pause workflow", () =>
-        rpc().pauseWorkflow({ jobID: job.jobID }, { location: { directory: scopeDirectory() } }),
-      )
-    }
-  }
-
   const openSession = () => {
     const job = selected()
     if (!job?.sessionID) {
@@ -481,11 +448,9 @@ function TaskfeedPage(props: { data?: Record<string, unknown> }) {
       } },
       { id: "taskfeed.retry", title: "Retry Taskfeed job", bind: "t", run: retry },
       { id: "taskfeed.recover", title: "Recover blocked Taskfeed job", bind: "g", run: recover },
-      { id: "taskfeed.recoverOrphan", title: "Force orphan recovery for a blocked Taskfeed job", bind: "o", run: recoverOrphan },
       { id: "taskfeed.delete", title: "Delete Taskfeed job record", bind: "z", run: deleteJob },
       { id: "taskfeed.enqueue", title: "Explicitly re-enqueue a ready GitHub issue", bind: "e", run: enqueue },
       { id: "taskfeed.cleanup", title: "Clean Taskfeed worktree", bind: "c", run: cleanup },
-      { id: "taskfeed.workflow", title: "Pause or resume Taskfeed workflow", bind: "w", run: toggleWorkflow },
       { id: "taskfeed.refresh", title: "Refresh Taskfeed", bind: "r", run: () => void reload() },
     ],
   }))

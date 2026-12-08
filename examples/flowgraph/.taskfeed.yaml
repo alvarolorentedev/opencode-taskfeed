@@ -1,6 +1,5 @@
-version: 1
+version: 3
 source:
-  type: github
   repository: auto
   labels:
     - agent-ready
@@ -12,17 +11,20 @@ scheduler:
   poll_interval_seconds: 60
   concurrency: 1
 workspace:
-  isolation: worktree
+  base_branch: main
 limits:
   max_attempts: 2
   max_feedback_iterations: 3
   execution_timeout_seconds: 14400
   retry_backoff_seconds: 30
 approvals:
-  provider: github
+  mode: human
   authorized_users:
     - alvarolorentedev
   enqueue_users:
     - alvarolorentedev
+delivery:
+  mode: manual
+
 publication:
   enabled: false

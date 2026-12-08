@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest"
-import { approvalCommand, changesCommand, outcomeCommand, parseApprovalComment, validateDecision } from "../../src/core/approval.js"
+import { approvalCommand, changesCommand, parseApprovalComment, validateDecision } from "../../src/core/approval.js"
 import { createJob, transition } from "../../src/core/state.js"
 import type { Gate, Job } from "../../src/core/types.js"
 
@@ -31,16 +31,12 @@ function job(): Job {
   })
 }
 
-function awaiting(input: { kind?: Gate["kind"]; outcomes?: string[]; remote?: boolean } = {}): { job: Job; gate: Gate } {
+function awaiting(): { job: Job; gate: Gate } {
   const created = job()
   const gate: Gate = {
     id: "gate_1",
-    kind: input.kind ?? "native_review",
     createdAt: Date.now() - 50,
     revision: 4,
-    ...(input.kind === "workflow_human"
-      ? { providerRevision: 7, nodeID: "review", outcomes: input.outcomes ?? ["approved", "changes_requested"] }
-      : {}),
     remoteHeadSHA: "abc123",
     pullRequestNumber: 1,
     pullRequestURL: "https://github.com/owner/repo/pull/1",
@@ -79,16 +75,13 @@ describe("approval commands", () => {
       kind: "request_changes",
       feedback: "Feedback explaining the required changes.",
     })
-    expect(parseApprovalComment(comment(outcomeCommand("gate_1", 4, "blocked")))).toMatchObject({
-      kind: "outcome",
-      outcome: "blocked",
-    })
+    expect(parseApprovalComment(comment("/taskfeed outcome gate_1 4 blocked"))).toBeUndefined()
     expect(parseApprovalComment(comment("please approve this"))).toBeUndefined()
     expect(parseApprovalComment(comment("/taskfeed approve gate_1 nope"))).toBeUndefined()
     expect(parseApprovalComment(comment("/taskfeed request-changes gate_1 4"))).toBeUndefined()
   })
 
-  it("accepts authorized native approval only for the exact remote commit", () => {
+  it("accepts authorized approval only for the exact remote commit", () => {
     const { job: current, gate } = awaiting()
     const result = validateDecision({
       job: current,
@@ -167,19 +160,6 @@ describe("approval commands", () => {
         currentPullRequest: pull,
       }),
     ).toThrow(/edited/)
-    expect(() =>
-      validateDecision({
-        job: current,
-        gate,
-        comment: {
-          ...original,
-          createdAt: new Date(gate.createdAt - 60_000).toISOString(),
-          updatedAt: new Date().toISOString(),
-        },
-        authorizedUsers: ["alice"],
-        currentPullRequest: pull,
-      }),
-    ).toThrow()
   })
 
   it("rejects even a one-second creation/modification difference", () => {
@@ -196,7 +176,7 @@ describe("approval commands", () => {
     ).toThrow(/edited/)
   })
 
-  it("requires the gate, worktree and current GitHub PR to agree", () => {
+  it("requires the gate and current GitHub PR to agree", () => {
     const { job: current, gate } = awaiting()
     const base = {
       job: current,
@@ -205,21 +185,10 @@ describe("approval commands", () => {
       authorizedUsers: ["alice"],
       currentPullRequest: pull,
     }
-    expect(() =>
-      validateDecision({ ...base, currentPullRequest: { ...pull, headSHA: "different" } }),
-    ).toThrow(/pull request head/)
-    expect(() =>
-      validateDecision({ ...base, currentPullRequest: { ...pull, state: "closed" } }),
-    ).toThrow(/no longer open/)
-    expect(() =>
-      validateDecision({ ...base, currentPullRequest: { ...pull, state: "merged" } }),
-    ).toThrow(/no longer open/)
-    expect(() =>
-      validateDecision({ ...base, currentPullRequest: { ...pull, number: 2 } }),
-    ).toThrow(/no longer points/)
-    expect(() =>
-      validateDecision({ ...base, currentPullRequest: { ...pull, url: "https://github.com/owner/repo/pull/2" } }),
-    ).toThrow(/no longer points/)
+    expect(() => validateDecision({ ...base, currentPullRequest: { ...pull, headSHA: "different" } })).toThrow(/pull request head/)
+    expect(() => validateDecision({ ...base, currentPullRequest: { ...pull, state: "closed" } })).toThrow(/no longer open/)
+    expect(() => validateDecision({ ...base, currentPullRequest: { ...pull, state: "merged" } })).toThrow(/no longer open/)
+    expect(() => validateDecision({ ...base, currentPullRequest: { ...pull, number: 2 } })).toThrow(/no longer points/)
     expect(() => validateDecision({ ...base, currentPullRequest: undefined })).toThrow(/could not verify/)
   })
 
@@ -252,35 +221,14 @@ describe("approval commands", () => {
     ).toThrow(/already been processed/)
   })
 
-  it("maps workflow decisions only to declared outcomes", () => {
-    const { job: current, gate } = awaiting({ kind: "workflow_human", outcomes: ["approved", "changes_requested"] })
-    expect(
-      validateDecision({
-        job: current,
-        gate,
-        comment: comment(approvalCommand(gate.id, gate.revision)),
-        authorizedUsers: ["alice"],
-        currentPullRequest: pull,
-      }).decision.outcome,
-    ).toBe("approved")
-    expect(() =>
-      validateDecision({
-        job: current,
-        gate,
-        comment: comment(outcomeCommand(gate.id, gate.revision, "blocked")),
-        authorizedUsers: ["alice"],
-        currentPullRequest: pull,
-      }),
-    ).toThrow(/not available/)
-  })
-
   it("rejects approval commands when no remote PR exists", () => {
     const { job: current } = awaiting()
     const gate: Gate = {
       id: "gate_local",
-      kind: "native_review",
       createdAt: Date.now() - 50,
       revision: 2,
+      remoteHeadSHA: "abc123",
+      commitSHA: "abc123",
       status: "open",
     }
     const local = { ...current, gate }

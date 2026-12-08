@@ -48,7 +48,6 @@ export default Plugin.define({
         await current.requestControl({
           action: "retry",
           jobID: input.jobID,
-          ...(input.refreshExecutionPolicy ? { refreshExecutionPolicy: true } : {}),
           ...(input.authorizeExtraAttempt === undefined
             ? {}
             : { authorizeExtraAttempt: input.authorizeExtraAttempt }),
@@ -56,8 +55,6 @@ export default Plugin.define({
       continueJob: async (input) => await current.requestControl({ action: "resume_job", jobID: input.jobID }),
       adoptCandidate: async (input) => await current.adoptCandidate(input),
       recover: async (input) => await current.requestControl({ action: "recover", jobID: input.jobID }),
-      recoverOrphan: async (input) =>
-        await current.requestControl({ action: "recover_orphan", jobID: input.jobID }),
       deleteJob: async (input) => await current.deleteJob(input.jobID, input.authorizeAmbiguous === true),
       maintenance: async () => await current.maintenance(),
       maintenanceAction: async (input) =>
@@ -72,10 +69,6 @@ export default Plugin.define({
       reEnqueue: async (input) => await current.reEnqueue(input.issueNumber),
       cleanupWorkspace: async (input) =>
         await current.requestControl({ action: "cleanup_workspace", jobID: input.jobID }),
-      pauseWorkflow: async (input) =>
-        await current.requestControl({ action: "pause_workflow", jobID: input.jobID }),
-      resumeWorkflow: async (input) =>
-        await current.requestControl({ action: "resume_workflow", jobID: input.jobID }),
     })
     emitChanged = async (data) => {
       await rpcRegistration.events.emit("changed" as never, data as never)
