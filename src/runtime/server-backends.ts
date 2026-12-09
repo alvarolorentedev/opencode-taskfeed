@@ -118,7 +118,7 @@ export class ServerBackendsProvider implements BackendsProvider {
       trust: () => trust.snapshot(this.options.canonicalDirectory),
     }) as unknown as FlowgraphClient
     const executors = {
-      agent: new NativeExecutor(this.options.bridge, this.options.logger, trust),
+      agent: new NativeExecutor(this.options.bridge, this.options.logger, trust, this.options.canonicalDirectory),
       workflow: new FlowgraphExecutor({
         client: workerFlowgraph,
         canonicalDirectory: this.options.canonicalDirectory,

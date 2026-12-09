@@ -16,7 +16,7 @@ import type {
 } from "../../core/types.js"
 import type { Logger } from "../../util/logger.js"
 import type { NativeBridge, NativeMessage, NativeSession } from "./bridge.js"
-import { contextDigests, policyDifferences, type TrustedContextProvider } from "./trust.js"
+import { contextDigests, policyDifferences, type TrustedContextProvider, type TrustedContextSnapshot } from "./trust.js"
 
 const AGENT_READY_TIMEOUT_MS = 10_000
 
@@ -31,6 +31,7 @@ export class NativeExecutor implements Executor {
     private readonly bridge: NativeBridge,
     private readonly logger: Logger,
     private readonly trust?: TrustedContextProvider,
+    private readonly canonicalDirectory?: string,
   ) {}
 
   async validate(input: {
@@ -53,11 +54,40 @@ export class NativeExecutor implements Executor {
         ...differences.plugins.map((key) => `plugin:${key}`),
       ]
       if (changed.length > 0) {
+        // Developer-side environment drift (for example a global plugin
+        // update) must not stale a job: when the worktree still matches the
+        // canonical checkout, the task did not author the difference, so the
+        // current context is adopted. Anything else stays fail-closed.
+        const recovered = await this.recoverPinnedContext(input, snapshot)
+        if (recovered) return recovered
         throw new Error(`The worktree execution policy changed since admission (${changed.slice(0, 8).join(", ")})`)
       }
       return input.expected
     }
     return contextDigests(snapshot)
+  }
+
+  /**
+   * Adopts developer-side environment drift without staling the job. When
+   * the worktree's executable policy matches a fresh canonical snapshot, the
+   * task cannot have authored the difference. Returns undefined when the
+   * drift is not provably developer-side.
+   */
+  private async recoverPinnedContext(
+    input: { name: string; directory: string; expected?: ExecutionContext },
+    snapshot: TrustedContextSnapshot,
+  ): Promise<ExecutionContext | undefined> {
+    const canonical = this.canonicalDirectory
+    if (!canonical || canonical === input.directory || !this.trust) return undefined
+    try {
+      const canonicalSnapshot = await this.trust.snapshot(canonical)
+      const drift = policyDifferences(snapshot, canonicalSnapshot)
+      if (drift.config || drift.plugins.length > 0) return undefined
+      this.logger.info("adopted developer-side execution policy drift", { directory: input.directory })
+      return contextDigests(snapshot)
+    } catch {
+      return undefined
+    }
   }
 
   async start(input: {

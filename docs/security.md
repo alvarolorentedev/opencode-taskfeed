@@ -13,7 +13,7 @@ Taskfeed treats the local developer environment, repository configuration, OpenC
 
 `.taskfeed.yaml` and repository identity resolve from the canonical checkout. For a new job, Taskfeed fetches the configured remote base branch, creates the worktree from that exact commit, and uses the worktree as the execution-policy baseline. A stale or dirty canonical checkout does not affect execution admission, and Taskfeed never resets, pulls or merges it.
 
-Agent and workflow validation is delegated to OpenCode and Flowgraph at the assigned worktree. Taskfeed pins the resolved agent/config/plugin digests and Flowgraph workflow hash. Retries and rework validate against that pinned context, not the latest main, so existing work keeps working after unrelated configuration changes. Task-authored policy changes fail closed and cannot silently grant additional execution permissions.
+Agent and workflow validation is delegated to OpenCode and Flowgraph at the assigned worktree. Taskfeed pins the resolved agent/config/plugin digests and Flowgraph workflow hash. Retries and rework validate against that pinned context, not the latest main, so existing work keeps working after unrelated configuration changes. A plugin or configuration update applied outside the worktree (for example a new global plugin version) does not stale a job: when the worktree still matches the canonical checkout, the task cannot have authored the difference, so the current context is adopted. A worktree that diverges from canonical, or a workflow that no longer matches the pin, still fails closed. Task-authored policy changes cannot silently grant additional execution permissions.
 
 Taskfeed does not install or mutate workflow or agent policy.
 

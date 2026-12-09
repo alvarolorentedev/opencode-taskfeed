@@ -127,6 +127,12 @@ export class FlowgraphExecutor implements Executor {
           ...(input.expected.workflowHash === workflow.hash ? [] : ["workflow definition"]),
         ]
         if (changed.length > 0) {
+          // Developer-side environment drift (for example a global plugin
+          // update) must not stale a job: when the worktree still matches the
+          // canonical checkout, the task did not author the difference, so the
+          // current context is adopted. Anything else stays fail-closed.
+          const recovered = await this.recoverPinnedContext(input, trusted, workflow.hash)
+          if (recovered) return recovered
           throw new FlowgraphIsolationError(
             `The worktree execution policy changed since admission (${changed.slice(0, 8).join(", ")})`,
           )
@@ -137,6 +143,32 @@ export class FlowgraphExecutor implements Executor {
     } catch (error) {
       if (error instanceof FlowgraphUnavailableError || error instanceof FlowgraphIsolationError) throw error
       throw new FlowgraphUnavailableError(`Flowgraph is unavailable: ${errorText(error)}`)
+    }
+  }
+
+  /**
+   * Adopts developer-side environment drift without staling the job. The
+   * pinned workflow must still resolve unchanged in the worktree, and the
+   * worktree's executable policy must match a fresh canonical snapshot:
+   * then the task cannot have authored the difference. Returns undefined
+   * when the drift is not provably developer-side.
+   */
+  private async recoverPinnedContext(
+    input: { name: string; directory: string; expected?: ExecutionContext },
+    trusted: TrustedContextSnapshot,
+    workflowHash: string,
+  ): Promise<ExecutionContext | undefined> {
+    const canonical = this.options.canonicalDirectory
+    if (!canonical || canonical === input.directory) return undefined
+    if (input.expected?.workflowHash !== workflowHash) return undefined
+    try {
+      const canonicalTrusted = await this.captureTrusted(canonical, this.verificationTimeoutMs)
+      const drift = policyDifferences(trusted, canonicalTrusted)
+      if (drift.config || drift.plugins.length > 0) return undefined
+      this.logger.info("adopted developer-side execution policy drift", { directory: input.directory })
+      return { ...contextDigests(trusted), workflowHash }
+    } catch {
+      return undefined
     }
   }
 

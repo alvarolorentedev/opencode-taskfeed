@@ -122,6 +122,118 @@ describe("native recovery identity", () => {
   })
 })
 
+describe("pinned context recovery", () => {
+  const pinned = {
+    agents: { build: "agent" },
+    plugins: { flowgraph: "old", other: "p" },
+    configHash: "config",
+    workflowHash: "workflow",
+  }
+
+  function recoveringFlowgraph(options: {
+    worktreePlugins: Record<string, string>
+    canonicalPlugins: Record<string, string>
+    workflowHash?: string
+    canonicalDirectory?: string | undefined
+  }) {
+    const client = {
+      async capabilities() {
+        return { plugin: { name: "flowgraph", version: "1.3.2" }, rpc: { id: "flowgraph", version: 1 } }
+      },
+      async listWorkflows() {
+        return {
+          directory: workspace.directory,
+          workflows: [{ id: "development", valid: true, hash: options.workflowHash ?? "workflow", errors: [], warnings: [] }],
+        }
+      },
+    }
+    return new FlowgraphExecutor({
+      client: client as never,
+      canonicalDirectory: options.canonicalDirectory,
+      sessions: { async ensureLocation() {}, async getSession() { return undefined } },
+      trust: {
+        async snapshot(directory: string) {
+          const plugins = directory === workspace.directory ? options.worktreePlugins : options.canonicalPlugins
+          return { agents: { build: "agent" }, plugins, configHash: "config" }
+        },
+      },
+      logger: new MemoryLogger(),
+      verificationTimeoutMs: 50,
+    })
+  }
+
+  function recoveringNative(options: {
+    worktreePlugins: Record<string, string>
+    canonicalPlugins: Record<string, string>
+    canonicalDirectory?: string | undefined
+  }) {
+    const bridge = {
+      async waitForAgent() {
+        return { id: "build", name: "build", mode: "primary", hidden: false }
+      },
+    } as unknown as NativeBridge
+    return new NativeExecutor(
+      bridge,
+      new MemoryLogger(),
+      {
+        async snapshot(directory: string) {
+          const plugins = directory === workspace.directory ? options.worktreePlugins : options.canonicalPlugins
+          return { agents: { build: "agent" }, plugins, configHash: "config" }
+        },
+      },
+      options.canonicalDirectory,
+    )
+  }
+
+  it("adopts a developer-side plugin update when the worktree matches canonical", async () => {
+    const plugins = { flowgraph: "new", other: "p" }
+    const executor = recoveringFlowgraph({ worktreePlugins: plugins, canonicalPlugins: plugins, canonicalDirectory: canonical })
+    await expect(executor.validate({ name: "development", directory: workspace.directory, expected: pinned }))
+      .resolves.toEqual({ agents: { build: "agent" }, plugins, configHash: "config", workflowHash: "workflow" })
+  })
+
+  it("stays fail-closed when the worktree policy differs from canonical", async () => {
+    const executor = recoveringFlowgraph({
+      worktreePlugins: { flowgraph: "new", other: "p" },
+      canonicalPlugins: { flowgraph: "old", other: "p" },
+      canonicalDirectory: canonical,
+    })
+    await expect(executor.validate({ name: "development", directory: workspace.directory, expected: pinned }))
+      .rejects.toThrow(/changed since admission/u)
+  })
+
+  it("stays fail-closed on workflow drift even when the environment matches", async () => {
+    const plugins = { flowgraph: "new", other: "p" }
+    const executor = recoveringFlowgraph({ worktreePlugins: plugins, canonicalPlugins: plugins, workflowHash: "changed", canonicalDirectory: canonical })
+    await expect(executor.validate({ name: "development", directory: workspace.directory, expected: pinned }))
+      .rejects.toThrow(/workflow definition/u)
+  })
+
+  it("stays fail-closed without a canonical checkout to compare against", async () => {
+    const plugins = { flowgraph: "new", other: "p" }
+    const executor = recoveringFlowgraph({ worktreePlugins: plugins, canonicalPlugins: plugins, canonicalDirectory: undefined })
+    await expect(executor.validate({ name: "development", directory: workspace.directory, expected: pinned }))
+      .rejects.toThrow(/changed since admission/u)
+  })
+
+  it("adopts developer-side drift for native execution when the worktree matches canonical", async () => {
+    const plugins = { build: "new" }
+    const executor = recoveringNative({ worktreePlugins: plugins, canonicalPlugins: plugins, canonicalDirectory: canonical })
+    await expect(executor.validate({ name: "build", directory: workspace.directory, expected: { ...pinned, plugins: { build: "old" } } }))
+      .resolves.toEqual({ agents: { build: "agent" }, plugins, configHash: "config" })
+  })
+
+  it("stays fail-closed for native execution when the worktree differs from canonical", async () => {
+    const executor = recoveringNative({
+      worktreePlugins: { build: "new" },
+      canonicalPlugins: { build: "old" },
+      canonicalDirectory: canonical,
+    })
+    await expect(executor.validate({ name: "build", directory: workspace.directory, expected: { ...pinned, plugins: { build: "old" } } }))
+      .rejects.toThrow(/changed since admission/u)
+  })
+})
+
 function flowgraph(detail: FlowgraphRunDetail) {
   const client = {
     async capabilities() {
