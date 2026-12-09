@@ -124,6 +124,10 @@ try:
                 raise SystemExit("Taskfeed dashboard did not open")
         if not wait_for("owner/repo", 30):
             raise SystemExit("registered project did not appear in Taskfeed dashboard")
+        if not wait_for("Filter:", 10):
+            raise SystemExit("Taskfeed dashboard did not render the aggregate project filter")
+        if not wait_for("Queued", 10):
+            raise SystemExit("Taskfeed dashboard did not render aggregate lanes")
         time.sleep(0.5)
         send(b"\r")
         if not wait_for("Automation:", 30):

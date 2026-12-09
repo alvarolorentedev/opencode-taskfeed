@@ -171,6 +171,12 @@ export class TaskfeedDashboardController {
       const active = await waitForTaskfeed(this.client, entry.project.canonical, signal)
       if (!active) return { entry, error: "Taskfeed did not become active in this project" }
       const overview = await loadProjectOverview({ rpc: this.rpc, project: entry.project, signal })
+      if (
+        overview.project.id !== entry.project.id ||
+        overview.project.canonical !== entry.project.canonical
+      ) {
+        return { entry, error: "Taskfeed returned a different project overview" }
+      }
       return { entry, overview }
     } catch (error) {
       if (signal.aborted) return { entry }

@@ -1,7 +1,35 @@
 import { describe, expect, it, vi } from "vitest"
 import type { OpenCodeClient } from "@opencode/client/promise"
-import { TaskfeedDashboardController } from "../../src/client/dashboard.js"
-import type { ProjectOverview } from "../../src/project-contract.js"
+import { TaskfeedDashboardController, type DashboardState } from "../../src/client/dashboard.js"
+import type { ProjectJob, ProjectOverview } from "../../src/project-contract.js"
+
+function job(id: string, canonical: string): ProjectJob {
+  return {
+    project: { id, canonical },
+    jobID: "shared",
+    status: id === "a" ? "queued" : "running",
+    priority: "normal",
+    execution: { type: "agent", name: "build" },
+    attempts: 1,
+    sessionID: null,
+    runID: null,
+    workspaceDirectory: null,
+    pullRequestURL: null,
+    pullRequestNumber: null,
+    integrationStatus: null,
+    blocker: null,
+    lastError: null,
+    executionOutcome: null,
+    queueReason: null,
+    updatedAt: 1,
+    task: {
+      repository: `owner/${id}`,
+      issueNumber: 1,
+      issueURL: `https://github.com/owner/${id}/issues/1`,
+      title: "Same issue number",
+    },
+  }
+}
 
 function overview(id: string, canonical: string): ProjectOverview {
   return {
@@ -35,15 +63,16 @@ function overview(id: string, canonical: string): ProjectOverview {
       failed: 0,
       cancelled: 0,
     },
-    attention: [],
+    jobs: [job(id, canonical)],
   }
 }
 
-function setup(input: { failLocation?: string } = {}) {
+function setup(input: { failLocation?: string; extraProject?: { id: string; name: string; canonical: string; time: object } } = {}) {
   let changed: ((event: { location: { directory: string } }) => void) | undefined
   const projects = [
     { id: "a", name: "Project A", canonical: "/repo/a", time: {} },
     { id: "b", name: "Project B", canonical: "/repo/b", time: {} },
+    ...(input.extraProject ? [input.extraProject] : []),
   ]
   const getOverview = vi.fn(async (_input: unknown, options: { location: { directory: string } }) => {
     const project = projects.find((item) => item.canonical === options.location.directory)!
@@ -90,11 +119,11 @@ function setup(input: { failLocation?: string } = {}) {
     },
     plugin: { list: vi.fn(async () => ({ data: [{ id: "taskfeed", state: { status: "active" } }] })) },
   } as unknown as OpenCodeClient
-  const states: Array<{ model: { queued: number | null; running: number | null }; loading: boolean }> = []
+  const states: DashboardState[] = []
   const controller = new TaskfeedDashboardController({
     client,
     anchorDirectory: () => "/home/current",
-    onState: (state) => states.push({ model: state.model, loading: state.loading }),
+    onState: (state) => states.push(state),
   })
   return { controller, client, getOverview, getGlobalCapacity, projects, states, emit: (directory: string) => changed?.({ location: { directory } }) }
 }
@@ -108,6 +137,20 @@ describe("Taskfeed dashboard data controller", () => {
     expect(test.getOverview).toHaveBeenCalledTimes(2)
     expect(test.getGlobalCapacity).toHaveBeenCalledOnce()
     expect(test.states.at(-1)).toMatchObject({ model: { queued: 1, running: 1 }, loading: false })
+    expect(test.states.at(-1)?.model.jobs).toHaveLength(2)
+    expect(new Set(test.states.at(-1)?.model.jobs.map((item) => item.key)).size).toBe(2)
+    test.controller.dispose()
+  })
+
+  it("aggregates three projects without merging identical job identities", async () => {
+    const test = setup({ extraProject: { id: "c", name: "Project C", canonical: "/repo/c", time: {} } })
+    await test.controller.refresh()
+    const model = test.states.at(-1)?.model
+    expect(test.getOverview).toHaveBeenCalledTimes(3)
+    expect(test.getGlobalCapacity).toHaveBeenCalledOnce()
+    expect(model?.jobs).toHaveLength(3)
+    expect(new Set(model?.jobs.map((item) => item.key)).size).toBe(3)
+    expect(model?.jobs.map((item) => item.job.project.id).sort()).toEqual(["a", "b", "c"])
     test.controller.dispose()
   })
 
@@ -126,6 +169,21 @@ describe("Taskfeed dashboard data controller", () => {
     test.emit("/repo/a")
     await new Promise((resolve) => setTimeout(resolve, 300))
     expect(test.getOverview).toHaveBeenCalledTimes(calls)
+  })
+
+  it("rejects an overview that reports a different project identity", async () => {
+    const test = setup()
+    test.getOverview.mockImplementation(async (_input: unknown, options: { location: { directory: string } }) => {
+      const project = test.projects.find((item) => item.canonical === options.location.directory)!
+      return overview(project.id === "a" ? "wrong" : project.id, project.canonical)
+    })
+    await test.controller.refresh()
+    const model = test.states.at(-1)?.model
+    const first = model?.projects.find((item) => item.entry.project.id === "a")
+    expect(first?.overview).toBeNull()
+    expect(first?.error).toBe("Taskfeed returned a different project overview")
+    expect(model?.jobs).toHaveLength(1)
+    test.controller.dispose()
   })
 
   it("isolates an unavailable project while keeping the other overview and shared capacity", async () => {

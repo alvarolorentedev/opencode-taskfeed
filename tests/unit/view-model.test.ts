@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest"
-import { dashboardModel } from "../../src/ui/view-model.js"
-import type { AttentionJob, ProjectCatalogEntry, ProjectOverview } from "../../src/project-contract.js"
+import { aggregateJobSummary, dashboardModel, filterAggregateJobs, projectFilterValue } from "../../src/ui/view-model.js"
+import type { ProjectCatalogEntry, ProjectJob, ProjectOverview } from "../../src/project-contract.js"
 
 function entry(id: string, canonical: string, issue: ProjectCatalogEntry["issue"] = null): ProjectCatalogEntry {
   return {
@@ -54,39 +54,53 @@ function overview(id: string, canonical: string, values: Partial<ProjectOverview
       cancelled: 0,
       ...values,
     },
-    attention: [],
+    jobs: [],
   }
 }
 
-function attention(id: string, status: AttentionJob["status"], updatedAt: number, jobID: string): AttentionJob {
+function job(project: ProjectOverview["project"], jobID: string, overrides: Partial<ProjectJob> = {}): ProjectJob {
   return {
-    project: { id, canonical: "/repo/" + id },
+    project,
     jobID,
-    status,
+    status: "queued",
+    priority: "normal",
+    execution: { type: "agent", name: "build" },
+    attempts: 0,
     sessionID: null,
+    runID: null,
     workspaceDirectory: null,
     pullRequestURL: null,
     pullRequestNumber: null,
+    integrationStatus: null,
     blocker: null,
-    updatedAt,
+    lastError: null,
+    executionOutcome: null,
+    queueReason: null,
+    updatedAt: 1,
     task: {
-      repository: "owner/" + id,
+      repository: "owner/" + project.id,
       issueNumber: 1,
-      issueURL: "https://github.com/owner/" + id + "/issues/1",
+      issueURL: "https://github.com/owner/" + project.id + "/issues/1",
       title: jobID,
     },
+    ...overrides,
   }
 }
 
 describe("dashboard view model", () => {
-  it("aggregates known project counts, checks global limit consistency and orders attention", () => {
+  it("counts every active lane, including integrating and failed jobs", () => {
     const first = entry("a", "/repo/a")
     const second = entry("b", "/repo/b")
-    const a = overview("a", "/repo/a", { discovered: 1, starting: 1, awaiting_approval: 2, blocked: 1 })
+    const a = overview("a", "/repo/a", {
+      discovered: 1, starting: 1, awaiting_approval: 2, integrating: 1, blocked: 1, failed: 1,
+    })
     const b = overview("b", "/repo/b", { queued: 2, running: 1 })
-    a.attention.push(attention("a", "running", 50, "run"))
-    a.attention.push(attention("a", "blocked", 20, "blocked"))
-    b.attention.push(attention("b", "awaiting_approval", 30, "review"))
+    a.jobs.push(
+      job(a.project, "blocked", { status: "blocked", blocker: "Session unavailable", updatedAt: 30 }),
+      job(a.project, "review", { status: "awaiting_approval", pullRequestNumber: 9, updatedAt: 20 }),
+      job(a.project, "integrating", { status: "integrating", integrationStatus: "running", updatedAt: 10 }),
+    )
+    b.jobs.push(job(b.project, "queued", { status: "queued", queueReason: "Waiting for capacity" }))
 
     const model = dashboardModel({
       entries: [first, second],
@@ -98,17 +112,65 @@ describe("dashboard view model", () => {
     })
     expect(model.queued).toBe(3)
     expect(model.running).toBe(2)
-    expect(model.reviews).toBe(2)
-    expect(model.interventions).toBe(1)
+    expect(model.reviews).toBe(3)
+    expect(model.integrating).toBe(1)
+    expect(model.interventions).toBe(2)
     expect(model.capacityInconsistent).toBe(false)
-    expect(model.attention.map((job) => job.status)).toEqual(["blocked", "awaiting_approval", "running"])
+    expect(model.jobs.map((item) => item.status)).toEqual([
+      "queued", "awaiting_approval", "integrating", "blocked",
+    ])
+    expect(model.jobs[0]?.summary).toBe("Waiting for capacity")
+    expect(model.jobs[3]?.summary).toBe("Session unavailable")
   })
 
-  it("does not present unavailable project counts as zero", () => {
+  it("summarizes integration, PR and failure state without inventing progress", () => {
+    const project = { id: "a", canonical: "/repo/a" }
+    expect(aggregateJobSummary(job(project, "integrating", { status: "integrating" }))).toBe("Integrating")
+    expect(aggregateJobSummary(job(project, "review", { status: "awaiting_approval", pullRequestNumber: 3 }))).toBe("PR #3")
+    expect(aggregateJobSummary(job(project, "failed", { status: "failed", lastError: "boom" }))).toBe("boom")
+    expect(aggregateJobSummary(job(project, "queued", { status: "queued", queueReason: "Waiting for capacity" }))).toBe("Waiting for capacity")
+  })
+
+  it("keeps identical job IDs and issue numbers distinct across projects", () => {
+    const first = entry("a", "/repo/a")
+    const second = entry("b", "/repo/b")
+    const a = overview("a", "/repo/a")
+    const b = overview("b", "/repo/b")
+    a.jobs.push(job(a.project, "same", { status: "running", updatedAt: 10 }))
+    b.jobs.push(job(b.project, "same", { status: "blocked", updatedAt: 20, task: {
+      repository: "owner/b", issueNumber: 7, issueURL: "https://github.com/owner/b/issues/7", title: "Same issue",
+    } }))
+
+    const model = dashboardModel({
+      entries: [first, second],
+      overviews: new Map([
+        ["a\u0000/repo/a", a],
+        ["b\u0000/repo/b", b],
+      ]),
+    })
+    expect(model.jobs).toHaveLength(2)
+    expect(new Set(model.jobs.map((item) => item.key)).size).toBe(2)
+    expect(projectFilterValue(a.project)).not.toContain("\u0000")
+    expect(projectFilterValue(a.project)).not.toBe(projectFilterValue(b.project))
+    expect(filterAggregateJobs(model.jobs, { project: projectFilterValue(a.project) }).map((item) => item.job.project.id)).toEqual(["a"])
+    expect(filterAggregateJobs(model.jobs, { project: projectFilterValue(b.project) }).map((item) => item.job.task.issueNumber)).toEqual([7])
+    expect(filterAggregateJobs(model.jobs, { lane: "attention" }).map((item) => item.job.jobID)).toEqual(["same"])
+  })
+
+  it("does not present unavailable project counts as zero and keeps readable jobs usable", () => {
     const missing = entry("missing", "/repo/missing", "checkout_unavailable")
-    const model = dashboardModel({ entries: [missing], overviews: new Map() })
+    const readable = entry("a", "/repo/a")
+    const a = overview("a", "/repo/a")
+    a.jobs.push(job(a.project, "queued", { status: "queued" }))
+    const model = dashboardModel({
+      entries: [missing, readable],
+      overviews: new Map([["a\u0000/repo/a", a]]),
+      errors: new Map([["missing\u0000/repo/missing", "checkout_unavailable"]]),
+    })
     expect(model.queued).toBeNull()
     expect(model.running).toBeNull()
+    expect(model.integrating).toBeNull()
+    expect(model.jobs.map((item) => item.jobID)).toEqual(["queued"])
     expect(model.projects[0]?.counts.queued).toBeNull()
     expect(model.projects[0]?.error).toBe("checkout_unavailable")
   })
