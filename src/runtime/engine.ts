@@ -994,6 +994,48 @@ export class TaskfeedEngine {
     }
   }
 
+  /**
+   * Archives outstanding execution state for a job that is already failed.
+   * Repeated recovery never replays the terminal transition or rewrites the
+   * recorded failure.
+   */
+  private retireFailedExecution(current: Job): Job {
+    if (current.status !== "failed" || (!current.executionRef && !current.capacity && current.launch === undefined)) {
+      return current
+    }
+    return {
+      ...current,
+      capacity: null,
+      launch: undefined,
+      launchAttempt: undefined,
+      executionRef: null,
+      executionHistory: current.executionRef
+        ? [...current.executionHistory, current.executionRef].slice(-20)
+        : current.executionHistory,
+      updatedAt: this.now(),
+    }
+  }
+
+  /**
+   * Records a provider-confirmed pre-admission rejection. Recovering a job that
+   * is already failed is idempotent: its original failure, history and retry
+   * schedule are preserved and only outstanding admission state is retired.
+   */
+  private async settlePreAdmissionRejection(job: Job, backend: ReadyBackends): Promise<boolean> {
+    if (!(await this.releaseCapacity(job))) return false
+    await this.options.store.mutate(job.jobID, (current) => {
+      if (current.status === "failed") return this.retireFailedExecution(current)
+      return transition(current, "failed", "Recovered a confirmed pre-admission rejection", this.now(), {
+        ...this.retireExecution(current),
+        capacity: null,
+        blocker: { code: "not_admitted", message: "The provider confirmed that the execution was never admitted", at: this.now(), action: "Retry when ready." },
+        lastError: undefined,
+        retryAt: this.now() + backend.config.config.limits.retry_backoff_seconds * 1_000,
+      })
+    })
+    return true
+  }
+
   private async requirePublicationOutcome(jobID: string): Promise<void> {
     const current = await this.options.store.get(jobID)
     if (current?.status === "awaiting_approval" || current?.status === "completed") return
@@ -1026,14 +1068,7 @@ export class TaskfeedEngine {
     }
     const resolved = await this.resolveExecution(job, backend)
     if (resolved.kind === "not_admitted") {
-      if (!(await this.releaseCapacity(job))) throw new Refusal("Capacity release could not be confirmed")
-      await this.options.store.mutate(job.jobID, (current) => transition(current, "failed", "Recovered a confirmed pre-admission rejection", this.now(), {
-        ...this.retireExecution(current),
-        capacity: null,
-        blocker: { code: "not_admitted", message: "The provider confirmed that the execution was never admitted", at: this.now(), action: "Retry when ready." },
-        lastError: undefined,
-        retryAt: this.now() + backend.config.config.limits.retry_backoff_seconds * 1_000,
-      }))
+      if (!(await this.settlePreAdmissionRejection(job, backend))) throw new Refusal("Capacity release could not be confirmed")
       return
     }
     if (resolved.kind === "unknown") {
@@ -1603,13 +1638,7 @@ export class TaskfeedEngine {
     if (!job.executionRef) {
       const resolved = await this.resolveExecution(job, backend)
       if (resolved.kind === "not_admitted") {
-        if (!(await this.releaseCapacity(job))) return
-        await this.options.store.mutate(job.jobID, (current) => transition(current, "failed", "Recovered a confirmed pre-admission rejection", this.now(), {
-          ...this.retireExecution(current),
-          capacity: null,
-          blocker: { code: "not_admitted", message: "The provider confirmed that the execution was never admitted", at: this.now(), action: "Retry when ready." },
-          retryAt: this.now() + backend.config.config.limits.retry_backoff_seconds * 1_000,
-        }))
+        await this.settlePreAdmissionRejection(job, backend)
         return
       }
       if (resolved.kind === "unknown") {
@@ -2721,6 +2750,14 @@ export class TaskfeedEngine {
       }
       case "failed": {
         const message = observation.error?.message ?? "Execution failed"
+        if (job.status === "failed") {
+          if (!(await this.releaseCapacity(job))) {
+            await this.blockReleaseUnconfirmed(job, "A confirmed failure could not release capacity")
+            return
+          }
+          await this.options.store.mutate(job.jobID, (current) => this.retireFailedExecution(current))
+          return
+        }
         const retryable = job.attempts < backend.config.config.limits.max_attempts + job.extraAttemptsUsed
         await this.settle(job, "failed", message, (current) => ({
           ...this.retireExecution(withRef(current)),

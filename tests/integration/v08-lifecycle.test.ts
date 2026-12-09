@@ -217,6 +217,16 @@ async function waitFor(
   return job
 }
 
+async function failRunningJob(h: Awaited<ReturnType<typeof harness>>) {
+  await waitFor(h, (candidate) => candidate.status === "running")
+  h.executor.state = {
+    state: "failed",
+    summary: "Temporary provider failure",
+    error: { code: "agent_failed", message: "Temporary provider failure" },
+  }
+  return await waitFor(h, (candidate) => candidate.status === "failed")
+}
+
 async function seedRunningRework(h: Awaited<ReturnType<typeof harness>>) {
   h.source.listReady = async () => ({ issues: [], skipped: [] })
   const issue = {
@@ -504,6 +514,80 @@ describe("v0.8 lifecycle", () => {
     expect(queued.status).toBe("queued")
     expect(queued.pendingDecision?.feedback).toBe("Keep the review feedback")
     expect(queued.gate?.status).toBe("changes_requested")
+  })
+
+  it("keeps repeated recovery of a failed job idempotent", async () => {
+    const h = await harness()
+    const failed = await failRunningJob(h)
+    const stored = (await h.store.get(failed.jobID))!
+    expect(stored.status).toBe("failed")
+    expect(stored.executionRef).toBeNull()
+    expect(stored.capacity).toBeNull()
+    const attempts = stored.attempts
+    const eventCount = stored.events.length
+    const historyCount = stored.executionHistory.length
+
+    await h.engine.recover(failed.jobID)
+    await h.engine.recover(failed.jobID)
+
+    const recovered = (await h.store.get(failed.jobID))!
+    expect(recovered.status).toBe("failed")
+    expect(recovered.attempts).toBe(attempts)
+    expect(recovered.blocker).toEqual(stored.blocker)
+    expect(recovered.lastError).toBe(stored.lastError)
+    expect(recovered.recovery).toEqual(stored.recovery)
+    expect(recovered.executionRef).toBeNull()
+    expect(recovered.capacity).toBeNull()
+    expect(recovered.executionHistory).toHaveLength(historyCount)
+    expect(recovered.events).toHaveLength(eventCount)
+    expect(recovered.workspace).toEqual(stored.workspace)
+    expect((await h.capacity.snapshot()).used).toBe(0)
+    expect(h.workspace.cleanups).toBe(0)
+
+    await h.engine.retry(failed.jobID)
+    const queued = (await h.store.get(failed.jobID))!
+    expect(queued.status).toBe("queued")
+    expect(queued.attempts).toBe(attempts)
+    expect(queued.workspace).toEqual(stored.workspace)
+  })
+
+  it("keeps recovery of a timeout-failed job idempotent", async () => {
+    const h = await harness()
+    h.loaded.config.limits.execution_timeout_seconds = 60
+    const running = await waitFor(h, (candidate) => candidate.status === "running")
+    h.advance(61_000)
+    await h.engine.tick()
+    const stored = (await h.store.get(running.jobID))!
+    expect(stored.status).toBe("failed")
+    expect(stored.executionRef).not.toBeNull()
+    const eventCount = stored.events.length
+
+    h.executor.state = { state: "failed", error: { code: "agent_failed", message: "Provider reported failure" } }
+    await h.engine.recover(stored.jobID)
+    await h.engine.recover(stored.jobID)
+
+    const recovered = (await h.store.get(stored.jobID))!
+    expect(recovered.status).toBe("failed")
+    expect(recovered.blocker).toEqual(stored.blocker)
+    expect(recovered.lastError).toBe(stored.lastError)
+    expect(recovered.executionRef).toBeNull()
+    expect(recovered.executionHistory).toHaveLength(stored.executionHistory.length + 1)
+    expect(recovered.events).toHaveLength(eventCount)
+  })
+
+  it("resumes a failed job after repeated recovery", async () => {
+    const h = await harness()
+    const failed = await failRunningJob(h)
+    const stored = (await h.store.get(failed.jobID))!
+
+    await h.engine.recover(failed.jobID)
+    await h.engine.recover(failed.jobID)
+    await h.engine.resumeJob(failed.jobID)
+
+    const resumed = (await h.store.get(failed.jobID))!
+    expect(resumed.status).toBe("queued")
+    expect(resumed.attempts).toBe(stored.attempts)
+    expect(resumed.workspace).toEqual(stored.workspace)
   })
 
   it("reworks with the pinned context after configuration changes", async () => {
