@@ -3,13 +3,17 @@ import type { MenuItem as MenuItemDefinition } from "@opencode/plugin/gui"
 import type { OpenCodeClient } from "@opencode/client/promise"
 import { Show, createEffect, createSignal, onCleanup } from "solid-js"
 import { TaskfeedActivationController } from "./client/activation.js"
+import { hasNativeProjectDiscovery, nativeProjectCapabilities } from "./client/projects.js"
 import { withRequestTimeout } from "./client/request.js"
 import { ProjectRefSchema, type ProjectRef } from "./project-contract.js"
 import { TaskfeedDashboardSurface, GUI_CSS } from "./gui/dashboard.js"
 
 const PANEL_ID = "taskfeed"
 
-type PanelTarget = { readonly kind: "dashboard" } | { readonly kind: "project"; readonly project: ProjectRef }
+type PanelTarget =
+  | { readonly kind: "current" }
+  | { readonly kind: "dashboard" }
+  | { readonly kind: "project"; readonly project: ProjectRef }
 
 export default Plugin.define({
   setup(ctx) {
@@ -106,6 +110,11 @@ export default Plugin.define({
           if (existing) disposeActivation(id)
           continue
         }
+        if (!hasNativeProjectDiscovery(server.client)) {
+          cancelAnchor(id)
+          if (existing) disposeActivation(id)
+          continue
+        }
         if (directory) {
           cancelAnchor(id)
           if (existing?.client === server.client && existing.directory === directory) continue
@@ -167,6 +176,13 @@ export default Plugin.define({
         ctx.toast.show({ title: "OpenCode server disconnected", variant: "error" })
         return
       }
+      if (!hasNativeProjectDiscovery(server.client)) {
+        setDock({
+          serverID: server.id,
+          error: "All projects requires a desktop OpenCode host with project discovery. Open Taskfeed from a session to see its project board.",
+        })
+        return
+      }
       setDock({ serverID: server.id })
       try {
         const location = await withRequestTimeout(ctx.signal, 12_000, (signal) => server.client.location.get({}, { signal }))
@@ -188,6 +204,14 @@ export default Plugin.define({
       const server = ctx.servers.get(session.server.id)
       if (!server?.connected) {
         ctx.toast.show({ title: "OpenCode server disconnected", variant: "error" })
+        return
+      }
+      const capabilities = nativeProjectCapabilities(server.client)
+      if (target === "dashboard" || !capabilities.location) {
+        panelTargets.set(session.key, target === "dashboard" ? { kind: "dashboard" } : { kind: "current" })
+        setPanelTargetsVersion((value) => value + 1)
+        setDock(undefined)
+        ctx.layout.open(`${ctx.id}:${PANEL_ID}`, session)
         return
       }
       try {
@@ -248,7 +272,7 @@ export default Plugin.define({
         const session = () => props.session
         const target = () => {
           panelTargetsVersion()
-          return panelTargets.get(session().key) ?? { kind: "dashboard" as const }
+          return panelTargets.get(session().key) ?? { kind: "current" as const }
         }
         const renderKey = () => {
           const currentTarget = target()
@@ -263,6 +287,7 @@ export default Plugin.define({
                 serverID={current.server.id}
                 anchorDirectory={current.directory}
                 initialProject={currentTarget.kind === "project" ? currentTarget.project : undefined}
+                autoResolveProject={currentTarget.kind === "current"}
               />
             }}
           </Show>
