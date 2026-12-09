@@ -24,11 +24,10 @@ export interface TrustedContextProvider {
 }
 
 export function policyDifferences(expected: TrustedContextSnapshot, actual: TrustedContextSnapshot): {
-  config: boolean; agents: string[]; plugins: string[]
+  config: boolean; plugins: string[]
 } {
   return {
     config: expected.configHash !== actual.configHash,
-    agents: changedKeys(expected.agents, actual.agents),
     plugins: changedKeys(executionPluginDigests(expected.plugins), executionPluginDigests(actual.plugins)),
   }
 }

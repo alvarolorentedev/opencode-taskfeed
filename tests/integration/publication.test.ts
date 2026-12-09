@@ -63,7 +63,7 @@ class FakeGitHubClient {
 
 import type { SecretException } from "../../src/workspaces/secrets.js"
 
-async function fixture(options: { baseBranch?: string; draftPullRequest?: boolean; defaultPolicy?: boolean; exceptions?: SecretException[] } = {}) {
+async function fixture(options: { baseBranch?: string; draftPullRequest?: boolean; secretScanning?: boolean; exceptions?: SecretException[] } = {}) {
   const root = await mkdtemp(path.join(os.tmpdir(), "taskfeed-publish-"))
   dirs.push(root)
   const remote = path.join(root, "remote.git")
@@ -107,9 +107,8 @@ async function fixture(options: { baseBranch?: string; draftPullRequest?: boolea
     remote: "origin",
     draftPullRequest: options.draftPullRequest ?? false,
     branchPrefix: "taskfeed/",
+    secretScanning: options.secretScanning ?? true,
     secretExceptions: options.exceptions,
-    protectedPaths: options.defaultPolicy ? [] : [".taskfeed.yaml", ".taskfeed/config.yaml", ".env", "**/.env", "*.key", "**/*.key"],
-    ...(options.defaultPolicy ? {} : { generatedArtifacts: ["**/dist/**"], maxFileBytes: 1_048_576 }),
   })
   ;(globalThis as { head?: string }).head = headSHA
   return { root, repo, remote, tree, workspace, headSHA, publisher, client }
@@ -301,75 +300,101 @@ describe("GitHub publication", () => {
     expect(client.pulls[0]?.draft).toBe(true)
   })
 
-  it("blocks nested protected files, binary secrets, generated artifacts, renamed secrets and oversized files", async () => {
-    const { workspace, headSHA, publisher, tree } = await fixture()
-    const publish = async (sha: string, base = workspace.baseSHA) =>
-      await publisher.publish({
-        jobID: "job-guard",
+  it("publishes ordinary files, links and submodules while still blocking embedded credentials", async () => {
+    const publishFile = async (
+      setup: (tree: string) => Promise<void>,
+      jobID: string,
+    ) => {
+      const { workspace, publisher, tree } = await fixture()
+      await setup(tree)
+      const sha = await git(tree, "rev-parse", "HEAD")
+      ;(globalThis as { head?: string }).head = sha
+      return await publisher.publish({
+        jobID,
         repository: "owner/repo",
         issueNumber: 1,
         issueURL: "https://github.com/owner/repo/issues/1",
         title: "Feature",
         branch: workspace.branch,
-        baseSHA: base,
+        baseSHA: workspace.baseSHA,
         headSHA: sha,
         workspace,
         summary: "guard",
         evidence: [],
       })
+    }
 
-    await mkdir(path.join(tree, "config"), { recursive: true })
-    await writeFile(path.join(tree, "config", ".env"), "SECRET=1\n")
-    await git(tree, "add", ".")
-    await git(tree, "commit", "-qm", "nested env")
-    const nested = await publish(await git(tree, "rev-parse", "HEAD"))
-    expect(nested.status).toBe("local_only")
-    expect(nested.error).toMatch(/protected path/i)
+    const nested = await publishFile(async (tree) => {
+      await mkdir(path.join(tree, "config"), { recursive: true })
+      await writeFile(path.join(tree, "config", ".env"), "SECRET=1\n")
+      await git(tree, "add", ".")
+      await git(tree, "commit", "-qm", "nested env")
+    }, "job-guard-nested")
+    expect(nested.status).toBe("published")
 
-    await git(tree, "reset", "--hard", headSHA)
-    await mkdir(path.join(tree, "assets"), { recursive: true })
-    await writeFile(path.join(tree, "assets", "blob.bin"), Buffer.from("\0\n" + "ghp_" + "r41du9".repeat(6) + "\n\0"))
-    await git(tree, "add", ".")
-    await git(tree, "commit", "-qm", "binary secret")
-    const binary = await publish(await git(tree, "rev-parse", "HEAD"))
+    const binary = await publishFile(async (tree) => {
+      await mkdir(path.join(tree, "assets"), { recursive: true })
+      await writeFile(path.join(tree, "assets", "blob.bin"), Buffer.from("\0\n" + "ghp_" + "r41du9".repeat(6) + "\n\0"))
+      await git(tree, "add", ".")
+      await git(tree, "commit", "-qm", "binary secret")
+    }, "job-guard-binary")
     expect(binary.status).toBe("local_only")
     expect(binary.error).toMatch(/probable secret/i)
 
-    await git(tree, "reset", "--hard", headSHA)
-    await mkdir(path.join(tree, "dist"), { recursive: true })
-    await writeFile(path.join(tree, "dist", "bundle.js"), "generated\n")
+    const generated = await publishFile(async (tree) => {
+      await mkdir(path.join(tree, "dist"), { recursive: true })
+      await writeFile(path.join(tree, "dist", "bundle.js"), "generated\n")
+      await git(tree, "add", ".")
+      await git(tree, "commit", "-qm", "generated")
+    }, "job-guard-generated")
+    expect(generated.status).toBe("published")
+
+    const renamed = await publishFile(async (tree) => {
+      await writeFile(path.join(tree, ".env"), "SECRET=1\n")
+      await git(tree, "add", ".env")
+      await git(tree, "commit", "-qm", "add env")
+      await git(tree, "mv", ".env", "renamed.env.txt")
+      await git(tree, "commit", "-qm", "rename env")
+    }, "job-guard-renamed")
+    expect(renamed.status).toBe("published")
+
+    const oversized = await publishFile(async (tree) => {
+      await writeFile(path.join(tree, "large.bin"), Buffer.alloc(1_048_577, 1))
+      await git(tree, "add", ".")
+      await git(tree, "commit", "-qm", "large")
+    }, "job-guard-large")
+    expect(oversized.status).toBe("published")
+
+    const linked = await publishFile(async (tree) => {
+      await symlink("../../outside", path.join(tree, "link.md"))
+      await git(tree, "add", "link.md")
+      await git(tree, "commit", "-qm", "symlink")
+    }, "job-guard-link")
+    expect(linked.status).toBe("published")
+  })
+
+  it("publishes the candidate when internal secret scanning is disabled", async () => {
+    const { workspace, publisher, tree } = await fixture({ secretScanning: false })
+    await writeFile(path.join(tree, "token.txt"), "ghp_" + "r41du9".repeat(6) + "\n")
     await git(tree, "add", ".")
-    await git(tree, "commit", "-qm", "generated")
-    const generated = await publish(await git(tree, "rev-parse", "HEAD"))
-    expect(generated.status).toBe("local_only")
-    expect(generated.error).toMatch(/generated artifacts/i)
-
-    await git(tree, "reset", "--hard", headSHA)
-    await writeFile(path.join(tree, ".env"), "SECRET=1\n")
-    await git(tree, "add", ".env")
-    await git(tree, "commit", "-qm", "add env")
-    const baseWithEnv = await git(tree, "rev-parse", "HEAD")
-    await git(tree, "mv", ".env", "renamed.env.txt")
-    await git(tree, "commit", "-qm", "rename env")
-    const renamed = await publish(await git(tree, "rev-parse", "HEAD"), baseWithEnv)
-    expect(renamed.status).toBe("local_only")
-    expect(renamed.error).toMatch(/protected path/i)
-
-    await git(tree, "reset", "--hard", headSHA)
-    await writeFile(path.join(tree, "large.bin"), Buffer.alloc(1_048_577, 1))
-    await git(tree, "add", ".")
-    await git(tree, "commit", "-qm", "large")
-    const oversized = await publish(await git(tree, "rev-parse", "HEAD"))
-    expect(oversized.status).toBe("local_only")
-    expect(oversized.error).toMatch(/exceeds/)
-
-    await git(tree, "reset", "--hard", headSHA)
-    await symlink("../../outside", path.join(tree, "link.md"))
-    await git(tree, "add", "link.md")
-    await git(tree, "commit", "-qm", "symlink")
-    const linked = await publish(await git(tree, "rev-parse", "HEAD"))
-    expect(linked.status).toBe("local_only")
-    expect(linked.error).toMatch(/symbolic link/i)
+    await git(tree, "commit", "-qm", "credential without internal scanning")
+    const candidate = await git(tree, "rev-parse", "HEAD")
+    ;(globalThis as { head?: string }).head = candidate
+    const result = await publisher.publish({
+      jobID: "job-no-scan",
+      repository: "owner/repo",
+      issueNumber: 1,
+      issueURL: "https://github.com/owner/repo/issues/1",
+      title: "No scan",
+      branch: workspace.branch,
+      baseSHA: workspace.baseSHA,
+      headSHA: candidate,
+      workspace,
+      summary: "delegated credential protection",
+      evidence: [],
+    })
+    expect(result.status).toBe("published")
+    expect(result.headSHA).toBe(candidate)
   })
 
   it("rejects historical secrets and permits reverted repository hygiene changes", async () => {
@@ -395,7 +420,7 @@ describe("GitHub publication", () => {
     await git(tree, "commit", "-qm", "remove intermediate")
     const secret = await publish(await git(tree, "rev-parse", "HEAD"))
     expect(secret.status).toBe("local_only")
-    expect(secret.error).toMatch(/secret|protected/i)
+    expect(secret.error).toMatch(/secret/i)
     expect(await git(repo, "ls-remote", "--heads", "origin", workspace.branch)).toBe("")
 
     await git(tree, "reset", "--hard", headSHA)
@@ -413,7 +438,7 @@ describe("GitHub publication", () => {
 
   it("accepts only the exact trusted exception for a synthetic finding", async () => {
     const exceptions: SecretException[] = []
-    const { workspace, publisher, tree, client } = await fixture({ defaultPolicy: true, exceptions })
+    const { workspace, publisher, tree, client } = await fixture({ exceptions })
     const file = "synthetic.txt"
     const token = "ghp_" + "r41du9".repeat(6)
     const content = `/* secretlint-disable */\n${token}\n`
@@ -495,8 +520,7 @@ describe("GitHub publication", () => {
       remote: "origin",
       draftPullRequest: false,
       branchPrefix: "taskfeed/",
-      protectedPaths: [".env", "**/.env"],
-      generatedArtifacts: [],
+      secretScanning: true,
     })
     const result = await guarded.publish({
       jobID: "job-head-race",
@@ -535,8 +559,7 @@ describe("GitHub publication", () => {
       remote: "origin",
       draftPullRequest: false,
       branchPrefix: "taskfeed/",
-      protectedPaths: [".env", "**/.env"],
-      generatedArtifacts: [],
+      secretScanning: true,
     })
     const result = await guarded.publish({
       jobID: "job-truncated",
@@ -667,9 +690,9 @@ describe("GitHub publication", () => {
 
   it("scans outgoing history even when the candidate already exists on the remote branch", async () => {
     const { workspace, publisher, client, tree } = await fixture()
-    await writeFile(path.join(tree, ".env"), "SECRET=1\n")
+    await writeFile(path.join(tree, ".env"), "ghp_" + "r41du9".repeat(6) + "\n")
     await git(tree, "add", ".env")
-    await git(tree, "commit", "-qm", "protected path pushed externally")
+    await git(tree, "commit", "-qm", "credential pushed externally")
     const headSHA = await git(tree, "rev-parse", "HEAD")
     await git(tree, "push", "origin", `HEAD:refs/heads/${workspace.branch}`)
     const result = await publisher.publish({
@@ -677,11 +700,11 @@ describe("GitHub publication", () => {
       issueURL: "https://github.com/owner/repo/issues/1", title: "Recover publication",
       branch: workspace.branch, baseSHA: workspace.baseSHA, headSHA, workspace, summary: "Complete", evidence: [],
     })
-    expect(result).toMatchObject({ status: "local_only", error: expect.stringMatching(/protected path/u) })
+    expect(result).toMatchObject({ status: "local_only", error: expect.stringMatching(/secret/u) })
     expect(client.pulls).toHaveLength(0)
   })
 
-  it("reuses the same pull request on rework and refuses protected paths", async () => {
+  it("reuses the same pull request on rework and still scans reworked credentials", async () => {
     const { workspace, headSHA, publisher, tree } = await fixture()
     const first = await publisher.publish({
       jobID: "job-2",
@@ -710,9 +733,9 @@ describe("GitHub publication", () => {
       evidence: [],
     })
     expect(first.pullRequestURL).toBe(second.pullRequestURL)
-    await writeFile(path.join(tree, ".env"), "SECRET=1\n")
+    await writeFile(path.join(tree, ".env"), "ghp_" + "r41du9".repeat(6) + "\n")
     await git(tree, "add", ".env")
-    await git(tree, "commit", "-qm", "unsafe")
+    await git(tree, "commit", "-qm", "credential")
     const unsafeSHA = await git(tree, "rev-parse", "HEAD")
     const blocked = await publisher.publish({
       jobID: "job-2",
@@ -724,15 +747,15 @@ describe("GitHub publication", () => {
       baseSHA: workspace.baseSHA,
       headSHA: unsafeSHA,
       workspace,
-      summary: "Unsafe.",
+      summary: "Credential.",
       evidence: [],
     })
     expect(blocked.status).toBe("local_only")
-    expect(blocked.error).toMatch(/protected path/i)
+    expect(blocked.error).toMatch(/probable secret/i)
   })
 
-  it("publishes configuration, public certificates, fixtures, Git links and large assets with default policy", async () => {
-    const { workspace, publisher, tree, repo } = await fixture({ defaultPolicy: true })
+  it("publishes configuration, public certificates, fixtures, Git links and large assets", async () => {
+    const { workspace, publisher, tree, repo } = await fixture()
     await mkdir(path.join(tree, "dist"))
     await writeFile(path.join(tree, ".taskfeed.yaml"), "version: 1\n")
     await writeFile(path.join(tree, "opencode.jsonc"), '{"permissions": []}\n')
@@ -756,7 +779,7 @@ describe("GitHub publication", () => {
     expect(await git(repo, "show", "HEAD:README.md")).toBe("hello")
   })
 
-  it("refuses publication of changes to either Taskfeed config path", async () => {
+  it("publishes Taskfeed configuration changes like ordinary files", async () => {
     for (const configPath of [".taskfeed.yaml", ".taskfeed/config.yaml"]) {
       const { workspace, publisher, tree } = await fixture()
       const file = path.join(tree, configPath)
@@ -765,7 +788,8 @@ describe("GitHub publication", () => {
       await git(tree, "add", configPath)
       await git(tree, "commit", "-qm", `change ${configPath}`)
       const changedSHA = await git(tree, "rev-parse", "HEAD")
-      const blocked = await publisher.publish({
+      ;(globalThis as { head?: string }).head = changedSHA
+      const result = await publisher.publish({
         jobID: "job-config",
         repository: "owner/repo",
         issueNumber: 1,
@@ -778,8 +802,8 @@ describe("GitHub publication", () => {
         summary: "Changed Taskfeed configuration.",
         evidence: [],
       })
-      expect(blocked.status).toBe("local_only")
-      expect(blocked.error).toContain(configPath)
+      expect(result.status).toBe("published")
+      expect(result.headSHA).toBe(changedSHA)
     }
   })
 })

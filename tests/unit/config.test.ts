@@ -164,14 +164,14 @@ describe("configuration", () => {
     })).toThrow(/trigger/)
   })
 
-  it("defaults draft pull requests off while preserving an explicit choice", () => {
+  it("defaults draft pull requests off, secret scanning on, and no secret exceptions", () => {
     expect(TaskfeedConfigSchema.parse(base).publication.draft_pull_request).toBe(false)
     expect(TaskfeedConfigSchema.parse({ ...base, publication: { enabled: true } }).publication.draft_pull_request).toBe(false)
     expect(TaskfeedConfigSchema.parse({ ...base, publication: { enabled: true, draft_pull_request: true } }).publication.draft_pull_request).toBe(true)
     const parsed = TaskfeedConfigSchema.parse(base)
-    expect(parsed.publication.protected_paths).toEqual([])
-    expect(parsed.publication.generated_artifacts).toEqual([])
-    expect(parsed.publication.max_file_bytes).toBeUndefined()
+    expect(parsed.publication.secret_scanning).toBe(true)
+    expect(parsed.publication.secret_exceptions).toEqual([])
+    expect(TaskfeedConfigSchema.parse({ ...base, publication: { enabled: true, secret_scanning: false } }).publication.secret_scanning).toBe(false)
   })
 
   it("parses only credential-free GitHub remotes", () => {

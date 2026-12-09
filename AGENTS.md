@@ -23,7 +23,7 @@ Taskfeed is an OpenCode V2 automation plugin. Read this before changing code.
 - Do not silently replay ambiguous execution.
 - Do not remove/dirty a user's checkout or a worktree containing unpreserved work.
 - Do not auto-commit every dirty file, bypass hooks, or reset branches.
-- Taskfeed pushes only with publication enabled and never force-pushes or deploys. Autonomous merge requires current canonical `delivery.mode: autonomous`, an approval bound to the exact candidate, and GitHub-enforced strict required checks with administrator enforcement.
+- Taskfeed pushes only with publication enabled and never force-pushes or deploys. Autonomous merge requires current canonical `delivery.mode: autonomous`, an approval bound to the exact candidate, and a pull request GitHub reports as ready. Required checks and repository rulesets are GitHub's authority; Taskfeed never uses an administrator override.
 - Approval resumption acquires execution capacity before forwarding to the provider.
 - Provider waiting is observed, not treated as inactivity. Waiting and continuable provider blocks retain capacity; release only on confirmed terminal/cancelled, confirmed cancellation or proven pre-admission rejection.
 - Recovery is tri-state: `found`, `not_admitted`, `unknown`. Unknown admission blocks and retains capacity; it never permits a replacement execution.

@@ -152,7 +152,6 @@ class FakeDelivery implements DeliveryPort {
   observation: DeliveryObservation = { kind: "ready" }
   merges = 0
   async inspect(): Promise<DeliveryObservation> { return this.observation }
-  async protectedTarget() { return true }
   async merge() { this.merges++ }
 }
 

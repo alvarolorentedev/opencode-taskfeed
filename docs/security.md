@@ -45,11 +45,11 @@ GitHub attributes comments to an account. If ChatGPT and the human share the sam
 - Only Taskfeed-owned branches are pushed.
 - Pushes never use force; non-fast-forward failures block publication.
 - Taskfeed-created pull requests are regular by default; set `publication.draft_pull_request: true` to create drafts. An existing PR must be open on the expected branch and base, with a head at or behind the validated candidate. Its draft state stays under GitHub control.
-- Before push, Taskfeed verifies the Git remote against the authorized GitHub repository, checks fast-forward ancestry, and scans outgoing object and commit history for probable credentials and sensitive host files. The final candidate diff applies configured path and file-size restrictions and checks symlink targets. Truncated or unsupported scanner output fails closed.
+- Before push, Taskfeed verifies the Git remote against the authorized GitHub repository, checks fast-forward ancestry, and — unless `publication.secret_scanning` is disabled — scans outgoing object and commit history for probable credentials. Truncated or unsupported scanner output fails closed.
 - The exact validated commit SHA is pushed. Symbolic `HEAD` is never pushed after validation.
 - An existing PR is checked for open/branch/base state before the remote branch is modified.
 - The internal scanner is a conservative denylist, not a replacement for a dedicated secret scanner. See [Known limitations](#known-limitations).
-- Manual approval does not merge. Autonomous delivery revalidates the exact candidate, current `delivery.mode: autonomous`, strict branch protection and required checks immediately before a fenced merge. A provably clean base integration preserves approval; material or unverifiable changes require fresh approval.
+- Manual approval does not merge. Autonomous delivery revalidates the exact candidate and current `delivery.mode: autonomous` immediately before a fenced merge, and merges only what GitHub reports as ready. Required checks, reviews and repository rulesets are GitHub's authority; Taskfeed never uses an administrator override. A provably clean base integration preserves approval; material or unverifiable changes require fresh approval.
 - Taskfeed does not auto-approve native permissions.
 
 ## Native permissions
@@ -108,7 +108,7 @@ Taskfeed verifies leadership immediately before dispatch, prompt submission, app
 - Worktrees are not a sandbox. The agent runs with the host user's authority, and a malicious plugin loaded before Taskfeed cannot be revoked by later detection.
 - Flowgraph nodes and human gates are executed by Flowgraph. Taskfeed verifies policy before location activation and at start/observation/cancellation boundaries, but the public Flowgraph API has no per-node policy admission hook.
 - Flowgraph human gates are provider-owned. Taskfeed reports the run as waiting, retains capacity and observes progression; it does not synthesize or forward a content artifact or infer outcomes from node names or prose.
-- The publication scanner covers common credential markers and private key material in Git blobs and commit messages. It scans compressed assets as stored and does not expand archives or inspect third-party submodule contents.
+- The publication scanner covers common credential markers and private key material in Git blobs and commit messages. It scans compressed assets as stored and does not expand archives. Set `publication.secret_scanning: false` to delegate credential protection to external pre-push tooling or GitHub push protection.
 - Package plugin integrity relies on the installed package version and plugin manifest; local plugin sources are content-hashed. A compromised package registry or already-running plugin code is outside this boundary.
 - Taskfeed-managed concurrency cannot constrain a developer who starts or resumes work directly in OpenCode outside Taskfeed. Such sessions are reconciled conservatively from provider state; use Taskfeed controls for managed execution.
 

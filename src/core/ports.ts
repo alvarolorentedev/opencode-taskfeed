@@ -106,6 +106,8 @@ export interface Executor {
     workspace: Workspace
     attempt: number
     requestID: string
+    workflowID?: string
+    objective?: string
   }): Promise<ExecutionRecovery>
 }
 
@@ -260,7 +262,6 @@ export type DeliveryObservation =
 
 export interface DeliveryPort {
   inspect(artifact: DeliveryArtifact): Promise<DeliveryObservation>
-  protectedTarget(baseBranch: string): Promise<boolean>
   merge(artifact: DeliveryArtifact, authorize: () => Promise<void>): Promise<void>
 }
 

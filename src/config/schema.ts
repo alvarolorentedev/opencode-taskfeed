@@ -108,9 +108,7 @@ export const TaskfeedConfigSchema = z
         base_branch: Ref.optional(),
         draft_pull_request: z.boolean().default(false),
         branch_prefix: BranchPrefix.default("taskfeed/"),
-        protected_paths: z.array(z.string().min(1).max(300)).max(200).default([]),
-        generated_artifacts: z.array(z.string().min(1).max(300)).max(200).default([]),
-        max_file_bytes: z.number().int().min(1_024).max(100 * 1024 * 1024).optional(),
+        secret_scanning: z.boolean().default(true),
         secret_exceptions: z
           .array(
             z
@@ -133,8 +131,7 @@ export const TaskfeedConfigSchema = z
         remote: "origin",
         draft_pull_request: false,
         branch_prefix: "taskfeed/",
-        protected_paths: [],
-        generated_artifacts: [],
+        secret_scanning: true,
         secret_exceptions: [],
       }),
     delivery: z

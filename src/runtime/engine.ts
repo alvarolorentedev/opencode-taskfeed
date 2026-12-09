@@ -3017,10 +3017,6 @@ export class TaskfeedEngine {
       await this.deliveryWait(job, "waiting_for_merge", "Waiting for the authorized merge")
       return
     }
-    if (!(await backend.delivery.protectedTarget(baseBranch))) {
-      await this.deliveryBlock(job, "delivery_unavailable", "Autonomous delivery requires readable strict GitHub branch protection, required checks and administrator enforcement")
-      return
-    }
     if (observed.kind === "behind" || observed.kind === "conflict") {
       if (!policy.integrationAgent) {
         await this.deliveryBlock(job, "integration_required",
@@ -3029,7 +3025,7 @@ export class TaskfeedEngine {
             : "The pull request has merge conflicts; configure an integration agent or resolve them manually.")
         return
       }
-      if ((job.candidateHistory?.length ?? 0) >= 5) {
+      if ((job.candidateHistory?.length ?? 0) >= backend.config.config.limits.max_feedback_iterations) {
         await this.deliveryBlock(job, "integration_loop", "The candidate changed too many times during integration")
         return
       }
@@ -3420,7 +3416,7 @@ export class TaskfeedEngine {
       return
     }
     const preserved = await backend.workspace.verifyCleanBaseMerge?.(job.workspace, integration.candidateSHA, baseBranch).catch(() => undefined)
-    if ((job.candidateHistory?.length ?? 0) >= 5) {
+    if ((job.candidateHistory?.length ?? 0) >= backend.config.config.limits.max_feedback_iterations) {
       await this.deliveryBlock(job, "integration_loop", "The candidate changed too many times during integration")
       return
     }
@@ -4000,12 +3996,24 @@ export class TaskfeedEngine {
     const decision = job.pendingDecision
     if (!decision?.admission || !job.workspace) return
     if (!this.retryAllowed(this.executionRetry, job.jobID)) return
+    let objective: string | undefined
+    try {
+      const task = await this.loadTask(job, backend)
+      objective = taskPrompt(task, { feedback: decision.feedback, recovery: this.recoveryInstructions(job, task) })
+    } catch (error) {
+      this.options.logger.warn("Could not reload review feedback for recovery; reconciling from the run inventory only", {
+        jobID: job.jobID,
+        error: errorMessage(error),
+      })
+    }
     const recovery = await withTimeout(
       this.executorFor(backend, job).recover({
         jobID: job.jobID,
         workspace: job.workspace,
         attempt: job.attempts,
         requestID: decision.admission.requestID,
+        workflowID: job.execution.type === "workflow" ? job.execution.name : undefined,
+        ...(objective === undefined ? {} : { objective }),
       }),
       PROVIDER_TIMEOUT_MS,
       "Review continuation recovery",

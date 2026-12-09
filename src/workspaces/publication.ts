@@ -1,4 +1,3 @@
-import path from "node:path"
 import { parseGitHubRemote } from "../config/repository.js"
 import type { CommandOptions, CommandRunner, CommandResult } from "../util/process.js"
 import { CommandFailure } from "../util/process.js"
@@ -20,10 +19,9 @@ export interface GitHubPublisherOptions {
   /** Controls draft status only when Taskfeed creates a pull request. */
   readonly draftPullRequest: boolean
   readonly branchPrefix: string
-  readonly protectedPaths: readonly string[]
-  readonly generatedArtifacts?: readonly string[]
+  /** Internal credential scan. Disable to delegate to external pre-push tooling or GitHub push protection. */
+  readonly secretScanning: boolean
   readonly secretExceptions?: readonly SecretException[]
-  readonly maxFileBytes?: number
   readonly enabled: boolean
   readonly isLeader?: () => Promise<boolean>
 }
@@ -46,27 +44,6 @@ interface ChangedFile {
 
 const GITHUB_MAX_FILE_BYTES = 100 * 1024 * 1024
 const SHA = /^[0-9a-f]{40}$/u
-
-function globToRegExp(pattern: string): RegExp {
-  let source = "^"
-  for (let index = 0; index < pattern.length; index++) {
-    const char = pattern[index]!
-    if (char === "*") {
-      if (pattern[index + 1] === "*") {
-        index++
-        if (pattern[index + 1] === "/") index++
-        source += ".*"
-      } else {
-        source += "[^/]*"
-      }
-    } else if (char === "?") {
-      source += "[^/]"
-    } else {
-      source += char.replace(/[\\^$.*+?()[\]{}|]/gu, "\\$&")
-    }
-  }
-  return new RegExp(`${source}$`, "u")
-}
 
 export class GitHubPublisher implements Publisher {
   readonly enabled: boolean
@@ -255,24 +232,7 @@ export class GitHubPublisher implements Publisher {
       if (size > GITHUB_MAX_FILE_BYTES) return { reason: "artifact_policy", error: `Outgoing Git object ${sha} exceeds GitHub's 100 MiB file limit` }
     }
 
-    const protectedPaths = this.options.protectedPaths.map(globToRegExp)
-    const generatedPaths = (this.options.generatedArtifacts ?? []).map(globToRegExp)
-    const changed = await this.changedFiles(baseline, candidate)
-    const oldBlobs = [...new Set(changed.filter((file) => file.mode.startsWith("100") && !sizes.has(file.sha)).map((file) => file.sha))]
-    const finalSizes = await this.blobSizes(oldBlobs)
-    for (const file of changed) {
-      const display = await this.safePath(file.path)
-      if (protectedPaths.some((pattern) => pattern.test(file.path))) {
-        return { reason: "artifact_policy", error: `Publication blocked: protected path in candidate (${display})` }
-      }
-      if (generatedPaths.some((pattern) => pattern.test(file.path))) {
-        return { reason: "artifact_policy", error: `Publication blocked: generated artifacts in candidate (${display})` }
-      }
-      const size = sizes.get(file.sha) ?? finalSizes.get(file.sha)
-      if (this.options.maxFileBytes !== undefined && size !== undefined && size > this.options.maxFileBytes) {
-        return { reason: "artifact_policy", error: `Publication blocked: ${display} exceeds the ${this.options.maxFileBytes} byte repository file limit` }
-      }
-    }
+    if (!this.options.secretScanning) return undefined
 
     const covered = new Set<string>()
     const scanned = new Set<string>()
@@ -284,30 +244,21 @@ export class GitHubPublisher implements Publisher {
       for (const { path: file, mode, sha } of await this.changedFiles(commit)) {
         const name = (await scanSecrets("[Git path]", file))[0]
         if (name) return this.secret("[redacted path]", commit, name)
-        if (protectedPaths.some((pattern) => pattern.test(file))) {
-          return { reason: "artifact_policy", error: `Publication blocked: protected path in outgoing history (${redact(file)})` }
-        }
         if (mode === "000000") continue
-        if (mode === "160000") return { reason: "artifact_policy", error: `Publication blocked: submodule change at ${file}` }
+        if (mode === "160000") continue
         if (mode === "120000") {
           covered.add(sha)
           const link = await this.run(cwd, ["cat-file", "blob", sha], { maxBytes: 4_096 })
           if (link.exitCode !== 0) throw new Error("Symbolic link could not be read")
           const finding = (await scanSecrets(file, link.stdout))[0]
           if (finding) return this.secret(file, commit, finding)
-          const target = path.posix.normalize(path.posix.join(path.posix.dirname(file), link.stdout))
-          if (path.posix.isAbsolute(link.stdout) || target === ".." || target.startsWith("../") ||
-              /[\\:\x00-\x1f]/u.test(link.stdout) || target.split("/").some((part) =>
-                [".git", ".ssh", ".aws"].includes(part.toLowerCase()))) {
-            return { reason: "artifact_policy", error: `Publication blocked: ${file} is a symbolic link outside the repository or to a sensitive path` }
-          }
           continue
         }
         const key = `${sha}\0${file}`
         if (scanned.has(key)) continue
         scanned.add(key)
         covered.add(sha)
-        const size = sizes.get(sha) ?? finalSizes.get(sha) ?? (await this.blobSizes([sha])).get(sha)
+        const size = sizes.get(sha) ?? (await this.blobSizes([sha])).get(sha)
         if (size === undefined) throw new Error("Changed blob size could not be verified")
         if (size > GITHUB_MAX_FILE_BYTES) return { reason: "artifact_policy", error: `Outgoing Git object ${sha} exceeds GitHub's 100 MiB file limit` }
         const bytes = Buffer.allocUnsafe(size)
@@ -359,10 +310,6 @@ export class GitHubPublisher implements Publisher {
       files.push({ path: file, mode: meta[1]!, sha: meta[2]! })
     }
     return files
-  }
-
-  private async safePath(file: string): Promise<string> {
-    return (await scanSecrets("[Git path]", file)).length ? "[redacted path]" : redact(file)
   }
 
   private secret(file: string, commit: string, finding: { rule: string; line: number }) {

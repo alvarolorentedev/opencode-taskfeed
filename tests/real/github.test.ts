@@ -156,9 +156,7 @@ describe.skipIf(!enabled)("real GitHub disposable repository", () => {
         remote: "origin",
         draftPullRequest: config.publication.draft_pull_request,
         branchPrefix: "taskfeed/",
-        protectedPaths: config.publication.protected_paths,
-        generatedArtifacts: config.publication.generated_artifacts,
-        maxFileBytes: config.publication.max_file_bytes,
+        secretScanning: config.publication.secret_scanning,
       })
       let failPublication = true
       const backend: ReadyBackends = {

@@ -2,7 +2,7 @@ import { z } from "zod"
 import type { DeliveryArtifact, DeliveryPort } from "../../core/ports.js"
 import { FileMutex, projectLockPath } from "../../storage/locks.js"
 import { stableHash } from "../../util/ids.js"
-import { GitHubClient, GitHubError, repositoryPath } from "./client.js"
+import { GitHubClient, repositoryPath } from "./client.js"
 
 const SHA = z.string().regex(/^[0-9a-f]{40}$/u)
 const Repository = z.object({ full_name: z.string() })
@@ -11,10 +11,6 @@ const Pull = z.object({
   number: z.number().int().positive(), state: z.enum(["open", "closed"]), draft: z.boolean(),
   head: Ref, base: Ref, merged: z.boolean(), merged_at: z.iso.datetime().nullable(),
   merge_commit_sha: SHA.nullable(), mergeable_state: z.string(),
-})
-const Protection = z.object({
-  enforce_admins: z.object({ enabled: z.literal(true) }),
-  required_status_checks: z.object({ strict: z.literal(true), contexts: z.array(z.string()) }).refine((value) => value.contexts.length > 0),
 })
 const Merge = z.object({ merged: z.boolean(), sha: SHA.nullable(), message: z.string() })
 
@@ -47,23 +43,16 @@ export class GitHubDelivery implements DeliveryPort {
     return { kind: "waiting" as const }
   }
 
-  async protectedTarget(baseBranch: string): Promise<boolean> {
-    const endpoint = `${repositoryPath(this.repository)}/branches/${encodeURIComponent(baseBranch)}/protection`
-    try {
-      return Protection.safeParse(await this.client.api(endpoint)).success
-    } catch (error) {
-      if (error instanceof GitHubError && !error.retryable) return false
-      throw error
-    }
-  }
-
   async merge(artifact: DeliveryArtifact, authorize: () => Promise<void>): Promise<void> {
     const key = stableHash(`${this.repository.toLowerCase()}\0${artifact.baseBranch}`, 40)
     const lock = new FileMutex(await projectLockPath(key, "delivery"), { waitMs: 2000, staleMs: 120_000 })
     const claim = await lock.acquire()
     if (!claim) return
     try {
-      if (!await this.protectedTarget(artifact.baseBranch) || (await this.inspect(artifact)).kind !== "ready") return
+      // GitHub is the merge authority: only a PR it reports as ready is merged.
+      // No administrator override is ever used; required checks and rulesets
+      // are respected through the mergeable state above.
+      if ((await this.inspect(artifact)).kind !== "ready") return
       await authorize()
       if (!await claim.isHeld()) return
       const result = Merge.parse(await this.client.api(`${this.endpoint(artifact)}/merge`, {

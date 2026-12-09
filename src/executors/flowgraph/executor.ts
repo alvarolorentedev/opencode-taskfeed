@@ -432,15 +432,32 @@ export class FlowgraphExecutor implements Executor {
     workspace: Workspace
     attempt: number
     requestID: string
+    workflowID?: string
+    objective?: string
   }): Promise<ExecutionRecovery> {
     const directory = input.workspace.directory
     const result = await this.client.listRuns({ limit: 200 }, this.observationLocation(directory))
-    const runs = result.runs.filter((run) =>
-      run.requestID === input.requestID && (!run.project || run.project.directory === directory),
+    const matchingRequest = result.runs.filter((run) => run.requestID === input.requestID)
+    if (matchingRequest.length > 0 && matchingRequest.every((run) => run.project && run.project.directory !== directory)) {
+      return { kind: "unknown", message: "A Flowgraph run matches the admitted request in a different worktree; admission cannot be safely adopted" }
+    }
+    const runs = matchingRequest.filter((run) =>
+      !run.project || run.project.directory === directory,
     )
     if (runs.length > 1) return { kind: "unknown", message: "Multiple Flowgraph runs match the admitted request" }
     const run = runs[0]
-    if (!run) return { kind: "unknown", message: "No Flowgraph run matches the admitted request; admission cannot be proven" }
+    if (!run) {
+      // A complete inventory proves the provider never admitted this request.
+      // A truncated inventory cannot prove absence, so reconcile through the
+      // idempotent start contract with the original requestID and objective.
+      if (result.runs.length < 200) {
+        return { kind: "not_admitted", evidence: "No Flowgraph run matches the admitted request in a complete inventory" }
+      }
+      if (input.workflowID === undefined || input.objective === undefined) {
+        return { kind: "unknown", message: "No Flowgraph run matches the admitted request; admission cannot be proven" }
+      }
+      return await this.reconcileUncertain(input.workflowID, input.objective, input)
+    }
     const detail = await this.detail(run.runID, directory)
     const verification = await this.verifyRun(detail, { jobID: input.jobID, attempt: input.attempt, workspaceDirectory: directory })
     if (verification !== "verified") {
@@ -453,6 +470,54 @@ export class FlowgraphExecutor implements Executor {
         runRevision: detail.run.revision,
         ...(detail.run.runSessionID ? { rootSessionID: detail.run.runSessionID } : {}),
       },
+    }
+  }
+
+  private async reconcileUncertain(workflowID: string, objective: string, input: {
+    jobID: string
+    workspace: Workspace
+    attempt: number
+    requestID: string
+  }): Promise<ExecutionRecovery> {
+    // Flowgraph start is idempotent on requestID: the same requestID and
+    // objective returns the admitted run, while a conflicting objective proves
+    // admission without safe adoption. Only a pre-admission rejection proves
+    // the request was never admitted.
+    const directory = input.workspace.directory
+    let started: { runID: string; status: string; revision: number }
+    try {
+      started = await this.client.startRun(
+        { workflowID, objective, requestID: input.requestID },
+        callOptions(directory),
+      )
+    } catch (error) {
+      if (error instanceof PreAdmissionError) {
+        return { kind: "not_admitted", evidence: `The provider rejected the uncertain request before admission: ${errorText(error)}` }
+      }
+      if (isRpcError(error) && PRE_ADMISSION_START_ERRORS.has(error.type)) {
+        return { kind: "not_admitted", evidence: `The provider rejected the uncertain request before admission: ${errorText(error)}` }
+      }
+      if (isRpcError(error) && error.type === "idempotency_conflict") {
+        return { kind: "unknown", message: "The request was admitted with a different objective; it cannot be safely adopted" }
+      }
+      return { kind: "unknown", message: `The uncertain request could not be reconciled: ${errorText(error)}` }
+    }
+    try {
+      const detail = await this.detail(started.runID, directory)
+      const verification = await this.verifyRun(detail, { jobID: input.jobID, attempt: input.attempt, workspaceDirectory: directory })
+      if (verification !== "verified") {
+        return { kind: "unknown", message: "The reconciled Flowgraph run has no verified sessions in the assigned worktree" }
+      }
+      return {
+        kind: "found",
+        handle: {
+          runID: detail.run.runID,
+          runRevision: detail.run.revision,
+          ...(detail.run.runSessionID ? { rootSessionID: detail.run.runSessionID } : {}),
+        },
+      }
+    } catch (error) {
+      return { kind: "unknown", message: `The reconciled request could not be verified: ${errorText(error)}` }
     }
   }
 

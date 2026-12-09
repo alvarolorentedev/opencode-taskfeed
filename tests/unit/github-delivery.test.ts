@@ -9,11 +9,9 @@ const pull = {
   mergeable_state: "clean", merge_commit_sha: null,
   head: { ref: artifact.branch, sha: artifact.headSHA, repo }, base: { ref: "main", sha: "b".repeat(40), repo },
 }
-const protection = { enforce_admins: { enabled: true }, required_status_checks: { strict: true, contexts: ["ci"] } }
 
-const fixture = (remote = pull, rules: unknown = protection) => {
+const fixture = (remote = pull) => {
   const api = vi.fn(async (path: string, options?: { method?: string; body?: unknown }) => {
-    if (path.endsWith("/protection")) return rules
     if (options?.method === "PUT") return { merged: true, sha: "c".repeat(40), message: "merged" }
     return remote
   })
@@ -21,9 +19,9 @@ const fixture = (remote = pull, rules: unknown = protection) => {
 }
 
 describe("GitHub delivery authority", () => {
-  it("revalidates canonical authorization and sends the expected SHA under strict protection", async () => {
+  it("merges the exact reviewed candidate GitHub reports as ready", async () => {
     const { api, delivery } = fixture()
-    const authorize = vi.fn(async () => { expect(api.mock.calls).toHaveLength(2) })
+    const authorize = vi.fn(async () => { expect(api.mock.calls).toHaveLength(1) })
     await delivery.merge(artifact, authorize)
     expect(authorize).toHaveBeenCalledOnce()
     expect(api.mock.calls.at(-1)).toEqual(["repos/owner/repo/pulls/12/merge", { method: "PUT", body: { sha: artifact.headSHA } }])
@@ -39,6 +37,8 @@ describe("GitHub delivery authority", () => {
     ["draft", { ...pull, draft: true }],
     ["stale head", { ...pull, head: { ...pull.head, sha: "d".repeat(40) } }],
     ["unchecked", { ...pull, mergeable_state: "blocked" }],
+    ["behind", { ...pull, mergeable_state: "behind" }],
+    ["conflicted", { ...pull, mergeable_state: "dirty" }],
     ["changed target", { ...pull, base: { ...pull.base, ref: "other" } }],
   ])("rejects %s before merge", async (_label, remote) => {
     const { api, delivery } = fixture(remote)
@@ -46,13 +46,11 @@ describe("GitHub delivery authority", () => {
     expect(api.mock.calls.some(([, options]) => options?.method === "PUT")).toBe(false)
   })
 
-  it("requires administrator enforcement and at least one strict check", async () => {
-    for (const rules of [undefined, { ...protection, enforce_admins: { enabled: false } }, {
-      ...protection, required_status_checks: { strict: true, contexts: [] },
-    }]) {
-      const { api, delivery } = fixture(pull, rules ?? {})
-      await delivery.merge(artifact, async () => { throw new Error("must not authorize") })
-      expect(api).toHaveBeenCalledOnce()
-    }
+  it("never sends an administrator override with the merge", async () => {
+    const { api, delivery } = fixture()
+    await delivery.merge(artifact, async () => {})
+    const put = api.mock.calls.find(([, options]) => options?.method === "PUT")
+    expect(put).toBeDefined()
+    expect(JSON.stringify(put?.[1]?.body)).not.toMatch(/admin|override|bypass/iu)
   })
 })

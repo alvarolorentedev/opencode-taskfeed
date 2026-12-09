@@ -80,9 +80,7 @@ publication:
 | `publication.base_branch` | repository default | Pull-request base and workspace base fallback. |
 | `publication.draft_pull_request` | `false` | Initial creation only; existing PRs keep their draft state. |
 | `publication.branch_prefix` | `taskfeed/` | Taskfeed-owned branches only. |
-| `publication.protected_paths` | `[]` | Additional paths blocked in the final PR diff. |
-| `publication.generated_artifacts` | `[]` | Generated paths blocked when explicitly listed. |
-| `publication.max_file_bytes` | unset | Optional per-file limit for the final PR diff. |
+| `publication.secret_scanning` | `true` | Internal credential scan. Set `false` to delegate to external pre-push tooling or GitHub push protection. |
 
 ## Execution
 
@@ -106,7 +104,7 @@ Every new Taskfeed task branch in a remote-backed project starts at the exact co
 
 ## Publication and security
 
-Publication scans the complete outgoing history from the trusted remote baseline, including intermediate file versions and commit messages. It pushes only the validated SHA. Sensitive host paths, private keys and common credentials are checked; `publication.secret_exceptions` requires an exact `path`, `blob_sha`, `rule`, `line` and `reason`.
+Publication scans the complete outgoing history from the trusted remote baseline, including intermediate file versions and commit messages. It pushes only the validated SHA. When `publication.secret_scanning` is enabled (the default), common credentials are checked; `publication.secret_exceptions` requires an exact `path`, `blob_sha`, `rule`, `line` and `reason`. Set `secret_scanning: false` to delegate credential protection to external pre-push tooling or GitHub push protection. Git submodules and symbolic links are published as ordinary Git content; path safety (no parent traversal, no embedded `.git`, no control characters) is still enforced.
 
 ## Upgrade from earlier versions
 

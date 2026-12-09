@@ -101,10 +101,8 @@ export class ServerBackendsProvider implements BackendsProvider {
       remote: config.publication.remote,
       draftPullRequest: config.publication.draft_pull_request,
       branchPrefix: config.publication.branch_prefix,
-      protectedPaths: config.publication.protected_paths,
-      generatedArtifacts: config.publication.generated_artifacts,
+      secretScanning: config.publication.secret_scanning,
       secretExceptions: config.publication.secret_exceptions,
-      maxFileBytes: config.publication.max_file_bytes,
     })
     const localFlowgraph = this.options.ctx.rpc(FlowgraphRpc) as never
     const trust = {

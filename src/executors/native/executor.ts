@@ -38,12 +38,11 @@ export class NativeExecutor implements Executor {
     directory: string
     expected?: ExecutionContext
   }): Promise<ExecutionContext | undefined> {
-    const agent = await this.bridge.waitForAgent(input.name, input.directory, AGENT_READY_TIMEOUT_MS)
+    // Agent resolution is owned by OpenCode; Taskfeed pins only the
+    // worktree-scoped executable policy (configuration and plugins).
+    await this.bridge.waitForAgent(input.name, input.directory, AGENT_READY_TIMEOUT_MS)
     if (!this.trust) return undefined
     const snapshot = await this.trust.snapshot(input.directory)
-    if (!snapshot.agents[agent.id]) {
-      throw new Error(`The trusted execution location does not include agent "${agent.id}"`)
-    }
     if (input.expected) {
       // Agents resolve through OpenCode's project policy, not the worktree.
       // Compare the worktree-scoped executable policy only; retries keep their
@@ -298,6 +297,8 @@ export class NativeExecutor implements Executor {
     workspace: Workspace
     attempt: number
     requestID: string
+    workflowID?: string
+    objective?: string
   }): Promise<ExecutionRecovery> {
     const sessions = await this.bridge.findJobSessions(input.workspace.directory, input.jobID)
     const matching = this.matchingSessions(sessions, input)

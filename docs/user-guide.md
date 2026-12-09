@@ -268,8 +268,7 @@ publication:
 When enabled, Taskfeed:
 
 - refuses dirty worktrees;
-- scans outgoing history for credential markers, private keys and sensitive host paths;
-- applies explicitly configured path and file-size restrictions to the final PR diff and honors GitHub’s Git blob limit;
+- scans outgoing history for credential markers and private keys unless `publication.secret_scanning` is `false`, and honors GitHub’s Git blob limit;
 - pushes only a recorded Taskfeed-owned branch, never force-pushes;
 - creates a regular pull request by default, or a draft when `draft_pull_request: true`; reuses one open PR for that branch in its current draft state;
 - verifies the remote head SHA;
@@ -457,5 +456,5 @@ The native suite starts a real OpenCode server with a deterministic mock provide
 - Worktrees are not a sandbox. Taskfeed pins/hashes agent and plugin context at supported RPC boundaries, but cannot revoke plugin code already loaded in the worktree process.
 - Flowgraph executes nodes between Taskfeed observations; trusted-context checks happen before location activation and at start, respond and observation boundaries. The public Flowgraph API has no per-node policy hook.
 - Flowgraph content review requires a preceding completed agent report summary. Taskfeed blocks a content gate without a reviewable artifact and does not infer stage or content from node names or prose.
-- The internal publication scanner is a conservative denylist, not a full secret-scanning product.
+- The internal publication scanner is a conservative denylist, not a full secret-scanning product. Disable it with `publication.secret_scanning: false` only when external pre-push tooling or GitHub push protection covers credential protection.
 - Real-model and real-GitHub-mutation verification is opt-in.
