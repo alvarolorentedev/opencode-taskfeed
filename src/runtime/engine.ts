@@ -325,7 +325,7 @@ export class TaskfeedEngine {
             })
             if (external) return
           }
-          if (job.pendingDecision) {
+          if (job.pendingDecision && job.status !== "failed") {
             await this.resumePendingDecision(job, loaded.backends)
           } else if (job.completion) {
             const retryAt = job.completion.retryAt
@@ -933,8 +933,12 @@ export class TaskfeedEngine {
       ...(manual ? { preparationFailures: undefined } : {}),
       completedAt: undefined,
       completion: undefined,
+      ...(current.pendingDecision === null ? {} : {
+        pendingDecision: { ...current.pendingDecision, admission: undefined },
+        gate: current.gate ? { ...current.gate, status: "changes_requested" } : null,
+      }),
       recovery: current.workspace ? {
-        reason: current.blocker?.message ?? current.recovery?.reason ?? `Previous execution was ${current.status}`,
+        reason: current.pendingDecision?.feedback ?? current.blocker?.message ?? current.recovery?.reason ?? `Previous execution was ${current.status}`,
       } : undefined,
       externalOutcome: undefined,
       ...(current.externalOutcome !== undefined ? { resultCommentID: undefined } : {}),
@@ -2339,7 +2343,9 @@ export class TaskfeedEngine {
         waiting: undefined,
         retryAt: undefined,
         lastError: undefined,
+        executionOutcome: undefined,
         pendingDecision: null,
+        reworkDecision: undefined,
         integration: undefined,
         gate: value.gate?.status === "open" ? { ...value.gate, status: "stale" } : value.gate,
       }),
@@ -2600,6 +2606,11 @@ export class TaskfeedEngine {
     }
   }
 
+  private providerOutcomePatch(observation: ExecutionObservation): Pick<Job, "executionOutcome"> | Record<string, never> {
+    if (!observation.executionOutcome) return {}
+    return { executionOutcome: { ...observation.executionOutcome, at: this.now() } }
+  }
+
   private async handleObservation(job: Job, observation: ExecutionObservation, backend: ReadyBackends): Promise<void> {
     const ref = job.executionRef
       ? {
@@ -2629,6 +2640,7 @@ export class TaskfeedEngine {
           await this.options.store.mutate(job.jobID, (current) =>
             transition(current, "running", "Execution is running", this.now(), {
               ...withRef(current),
+              executionOutcome: undefined,
               waiting: undefined,
               blocker: null,
               lastError: undefined,
@@ -2637,6 +2649,7 @@ export class TaskfeedEngine {
         } else {
           await this.options.store.mutate(job.jobID, (current) => ({
             ...withRef(current),
+            executionOutcome: undefined,
             waiting: undefined,
             ...(current.waiting ? { blocker: null, lastError: undefined } : {}),
           }))
@@ -2664,6 +2677,7 @@ export class TaskfeedEngine {
           await this.options.store.mutate(job.jobID, (current) =>
             transition(current, "running", waiting.message, this.now(), {
               ...withRef(current),
+              executionOutcome: undefined,
               waiting,
               blocker: null,
               lastError: undefined,
@@ -2672,6 +2686,7 @@ export class TaskfeedEngine {
         } else {
           await this.options.store.mutate(job.jobID, (current) => ({
             ...withRef(current),
+            executionOutcome: undefined,
             waiting,
             ...(current.blocker ? { blocker: null, lastError: undefined } : {}),
           }))
@@ -2679,6 +2694,13 @@ export class TaskfeedEngine {
         return
       }
       case "completed": {
+        if (observation.executionOutcome) {
+          await this.options.store.mutate(job.jobID, (current) => ({
+            ...current,
+            ...this.providerOutcomePatch(observation),
+            updatedAt: this.now(),
+          }))
+        }
         await this.handleSuccessfulCompletion(job, observation, backend)
         const completed = await this.options.store.get(job.jobID)
         if (completed?.status === "completed") {
@@ -2689,6 +2711,7 @@ export class TaskfeedEngine {
       case "cancelled": {
         await this.settle(job, "cancelled", observation.summary ?? "Execution provider cancelled the run", (current) => ({
           ...this.retireExecution(withRef(current)),
+          ...this.providerOutcomePatch(observation),
           waiting: undefined,
           blocker: null,
           pendingDecision: null,
@@ -2701,9 +2724,14 @@ export class TaskfeedEngine {
         const retryable = job.attempts < backend.config.config.limits.max_attempts + job.extraAttemptsUsed
         await this.settle(job, "failed", message, (current) => ({
           ...this.retireExecution(withRef(current)),
+          ...this.providerOutcomePatch(observation),
           waiting: undefined,
-          pendingDecision: null,
-          gate: current.gate ? { ...current.gate, status: "stale" } : null,
+          ...((current.pendingDecision ?? current.reworkDecision) === undefined ? {
+            gate: current.gate ? { ...current.gate, status: "stale" } : null,
+          } : {
+            pendingDecision: { ...(current.pendingDecision ?? current.reworkDecision)!, admission: undefined },
+            gate: current.gate ? { ...current.gate, status: "changes_requested" } : null,
+          }),
           recovery: { reason: message, summary: observation.summary },
           retryAt: retryable ? this.now() + backend.config.config.limits.retry_backoff_seconds * 1_000 : undefined,
           lastError: message,
@@ -2735,6 +2763,20 @@ export class TaskfeedEngine {
           await this.options.store.mutate(job.jobID, (current) =>
             current.status === "blocked" ? { ...current, ...patch, updatedAt: this.now() } : transition(current, "blocked", message, this.now(), patch),
           )
+          return
+        }
+        if (observation.inactive === true) {
+          await this.settle(job, "blocked", message, (current) => ({
+            ...withRef(current),
+            ...this.providerOutcomePatch(observation),
+            waiting: undefined,
+            ...((current.pendingDecision ?? current.reworkDecision) === undefined ? {} : {
+              pendingDecision: { ...(current.pendingDecision ?? current.reworkDecision)!, admission: undefined },
+              gate: current.gate ? { ...current.gate, status: "changes_requested" } : null,
+            }),
+            blocker: { code, message, at: this.now(), ...(observation.error?.action ? { action: observation.error.action } : {}) },
+            lastError: message,
+          }))
           return
         }
         const reserved = await this.ensureObservationCapacity(job, "ambiguous")
@@ -3870,6 +3912,7 @@ export class TaskfeedEngine {
     const decision = job.pendingDecision
     const gate = job.gate
     if (!decision || !gate) return
+    if (job.status === "blocked" && !decision.admission && job.blocker?.code === "workflow_blocked") return
     if (decision.admission) {
       await this.recoverAdmittedRework(job, backend)
       return
@@ -3975,7 +4018,11 @@ export class TaskfeedEngine {
           executionHistory: previous ? [...value.executionHistory, previous].slice(-20) : value.executionHistory,
           gate: value.gate ? { ...value.gate, status: "changes_requested" } : null,
           pendingDecision: null,
+          ...(value.pendingDecision === null ? {} : {
+            reworkDecision: { ...value.pendingDecision, admission: undefined },
+          }),
           completion: undefined,
+          executionOutcome: undefined,
           feedbackIterations: value.feedbackIterations + 1,
           blocker: null,
           waiting: undefined,
@@ -4057,7 +4104,11 @@ export class TaskfeedEngine {
         executionHistory: previous ? [...value.executionHistory, previous].slice(-20) : value.executionHistory,
         gate: value.gate ? { ...value.gate, status: "changes_requested" } : null,
         pendingDecision: null,
+        ...(value.pendingDecision === null ? {} : {
+          reworkDecision: { ...value.pendingDecision, admission: undefined },
+        }),
         completion: undefined,
+        executionOutcome: undefined,
         feedbackIterations: value.feedbackIterations + 1,
         blocker: null,
         waiting: undefined,

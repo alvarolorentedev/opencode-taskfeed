@@ -45,6 +45,7 @@ export const AttentionJobSchema = z
     pullRequestURL: z.string().url().nullable(),
     pullRequestNumber: z.number().int().positive().nullable(),
     blocker: z.string().nullable(),
+    executionOutcome: z.string().nullable().optional(),
     updatedAt: z.number().int().nonnegative(),
     task: z
       .object({

@@ -86,6 +86,16 @@ export function resultComment(input: {
   ].join("\n")
 }
 
+export function executionOutcomeText(outcome: Job["executionOutcome"]): string | undefined {
+  if (!outcome) return undefined
+  const context = [
+    outcome.status,
+    outcome.node === undefined ? undefined : `node ${outcome.node}`,
+    outcome.outcome === undefined ? undefined : `outcome ${outcome.outcome}`,
+  ].filter(Boolean).join(" · ")
+  return `Last provider result: ${context} · ${outcome.reason}`
+}
+
 export function blockerDetails(job: Pick<Job, "blocker" | "capacity" | "status"> & { lastError?: string | null }, hasExecution: boolean): string[] {
   const blocker = job.blocker
   if (!blocker && job.status !== "blocked" && job.status !== "failed") return []

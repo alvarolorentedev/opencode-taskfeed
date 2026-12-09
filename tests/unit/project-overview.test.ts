@@ -73,7 +73,10 @@ describe("project overview contracts", () => {
         jobID: "blocked",
       }),
       status: "blocked" as const,
-      blocker: { code: "needs_attention", message: "Review the worktree", at: 2 },
+      blocker: { code: "workflow_blocked", message: "Review the worktree", at: 2 },
+      executionOutcome: {
+        status: "paused", node: "implementer", outcome: "blocked", reason: "Review the worktree", at: 2,
+      },
     }
     const overview = projectOverview({
       ...snapshot,
@@ -88,6 +91,7 @@ describe("project overview contracts", () => {
         jobID: "blocked",
         status: "blocked",
         blocker: "Review the worktree",
+        executionOutcome: "Last provider result: paused · node implementer · outcome blocked · Review the worktree",
       }),
     ])
     expect(JSON.stringify(overview.attention[0])).not.toContain("gate")

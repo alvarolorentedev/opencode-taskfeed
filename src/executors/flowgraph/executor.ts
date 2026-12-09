@@ -296,7 +296,8 @@ export class FlowgraphExecutor implements Executor {
       enforced: false,
     }
     const last = run.steps.at(-1)
-    const needsResult = ["completed", "failed", "cancelled"].includes(run.status)
+    const routePause = run.status === "paused" && run.pause?.reason === "route"
+    const needsResult = ["completed", "failed", "cancelled"].includes(run.status) || routePause
     const lastStep = last && needsResult ? await this.lastStep(run.runID, last, input.workspaceDirectory) : undefined
     const evidence = this.evidence(lastStep)
     const summary = lastStep?.result?.summary?.slice(0, 8_000)
@@ -331,7 +332,7 @@ export class FlowgraphExecutor implements Executor {
     if (run.status === "running" || run.status === "pausing") {
       return { state: "running", runID: run.runID, runRevision: run.revision, rootSessionID: run.runSessionID ?? undefined, usage }
     }
-    if (run.status === "paused" && run.pause?.reason === "route") {
+    if (routePause) {
       if (!runQuiescent(detail)) {
         return {
           state: "blocked",
@@ -345,16 +346,47 @@ export class FlowgraphExecutor implements Executor {
           },
         }
       }
-      const outcome = run.steps.at(-1)?.outcome
-      const message = `Flowgraph ended at a route pause${outcome ? ` (${outcome})` : ""}; this run has no continuation`
+      const outcome = lastStep?.result?.outcome ?? last?.outcome
+      const reason = summary ?? lastStep?.result?.feedback?.slice(0, 8_000) ?? run.failure?.message ??
+        "Flowgraph ended at a route pause without a recorded reason"
+      const providerOutcome = {
+        status: run.status,
+        ...(last?.nodeID === undefined ? {} : { node: last.nodeID }),
+        ...(outcome === undefined ? {} : { outcome }),
+        reason,
+      }
+      if (outcome === "retryable" || outcome === "failed") {
+        return {
+          state: "failed",
+          runID: run.runID,
+          runRevision: run.revision,
+          rootSessionID: run.runSessionID ?? undefined,
+          summary: reason,
+          evidence,
+          usage,
+          executionOutcome: providerOutcome,
+          error: {
+            code: outcome === "retryable" ? "workflow_retryable" : "flowgraph_failed",
+            message: reason,
+            action: "Taskfeed will retry this execution according to the configured attempt and backoff limits.",
+          },
+        }
+      }
       return {
-        state: "cancelled",
+        state: "blocked",
         runID: run.runID,
         runRevision: run.revision,
         rootSessionID: run.runSessionID ?? undefined,
-        summary: message,
+        summary: reason,
+        evidence,
         usage,
-        error: { code: "workflow_route", message },
+        executionOutcome: providerOutcome,
+        inactive: true,
+        error: {
+          code: "workflow_blocked",
+          message: reason,
+          action: "Resolve the provider-reported blocker, then retry the job. The worktree, commits and review feedback were preserved.",
+        },
       }
     }
     if (run.status === "paused" || run.status === "blocked") {
@@ -387,6 +419,13 @@ export class FlowgraphExecutor implements Executor {
         }
       }
       const text = summary ?? `Flowgraph run ${run.runID} ${run.status}`
+      const outcome = lastStep?.result?.outcome ?? last?.outcome
+      const providerOutcome = {
+        status: run.status,
+        ...(last?.nodeID === undefined ? {} : { node: last.nodeID }),
+        ...(outcome === undefined ? {} : { outcome }),
+        reason: text,
+      }
       if (run.status === "completed") {
         const noChanges = lastStep?.result?.outcome === "no_change"
         return {
@@ -396,11 +435,20 @@ export class FlowgraphExecutor implements Executor {
           summary: text,
           evidence,
           usage,
+          executionOutcome: providerOutcome,
           ...(noChanges ? { noChanges: true } : {}),
         }
       }
       if (run.status === "cancelled") {
-        return { state: "cancelled", runID: run.runID, runRevision: run.revision, summary: text, evidence, usage }
+        return {
+          state: "cancelled",
+          runID: run.runID,
+          runRevision: run.revision,
+          summary: text,
+          evidence,
+          usage,
+          executionOutcome: providerOutcome,
+        }
       }
       return {
         state: "failed",
@@ -409,6 +457,8 @@ export class FlowgraphExecutor implements Executor {
         summary: text,
         evidence,
         usage,
+        executionOutcome: providerOutcome,
+        inactive: true,
         error: { code: "flowgraph_failed", message: run.failure?.message ?? "Flowgraph run failed" },
       }
     }

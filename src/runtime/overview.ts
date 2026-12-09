@@ -1,4 +1,5 @@
 import { JobStatusSchema, type TaskfeedSnapshot } from "../core/types.js"
+import { executionOutcomeText } from "../core/comments.js"
 import {
   AttentionJobSchema,
   GlobalCapacitySchema,
@@ -34,6 +35,7 @@ export function projectOverview(snapshot: TaskfeedSnapshot): ProjectOverview {
         pullRequestURL: job.pullRequestURL,
         pullRequestNumber: job.pullRequestNumber,
         blocker: job.blocker?.message ?? job.lastError,
+        executionOutcome: executionOutcomeText(job.executionOutcome) ?? null,
         updatedAt: job.updatedAt,
         task: {
           repository: job.task.repository,

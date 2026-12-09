@@ -1,6 +1,6 @@
 import type { OpenCodePluginContext } from "../executors/native/bridge.js"
 import type { JobView, TaskfeedSnapshot } from "../core/types.js"
-import { blockerDetails } from "../core/comments.js"
+import { blockerDetails, executionOutcomeText } from "../core/comments.js"
 import { SERVER_STATUS_COMMAND } from "../commands.js"
 import { redact } from "../util/redact.js"
 import { Refusal } from "./job-controls.js"
@@ -31,10 +31,11 @@ const jobActions = {
   "taskfeed-cancel": "cancel",
 } as const
 
-function jobStatus(job: JobView): string {
+export function jobStatus(job: JobView): string {
   return [
     `#${job.task.issueNumber} ${job.status} (attempt ${job.attempts}) · priority ${job.priority}`,
     ...blockerDetails(job, Boolean(job.sessionID || job.runID)),
+    executionOutcomeText(job.executionOutcome),
     job.externalOutcome?.message,
     job.integrationStatus && `Independent review: ${job.integrationStatus}`,
     job.publication?.mergeCommitSHA && `Merged commit: ${job.publication.mergeCommitSHA}`,

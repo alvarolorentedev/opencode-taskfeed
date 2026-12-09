@@ -9,6 +9,7 @@ import type { ProjectCatalogEntry, ProjectRef } from "../project-contract.js"
 import { ProjectRefSchema } from "../project-contract.js"
 import { TaskfeedRpc } from "../rpc.js"
 import { safeGitHubUrl } from "../ui/links.js"
+import { executionOutcomeText } from "../core/comments.js"
 import { TaskfeedDesktopActions } from "./actions.js"
 import { TASKFEED_LANES, groupJobsByLane, jobCardSummary, laneForJob, resolveKanbanSelection, type TaskfeedLaneID } from "../ui/kanban.js"
 
@@ -456,7 +457,7 @@ export function TaskfeedDashboardSurface(props: {
                     <div class="tf-job">
                       <div class="tf-main">
                         <span class="tf-title">{item.status.toUpperCase()} · {item.task.repository}#{item.task.issueNumber} · {item.task.title}</span>
-                        <span class="tf-muted">{entry?.name ?? item.project.id} · {item.workspaceDirectory ?? item.project.canonical}{item.blocker ? ` · ${item.blocker}` : ""}</span>
+                        <span class="tf-muted">{entry?.name ?? item.project.id} · {item.workspaceDirectory ?? item.project.canonical}{item.blocker ? ` · ${item.blocker}` : ""}{item.executionOutcome ? ` · ${item.executionOutcome}` : ""}</span>
                       </div>
                       <div class="tf-actions">
                         <ctx.ui.Button size="small" variant="ghost" onClick={() => entry && openAttentionProject(entry)}>Project</ctx.ui.Button>
@@ -495,6 +496,7 @@ function JobDetails(props: {
       <Show when={job().commitSHA}><div class="tf-muted">Commit: {job().commitSHA}</div></Show>
       <Show when={job().workspaceDirectory}><div class="tf-muted">Worktree: {job().workspaceDirectory}</div></Show>
       <Show when={job().blocker}><div class="tf-warning">Blocker {job().blocker?.code}: {job().blocker?.message}</div><Show when={job().blocker?.action}><div class="tf-muted">{job().blocker?.action}</div></Show></Show>
+      <Show when={executionOutcomeText(job().executionOutcome)}>{(outcome) => <div class="tf-muted">{outcome()}</div>}</Show>
       <Show when={job().lastError}><div class="tf-error">{job().lastError}</div></Show>
       <div class="tf-heading">Actions</div>
       <div class="tf-actions">

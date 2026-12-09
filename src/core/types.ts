@@ -233,6 +233,15 @@ export const BlockerSchema = z.object({
 })
 export type Blocker = z.infer<typeof BlockerSchema>
 
+export const ExecutionOutcomeSchema = z.object({
+  status: z.string().min(1).max(64),
+  node: z.string().min(1).max(128).optional(),
+  outcome: z.string().min(1).max(64).optional(),
+  reason: z.string().min(1).max(8_000),
+  at: z.number().int().nonnegative(),
+}).strict()
+export type ExecutionOutcome = z.infer<typeof ExecutionOutcomeSchema>
+
 export const DependencyBlockerSchema = z.object({
   issueNumber: z.number().int().positive().nullable(),
   reason: z.string().min(1).max(500),
@@ -304,6 +313,7 @@ export const JobSchema = z.object({
   launch: z.enum(["preparing", "admitting"]).optional(),
   launchAttempt: z.number().int().positive().optional(),
   completion: CompletionSchema.optional(),
+  executionOutcome: ExecutionOutcomeSchema.optional(),
   candidateHistory: z.array(z.object({
     at: z.number().int().nonnegative(),
     completion: CompletionSchema,
@@ -315,6 +325,7 @@ export const JobSchema = z.object({
   extraAttemptsUsed: z.number().int().nonnegative().default(0),
   gate: GateSchema.nullable(),
   pendingDecision: PendingDecisionSchema.nullable(),
+  reworkDecision: PendingDecisionSchema.optional(),
   publication: PublicationSchema.nullable(),
   integration: IntegrationSchema.optional(),
   deliveryPolicy: DeliveryPolicySchema.optional(),
@@ -424,6 +435,7 @@ export const JobViewSchema = z.object({
   gate: GateSchema.nullable(),
   pendingDecision: PendingDecisionSchema.nullable(),
   integrationStatus: z.enum(["admitting", "running", "completed", "failed"]).optional(),
+  executionOutcome: ExecutionOutcomeSchema.optional(),
   waiting: WaitingSchema.nullable().optional(),
   blocker: BlockerSchema.nullable(),
   cancellation: CancellationSchema.nullable(),
@@ -653,6 +665,8 @@ export interface ExecutionObservation {
   readonly summary?: string
   readonly noChanges?: boolean
   readonly evidence?: readonly ExecutionEvidence[]
+  readonly executionOutcome?: Omit<ExecutionOutcome, "at">
+  readonly inactive?: boolean
   readonly error?: { code: string; message: string; action?: string }
   readonly admitted?: boolean
   readonly pendingPermission?: { requestID: string; action: string; resources: readonly string[] }

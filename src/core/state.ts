@@ -183,6 +183,7 @@ export function toJobView(job: Job, queueReason: string | null = null): JobView 
     gate: job.gate,
     pendingDecision: job.pendingDecision,
     ...(job.integration ? { integrationStatus: job.integration.status } : {}),
+    ...(job.executionOutcome === undefined ? {} : { executionOutcome: job.executionOutcome }),
     waiting: job.waiting ?? null,
     blocker: job.blocker,
     cancellation: job.cancellation,

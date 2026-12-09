@@ -234,7 +234,7 @@ describe("pinned context recovery", () => {
   })
 })
 
-function flowgraph(detail: FlowgraphRunDetail) {
+function flowgraph(detail: FlowgraphRunDetail, result?: { outcome?: string; summary?: string; feedback?: string }) {
   const client = {
     async capabilities() {
       return { plugin: { name: "flowgraph", version: "1.3.2" }, rpc: { id: "flowgraph", version: 1 } }
@@ -246,6 +246,9 @@ function flowgraph(detail: FlowgraphRunDetail) {
       }
     },
     async getRun() { return detail },
+    async getRunStep(input: { stepID: string }) {
+      return { stepID: input.stepID, ...(result === undefined ? {} : { result }) }
+    },
   }
   return new FlowgraphExecutor({
     client: client as never,
@@ -261,7 +264,10 @@ function flowgraph(detail: FlowgraphRunDetail) {
   })
 }
 
-function routePause(currentSteps: FlowgraphRunDetail["currentSteps"]): FlowgraphRunDetail {
+function routePause(
+  currentSteps: FlowgraphRunDetail["currentSteps"],
+  outcome = "blocked",
+): FlowgraphRunDetail {
   return {
     run: {
       runID: "run_1",
@@ -271,7 +277,7 @@ function routePause(currentSteps: FlowgraphRunDetail["currentSteps"]): Flowgraph
       status: "paused",
       revision: 3,
       pause: { reason: "route", requestedAt: 1 },
-      steps: [{ stepID: "route", sessionID: "session_1", status: "completed", outcome: "needs_review" }],
+      steps: [{ stepID: "route", nodeID: "implementer", sessionID: "session_1", status: "completed", outcome }],
     },
     currentSteps,
     pendingPermissions: [],
@@ -279,8 +285,54 @@ function routePause(currentSteps: FlowgraphRunDetail["currentSteps"]): Flowgraph
 }
 
 describe("Flowgraph route pauses", () => {
-  it("ends a quiescent route pause as a terminal outcome instead of retaining capacity", async () => {
-    const executor = flowgraph(routePause([]))
+  it("reports an agent blocker as inactive instead of cancelling the job", async () => {
+    const summary = "Blocked: this session has no shell or file-write tools"
+    const executor = flowgraph(routePause([]), { outcome: "blocked", summary })
+    await executor.validate({ name: "development", directory: workspace.directory })
+    const observation = await executor.inspect({
+      jobID,
+      attempt: 1,
+      runID: "run_1",
+      workspaceDirectory: workspace.directory,
+    })
+    expect(observation).toMatchObject({
+      state: "blocked",
+      inactive: true,
+      summary,
+      error: { code: "workflow_blocked", message: summary },
+      executionOutcome: {
+        status: "paused",
+        node: "implementer",
+        outcome: "blocked",
+        reason: summary,
+      },
+    })
+  })
+
+  it("uses the configured retry path for a retryable route outcome", async () => {
+    const summary = "The provider temporarily rejected the tool request"
+    const executor = flowgraph(routePause([]), { outcome: "retryable", summary })
+    await executor.validate({ name: "development", directory: workspace.directory })
+    const observation = await executor.inspect({
+      jobID,
+      attempt: 1,
+      runID: "run_1",
+      workspaceDirectory: workspace.directory,
+    })
+    expect(observation).toMatchObject({
+      state: "failed",
+      summary,
+      error: { code: "workflow_retryable", message: summary },
+      executionOutcome: { outcome: "retryable", reason: summary },
+    })
+  })
+
+  it("reserves cancelled for a provider-confirmed cancellation", async () => {
+    const detail = routePause([])
+    detail.run.status = "cancelled"
+    detail.run.pause = null
+    ;(detail.run as typeof detail.run & { cancel: { nativeStopConfirmed: boolean } }).cancel = { nativeStopConfirmed: true }
+    const executor = flowgraph(detail, { outcome: "cancelled", summary: "Cancelled by the provider" })
     await executor.validate({ name: "development", directory: workspace.directory })
     const observation = await executor.inspect({
       jobID,
@@ -290,8 +342,8 @@ describe("Flowgraph route pauses", () => {
     })
     expect(observation).toMatchObject({
       state: "cancelled",
-      error: { code: "workflow_route" },
-      summary: expect.stringContaining("no continuation"),
+      summary: "Cancelled by the provider",
+      executionOutcome: { status: "cancelled", outcome: "cancelled" },
     })
   })
 

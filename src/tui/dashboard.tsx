@@ -240,6 +240,7 @@ export function TaskfeedDashboardPage() {
                   ? <a href={pullRequestHref}>{job.pullRequestURL}</a>
                   : job.pullRequestURL}</> : ""}
                 {job.blocker ? ` · ${terminalText(job.blocker)}` : ""}
+                {job.executionOutcome ? ` · ${terminalText(job.executionOutcome)}` : ""}
               </text>
             </box>
           )

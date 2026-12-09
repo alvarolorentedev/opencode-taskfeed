@@ -29,6 +29,7 @@ import type {
 } from "../../src/core/types.js"
 import { TaskfeedConfigSchema } from "../../src/config/schema.js"
 import { createJob } from "../../src/core/state.js"
+import { JobSchema } from "../../src/core/types.js"
 import type { LoadedConfig } from "../../src/config/load.js"
 import { TaskfeedEngine } from "../../src/runtime/engine.js"
 import type { BackendsProvider, ReadyBackends } from "../../src/runtime/backends.js"
@@ -213,6 +214,41 @@ async function waitFor(
     await new Promise((resolve) => setTimeout(resolve, 5))
   }
   if (!job) throw new Error("job was never created")
+  return job
+}
+
+async function seedRunningRework(h: Awaited<ReturnType<typeof harness>>) {
+  h.source.listReady = async () => ({ issues: [], skipped: [] })
+  const issue = {
+    repository, number: 8, title: "Rework outcome", url: `https://github.com/${repository}/issues/8`,
+    body: "body", bodyHash: "hash", labels: ["agent-ready"], updatedAt: new Date().toISOString(),
+    enqueuedBy: "alice", enqueuedAt: Date.now(), comments: [], linkedPullRequests: [],
+  }
+  const base = createJob({
+    projectKey: "project", issue, execution: { type: "agent", name: "build" }, idempotencyKey: "rework-outcome",
+    statusLabels: { running: "agent-running", review: "agent-review", blocked: "agent-blocked", completed: "agent-completed" },
+    now: Date.now(), jobID: "tf_rework_outcome",
+  })
+  const workspace = { directory: "/tmp/taskfeed-worktree-8", branch: "taskfeed/issue-8", baseBranch: "main", baseSHA, strategy: "git", createdAt: 1 }
+  const job = JobSchema.parse({
+    ...base,
+    status: "running",
+    attempts: 1,
+    workspace,
+    executionRef: { mode: "agent", runID: "run_rework", startedAt: Date.now() },
+    gate: {
+      id: "gate_rework", createdAt: 1, revision: 1, commitSHA: candidateSHA, remoteHeadSHA: candidateSHA,
+      pullRequestNumber: 1, pullRequestURL: `https://github.com/${repository}/pull/1`, status: "changes_requested",
+    },
+    pendingDecision: null,
+    reworkDecision: {
+      source: "human", kind: "changes_requested", feedback: "Keep the review feedback", gateID: "gate_rework",
+      gateRevision: 1, commentID: 1, receivedAt: 1,
+    },
+  })
+  const slot = await h.capacity.acquire({ projectKey: "project", jobID: job.jobID })
+  if (!slot) throw new Error("capacity unavailable")
+  await h.store.create({ ...job, capacity: { token: slot.token, generation: slot.generation, state: "active" } })
   return job
 }
 
@@ -407,6 +443,67 @@ describe("v0.8 lifecycle", () => {
     expect(h.executor.validated.find((input) => input.name === "integrator")).toMatchObject({
       directory: "/tmp/taskfeed-worktree-1",
     })
+  })
+
+  it("blocks an inactive provider blocker, releases capacity and preserves rework feedback", async () => {
+    const h = await harness()
+    const job = await seedRunningRework(h)
+    h.executor.state = {
+      state: "blocked",
+      inactive: true,
+      summary: "No shell or file-write tools in the implementer session",
+      executionOutcome: {
+        status: "paused",
+        node: "implementer",
+        outcome: "blocked",
+        reason: "No shell or file-write tools in the implementer session",
+      },
+      error: {
+        code: "workflow_blocked",
+        message: "No shell or file-write tools in the implementer session",
+        action: "Resolve the provider blocker, then retry.",
+      },
+    }
+    await h.engine.tick()
+    const blocked = (await h.store.get(job.jobID))!
+    expect(blocked.status).toBe("blocked")
+    expect(blocked.capacity).toBeNull()
+    expect((await h.capacity.snapshot()).used).toBe(0)
+    expect(blocked.pendingDecision?.feedback).toBe("Keep the review feedback")
+    expect(blocked.gate?.status).toBe("changes_requested")
+    expect(blocked.executionOutcome).toMatchObject({
+      status: "paused", node: "implementer", outcome: "blocked",
+      reason: "No shell or file-write tools in the implementer session",
+    })
+    expect(blocked.blocker).toMatchObject({
+      code: "workflow_blocked",
+      message: "No shell or file-write tools in the implementer session",
+    })
+  })
+
+  it("fails a retryable provider outcome and preserves rework feedback through retry", async () => {
+    const h = await harness()
+    const job = await seedRunningRework(h)
+    h.executor.state = {
+      state: "failed",
+      summary: "Temporary provider failure",
+      executionOutcome: { status: "paused", node: "implementer", outcome: "retryable", reason: "Temporary provider failure" },
+      error: { code: "workflow_retryable", message: "Temporary provider failure" },
+    }
+    await h.engine.tick()
+    const failed = (await h.store.get(job.jobID))!
+    expect(failed.status).toBe("failed")
+    expect(failed.capacity).toBeNull()
+    expect(failed.retryAt).toBeGreaterThan(Date.now())
+    expect(failed.pendingDecision?.feedback).toBe("Keep the review feedback")
+    expect(failed.gate?.status).toBe("changes_requested")
+    expect(failed.executionOutcome).toMatchObject({ outcome: "retryable", reason: "Temporary provider failure" })
+
+    await h.engine.retry(job.jobID)
+    const queued = (await h.store.get(job.jobID))!
+    expect(queued.status).toBe("queued")
+    expect(queued.pendingDecision?.feedback).toBe("Keep the review feedback")
+    expect(queued.gate?.status).toBe("changes_requested")
   })
 
   it("reworks with the pinned context after configuration changes", async () => {
