@@ -5,6 +5,7 @@ import { TaskfeedDashboardController, type DashboardState } from "../client/dash
 import { resolveSessionTarget } from "../client/session-target.js"
 import { waitForTaskfeed } from "../client/activation.js"
 import { nativeProjectCapabilities, resolveCurrentProject } from "../client/projects.js"
+import { createProjectLive } from "../client/project-live.js"
 import { withRequestTimeout } from "../client/request.js"
 import type { ProjectCatalogEntry, ProjectRef } from "../project-contract.js"
 import { ProjectRefSchema } from "../project-contract.js"
@@ -151,6 +152,10 @@ export function TaskfeedDashboardSurface(props: {
       }
       const activeServer = currentServer()
       if (signal.aborted || showAll() || !activeServer?.connected || activeServer.client !== server.client) return undefined
+      const activeProject = project()
+      if (activeProject && (activeProject.id !== resolved.project.id || activeProject.canonical !== resolved.project.canonical)) {
+        throw new Error("Taskfeed returned a different project than this session's active project")
+      }
       applySnapshot(resolved.snapshot)
       setProject(resolved.project)
       setProjectError(undefined)
@@ -228,28 +233,18 @@ export function TaskfeedDashboardSurface(props: {
       return
     }
     const controller = new AbortController()
-    let changeTimer: ReturnType<typeof setTimeout> | undefined
     setLoadingProject(true)
     setProjectError(undefined)
-    const subscribeChanged = () => {
-      try {
-        return server.client.rpc(TaskfeedRpc).events.on("changed", (event) => {
+    const live = createProjectLive({
+      reduced: !discoveryAvailable(),
+      refresh: () => setRefreshVersion((value) => value + 1),
+      subscribeChanged: (onChange) =>
+        server.client.rpc(TaskfeedRpc).events.on("changed", (event) => {
           if (target && event.location.directory !== target.canonical) return
-          if (changeTimer) clearTimeout(changeTimer)
-          changeTimer = setTimeout(() => setRefreshVersion((value) => value + 1), 250)
-        })
-      } catch {
-        // Reduced remote hosts may not forward plugin events; the Refresh button remains the reliable path.
-        return () => {}
-      }
-    }
-    const unsubscribe = subscribeChanged()
-    let unsubscribeConnected = () => {}
-    try {
-      unsubscribeConnected = server.data.on("server.connected", () => setRefreshVersion((value) => value + 1))
-    } catch {
-      // Reconnect events are optional on remote hosts.
-    }
+          onChange()
+        }),
+      subscribeConnected: (onChange) => server.data.on("server.connected", onChange),
+    })
     void loadSnapshot(target, controller.signal).catch((error) => {
       if (!controller.signal.aborted) setProjectError(errorText(error))
     }).finally(() => {
@@ -257,9 +252,7 @@ export function TaskfeedDashboardSurface(props: {
     })
     onCleanup(() => {
       controller.abort()
-      unsubscribe()
-      unsubscribeConnected()
-      if (changeTimer) clearTimeout(changeTimer)
+      live.dispose()
     })
   })
 

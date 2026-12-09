@@ -1,14 +1,57 @@
-import { describe, expect, it, vi } from "vitest"
+import { afterEach, describe, expect, it, vi } from "vitest"
 import type { OpenCodeClient } from "@opencode/client/promise"
 import {
   hasNativeProjectDiscovery,
   nativeProjectCapabilities,
   resolveCurrentProject,
 } from "../../src/client/projects.js"
+import { createProjectLive, PROJECT_EVENT_DEBOUNCE_MS, PROJECT_POLL_MS } from "../../src/client/project-live.js"
 import { TaskfeedDashboardController } from "../../src/client/dashboard.js"
-import type { TaskfeedSnapshot } from "../../src/core/types.js"
+import { JobViewSchema, type JobView, type TaskfeedSnapshot } from "../../src/core/types.js"
 
-function snapshot(input: { id: string; canonical: string; directory?: string }): TaskfeedSnapshot {
+function jobView(jobID: string, issueNumber: number): JobView {
+  return JobViewSchema.parse({
+    jobID,
+    task: {
+      source: "github",
+      repository: "owner/repo",
+      issueNumber,
+      issueURL: `https://github.com/owner/repo/issues/${issueNumber}`,
+      title: `Issue ${issueNumber}`,
+      bodyHash: "hash",
+      enqueuedBy: "owner",
+      enqueuedAt: 1,
+      updatedAt: "2026-12-10T00:00:00.000Z",
+    },
+    status: "queued",
+    revision: 1,
+    attempts: 0,
+    feedbackIterations: 0,
+    execution: { type: "agent", name: "default" },
+    branch: null,
+    commitSHA: null,
+    pullRequestURL: null,
+    pullRequestNumber: null,
+    publication: null,
+    sessionID: null,
+    runID: null,
+    workspaceDirectory: null,
+    capacity: null,
+    gate: null,
+    pendingDecision: null,
+    blocker: null,
+    cancellation: null,
+    queueReason: null,
+    labels: [],
+    createdAt: 1,
+    updatedAt: 1,
+    startedAt: null,
+    completedAt: null,
+    lastError: null,
+  })
+}
+
+function snapshot(input: { id: string; canonical: string; directory?: string; jobs?: JobView[] }): TaskfeedSnapshot {
   return {
     plugin: { name: "taskfeed", version: "0.0.0" },
     project: { id: input.id, canonical: input.canonical, directory: input.directory ?? input.canonical },
@@ -35,7 +78,7 @@ function snapshot(input: { id: string; canonical: string; directory?: string }):
       lastSuccessfulPollAt: null,
       lastError: null,
     },
-    jobs: [],
+    jobs: input.jobs ?? [],
     controls: [],
     warnings: [],
   }
@@ -72,6 +115,34 @@ function reducedHost(value: TaskfeedSnapshot) {
   return { client, getSnapshot, directories }
 }
 
+/** Mutable reduced host whose change subscription returns a disposer but never emits. */
+function mutableReducedHost(state: { value: TaskfeedSnapshot }) {
+  const directories: Array<string | undefined> = []
+  const getSnapshot = vi.fn(async (_input: unknown, options?: { location?: { directory?: string } }) => {
+    directories.push(options?.location?.directory)
+    return state.value
+  })
+  const on = vi.fn((_name: string, _handler: () => void) => () => {})
+  const client = {
+    rpc: () => ({ events: { on, subscribe: async function* empty() {} }, getSnapshot }),
+    session: {
+      get: vi.fn(async ({ sessionID }: { sessionID: string }) => ({
+        id: sessionID,
+        projectID: state.value.project.id,
+        location: { directory: state.value.project.canonical },
+      })),
+      list: vi.fn(async () => []),
+    },
+  } as unknown as OpenCodeClient
+  return {
+    client,
+    getSnapshot,
+    directories,
+    on,
+    subscribeChanged: (handler: () => void) => on("changed", handler),
+  }
+}
+
 function desktopHost() {
   return {
     rpc: () => ({ events: { on: () => () => {} } }),
@@ -81,6 +152,8 @@ function desktopHost() {
     plugin: { list: vi.fn(), gui: vi.fn(), check: vi.fn(), update: vi.fn() },
   } as unknown as OpenCodeClient
 }
+
+afterEach(() => vi.useRealTimers())
 
 describe("reduced host project resolution", () => {
   it("detects a reduced host without native project namespaces", () => {
@@ -116,6 +189,116 @@ describe("reduced host project resolution", () => {
         signal: new AbortController().signal,
       }),
     ).rejects.toThrow()
+  })
+
+  it("polls a silent reduced-host subscription and follows a project switch without touching the old board", async () => {
+    vi.useFakeTimers()
+    const firstState = { value: snapshot({ id: "project-1", canonical: "/repo" }) }
+    const first = mutableReducedHost(firstState)
+    let board: TaskfeedSnapshot | undefined
+    const read = () =>
+      resolveCurrentProject({
+        client: first.client,
+        directory: "/repo/.worktrees/issue-33",
+        signal: new AbortController().signal,
+      }).then((result) => { board = result.snapshot })
+    await read()
+    expect(board?.jobs).toEqual([])
+
+    const live = createProjectLive({
+      reduced: !hasNativeProjectDiscovery(first.client),
+      refresh: () => void read(),
+      subscribeChanged: first.subscribeChanged,
+      subscribeConnected: () => { throw new Error("reconnect events unsupported") },
+    })
+    expect(live.polling).toBe(true)
+    expect(first.on).toHaveBeenCalledOnce()
+
+    firstState.value = snapshot({ id: "project-1", canonical: "/repo", jobs: [jobView("job-1", 33)] })
+    await vi.advanceTimersByTimeAsync(PROJECT_POLL_MS)
+    expect(board?.project.id).toBe("project-1")
+    expect(board?.jobs.map((job) => job.jobID)).toEqual(["job-1"])
+    expect(first.directories.at(-1)).toBe("/repo/.worktrees/issue-33")
+
+    live.dispose()
+
+    const secondState = { value: snapshot({ id: "project-2", canonical: "/repo-b" }) }
+    const second = mutableReducedHost(secondState)
+    let secondBoard: TaskfeedSnapshot | undefined
+    const readSecond = () =>
+      resolveCurrentProject({
+        client: second.client,
+        directory: "/repo-b",
+        signal: new AbortController().signal,
+      }).then((result) => { secondBoard = result.snapshot })
+    await readSecond()
+    const secondLive = createProjectLive({
+      reduced: !hasNativeProjectDiscovery(second.client),
+      refresh: () => void readSecond(),
+      subscribeChanged: second.subscribeChanged,
+    })
+    const firstReads = first.getSnapshot.mock.calls.length
+    secondState.value = snapshot({ id: "project-2", canonical: "/repo-b", jobs: [jobView("job-2", 44)] })
+    await vi.advanceTimersByTimeAsync(PROJECT_POLL_MS)
+    expect(secondBoard?.project.id).toBe("project-2")
+    expect(secondBoard?.jobs.map((job) => job.jobID)).toEqual(["job-2"])
+    expect(first.getSnapshot.mock.calls.length).toBe(firstReads)
+    secondLive.dispose()
+  })
+
+  it("falls back to polling when the host rejects event subscriptions", () => {
+    vi.useFakeTimers()
+    const refresh = vi.fn()
+    const live = createProjectLive({
+      reduced: false,
+      refresh,
+      subscribeChanged: () => { throw new Error("events unsupported") },
+    })
+    expect(live.polling).toBe(true)
+    vi.advanceTimersByTime(PROJECT_POLL_MS)
+    expect(refresh).toHaveBeenCalledOnce()
+    live.dispose()
+  })
+
+  it("keeps full hosts on coalesced live events without polling", () => {
+    vi.useFakeTimers()
+    let onChange: (() => void) | undefined
+    const refresh = vi.fn()
+    const live = createProjectLive({
+      reduced: false,
+      refresh,
+      subscribeChanged: (handler) => { onChange = handler; return () => {} },
+      subscribeConnected: () => () => {},
+    })
+    expect(live.polling).toBe(false)
+    onChange?.()
+    onChange?.()
+    onChange?.()
+    vi.advanceTimersByTime(PROJECT_EVENT_DEBOUNCE_MS)
+    expect(refresh).toHaveBeenCalledOnce()
+    vi.advanceTimersByTime(PROJECT_POLL_MS * 2)
+    expect(refresh).toHaveBeenCalledOnce()
+    live.dispose()
+  })
+
+  it("stops reduced-host polling while hidden and never after disposal", () => {
+    vi.useFakeTimers()
+    let hidden = true
+    const refresh = vi.fn()
+    const live = createProjectLive({
+      reduced: true,
+      refresh,
+      isHidden: () => hidden,
+      subscribeChanged: () => () => {},
+    })
+    vi.advanceTimersByTime(PROJECT_POLL_MS * 2)
+    expect(refresh).not.toHaveBeenCalled()
+    hidden = false
+    vi.advanceTimersByTime(PROJECT_POLL_MS)
+    expect(refresh).toHaveBeenCalledOnce()
+    live.dispose()
+    vi.advanceTimersByTime(PROJECT_POLL_MS * 2)
+    expect(refresh).toHaveBeenCalledOnce()
   })
 
   it("keeps the dashboard controller truthful and alive on a reduced host", async () => {
