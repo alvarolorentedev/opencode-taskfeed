@@ -1,14 +1,5 @@
 {
   "$schema": "https://opencode.ai/config.json",
-  "plugins": [
-    // The local pin resolves the same verified package at every worktree location.
-    // Global capacity is 4; mirror config changes into active worktrees.
-    {
-      "package": "{file:~/.config/taskfeed/runtime-plugin}",
-      "options": { "globalConcurrency": 4 },
-    },
-    "@alvarolorentedev/opencode-flowgraph@1.3.2"
-  ],
   "commands": {
     "release": {
       "template": "Increase the package version, run bun run check and bun run build:gui, commit, create and push the v<version> tag, and follow the release workflow until completion. If it fails, fix forward with a new version; never move or delete a tag.",
