@@ -6,6 +6,12 @@ import {
   resolveCurrentProject,
 } from "../../src/client/projects.js"
 import { createProjectLive, PROJECT_EVENT_DEBOUNCE_MS, PROJECT_POLL_MS } from "../../src/client/project-live.js"
+import {
+  ProjectBoardController,
+  projectBoardActionable,
+  projectBoardMutable,
+  type ProjectBoardState,
+} from "../../src/client/project-board.js"
 import { TaskfeedDashboardController } from "../../src/client/dashboard.js"
 import { JobViewSchema, type JobView, type TaskfeedSnapshot } from "../../src/core/types.js"
 
@@ -313,6 +319,117 @@ describe("reduced host project resolution", () => {
     await vi.waitFor(() => expect(states.at(-1)?.loading).toBe(false))
     expect(states.at(-1)?.projects).toBe(0)
     expect(states.at(-1)?.error).toBeTruthy()
+    controller.dispose()
+  })
+})
+
+/** Reduced Mobile-style host whose Taskfeed snapshot read can change between calls. */
+function boardHost(read: () => Promise<TaskfeedSnapshot>) {
+  const getSnapshot = vi.fn((_input: unknown, _options?: { location?: { directory?: string } }) => read())
+  return { client: { rpc: () => ({ getSnapshot }) } as unknown as OpenCodeClient, getSnapshot }
+}
+
+function boardController(input: {
+  server: () => { connected: boolean; client: OpenCodeClient } | undefined
+  autoResolve?: boolean
+  onState: (state: ProjectBoardState) => void
+  onSnapshot: (snapshot: TaskfeedSnapshot) => void
+}) {
+  return new ProjectBoardController({
+    server: input.server,
+    anchorDirectory: () => "/repo/.worktrees/issue-33",
+    autoResolve: input.autoResolve ?? false,
+    showAll: () => false,
+    onState: input.onState,
+    onSnapshot: input.onSnapshot,
+  })
+}
+
+describe("current project board freshness", () => {
+  it("keeps a failed board readable but read-only and restores controls only after a validated read", async () => {
+    const projectA = { id: "project-1", canonical: "/repo" }
+    let read: () => Promise<TaskfeedSnapshot> = async () =>
+      snapshot({ ...projectA, jobs: [jobView("job-1", 33)] })
+    const first = boardHost(() => read())
+    let server: { connected: boolean; client: OpenCodeClient } | undefined = {
+      connected: true,
+      client: first.client,
+    }
+    const states: ProjectBoardState[] = []
+    const applied: string[][] = []
+    const controller = boardController({
+      server: () => server,
+      onState: (state) => states.push(state),
+      onSnapshot: (next) => applied.push(next.jobs.map((job) => job.jobID)),
+    })
+
+    await controller.load(projectA)
+    expect(states.at(-1)?.stale).toBe(false)
+    expect(projectBoardMutable(states.at(-1)!, { connected: true, client: first.client })).toBe(true)
+    expect(applied).toEqual([["job-1"]])
+
+    // The Mobile host keeps connected:true while its RPC transport fails.
+    read = async () => { throw new Error("transport unavailable") }
+    await controller.load(projectA)
+    const failed = states.at(-1)!
+    expect(failed.snapshot?.jobs.map((job) => job.jobID)).toEqual(["job-1"])
+    expect(failed.stale).toBe(true)
+    expect(failed.error).toContain("transport unavailable")
+    expect(projectBoardMutable(failed, { connected: true, client: first.client })).toBe(false)
+    expect(projectBoardActionable(failed, projectA, { connected: true, client: first.client })).toBe(false)
+
+    // A snapshot for another project is rejected the same way.
+    read = async () => snapshot({ id: "project-2", canonical: "/repo-b", jobs: [jobView("job-2", 44)] })
+    await controller.load(projectA)
+    expect(states.at(-1)?.snapshot?.jobs.map((job) => job.jobID)).toEqual(["job-1"])
+    expect(states.at(-1)?.stale).toBe(true)
+    expect(projectBoardActionable(states.at(-1)!, projectA, { connected: true, client: first.client })).toBe(false)
+
+    // Reconnecting with a new client restores controls only after a validated read.
+    const second = boardHost(async () => snapshot({ ...projectA, jobs: [jobView("job-3", 55)] }))
+    server = { connected: true, client: second.client }
+    await controller.load(projectA)
+    const restored = states.at(-1)!
+    expect(restored.stale).toBe(false)
+    expect(restored.error).toBeUndefined()
+    expect(restored.snapshot?.jobs.map((job) => job.jobID)).toEqual(["job-3"])
+    expect(projectBoardMutable(restored, { connected: true, client: second.client })).toBe(true)
+    expect(projectBoardActionable(restored, projectA, { connected: true, client: second.client })).toBe(true)
+    expect(projectBoardActionable(restored, { id: "project-2", canonical: "/repo-b" }, { connected: true, client: second.client })).toBe(false)
+    expect(applied).toEqual([["job-1"], ["job-3"]])
+    controller.dispose()
+  })
+
+  it("ignores a deferred response from a prior session when the project switches", async () => {
+    const projectA = { id: "project-1", canonical: "/repo" }
+    const projectB = { id: "project-2", canonical: "/repo-b" }
+    let resolveOld!: (value: TaskfeedSnapshot) => void
+    const oldRead = new Promise<TaskfeedSnapshot>((resolve) => { resolveOld = resolve })
+    let read: () => Promise<TaskfeedSnapshot> = () => oldRead
+    const host = boardHost(() => read())
+    const server = { connected: true, client: host.client }
+    const states: ProjectBoardState[] = []
+    const controller = boardController({
+      server: () => server,
+      autoResolve: true,
+      onState: (state) => states.push(state),
+      onSnapshot: () => {},
+    })
+
+    const pending = controller.load(undefined)
+    read = async () => snapshot({ ...projectB, jobs: [jobView("job-b", 44)] })
+    await controller.load(projectB)
+    expect(states.at(-1)?.project).toEqual(projectB)
+
+    resolveOld(snapshot({ ...projectA, jobs: [jobView("job-a", 33)] }))
+    await pending
+    const active = states.at(-1)!
+    expect(active.project).toEqual(projectB)
+    expect(active.snapshot?.project.id).toBe(projectB.id)
+    expect(active.snapshot?.jobs.map((job) => job.jobID)).toEqual(["job-b"])
+    expect(states.some((state) => state.snapshot?.project.id === projectA.id)).toBe(false)
+    expect(projectBoardActionable(active, projectA, { connected: true, client: host.client })).toBe(false)
+    expect(projectBoardMutable(active, { connected: true, client: host.client })).toBe(true)
     controller.dispose()
   })
 })
