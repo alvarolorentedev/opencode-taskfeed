@@ -1691,4 +1691,85 @@ describe.skipIf(!enabled)("real OpenCode runtime", () => {
     }
   }, 240_000)
 
+  it("reworks a real Flowgraph implementation through the worktree worker across feedback iterations", async () => {
+    const modelServer = mockModelServer()
+    const model = await modelServer.start(await freePort())
+    const repo = await makeRepo({
+      execution: "workflow", publication: true, workflow: true, workflowKind: "implementation", modelBaseUrl: model.url,
+    })
+    const server = await startServer({
+      root: repo.root, project: repo.project, xdg: repo.xdg, fakeRoot: repo.fake.fakeRoot, port: await freePort(),
+    })
+    try {
+      await new Promise((resolve) => setTimeout(resolve, 8_000))
+      await server.session(repo.project)
+      const initial = await waitFor(async () => {
+        const snapshot = await server.rpc("taskfeed", "getSnapshot", {}, repo.project)
+        const job = snapshot.jobs[0]
+        return job?.status === "awaiting_approval" && job.gate?.status === "open" && job.gate?.pullRequestURL
+          ? job
+          : undefined
+      }, 90_000, "initial Flowgraph review gate").catch(async (error) => {
+        await reportNativeFailure(server, repo.project, "Flowgraph initial gate")
+        throw error
+      })
+      const worktree = initial.workspaceDirectory as string
+      const requestChanges = async (
+        current: typeof initial,
+        feedback: string,
+        label: string,
+      ) => {
+        await writeApproval(
+          repo.fake.fakeRoot,
+          `/taskfeed request-changes ${current.gate!.id} ${current.gate!.revision}\n\n${feedback}\n`,
+        )
+        return await waitFor(async () => {
+          const snapshot = await server.rpc("taskfeed", "getSnapshot", {}, repo.project)
+          const job = snapshot.jobs[0]
+          return job?.status === "awaiting_approval" && job.gate?.status === "open" &&
+            job.gate.id !== current.gate!.id && job.commitSHA !== current.commitSHA &&
+            job.gate.pullRequestNumber === current.gate!.pullRequestNumber &&
+            job.gate.pullRequestURL === current.gate!.pullRequestURL
+            ? job
+            : undefined
+        }, 120_000, label).catch(async (error) => {
+          await reportNativeFailure(server, repo.project, label)
+          throw error
+        })
+      }
+
+      const firstRework = await requestChanges(initial, "Add the first rework marker.", "first Flowgraph rework gate")
+      const secondRework = await requestChanges(firstRework, "Add the second rework marker.", "second Flowgraph rework gate")
+      expect(secondRework.gate?.pullRequestNumber).toBe(initial.gate?.pullRequestNumber)
+      expect(secondRework.gate?.pullRequestURL).toBe(initial.gate?.pullRequestURL)
+      expect(await readFile(path.join(worktree, "taskfeed-result.txt"), "utf8")).toContain("reworked by mock agent")
+
+      const runs = await server.rpc("flowgraph", "listRuns", { limit: 200 }, worktree)
+      expect(runs.runs).toHaveLength(3)
+
+      await writeApproval(
+        repo.fake.fakeRoot,
+        `/taskfeed approve ${secondRework.gate!.id} ${secondRework.gate!.revision}\n\nApproved.\n`,
+      )
+      await waitFor(async () => {
+        const snapshot = await server.rpc("taskfeed", "getSnapshot", {}, repo.project)
+        return snapshot.jobs[0]?.status === "integrating" ? snapshot : undefined
+      }, 60_000, "Flowgraph rework approval acceptance")
+      await markPullMerged(repo.fake.fakeRoot)
+      const completed = await waitFor(async () => {
+        const snapshot = await server.rpc("taskfeed", "getSnapshot", {}, repo.project)
+        return snapshot.jobs[0]?.status === "completed" ? snapshot : undefined
+      }, 120_000, "Flowgraph rework completion").catch(async (error) => {
+        await reportNativeFailure(server, repo.project, "Flowgraph rework completion")
+        throw error
+      })
+      expect(completed.jobs[0]?.status).toBe("completed")
+      expect(completed.jobs[0]?.gate?.pullRequestNumber).toBe(initial.gate?.pullRequestNumber)
+      expect(completed.jobs[0]?.feedbackIterations).toBe(2)
+    } finally {
+      await server.close()
+      await modelServer.close()
+    }
+  }, 360_000)
+
 })

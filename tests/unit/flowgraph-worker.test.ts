@@ -65,6 +65,8 @@ async function setup(kv: MemoryKV, root: string, executionContext?: ExecutionCon
     ...base,
     status: "starting",
     attempts: 1,
+    launch: "admitting",
+    launchAttempt: 1,
     ...(executionContext === undefined ? {} : { executionContext }),
     workspace: { directory, branch: "taskfeed/issue-1", baseSHA: "base", strategy: "git", createdAt: 1 },
     executionRef: { mode: "workflow", runID: "run_1", runRevision: 1, startedAt: Date.now() },
@@ -111,7 +113,7 @@ async function request(kv: MemoryKV, input: Partial<WorkerRequest> = {}): Promis
     version: 1,
     id: "req_1",
     method: "startRun",
-    input: { workflowID: "wf", objective: "x", requestID: "tf:job_1:1" },
+    input: { workflowID: "wf", objective: "x", requestID: "tf:job_1:1:primary" },
     directory,
     createdAt: Date.now(),
     expiresAt: Date.now() + 10_000,
@@ -320,6 +322,109 @@ describe("Flowgraph worker lifecycle", () => {
       expect(response.errorCode).toBe(scenario === "capacity" ? "capacity_missing" : "job_mismatch")
       await instance.stop()
     }
+  })
+
+  it("admits an initial Flowgraph execution from the persisted launch intent", async () => {
+    const kv = new MemoryKV()
+    const calls: string[] = []
+    const root = await temp()
+    const capacity = await setup(kv, root)
+    await kv.set(schedulerGenerationKey(projectKey), "gen1" as never)
+    const initial = await request(kv, { id: "initial" })
+    const instance = await worker({ kv, calls, claimRoot: root, capacity })
+    await instance.tick()
+    expect(calls).toEqual(["startRun"])
+    expect((await kv.get(workerResponseKey(projectKey, directory, initial.id))) as { ok?: boolean }).toMatchObject({ ok: true })
+    await instance.stop()
+  })
+
+  it("admits a human-requested rework from the persisted decision admission", async () => {
+    const kv = new MemoryKV()
+    const calls: string[] = []
+    const root = await temp()
+    const capacity = await setup(kv, root)
+    await kv.set(schedulerGenerationKey(projectKey), "gen1" as never)
+    const requestID = "tf:job_1:1:decision:9a8b7c6d"
+    const stored = (await kv.get(`${projectKey}/jobs/${jobID}`)) as Record<string, unknown>
+    await kv.set(`${projectKey}/jobs/${jobID}`, {
+      ...stored,
+      status: "awaiting_approval",
+      pendingDecision: {
+        source: "human",
+        kind: "changes_requested",
+        feedback: "Please address the review",
+        gateID: "gate_1",
+        gateRevision: 2,
+        receivedAt: Date.now(),
+        admission: { requestID, startedAt: Date.now() },
+      },
+    } as never)
+    await request(kv, {
+      id: "rework",
+      input: { workflowID: "wf", objective: "review feedback", requestID },
+    })
+    const instance = await worker({ kv, calls, claimRoot: root, capacity })
+    await instance.tick()
+    expect(calls).toEqual(["startRun"])
+    expect((await kv.get(workerResponseKey(projectKey, directory, "rework"))) as { ok?: boolean }).toMatchObject({ ok: true })
+    await instance.stop()
+  })
+
+  it("admits recovery of an ambiguous rework with its original admission", async () => {
+    const kv = new MemoryKV()
+    const calls: string[] = []
+    const root = await temp()
+    const capacity = await setup(kv, root)
+    await kv.set(schedulerGenerationKey(projectKey), "gen1" as never)
+    const requestID = "tf:job_1:1:decision:recovery"
+    const stored = (await kv.get(`${projectKey}/jobs/${jobID}`)) as Record<string, unknown>
+    await kv.set(`${projectKey}/jobs/${jobID}`, {
+      ...stored,
+      status: "blocked",
+      capacity: { ...(stored.capacity as Record<string, unknown>), state: "ambiguous" },
+      blocker: { code: "rework_admission_unknown", message: "uncertain", at: Date.now() },
+      pendingDecision: {
+        source: "human",
+        kind: "changes_requested",
+        feedback: "Please address the review",
+        gateID: "gate_1",
+        gateRevision: 2,
+        receivedAt: Date.now(),
+        admission: { requestID, startedAt: Date.now() },
+      },
+    } as never)
+    await request(kv, {
+      id: "recovery",
+      input: { workflowID: "wf", objective: "review feedback", requestID },
+    })
+    const instance = await worker({ kv, calls, claimRoot: root, capacity })
+    await instance.tick()
+    expect(calls).toEqual(["startRun"])
+    await instance.stop()
+  })
+
+  it("does not admit a blocked start without a matching persisted admission intent", async () => {
+    const kv = new MemoryKV()
+    const calls: string[] = []
+    const root = await temp()
+    const capacity = await setup(kv, root)
+    await kv.set(schedulerGenerationKey(projectKey), "gen1" as never)
+    const stored = (await kv.get(`${projectKey}/jobs/${jobID}`)) as Record<string, unknown>
+    await kv.set(`${projectKey}/jobs/${jobID}`, {
+      ...stored,
+      status: "blocked",
+      launch: undefined,
+      launchAttempt: undefined,
+      pendingDecision: null,
+    } as never)
+    const queued = await request(kv, { id: "blocked-start" })
+    const instance = await worker({ kv, calls, claimRoot: root, capacity })
+    await instance.tick()
+    expect(calls).toEqual([])
+    expect((await kv.get(workerResponseKey(projectKey, directory, queued.id))) as { errorCode?: string }).toMatchObject({
+      errorCode: "job_mismatch",
+    })
+    await instance.stop()
   })
 
   it("allows authorized emergency cancellation after trust mismatch and capacity release", async () => {

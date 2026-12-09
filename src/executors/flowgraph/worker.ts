@@ -246,20 +246,6 @@ export class FlowgraphWorker {
           : rejected)
         return
       }
-      const jobID = requestIdentity(claimed.input)?.[1]
-      const job = jobID ? JobSchema.safeParse(await this.options.kv.get(`${this.options.projectKey}/jobs/${jobID}`)) : undefined
-      if (SIDE_EFFECTS.has(claimed.method) && claimed.method !== "cancelRun" &&
-          (!job?.success || !job.data.executionContext)) {
-        if (!claimed.trust || !this.options.trust) {
-          await this.respond(key, claimed, this.failure(claimed, "untrusted_context", "Flowgraph side effects require a trusted context snapshot", admitted ? "uncertain" : "rejected"))
-          return
-        }
-        const currentTrust = await this.options.trust().catch(() => undefined)
-        if (!currentTrust || !sameTrust(claimed.trust, currentTrust)) {
-          await this.respond(key, claimed, this.failure(claimed, "untrusted_context", "Worktree executable policy or plugin definitions no longer match the job's authorized snapshot", admitted ? "uncertain" : "rejected"))
-          return
-        }
-      }
       if (!admitted && SIDE_EFFECTS.has(claimed.method)) {
         await this.options.kv.set(admissionKey, {
           id: claimed.id,
@@ -321,10 +307,21 @@ export class FlowgraphWorker {
     if (!job.success || job.data.workspace?.directory !== request.directory) {
       return this.failure(request, "job_mismatch", "Flowgraph request does not match the admitted job and worktree")
     }
-    if (request.method !== "cancelRun" && job.data.executionContext &&
-        (!request.trust || !latest.trust || !sameTrust(request.trust, latest.trust) ||
-         !sameTrust(job.data.executionContext, request.trust))) {
-      return this.failure(request, "untrusted_context", "Flowgraph request does not match the authorized execution context")
+    if (request.method !== "cancelRun") {
+      if (job.data.executionContext) {
+        if (!request.trust || !latest.trust || !sameTrust(request.trust, latest.trust) ||
+            !sameTrust(job.data.executionContext, request.trust)) {
+          return this.failure(request, "untrusted_context", "Flowgraph request does not match the authorized execution context")
+        }
+      } else {
+        if (!request.trust || !this.options.trust) {
+          return this.failure(request, "untrusted_context", "Flowgraph side effects require a trusted context snapshot")
+        }
+        const currentTrust = await this.options.trust().catch(() => undefined)
+        if (!currentTrust || !sameTrust(request.trust, currentTrust)) {
+          return this.failure(request, "untrusted_context", "Worktree executable policy or plugin definitions no longer match the job's authorized snapshot")
+        }
+      }
     }
     if (request.method === "startRun" && job.data.executionContext &&
         (job.data.execution.type !== "workflow" || input.workflowID !== job.data.execution.name)) {
@@ -336,8 +333,16 @@ export class FlowgraphWorker {
     if (request.method !== "startRun" && input.runID !== job.data.executionRef?.runID) {
       return this.failure(request, "job_mismatch", "Flowgraph request does not match the recorded run")
     }
-    if (request.method === "startRun" && !["starting", "running"].includes(job.data.status)) {
-      return this.failure(request, "job_mismatch", "Flowgraph start is not admissible for the current job state")
+    if (request.method === "startRun") {
+      // Only the exact persisted admission intent authorizes a start. The job
+      // status is an observation, not proof that this request was admitted.
+      const requestID = typeof input.requestID === "string" ? input.requestID : undefined
+      const rework = job.data.pendingDecision?.admission?.requestID === requestID &&
+        job.data.pendingDecision?.kind === "changes_requested"
+      const initial = job.data.launch === "admitting" && job.data.launchAttempt === attempt
+      if (!requestID || (!rework && !initial) || job.data.status === "completed" || job.data.status === "cancelled") {
+        return this.failure(request, "job_mismatch", "Flowgraph start does not match a persisted admission intent")
+      }
     }
     const capacity = job.data.capacity
     if (!capacity) {

@@ -1,6 +1,6 @@
 {
   "name": "@alvarolorentedev/opencode-taskfeed",
-  "version": "0.9.1",
+  "version": "0.9.2",
   "description": "Turn GitHub issues into AI coding agent work and reviewed pull requests. Native OpenCode plugin with Git worktrees, Kanban and optional Flowgraph workflows.",
   "type": "module",
   "license": "Apache-2.0",
@@ -31,7 +31,7 @@
     "test:integration": "vitest run tests/integration",
     "test:real": "vitest run tests/real",
     "test:real:native": "RUN_REAL_OPENCODE=1 vitest run tests/real/opencode.test.ts -t 'runs a native agent in a real worktree with a mock provider' && RUN_REAL_OPENCODE=1 vitest run tests/real/opencode.test.ts -t 'creates a fresh remote base worktree' && RUN_REAL_OPENCODE=1 vitest run tests/real/opencode.test.ts -t 'runs a project-defined native agent' && RUN_REAL_OPENCODE=1 vitest run tests/real/opencode.test.ts -t 'publishes a real pull request'",
-    "test:real:flowgraph": "RUN_REAL_OPENCODE=1 vitest run tests/real/opencode.test.ts -t 'runs a user-defined Flowgraph inventory workflow' && RUN_REAL_OPENCODE=1 vitest run tests/real/opencode.test.ts -t 'completes a canonical Flowgraph no-change outcome' && RUN_REAL_OPENCODE=1 vitest run tests/real/opencode.test.ts -t 'recovers an interrupted Flowgraph node' && RUN_REAL_OPENCODE=1 vitest run tests/real/opencode.test.ts -t 'runs a real Flowgraph implementation agent through Taskfeed publication'",
+    "test:real:flowgraph": "RUN_REAL_OPENCODE=1 vitest run tests/real/opencode.test.ts -t 'runs a user-defined Flowgraph inventory workflow' && RUN_REAL_OPENCODE=1 vitest run tests/real/opencode.test.ts -t 'completes a canonical Flowgraph no-change outcome' && RUN_REAL_OPENCODE=1 vitest run tests/real/opencode.test.ts -t 'recovers an interrupted Flowgraph node' && RUN_REAL_OPENCODE=1 vitest run tests/real/opencode.test.ts -t 'runs a real Flowgraph implementation agent through Taskfeed publication' && RUN_REAL_OPENCODE=1 vitest run tests/real/opencode.test.ts -t 'reworks a real Flowgraph implementation through the worktree worker across feedback iterations'",
     "test:real:github": "vitest run tests/real/github.test.ts",
     "check:version": "bun run scripts/release.ts check-version",
     "check": "bun run check:version && bun run typecheck && bun run test",

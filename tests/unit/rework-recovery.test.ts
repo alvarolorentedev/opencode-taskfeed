@@ -104,6 +104,20 @@ describe("rework recovery after a pre-admission failure", () => {
     expect(calls).toEqual(["listRuns"])
   })
 
+  it("matches the request when Flowgraph omits requestID from list summaries", async () => {
+    // Flowgraph 1.3.2 summaries do not expose requestID; the run detail does.
+    const { instance, calls } = executor({
+      listRuns: [{ ...runSummary("run_rework", decisionRequestID), requestID: undefined }],
+      getRun: runDetail("run_rework", decisionRequestID),
+    })
+    const recovery = await instance.recover(recoverInput(decisionRequestID))
+    expect(recovery).toEqual({
+      kind: "found",
+      handle: { runID: "run_rework", runRevision: 15, rootSessionID: "ses_root" },
+    })
+    expect(calls).toEqual(["listRuns", "getRun"])
+  })
+
   it("keeps a different-worktree match ambiguous instead of adopting it", async () => {
     const { instance } = executor({
       listRuns: [runSummary("run_moved", decisionRequestID, "/tmp/other-worktree")],
@@ -138,7 +152,7 @@ describe("rework recovery after a pre-admission failure", () => {
     expect(calls).toEqual(["listRuns", "startRun", "getRun"])
   })
 
-  it("treats a pre-admission rejection during reconciliation as non-admission", async () => {
+  it("keeps a rejection of a later replay ambiguous instead of proving non-admission", async () => {
     const { instance } = executor({
       listRuns: Array.from({ length: 200 }, (_, index) => runSummary(`run_${index}`, `tf:other:${index}:primary`)),
       startRun: new PreAdmissionError("Flowgraph rejected the run before admission: invalid workflow"),
@@ -146,7 +160,29 @@ describe("rework recovery after a pre-admission failure", () => {
     const recovery = await instance.recover(
       recoverInput(decisionRequestID, { workflowID: "development", objective: "review feedback" }),
     )
-    expect(recovery.kind).toBe("not_admitted")
+    expect(recovery.kind).toBe("unknown")
+  })
+
+  it("preserves a worker pre-admission rejection across the executor boundary", async () => {
+    const { instance } = executor({
+      listRuns: [],
+      startRun: new PreAdmissionError("Flowgraph start does not match a persisted admission intent"),
+    })
+    await expect(instance.start({
+      jobID,
+      task: {} as never,
+      workspace,
+      execution: { type: "workflow", name: "development" },
+      prompt: "feedback",
+      attempt,
+      requestID: decisionRequestID,
+      context: {
+        configHash: "c".repeat(64),
+        agents: { build: "a".repeat(64) },
+        plugins: {},
+        workflowHash: "workflow-hash",
+      },
+    })).rejects.toBeInstanceOf(PreAdmissionError)
   })
 
   it("treats a conflicting objective during reconciliation as unknown", async () => {

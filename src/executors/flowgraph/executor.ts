@@ -205,6 +205,7 @@ export class FlowgraphExecutor implements Executor {
         callOptions(input.workspace.directory),
       )
     } catch (error) {
+      if (error instanceof PreAdmissionError) throw error
       if (isRpcError(error) && PRE_ADMISSION_START_ERRORS.has(error.type)) {
         throw new PreAdmissionError(`Flowgraph rejected the run before admission: ${errorText(error)}`, {
           transient: error.type === "project_busy",
@@ -469,16 +470,26 @@ export class FlowgraphExecutor implements Executor {
   }): Promise<ExecutionRecovery> {
     const directory = input.workspace.directory
     const result = await this.client.listRuns({ limit: 200 }, this.observationLocation(directory))
-    const matchingRequest = result.runs.filter((run) => run.requestID === input.requestID)
-    if (matchingRequest.length > 0 && matchingRequest.every((run) => run.project && run.project.directory !== directory)) {
+    // Older Flowgraph releases omit requestID from list summaries. Resolve the
+    // candidates that could still belong to this request before concluding that
+    // a complete inventory has no match.
+    const candidates = result.runs.filter((run) => run.requestID === undefined || run.requestID === input.requestID)
+    const detailed: FlowgraphRunDetail[] = []
+    try {
+      for (const candidate of candidates) {
+        detailed.push(await this.detail(candidate.runID, directory))
+      }
+    } catch (error) {
+      return { kind: "unknown", message: `The Flowgraph run inventory could not be verified: ${errorText(error)}` }
+    }
+    const matching = detailed.filter((detail) => detail.run.requestID === input.requestID)
+    if (matching.some((detail) => detail.run.project && detail.run.project.directory !== directory)) {
       return { kind: "unknown", message: "A Flowgraph run matches the admitted request in a different worktree; admission cannot be safely adopted" }
     }
-    const runs = matchingRequest.filter((run) =>
-      !run.project || run.project.directory === directory,
-    )
+    const runs = matching.filter((detail) => !detail.run.project || detail.run.project.directory === directory)
     if (runs.length > 1) return { kind: "unknown", message: "Multiple Flowgraph runs match the admitted request" }
-    const run = runs[0]
-    if (!run) {
+    const detail = runs[0]
+    if (!detail) {
       // A complete inventory proves the provider never admitted this request.
       // A truncated inventory cannot prove absence, so reconcile through the
       // idempotent start contract with the original requestID and objective.
@@ -490,7 +501,6 @@ export class FlowgraphExecutor implements Executor {
       }
       return await this.reconcileUncertain(input.workflowID, input.objective, input)
     }
-    const detail = await this.detail(run.runID, directory)
     const verification = await this.verifyRun(detail, { jobID: input.jobID, attempt: input.attempt, workspaceDirectory: directory })
     if (verification !== "verified") {
       return { kind: "unknown", message: "The matching Flowgraph run has no verified sessions in the assigned worktree" }
@@ -513,8 +523,8 @@ export class FlowgraphExecutor implements Executor {
   }): Promise<ExecutionRecovery> {
     // Flowgraph start is idempotent on requestID: the same requestID and
     // objective returns the admitted run, while a conflicting objective proves
-    // admission without safe adoption. Only a pre-admission rejection proves
-    // the request was never admitted.
+    // admission without safe adoption. A replay rejection cannot prove that the
+    // original request was absent.
     const directory = input.workspace.directory
     let started: { runID: string; status: string; revision: number }
     try {
@@ -523,11 +533,14 @@ export class FlowgraphExecutor implements Executor {
         callOptions(directory),
       )
     } catch (error) {
+      // A replay rejected before admission only proves that this replay was
+      // rejected. It cannot prove that an earlier request with the same ID was
+      // never admitted, so the original reservation stays ambiguous.
       if (error instanceof PreAdmissionError) {
-        return { kind: "not_admitted", evidence: `The provider rejected the uncertain request before admission: ${errorText(error)}` }
+        return { kind: "unknown", message: `The provider rejected a replay of the uncertain request; earlier admission remains unproven: ${errorText(error)}` }
       }
       if (isRpcError(error) && PRE_ADMISSION_START_ERRORS.has(error.type)) {
-        return { kind: "not_admitted", evidence: `The provider rejected the uncertain request before admission: ${errorText(error)}` }
+        return { kind: "unknown", message: `The provider rejected a replay of the uncertain request; earlier admission remains unproven: ${errorText(error)}` }
       }
       if (isRpcError(error) && error.type === "idempotency_conflict") {
         return { kind: "unknown", message: "The request was admitted with a different objective; it cannot be safely adopted" }

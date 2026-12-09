@@ -1012,7 +1012,14 @@ export class TaskfeedEngine {
       await this.requirePublicationOutcome(jobID)
       return
     }
-    if (job.pendingDecision?.admission) throw new Refusal("Taskfeed is reconciling an admitted review decision; wait for its outcome or cancel")
+    if (job.pendingDecision?.admission) {
+      await this.resumePendingDecision(job, backend)
+      const remaining = await this.options.store.get(jobID)
+      if (remaining?.status === "blocked" || remaining?.status === "failed") {
+        throw new Refusal(remaining.blocker?.message ?? "Taskfeed could not reconcile the admitted review decision")
+      }
+      return
+    }
     const resolved = await this.resolveExecution(job, backend)
     if (resolved.kind === "not_admitted") {
       if (!(await this.releaseCapacity(job))) throw new Refusal("Capacity release could not be confirmed")
@@ -3867,11 +3874,12 @@ export class TaskfeedEngine {
       await this.recoverAdmittedRework(job, backend)
       return
     }
+    if (!this.retryAllowed(this.executionRetry, job.jobID)) return
     if (decision.source === "agent") {
       await this.admitRework(job, backend)
       return
     }
-    if (!this.remoteAvailable() || !this.retryAllowed(this.executionRetry, job.jobID)) return
+    if (!this.remoteAvailable()) return
     if (!job.workspace || !decision.commentID) {
       await this.blockAmbiguous(job, { code: "workspace_missing", message: "An admitted external decision has no recorded worktree", action: "Inspect local Taskfeed state." })
       return
@@ -3924,7 +3932,8 @@ export class TaskfeedEngine {
       return
     }
     const task = await this.loadTask(job, backend)
-    const requestID = this.requestID(job.jobID, job.attempts, `decision:${stableHash(decision.feedback, 16)}`, job.execution.type)
+    const decisionKey = `${decision.gateID}:${decision.gateRevision}:${decision.commentID ?? stableHash(decision.feedback, 16)}`
+    const requestID = this.requestID(job.jobID, job.attempts, `decision:${stableHash(decisionKey, 16)}`, job.execution.type)
     const admittedAt = this.now()
     let current = await this.options.store.mutate(job.jobID, (value) => ({
       ...value,
@@ -3973,8 +3982,10 @@ export class TaskfeedEngine {
           lastError: undefined,
         })
       })
+      this.executionRetry.delete(job.jobID)
     } catch (error) {
       if (error instanceof PreAdmissionError) {
+        this.recordRetry(this.executionRetry, job.jobID, error)
         await this.releaseCapacity(current)
         await this.options.store.mutate(job.jobID, (value) => ({
           ...value,
@@ -4019,16 +4030,17 @@ export class TaskfeedEngine {
       "Review continuation recovery",
     )
     if (recovery.kind === "not_admitted") {
+      this.executionRetry.delete(job.jobID)
       if (!(await this.releaseCapacity(job))) {
         await this.blockReleaseUnconfirmed(job, "Confirmed rework rejection could not release capacity")
         return
       }
-      await this.options.store.mutate(job.jobID, (value) => ({
+      const cleared = await this.options.store.mutate(job.jobID, (value) => ({
         ...value,
         pendingDecision: value.pendingDecision ? { ...value.pendingDecision, admission: undefined } : null,
         updatedAt: this.now(),
       }))
-      await this.deliveryBlock(job, "rework_rejected", "The provider confirmed that the review continuation was never admitted")
+      await this.resumePendingDecision(cleared, backend)
       return
     }
     if (recovery.kind === "unknown") {
