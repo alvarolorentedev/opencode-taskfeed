@@ -38,13 +38,14 @@ export class NativeExecutor implements Executor {
     expected?: ExecutionContext
   }): Promise<ExecutionContext | undefined> {
     const trust = this.trust
-    const current = await trust?.snapshot(input.directory, input.expected)
+    // Validate prior policy before agent lookup can activate the worktree.
+    if (input.expected) await trust?.snapshot(input.directory, input.expected)
     await this.bridge.waitForAgent(input.name, input.directory, AGENT_READY_TIMEOUT_MS)
-    if (!trust || !current) return undefined
+    if (!trust) return undefined
     const canonical = this.canonicalDirectory
     const previous = input.expected
     return await authorizeExecutionContext(
-      contextDigests(current),
+      contextDigests(await trust.snapshot(input.directory, previous)),
       previous && { agents: previous.agents, plugins: previous.plugins, configHash: previous.configHash },
       canonical && canonical !== input.directory ? async () => contextDigests(await trust.snapshot(canonical)) : undefined,
     )
