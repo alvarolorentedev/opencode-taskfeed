@@ -550,4 +550,103 @@ describe("origin-bound project actions", () => {
     expect(states.at(-1)?.snapshot?.jobs.map((job) => job.jobID)).toEqual(["job-b", "job-c"])
     controller.dispose()
   })
+
+  it("does not send a cancel confirmed after its board was disposed", async () => {
+    const host = actionHost()
+    host.rpc.getSnapshot.mockResolvedValue(snapshot({ ...projectA, jobs: [jobView("job-a", 33)] }))
+    const server = { connected: true, client: host.client }
+    const states: ProjectBoardState[] = []
+    const controller = boardController({
+      server: () => server,
+      onState: (state) => states.push(state),
+      onSnapshot: () => {},
+    })
+    await controller.load(projectA)
+
+    let answer!: (value: boolean) => void
+    const confirmed = new Promise<boolean>((resolve) => { answer = resolve })
+    const actions = createProjectBoardActions({
+      board: controller,
+      ui: testUI({ confirm: () => confirmed }),
+      onSnapshot: () => {},
+    })!
+    const pending = actions.cancel(jobView("job-a", 33))
+
+    controller.dispose()
+    answer(true)
+    await pending
+    expect(host.rpc.cancel).not.toHaveBeenCalled()
+    expect(createProjectBoardActions({ board: controller, ui: testUI(), onSnapshot: () => {} })).toBeUndefined()
+    expect(states.at(-1)?.snapshot?.jobs.map((job) => job.jobID)).toEqual(["job-a"])
+  })
+
+  it("does not send a cancel confirmed after leaving and returning to the same project", async () => {
+    const host = actionHost()
+    host.rpc.getSnapshot.mockResolvedValue(snapshot({ ...projectA, jobs: [jobView("job-a", 33)] }))
+    const server = { connected: true, client: host.client }
+    const states: ProjectBoardState[] = []
+    const applied: TaskfeedSnapshot[] = []
+    const controller = boardController({
+      server: () => server,
+      onState: (state) => states.push(state),
+      onSnapshot: (next) => applied.push(next),
+    })
+    await controller.load(projectA)
+
+    let answer!: (value: boolean) => void
+    const confirmed = new Promise<boolean>((resolve) => { answer = resolve })
+    const actionsA = createProjectBoardActions({
+      board: controller,
+      ui: testUI({ confirm: () => confirmed }),
+      onSnapshot: (next) => applied.push(next),
+    })!
+    const pending = actionsA.cancel(jobView("job-a", 33))
+
+    controller.reset()
+    await controller.load(projectA)
+    expect(states.at(-1)?.snapshot?.jobs.map((job) => job.jobID)).toEqual(["job-a"])
+
+    answer(true)
+    await pending
+    expect(host.rpc.cancel).not.toHaveBeenCalled()
+    expect(states.at(-1)?.snapshot?.jobs.map((job) => job.jobID)).toEqual(["job-a"])
+
+    host.rpc.cancel.mockResolvedValue(snapshot({ ...projectA, jobs: [jobView("job-a", 33)] }))
+    const actionsB = createProjectBoardActions({
+      board: controller,
+      ui: testUI(),
+      onSnapshot: (next) => applied.push(next),
+    })!
+    expect(actionsB).toBeDefined()
+    await actionsB.cancel(jobView("job-a", 33))
+    expect(host.rpc.cancel).toHaveBeenCalledOnce()
+    expect(applied.at(-1)?.project.id).toBe(projectA.id)
+    controller.dispose()
+  })
+
+  it("keeps a current scope across a routine refresh but invalidates it across a project switch", async () => {
+    const projectB = { id: "project-2", canonical: "/repo-b" }
+    const host = actionHost()
+    host.rpc.getSnapshot.mockResolvedValue(snapshot({ ...projectA, jobs: [jobView("job-a", 33)] }))
+    const server = { connected: true, client: host.client }
+    const controller = boardController({
+      server: () => server,
+      onState: () => {},
+      onSnapshot: () => {},
+    })
+    await controller.load(projectA)
+    const scope = controller.scope()!
+    expect(scope.actionable()).toBe(true)
+
+    await controller.load(projectA)
+    expect(scope.actionable()).toBe(true)
+
+    host.rpc.getSnapshot.mockResolvedValue(snapshot({ ...projectB, jobs: [jobView("job-b", 44)] }))
+    await controller.load(projectB)
+    host.rpc.getSnapshot.mockResolvedValue(snapshot({ ...projectA, jobs: [jobView("job-a", 33)] }))
+    await controller.load(projectA)
+    expect(scope.actionable()).toBe(false)
+    expect(controller.scope()?.actionable()).toBe(true)
+    controller.dispose()
+  })
 })

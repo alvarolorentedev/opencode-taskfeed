@@ -83,6 +83,8 @@ export class ProjectBoardController {
   private readonly input: ProjectBoardInput
   private state: ProjectBoardState = { loading: false, stale: false }
   private generation = 0
+  /** Monotonic board lifetime marker; leaving, disconnecting or disposing invalidates captured action scopes. */
+  private scopeEpoch = 0
   private controller?: AbortController
   private disposed = false
 
@@ -94,6 +96,7 @@ export class ProjectBoardController {
   reset(): void {
     if (this.disposed) return
     this.generation++
+    this.scopeEpoch++
     this.controller?.abort()
     this.controller = undefined
     this.publish({ loading: false, stale: false })
@@ -103,6 +106,7 @@ export class ProjectBoardController {
   disconnected(): void {
     if (this.disposed) return
     this.generation++
+    this.scopeEpoch++
     this.controller?.abort()
     this.controller = undefined
     this.publish({
@@ -125,6 +129,8 @@ export class ProjectBoardController {
       return
     }
     const changed = target !== undefined && !sameProject(this.state.project, target)
+    // A different target means leaving the current project; routine refreshes keep the same scope valid.
+    if (changed) this.scopeEpoch++
     this.publish({
       project: target ?? this.state.project,
       snapshot: changed ? undefined : this.state.snapshot,
@@ -153,8 +159,9 @@ export class ProjectBoardController {
   }
 
   /**
-   * Bind actions to the validated connection and project. A later reconnect or project switch makes an
-   * outstanding action inert instead of redirecting it or letting its late response replace the new board.
+   * Bind actions to the validated connection, project and board lifetime. A later reconnect, project
+   * switch, leave or disposal makes an outstanding action inert instead of redirecting it or letting
+   * its late response replace the new board.
    */
   scope(): ProjectBoardActionScope | undefined {
     if (this.disposed || this.input.showAll()) return undefined
@@ -162,21 +169,28 @@ export class ProjectBoardController {
     if (!server || !this.state.project || !projectBoardMutable(this.state, server)) return undefined
     const client = server.client
     const project = this.state.project
+    const epoch = this.scopeEpoch
     return {
       client,
       project,
       actionable: () =>
+        !this.disposed &&
+        this.scopeEpoch === epoch &&
         this.input.server()?.client === client &&
         projectBoardActionable(this.state, project, this.input.server()),
-      apply: (snapshot) => this.apply(snapshot, { client, project }),
+      apply: (snapshot) => this.apply(snapshot, { client, project, epoch }),
     }
   }
 
   /**
    * Accept a snapshot returned by an action only while the active board is still valid.
-   * When the action's origin is given, the board must still be bound to that exact client and project.
+   * When the action's origin is given, the board must still be bound to that exact client, project
+   * and board lifetime.
    */
-  apply(snapshot: TaskfeedSnapshot, origin?: { client: OpenCodeClient; project: ProjectRef }): boolean {
+  apply(
+    snapshot: TaskfeedSnapshot,
+    origin?: { client: OpenCodeClient; project: ProjectRef; epoch: number },
+  ): boolean {
     if (this.disposed || this.input.showAll()) return false
     const server = this.input.server()
     if (
@@ -184,6 +198,7 @@ export class ProjectBoardController {
       (!server?.connected ||
         server.client !== origin.client ||
         this.state.client !== origin.client ||
+        this.scopeEpoch !== origin.epoch ||
         !sameProject(this.state.project, origin.project))
     ) return false
     if (!projectBoardMutable(this.state, server)) return false
