@@ -162,16 +162,25 @@ export interface DependencyIssueSnapshot {
   readonly body: string
 }
 
+export interface ObservationReadOptions {
+  readonly signal?: AbortSignal
+  /** Bypass the current scheduler observation window for a live re-read. */
+  readonly fresh?: boolean
+}
+
 export interface DependencySource {
   getDependencyIssue(repository: string, issueNumber: number, signal?: AbortSignal): Promise<DependencyIssueSnapshot>
   listLinkedPullRequests(repository: string, issueNumber: number, signal?: AbortSignal): Promise<readonly LinkedPullRequest[]>
-  getPullRequest(repository: string, pullRequestNumber: number, signal?: AbortSignal): Promise<PullRequestInfo | undefined>
+  getPullRequest(repository: string, pullRequestNumber: number, options?: ObservationReadOptions): Promise<PullRequestInfo | undefined>
 }
 
 export interface WorkSource extends DependencySource {
   readonly repository: string
   remoteStatus?(): Promise<RemoteSourceStatus>
   refreshRemoteSnapshots?(): void
+  /** Start a scheduler tick observation window; identical reads are shared until it ends. */
+  beginObservation?(): void
+  endObservation?(): void
   validate(signal?: AbortSignal): Promise<SourceValidation>
   ensureLabels(labels: readonly string[], signal?: AbortSignal): Promise<void>
   listReady(input: { triggerLabels: readonly string[]; enqueueUsers: readonly string[]; signal?: AbortSignal }): Promise<ReadyListing>
@@ -181,7 +190,10 @@ export interface WorkSource extends DependencySource {
     signal?: AbortSignal,
   ): Promise<AdmissionAuthorization>
   loadContext(summary: IssueSummary, signal?: AbortSignal): Promise<IssueContext>
-  getIssueState(task: { repository: string; issueNumber: number; issueURL: string }): Promise<IssueState>
+  getIssueState(
+    task: { repository: string; issueNumber: number; issueURL: string },
+    options?: { fresh?: boolean },
+  ): Promise<IssueState>
   readDecisions(
     target: ConversationTarget & { since?: number },
     purpose?: DecisionReadPurpose,

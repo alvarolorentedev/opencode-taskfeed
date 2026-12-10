@@ -89,7 +89,7 @@ async function verifyRecordedPull(
   signal: AbortSignal | undefined,
 ): Promise<RecordedPullCheck> {
   try {
-    const fresh = await source.getPullRequest(repository, recorded.number, signal)
+    const fresh = await source.getPullRequest(repository, recorded.number, { ...(signal === undefined ? {} : { signal }) })
     if (!fresh) return { number: recorded.number, merged: false, reason: "could not be found" }
     if (
       fresh.number !== recorded.number ||

@@ -441,4 +441,43 @@ describe("GitHub source", () => {
     expect(linked.map((pull) => pull.number)).toEqual([9])
     await expect(source.listLinkedPullRequests("other/repo", 1)).rejects.toThrow(/configured source/)
   })
+
+  it("shares identical reads inside an observation window and bypasses it on demand", async () => {
+    const runner = new FixtureRunner()
+    const source = new GitHubSource({
+      client: new GitHubClient({ runner, cwd: "/tmp", transport: ghTransport(runner) }),
+      repository: "owner/repo",
+      logger: new MemoryLogger(),
+    })
+    const task = { repository: "owner/repo", issueNumber: 1, issueURL: "https://github.com/owner/repo/issues/1" }
+    const issueReads = () => runner.apiRequests.filter((request) => request.endpoint === "repos/owner/repo/issues/1").length
+    const pullReads = () => runner.apiRequests.filter((request) => request.endpoint === "repos/owner/repo/pulls/9").length
+    const timelineReads = () => runner.apiRequests.filter((request) => request.endpoint.startsWith("repos/owner/repo/issues/1/timeline")).length
+
+    source.beginObservation()
+    await source.getIssueState(task)
+    await source.getIssueState(task)
+    await source.getDependencyIssue("owner/repo", 1)
+    expect(issueReads()).toBe(1)
+    await source.getIssueState(task, { fresh: true })
+    expect(issueReads()).toBe(2)
+
+    await source.getPullRequest("owner/repo", 9)
+    await source.getPullRequest("owner/repo", 9)
+    expect(pullReads()).toBe(1)
+    await source.getPullRequest("owner/repo", 9, { fresh: true })
+    expect(pullReads()).toBe(2)
+
+    await source.listLinkedPullRequests("owner/repo", 1)
+    await source.listLinkedPullRequests("owner/repo", 1)
+    expect(timelineReads()).toBe(1)
+
+    source.endObservation()
+    await source.getIssueState(task)
+    await source.getPullRequest("owner/repo", 9)
+    await source.listLinkedPullRequests("owner/repo", 1)
+    expect(issueReads()).toBe(3)
+    expect(pullReads()).toBe(4)
+    expect(timelineReads()).toBe(2)
+  })
 })

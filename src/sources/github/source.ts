@@ -169,6 +169,12 @@ export interface GitHubSourceOptions {
   readonly now?: () => number
 }
 
+interface ObservationWindow {
+  readonly issues: Map<number, Promise<GhIssue | undefined>>
+  readonly pulls: Map<number, Promise<PullRequestInfo | undefined>>
+  readonly timelines: Map<number, Promise<TimelineEvent[]>>
+}
+
 export class GitHubSource implements WorkSource {
   readonly repository: string
   private readonly client: GitHubClient
@@ -181,6 +187,7 @@ export class GitHubSource implements WorkSource {
   private readonly commentSnapshots = new Map<number, { at: number; latestUpdatedAt: string; value: GhComment[] }>()
   private decisionComments?: { fetchedAt: number; cursorAt: number; startAt: number; value: GhComment[] }
   private publisherLogin?: string
+  private observation?: ObservationWindow
 
   constructor(options: GitHubSourceOptions) {
     this.client = options.client
@@ -317,7 +324,9 @@ export class GitHubSource implements WorkSource {
       throw new GitHubError(`issue #${summary.number} is not open`, "forbidden")
     }
     const labels = issue.labels.map((label) => (typeof label === "string" ? label : label.name))
-    const timeline = await this.timeline(summary.number)
+    const timeline = this.observation
+      ? await this.observationTimeline(summary.number)
+      : await this.timeline(summary.number)
     const authorization = authorizeReady({
       timeline,
       currentLabels: labels,
@@ -372,10 +381,16 @@ export class GitHubSource implements WorkSource {
     }
   }
 
-  async getIssueState(task: { repository: string; issueNumber: number; issueURL: string }): Promise<IssueState> {
+  async getIssueState(
+    task: { repository: string; issueNumber: number; issueURL: string },
+    options?: { fresh?: boolean },
+  ): Promise<IssueState> {
     if (task.repository !== this.repository) throw new Error("issue repository does not match the configured source")
     try {
-      const issue = await this.client.api<GhIssue>(issuePath(task.repository, task.issueNumber))
+      const issue = options?.fresh || !this.observation
+        ? await this.client.api<GhIssue>(issuePath(task.repository, task.issueNumber))
+        : await this.observationIssue(task.issueNumber)
+      if (issue === undefined) return { state: "missing", labels: [] }
       if (issue.pull_request || issue.number !== task.issueNumber || issue.html_url !== task.issueURL ||
           (issue.state !== "open" && issue.state !== "closed")) {
         throw new Error(`Could not verify the state and identity of issue #${task.issueNumber}`)
@@ -411,7 +426,14 @@ export class GitHubSource implements WorkSource {
     const cached = this.dependencies.get(issueNumber)
     if (cached && this.snapshotCacheMs > 0 && this.now() - cached.at < this.snapshotCacheMs) return cached.value
     try {
-      const issue = await this.client.api<GhIssue>(issuePath(repository, issueNumber))
+      const issue = this.observation
+        ? await this.observationIssue(issueNumber)
+        : await this.client.api<GhIssue>(issuePath(repository, issueNumber))
+      if (issue === undefined) {
+        const snapshot = invalid("missing")
+        this.dependencies.set(issueNumber, { at: this.now(), value: snapshot })
+        return snapshot
+      }
       const expectedURL = `https://github.com/${repository}/issues/${issueNumber}`.toLowerCase()
       if (issue.pull_request || issue.number !== issueNumber ||
           typeof issue.html_url !== "string" || issue.html_url.toLowerCase() !== expectedURL ||
@@ -514,7 +536,9 @@ export class GitHubSource implements WorkSource {
 
   async listLinkedPullRequests(repository: string, issueNumber: number): Promise<readonly LinkedPullRequest[]> {
     if (repository !== this.repository) throw new Error("pull request repository does not match the configured source")
-    const timeline = await this.timeline(issueNumber)
+    const timeline = this.observation
+      ? await this.observationTimeline(issueNumber)
+      : await this.timeline(issueNumber)
     const found = this.linkedPullRequestsFrom(timeline)
     return await Promise.all(
       found.map(async (pull) => (await this.getPullRequest(repository, pull.number).catch(() => undefined)) ?? pull),
@@ -524,11 +548,21 @@ export class GitHubSource implements WorkSource {
   async getPullRequest(
     repository: string,
     pullRequestNumber: number,
+    options?: { fresh?: boolean },
   ): Promise<PullRequestInfo | undefined> {
     if (repository !== this.repository) throw new Error("pull request repository does not match the configured source")
     if (!Number.isSafeInteger(pullRequestNumber) || pullRequestNumber <= 0) {
       throw new Error("invalid pull request number")
     }
+    const observation = options?.fresh ? undefined : this.observation
+    const cached = observation?.pulls.get(pullRequestNumber)
+    if (cached) return await cached
+    const read = this.readPullRequest(repository, pullRequestNumber)
+    observation?.pulls.set(pullRequestNumber, read)
+    return await read
+  }
+
+  private async readPullRequest(repository: string, pullRequestNumber: number): Promise<PullRequestInfo | undefined> {
     try {
       const detail = await this.client.api<GhPullRequest>(`${repositoryPath(repository)}/pulls/${pullRequestNumber}`)
       if (detail.number !== pullRequestNumber || detail.html_url !== `https://github.com/${repository}/pull/${pullRequestNumber}` ||
@@ -587,6 +621,34 @@ export class GitHubSource implements WorkSource {
     this.dependencies.clear()
     this.commentSnapshots.clear()
     this.decisionComments = undefined
+    this.observation = undefined
+  }
+
+  beginObservation(): void {
+    this.observation = { issues: new Map(), pulls: new Map(), timelines: new Map() }
+  }
+
+  endObservation(): void {
+    this.observation = undefined
+  }
+
+  private async observationIssue(issueNumber: number): Promise<GhIssue | undefined> {
+    const cached = this.observation?.issues.get(issueNumber)
+    if (cached) return await cached
+    const read = this.client.api<GhIssue>(issuePath(this.repository, issueNumber)).catch((error) => {
+      if (error instanceof GitHubError && error.code === "not_found") return undefined
+      throw error
+    })
+    this.observation?.issues.set(issueNumber, read)
+    return await read
+  }
+
+  private async observationTimeline(issueNumber: number): Promise<TimelineEvent[]> {
+    const cached = this.observation?.timelines.get(issueNumber)
+    if (cached) return await cached
+    const read = this.timeline(issueNumber)
+    this.observation?.timelines.set(issueNumber, read)
+    return await read
   }
 
   private async discoveryTimeline(
