@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest"
 import { createJob, toJobView } from "../../src/core/state.js"
-import { TaskfeedSnapshotSchema, type IssueTask, type TaskfeedSnapshot } from "../../src/core/types.js"
+import { TaskfeedSnapshotSchema, type IssueTask, type Job, type JobStatus, type TaskfeedSnapshot } from "../../src/core/types.js"
 import { projectOverview, globalCapacity } from "../../src/runtime/overview.js"
 
 const issue = (number: number): IssueTask => ({
@@ -50,51 +50,76 @@ const emptySnapshot = (): TaskfeedSnapshot =>
     warnings: [],
   })
 
-describe("project overview contracts", () => {
-  it("counts every status and exposes only actionable attention fields", () => {
-    const snapshot = emptySnapshot()
-    const queued = createJob({
+function job(number: number, status: JobStatus, jobID: string): Job {
+  return {
+    ...createJob({
       projectKey: "project",
-      issue: issue(1),
+      issue: issue(number),
       execution: { type: "agent", name: "build" },
-      idempotencyKey: "task-1",
+      idempotencyKey: `task-${number}`,
       statusLabels: { running: "r", review: "v", blocked: "b", completed: "c" },
-      now: 1,
-      jobID: "queued",
-    })
+      now: number,
+      jobID,
+    }),
+    status,
+  }
+}
+
+describe("project overview contracts", () => {
+  it("counts every status and exposes every nonterminal job with card fields", () => {
+    const snapshot = emptySnapshot()
+    const queued = job(1, "queued", "queued")
     const blocked = {
-      ...createJob({
-        projectKey: "project",
-        issue: issue(2),
-        execution: { type: "agent", name: "build" },
-        idempotencyKey: "task-2",
-        statusLabels: { running: "r", review: "v", blocked: "b", completed: "c" },
-        now: 2,
-        jobID: "blocked",
-      }),
-      status: "blocked" as const,
+      ...job(2, "blocked", "blocked"),
       blocker: { code: "workflow_blocked", message: "Review the worktree", at: 2 },
       executionOutcome: {
         status: "paused", node: "implementer", outcome: "blocked", reason: "Review the worktree", at: 2,
       },
     }
+    const failed = { ...job(3, "failed", "failed"), priority: "high" as const, lastError: "Provider failed" }
+    const integrating = {
+      ...job(4, "integrating", "integrating"),
+      integration: {
+        agent: "integrator",
+        purpose: "integration" as const,
+        candidateSHA: "a".repeat(40),
+        requestID: "request",
+        executionRef: { mode: "agent" as const, sessionID: "session", startedAt: 4 },
+        status: "running" as const,
+        startedAt: 4,
+        updatedAt: 4,
+      },
+    }
+    const completed = job(5, "completed", "completed")
+    const cancelled = job(6, "cancelled", "cancelled")
     const overview = projectOverview({
       ...snapshot,
-      jobs: [toJobView(queued), toJobView(blocked)],
+      jobs: [queued, blocked, failed, integrating, completed, cancelled].map((item) => toJobView(item)),
     })
+
     expect(overview.counts.queued).toBe(1)
     expect(overview.counts.blocked).toBe(1)
+    expect(overview.counts.failed).toBe(1)
+    expect(overview.counts.integrating).toBe(1)
     expect(Object.keys(overview.counts)).toHaveLength(10)
-    expect(overview.attention).toEqual([
+    expect(overview.jobs.map((item) => item.jobID)).toEqual(["queued", "blocked", "failed", "integrating"])
+    expect(overview.jobs).toEqual([
       expect.objectContaining({
         project: { id: "project-id", canonical: "/tmp/project" },
+        jobID: "queued",
+        status: "queued",
+        priority: "normal",
+        execution: { type: "agent", name: "build" },
+      }),
+      expect.objectContaining({
         jobID: "blocked",
-        status: "blocked",
         blocker: "Review the worktree",
         executionOutcome: "Last provider result: paused · node implementer · outcome blocked · Review the worktree",
       }),
+      expect.objectContaining({ jobID: "failed", priority: "high", lastError: "Provider failed" }),
+      expect.objectContaining({ jobID: "integrating", integrationStatus: "running" }),
     ])
-    expect(JSON.stringify(overview.attention[0])).not.toContain("gate")
+    expect(JSON.stringify(overview.jobs[0])).not.toContain("gate")
   })
 
   it("returns only aggregate capacity fields", () => {

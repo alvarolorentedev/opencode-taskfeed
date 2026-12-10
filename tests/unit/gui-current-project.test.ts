@@ -16,6 +16,7 @@ import { TaskfeedDashboardController } from "../../src/client/dashboard.js"
 import type { TaskfeedActionUI } from "../../src/gui/actions.js"
 import { createProjectBoardActions } from "../../src/gui/project-actions.js"
 import { JobViewSchema, type JobView, type TaskfeedSnapshot } from "../../src/core/types.js"
+import { projectOverview } from "../../src/runtime/overview.js"
 
 function jobView(jobID: string, issueNumber: number): JobView {
   return JobViewSchema.parse({
@@ -107,6 +108,8 @@ function reducedHost(value: TaskfeedSnapshot) {
           get(_target, property) {
             if (property === "events") return { on: () => () => {}, subscribe: async function* empty() {} }
             if (property === "getSnapshot") return getSnapshot
+            if (property === "getProjectOverview") return vi.fn(async () => projectOverview(value))
+            if (property === "getGlobalCapacity") return vi.fn(async () => ({ limit: 1, used: 0, ambiguous: 0 }))
             return () => Promise.reject(new Error(`unsupported rpc method ${String(property)}`))
           },
         },
@@ -309,18 +312,22 @@ describe("reduced host project resolution", () => {
     expect(refresh).toHaveBeenCalledOnce()
   })
 
-  it("keeps the dashboard controller truthful and alive on a reduced host", async () => {
+  it("reads the current project overview on a reduced host", async () => {
     const host = reducedHost(snapshot({ id: "project-1", canonical: "/repo" }))
-    const states: Array<{ error: string | null; loading: boolean; projects: number }> = []
+    const states: Array<{ error: string | null; loading: boolean; projects: number; jobs: number }> = []
     const controller = new TaskfeedDashboardController({
       client: host.client,
       anchorDirectory: () => "/repo",
-      onState: (state) => states.push({ error: state.error, loading: state.loading, projects: state.model.projects.length }),
+      onState: (state) => states.push({
+        error: state.error,
+        loading: state.loading,
+        projects: state.model.projects.length,
+        jobs: state.model.jobs.length,
+      }),
     })
     controller.start()
     await vi.waitFor(() => expect(states.at(-1)?.loading).toBe(false))
-    expect(states.at(-1)?.projects).toBe(0)
-    expect(states.at(-1)?.error).toBeTruthy()
+    expect(states.at(-1)).toMatchObject({ projects: 1, jobs: 0, error: null })
     controller.dispose()
   })
 })

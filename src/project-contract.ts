@@ -1,5 +1,10 @@
 import { z } from "zod"
-import { JobStatusSchema, TaskfeedSnapshotSchema } from "./core/types.js"
+import {
+  ExecutionModeSchema,
+  JobPrioritySchema,
+  JobStatusSchema,
+  TaskfeedSnapshotSchema,
+} from "./core/types.js"
 
 const SafeText = z.string().min(1).max(4096).regex(/^[^\u0000-\u001f\u007f]+$/u)
 
@@ -35,17 +40,24 @@ export const ProjectInspectionSchema = z
   .strict()
 export type ProjectInspection = z.infer<typeof ProjectInspectionSchema>
 
-export const AttentionJobSchema = z
+export const ProjectJobSchema = z
   .object({
     project: ProjectRefSchema,
     jobID: z.string().min(1),
     status: JobStatusSchema,
+    priority: JobPrioritySchema,
+    execution: ExecutionModeSchema,
+    attempts: z.number().int().nonnegative(),
     sessionID: z.string().nullable(),
+    runID: z.string().nullable(),
     workspaceDirectory: z.string().nullable(),
     pullRequestURL: z.string().url().nullable(),
     pullRequestNumber: z.number().int().positive().nullable(),
+    integrationStatus: z.enum(["admitting", "running", "completed", "failed"]).nullable(),
     blocker: z.string().nullable(),
-    executionOutcome: z.string().nullable().optional(),
+    lastError: z.string().nullable(),
+    executionOutcome: z.string().nullable(),
+    queueReason: z.string().nullable(),
     updatedAt: z.number().int().nonnegative(),
     task: z
       .object({
@@ -57,7 +69,7 @@ export const AttentionJobSchema = z
       .strict(),
   })
   .strict()
-export type AttentionJob = z.infer<typeof AttentionJobSchema>
+export type ProjectJob = z.infer<typeof ProjectJobSchema>
 
 export const ProjectOverviewSchema = z
   .object({
@@ -65,7 +77,7 @@ export const ProjectOverviewSchema = z
     config: TaskfeedSnapshotSchema.shape.config,
     scheduler: TaskfeedSnapshotSchema.shape.scheduler,
     counts: z.record(JobStatusSchema, z.number().int().nonnegative()),
-    attention: z.array(AttentionJobSchema),
+    jobs: z.array(ProjectJobSchema),
   })
   .strict()
 export type ProjectOverview = z.infer<typeof ProjectOverviewSchema>

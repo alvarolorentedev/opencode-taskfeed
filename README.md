@@ -42,7 +42,7 @@ In GitHub, reapply `agent-ready` from an authorized account or post `/taskfeed s
 - **Your agents, your rules.** Run an existing OpenCode agent or an optional [Flowgraph](https://github.com/alvarolorentedev/opencode-flowgraph) multi-agent workflow. No prescribed development process.
 - **Parallel work without checkout conflicts.** Dedicated Git worktrees, project and server-wide concurrency limits, and recoverable job state.
 - **Review in GitHub.** Use issues for requirements and pull requests for implementation, verification, exact-commit approval and requests for changes. Manual merge is the default. Autonomous merge is available for explicitly configured protected targets.
-- **Native Kanban in OpenCode.** See queued, running, review, needs-attention and completed work in the TUI and Desktop, including an all-projects dashboard.
+- **Native Kanban in OpenCode.** See queued, running, review, needs-attention and completed work in the TUI and Desktop, including a filterable cross-project dashboard with global capacity and per-project partial-data states.
 
 **No additional model API for orchestration.** Polling, scheduling, publication and approval validation use no model tokens. Agent execution uses your configured OpenCode provider and its normal usage limits.
 

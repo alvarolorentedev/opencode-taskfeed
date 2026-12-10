@@ -9,9 +9,8 @@ export type TaskfeedRpcClient = RpcClient<TaskfeedRpcDefinition>
 
 export interface ProjectClient {
   readonly project: OpenCodeClient["project"]
-  readonly worktree: OpenCodeClient["worktree"]
-  readonly location: OpenCodeClient["location"]
-  readonly plugin: OpenCodeClient["plugin"]
+  /** Optional so registry discovery can rely on server-side inspection on hosts without a worktree namespace. */
+  readonly worktree?: OpenCodeClient["worktree"]
 }
 
 export interface NativeProjectCapabilities {
@@ -36,6 +35,11 @@ export function nativeProjectCapabilities(client: OpenCodeClient): NativeProject
 export function hasNativeProjectDiscovery(client: OpenCodeClient): boolean {
   const capabilities = nativeProjectCapabilities(client)
   return capabilities.location && capabilities.project && capabilities.worktree && capabilities.plugin
+}
+
+/** An aggregate needs only the native project list; worktree validation stays server-side. */
+export function hasProjectRegistry(client: OpenCodeClient): boolean {
+  return nativeProjectCapabilities(client).project
 }
 
 /**
@@ -117,17 +121,19 @@ export async function discoverTaskfeedProjects(input: {
     }
     if (project.time.archived !== undefined) return row(project, ref, "available", null, null)
 
-    let worktrees
-    try {
-      worktrees = await withRequestTimeout(input.signal, 12_000, (signal) =>
-        input.client.worktree.list({ projectID: project.id }, { signal }),
-      )
-    } catch {
-      return row(project, ref, "unavailable", "checkout_unavailable", null)
-    }
-    const canonicalRows = worktrees.filter((item) => item.strategy === undefined)
-    if (canonicalRows.length !== 1 || canonicalRows[0]?.directory !== project.canonical) {
-      return row(project, ref, "unavailable", "stale_project", null)
+    if (typeof input.client.worktree?.list === "function") {
+      let worktrees
+      try {
+        worktrees = await withRequestTimeout(input.signal, 12_000, (signal) =>
+          input.client.worktree!.list({ projectID: project.id }, { signal }),
+        )
+      } catch {
+        return row(project, ref, "unavailable", "checkout_unavailable", null)
+      }
+      const canonicalRows = worktrees.filter((item) => item.strategy === undefined)
+      if (canonicalRows.length !== 1 || canonicalRows[0]?.directory !== project.canonical) {
+        return row(project, ref, "unavailable", "stale_project", null)
+      }
     }
 
     let inspection

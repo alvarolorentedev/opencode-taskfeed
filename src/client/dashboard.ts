@@ -1,9 +1,17 @@
 import type { OpenCodeClient } from "@opencode/client/promise"
 import type { ProjectCatalogEntry, ProjectOverview, ProjectRef } from "../project-contract.js"
 import { dashboardModel, type TaskfeedDashboardModel } from "../ui/view-model.js"
-import { loadGlobalCapacity, loadProjectOverview } from "./overview.js"
+import { loadGlobalCapacity, loadProjectOverview, loadProjectOverviewAt } from "./overview.js"
 import { waitForTaskfeed } from "./activation.js"
-import { anchorForCurrentLocation, discoverTaskfeedProjects, mapLimit, taskfeedRpc } from "./projects.js"
+import {
+  anchorForCurrentLocation,
+  discoverTaskfeedProjects,
+  hasProjectRegistry,
+  mapLimit,
+  nativeProjectCapabilities,
+  taskfeedRpc,
+} from "./projects.js"
+import { createProjectLive, type ProjectLive } from "./project-live.js"
 import { withRequestTimeout } from "./request.js"
 
 const REFRESH_CONCURRENCY = 4
@@ -23,7 +31,30 @@ function locationIssue(error: unknown): string {
   return error instanceof Error ? error.message : "Taskfeed project state is unavailable"
 }
 
-/** Shared non-polling dashboard data owner for TUI and native Desktop views. */
+/** A reduced host cannot list projects, so the session's own project is the only readable one. */
+function entryForOverview(overview: ProjectOverview): ProjectCatalogEntry {
+  const name = overview.config.repository?.split("/").filter(Boolean).at(-1) ??
+    overview.project.canonical.split(/[\\/]/u).filter(Boolean).at(-1) ??
+    overview.project.canonical
+  return {
+    project: overview.project,
+    name,
+    archived: false,
+    availability: "available",
+    issue: null,
+    inspection: {
+      project: overview.project,
+      config: overview.config.status,
+      repository: overview.config.repository,
+      automation: { enabled: overview.scheduler.enabled, paused: overview.scheduler.paused },
+      shouldActivate: false,
+      issue: null,
+    },
+    active: true,
+  }
+}
+
+/** Shared dashboard data owner for TUI and native Desktop views; reduced hosts poll on a bounded timer. */
 export class TaskfeedDashboardController {
   private readonly client: OpenCodeClient
   private readonly anchorDirectory: () => string
@@ -41,7 +72,10 @@ export class TaskfeedDashboardController {
   private readonly projectControllers = new Map<string, AbortController>()
   private readonly dirty = new Set<string>()
   private dirtyTimer?: ReturnType<typeof setTimeout>
+  private refreshTimer?: ReturnType<typeof setTimeout>
   private unsubscribe?: () => void
+  private live?: ProjectLive
+  private scope: "all" | "current" = "all"
   private disposed = false
   private loading = false
 
@@ -58,14 +92,39 @@ export class TaskfeedDashboardController {
 
   start(): void {
     if (this.disposed || this.unsubscribe) return
-    this.unsubscribe = this.rpc.events.on("changed", (event) => {
-      const directory = event.location.directory
-      const entry = this.entries.find((item) => item.project.canonical === directory)
-      if (!entry || entry.archived) return
-      this.dirty.add(projectKey(entry.project))
-      if (this.dirtyTimer) clearTimeout(this.dirtyTimer)
-      this.dirtyTimer = setTimeout(() => void this.flushDirty(), CHANGE_BATCH_MS)
-    })
+    let eventsAvailable = false
+    try {
+      const dispose = this.rpc.events.on("changed", (event) => {
+        const directory = event.location.directory
+        const entry = hasProjectRegistry(this.client)
+          ? this.entries.find((item) => item.project.canonical === directory)
+          : undefined
+        if (!entry || entry.archived) {
+          // Worktree events carry the worktree directory, and reduced hosts have no registry;
+          // refresh the aggregate instead of dropping the change.
+          this.scheduleRefresh()
+          return
+        }
+        this.dirty.add(projectKey(entry.project))
+        if (this.dirtyTimer) clearTimeout(this.dirtyTimer)
+        this.dirtyTimer = setTimeout(() => void this.flushDirty(), CHANGE_BATCH_MS)
+      })
+      this.unsubscribe = typeof dispose === "function" ? dispose : () => {}
+      eventsAvailable = true
+    } catch {
+      // Reduced hosts may not expose change events; bounded polling below keeps the view fresh.
+      this.unsubscribe = () => {}
+    }
+    try {
+      // Full hosts refresh from Taskfeed change events. Reduced hosts may accept a
+      // subscription that never emits, so bound the fallback to a polling timer.
+      this.live = hasProjectRegistry(this.client) && eventsAvailable
+        ? undefined
+        : createProjectLive({ reduced: true, refresh: () => void this.refresh() })
+    } catch {
+      // A host without timers still has the explicit refresh action.
+      this.live = undefined
+    }
     void this.refresh()
   }
 
@@ -76,38 +135,60 @@ export class TaskfeedDashboardController {
     this.abortRequests()
     if (this.dirtyTimer) clearTimeout(this.dirtyTimer)
     this.dirtyTimer = undefined
+    if (this.refreshTimer) clearTimeout(this.refreshTimer)
+    this.refreshTimer = undefined
     this.dirty.clear()
     this.loading = true
     this.catalogError = null
+    this.capacity = null
     this.capacityError = null
+    this.scope = hasProjectRegistry(this.client) ? "all" : "current"
     this.publish()
     const controller = new AbortController()
     this.fullController = controller
     try {
-      const anchor = await anchorForCurrentLocation(this.client, this.anchorDirectory(), controller.signal)
-      const entries = await discoverTaskfeedProjects({
-        client: this.client,
-        anchor: this.rpc,
-        anchorDirectory: anchor.directory,
-        signal: controller.signal,
-      })
+      const anchorDirectory = this.anchorDirectory()
+      const native = hasProjectRegistry(this.client)
+      const preloaded = new Map<string, ProjectOverview>()
+      let directory = anchorDirectory
+      let entries: ProjectCatalogEntry[]
+      if (native) {
+        if (nativeProjectCapabilities(this.client).location) {
+          directory = (await anchorForCurrentLocation(this.client, anchorDirectory, controller.signal)).directory
+        }
+        entries = await discoverTaskfeedProjects({
+          client: this.client,
+          anchor: this.rpc,
+          anchorDirectory: directory,
+          signal: controller.signal,
+        })
+      } else {
+        // A reduced host forwards only Taskfeed RPC: read the session's own project overview
+        // from the server instead of requiring native project/worktree discovery.
+        const overview = await loadProjectOverviewAt({ rpc: this.rpc, directory, signal: controller.signal })
+        entries = [entryForOverview(overview)]
+        preloaded.set(projectKey(overview.project), overview)
+      }
       if (this.disposed || generation !== this.generation) return
       this.entries = entries
       this.overviews.clear()
       this.errors.clear()
+      for (const [key, overview] of preloaded) this.overviews.set(key, overview)
       this.publish()
 
       const batchController = new AbortController()
       this.batchController = batchController
       const capacityPromise = loadGlobalCapacity({
         rpc: this.rpc,
-        anchorDirectory: anchor.directory,
+        anchorDirectory: directory,
         signal: batchController.signal,
       })
-      const results = await mapLimit(entries, REFRESH_CONCURRENCY, async (entry) => {
-        if (!this.shouldRead(entry)) return undefined
-        return await this.readProject(entry, controller.signal)
-      })
+      const results = native
+        ? await mapLimit(entries, REFRESH_CONCURRENCY, async (entry) => {
+          if (!this.shouldRead(entry)) return undefined
+          return await this.readProject(entry, controller.signal)
+        })
+        : []
       const capacity = await capacityPromise.catch((error) => {
         this.capacityError = locationIssue(error)
         return null
@@ -137,6 +218,9 @@ export class TaskfeedDashboardController {
     this.disposed = true
     this.generation++
     if (this.dirtyTimer) clearTimeout(this.dirtyTimer)
+    if (this.refreshTimer) clearTimeout(this.refreshTimer)
+    this.live?.dispose()
+    this.live = undefined
     this.unsubscribe?.()
     this.abortRequests()
     this.dirty.clear()
@@ -155,27 +239,47 @@ export class TaskfeedDashboardController {
     signal: AbortSignal,
   ): Promise<{ entry: ProjectCatalogEntry; overview?: ProjectOverview; error?: string }> {
     try {
-      const location = await withRequestTimeout(signal, 12_000, (requestSignal) =>
-        this.client.location.get(
-          { location: { directory: entry.project.canonical } },
-          { signal: requestSignal },
-        ),
-      )
-      if (
-        location.directory !== entry.project.canonical ||
-        location.project.id !== entry.project.id ||
-        location.project.canonical !== entry.project.canonical
-      ) {
-        return { entry, error: "OpenCode returned a different project location" }
+      const capabilities = nativeProjectCapabilities(this.client)
+      if (capabilities.location) {
+        const location = await withRequestTimeout(signal, 12_000, (requestSignal) =>
+          this.client.location.get(
+            { location: { directory: entry.project.canonical } },
+            { signal: requestSignal },
+          ),
+        )
+        if (
+          location.directory !== entry.project.canonical ||
+          location.project.id !== entry.project.id ||
+          location.project.canonical !== entry.project.canonical
+        ) {
+          return { entry, error: "OpenCode returned a different project location" }
+        }
       }
-      const active = await waitForTaskfeed(this.client, entry.project.canonical, signal)
-      if (!active) return { entry, error: "Taskfeed did not become active in this project" }
+      if (capabilities.plugin) {
+        const active = await waitForTaskfeed(this.client, entry.project.canonical, signal)
+        if (!active) return { entry, error: "Taskfeed did not become active in this project" }
+      }
       const overview = await loadProjectOverview({ rpc: this.rpc, project: entry.project, signal })
+      if (
+        overview.project.id !== entry.project.id ||
+        overview.project.canonical !== entry.project.canonical
+      ) {
+        return { entry, error: "Taskfeed returned a different project overview" }
+      }
       return { entry, overview }
     } catch (error) {
       if (signal.aborted) return { entry }
       return { entry, error: locationIssue(error) }
     }
+  }
+
+  private scheduleRefresh(): void {
+    if (this.disposed) return
+    if (this.refreshTimer) clearTimeout(this.refreshTimer)
+    this.refreshTimer = setTimeout(() => {
+      this.refreshTimer = undefined
+      void this.refresh()
+    }, CHANGE_BATCH_MS)
   }
 
   private async flushDirty(): Promise<void> {
@@ -245,6 +349,7 @@ export class TaskfeedDashboardController {
         errors: this.errors,
         capacity: this.capacity,
         capacityError: this.capacityError,
+        scope: this.scope,
       }),
       loading: this.loading,
       error: this.catalogError,

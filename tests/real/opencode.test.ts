@@ -8,10 +8,13 @@ import { promisify } from "node:util"
 import { spawn, type ChildProcess } from "node:child_process"
 import { afterAll, describe, expect, it } from "vitest"
 import { OpenCode } from "@opencode/client"
+import type { OpenCodeClient } from "@opencode/client/promise"
 import { TaskfeedRpc } from "../../src/rpc.js"
 import { FlowgraphRpc } from "../../src/executors/flowgraph/rpc.js"
 import { resolveSessionTarget } from "../../src/client/session-target.js"
 import { resolveCurrentProject } from "../../src/client/projects.js"
+import { TaskfeedDashboardController, type DashboardState } from "../../src/client/dashboard.js"
+import { filterAggregateJobs, projectFilterValue } from "../../src/ui/view-model.js"
 import {
   ProjectBoardController,
   projectBoardMutable,
@@ -700,10 +703,11 @@ async function makeRepo(input: {
   executionTimeoutSeconds?: number
   extraIssues?: readonly number[]
   concurrency?: number
+  name?: string
 }): Promise<{ root: string; project: string; xdg: string; baseSHA: string; fake: { bin: string; fakeRoot: string } }> {
   const root = await mkdtemp(path.join(os.tmpdir(), "taskfeed-real-"))
   roots.push(root)
-  const project = path.join(root, "project")
+  const project = path.join(root, input.name ?? "project")
   const xdg = path.join(root, "xdg")
   await mkdir(path.join(project, ".flowgraph", "workflows"), { recursive: true })
   await mkdir(path.join(xdg, "config"), { recursive: true })
@@ -1264,6 +1268,135 @@ describe.skipIf(!enabled)("real OpenCode runtime", () => {
       await modelServer.close()
     }
   }, 480_000)
+
+  it("aggregates ongoing jobs across three real projects with overlapping issue numbers and partial data", async () => {
+    const modelPort = await freePort()
+    const modelServer = mockModelServer()
+    const model = await modelServer.start(modelPort)
+    model.slow(true)
+    const repos = [
+      await makeRepo({ execution: "agent", publication: false, modelBaseUrl: model.url, name: "alpha" }),
+      await makeRepo({ execution: "agent", publication: false, modelBaseUrl: model.url, name: "beta" }),
+      await makeRepo({ execution: "agent", publication: false, modelBaseUrl: model.url, name: "gamma" }),
+    ]
+    for (const repo of repos) await setSchedulerEnabled(repo.project, false)
+    const first = repos[0]!
+    const second = repos[1]!
+    const third = repos[2]!
+    const server = await startServer({
+      root: first.root,
+      project: first.project,
+      xdg: first.xdg,
+      fakeRoot: first.fake.fakeRoot,
+      port: await freePort(),
+    })
+    const states: DashboardState[] = []
+    const controller = new TaskfeedDashboardController({
+      client: server.client() as unknown as OpenCodeClient,
+      anchorDirectory: () => first.project,
+      onState: (state) => states.push(state),
+    })
+    controller.start()
+    try {
+      await readySnapshot(server, first.project, 60_000)
+      const client = server.client()
+      for (const repo of repos.slice(1)) await client.location.get({ location: { directory: repo.project } })
+      const canonical = await Promise.all(repos.map(async (repo) => await realpath(repo.project)))
+      await waitFor(async () => {
+        const values = await Promise.all(
+          repos.map((repo) => server.rpc("taskfeed", "getSnapshot", {}, repo.project).catch(() => undefined)),
+        )
+        return values.every((value) => value?.config?.status === "valid") ? values : undefined
+      }, 90_000, "three registered Taskfeed projects")
+      for (const repo of repos) {
+        const snapshot = await server.rpc("taskfeed", "reEnqueue", { issueNumber: 1 }, repo.project)
+        expect(snapshot.jobs).toHaveLength(1)
+        expect(snapshot.jobs[0].status).toBe("queued")
+      }
+      await server.rpc("taskfeed", "setAutomation", { enabled: true }, first.project)
+      const firstJob = await waitFor(async () => {
+        const snapshot = await server.rpc("taskfeed", "getSnapshot", {}, first.project)
+        const job = snapshot.jobs.find((item: any) => item.task.issueNumber === 1)
+        return job && ["starting", "running"].includes(job.status) ? job : undefined
+      }, 90_000, "project A running")
+
+      await controller.refresh()
+      let modelView = states.at(-1)!.model
+      expect(modelView.scope).toBe("all")
+      expect(modelView.projects).toHaveLength(3)
+      expect(modelView.jobs).toHaveLength(3)
+      expect(modelView.jobs.map((item) => item.job.task.issueNumber)).toEqual([1, 1, 1])
+      expect(new Set(modelView.jobs.map((item) => item.key)).size).toBe(3)
+      expect(modelView.capacity).toEqual({ limit: 1, used: 1, ambiguous: 0 })
+      expect(modelView.running).toBe(1)
+      expect(modelView.queued).toBe(2)
+      expect(modelView.integrating).toBe(0)
+      expect(modelView.interventions).toBe(0)
+
+      const secondSummary = modelView.projects.find((item) => item.entry.project.canonical === canonical[1])!
+      const filtered = filterAggregateJobs(modelView.jobs, {
+        project: projectFilterValue(secondSummary.entry.project),
+      })
+      expect(filtered).toHaveLength(1)
+      expect(filtered[0]!.job.project.canonical).toBe(canonical[1])
+      expect(filtered[0]!.job.task.issueNumber).toBe(1)
+
+      for (const { columns, lines } of [{ columns: 160, lines: 50 }, { columns: 80, lines: 24 }]) {
+        const out = path.join(first.root, `tui-aggregate-${columns}x${lines}.txt`)
+        try {
+          await exec("python3", [
+            path.resolve(import.meta.dirname, "tui-driver.py"),
+            "--root", first.root,
+            "--project", first.project,
+            "--out", out,
+            "--mode", "aggregate",
+            "--columns", String(columns),
+            "--lines", String(lines),
+            "--binary", opencodeBin(),
+            "--server", server.base,
+            "--password", server.password,
+          ], { timeout: 120_000 })
+        } catch (error) {
+          const transcript = await readFile(out, "utf8").catch(() => "<no TUI transcript>")
+          throw new Error(`${error instanceof Error ? error.message : String(error)}\n\n${transcript.slice(-12_000)}`)
+        }
+        const rendered = await readFile(out, "utf8")
+        expect(rendered).toContain("Queued")
+      }
+
+      await server.rpc("taskfeed", "cancel", { jobID: firstJob.jobID }, first.project)
+      await server.rpc("taskfeed", "setAutomation", { enabled: true }, second.project)
+      modelView = await waitFor(async () => {
+        const next = states.at(-1)?.model
+        return next &&
+          next.running === 1 &&
+          next.queued === 1 &&
+          next.jobs.some(
+            (item) => item.job.project.canonical === canonical[1] && ["starting", "running"].includes(item.status),
+          )
+          ? next
+          : undefined
+      }, 90_000, "aggregate live status update after job handoff")
+      expect(modelView.running).toBe(1)
+      expect(modelView.queued).toBe(1)
+      expect(modelView.jobs.every((item) => item.job.project.canonical !== canonical[0])).toBe(true)
+
+      // One unreadable project must not hide the readable ones or turn its totals into zero.
+      await rm(third.project, { recursive: true, force: true })
+      await controller.refresh()
+      modelView = states.at(-1)!.model
+      const unavailable = modelView.projects.find((item) => item.entry.project.canonical === canonical[2])
+      expect(unavailable?.overview).toBeNull()
+      expect(unavailable?.error).toBeTruthy()
+      expect(modelView.queued).toBeNull()
+      expect(modelView.jobs.every((item) => item.job.project.canonical !== canonical[2])).toBe(true)
+      expect(modelView.projects.filter((item) => item.overview).length).toBeGreaterThanOrEqual(2)
+    } finally {
+      controller.dispose()
+      await server.close()
+      await modelServer.close()
+    }
+  }, 420_000)
 
   it("runs a project-defined native agent in a real worktree", async () => {
     const modelPort = await freePort()

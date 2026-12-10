@@ -19,8 +19,10 @@ export interface KanbanSelection {
   readonly jobID?: string
 }
 
-export function groupJobsByLane(jobs: readonly JobView[]): TaskfeedKanban {
-  const lanes: TaskfeedKanban = {
+export function groupJobsByLane<T extends { status: JobStatus }>(
+  jobs: readonly T[],
+): Record<TaskfeedLaneID, T[]> {
+  const lanes: Record<TaskfeedLaneID, T[]> = {
     queued: [],
     running: [],
     review: [],
@@ -38,7 +40,10 @@ export function laneForStatus(status: JobStatus): TaskfeedLaneID {
   return TASKFEED_LANES.find((item) => (item.statuses as readonly JobStatus[]).includes(status))!.id
 }
 
-export function laneForJob(lanes: TaskfeedKanban, jobID: string): TaskfeedLaneID | undefined {
+export function laneForJob<T extends { jobID: string }>(
+  lanes: Record<TaskfeedLaneID, T[]>,
+  jobID: string,
+): TaskfeedLaneID | undefined {
   return TASKFEED_LANES.find((lane) => lanes[lane.id].some((job) => job.jobID === jobID))?.id
 }
 
