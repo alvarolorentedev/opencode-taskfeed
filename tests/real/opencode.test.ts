@@ -1778,9 +1778,8 @@ describe.skipIf(!enabled)("real OpenCode runtime", () => {
     const repo = await makeRepo({
       execution: "workflow", publication: true, workflow: true, workflowKind: "implementation", modelBaseUrl: model.url,
     })
-    const server = await startServer({
-      root: repo.root, project: repo.project, xdg: repo.xdg, fakeRoot: repo.fake.fakeRoot, port: await freePort(),
-    })
+    const serverInput = { root: repo.root, project: repo.project, xdg: repo.xdg, fakeRoot: repo.fake.fakeRoot, port: await freePort() }
+    let server = await startServer(serverInput)
     try {
       await new Promise((resolve) => setTimeout(resolve, 8_000))
       await server.session(repo.project)
@@ -1795,6 +1794,23 @@ describe.skipIf(!enabled)("real OpenCode runtime", () => {
         throw error
       })
       const worktree = initial.workspaceDirectory as string
+      const currentWorkflow = async (directory: string) => {
+        const { workflows } = await server.rpc("flowgraph", "listWorkflows", {}, directory)
+        return workflows.find((workflow: { id: string }) => workflow.id === "taskfeed-implementation")?.hash
+      }
+      const originalHash = await currentWorkflow(worktree)
+      expect(originalHash).toBeTruthy()
+      const workflowPath = ".flowgraph/workflows/taskfeed-implementation.yaml"
+      await writeFile(path.join(repo.project, workflowPath),
+        (await readFile(path.join(repo.project, workflowPath), "utf8")).replace("max_steps: 6", "max_steps: 7"))
+      await git(repo.project, "add", workflowPath)
+      await git(repo.project, "commit", "-qm", "Update trusted workflow")
+      await git(worktree, "merge", "--no-edit", "main")
+      const updatedHash = await waitFor(async () => {
+        const hash = await currentWorkflow(repo.project)
+        if (hash !== originalHash && hash === await currentWorkflow(worktree)) return hash
+      }, 15_000, "updated workflow at both locations")
+      expect(updatedHash).toBeTruthy()
       const requestChanges = async (
         current: typeof initial,
         feedback: string,
@@ -1820,7 +1836,17 @@ describe.skipIf(!enabled)("real OpenCode runtime", () => {
       }
 
       const firstRework = await requestChanges(initial, "Add the first rework marker.", "first Flowgraph rework gate")
+      await server.close()
+      const manifestPath = path.join(repo.root, "plugins", "flowgraph", "package.json")
+      const manifest = JSON.parse(await readFile(manifestPath, "utf8")) as { version: string }
+      await writeFile(manifestPath, JSON.stringify({ ...manifest, version: "99.0.0" }))
+      server = await startServer(serverInput)
+      await server.session(repo.project)
+      await readySnapshot(server, repo.project, 45_000)
       const secondRework = await requestChanges(firstRework, "Add the second rework marker.", "second Flowgraph rework gate")
+      expect(secondRework.jobID).toBe(initial.jobID)
+      expect(secondRework.workspaceDirectory).toBe(worktree)
+      expect(secondRework.attempts).toBe(initial.attempts)
       expect(secondRework.gate?.pullRequestNumber).toBe(initial.gate?.pullRequestNumber)
       expect(secondRework.gate?.pullRequestURL).toBe(initial.gate?.pullRequestURL)
       expect(await readFile(path.join(worktree, "taskfeed-result.txt"), "utf8")).toContain("reworked by mock agent")

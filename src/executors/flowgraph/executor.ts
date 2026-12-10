@@ -19,7 +19,7 @@ import type {
 } from "../../core/types.js"
 import type { Logger } from "../../util/logger.js"
 import { stableHash } from "../../util/ids.js"
-import { contextDigests, policyDifferences, type TrustedContextProvider, type TrustedContextSnapshot } from "../native/trust.js"
+import { authorizeExecutionContext, contextDigests, type TrustedContextProvider, type TrustedContextSnapshot } from "../native/trust.js"
 import { FlowgraphRpc, type FlowgraphRpcDefinition, type FlowgraphRunDetail, type FlowgraphStep } from "./rpc.js"
 
 export type FlowgraphClient = RpcClient<FlowgraphRpcDefinition>
@@ -106,70 +106,34 @@ export class FlowgraphExecutor implements Executor {
     expected?: ExecutionContext
   }): Promise<ExecutionContext | undefined> {
     try {
-      const trusted = await this.captureTrusted(input.directory, this.verificationTimeoutMs)
+      const current = await this.contextAt(input.name, input.directory, input.expected)
       const capabilities = await this.client.capabilities(undefined, callOptions(input.directory))
       if (capabilities.rpc.id !== "flowgraph" || capabilities.rpc.version !== 1) {
         throw new FlowgraphUnavailableError("Flowgraph RPC contract version is not compatible with Taskfeed")
       }
-      const workflows = await this.client.listWorkflows(undefined, callOptions(input.directory))
-      const workflow = workflows.workflows.find((item) => item.id === input.name)
-      if (!workflow) throw new FlowgraphUnavailableError(`Flowgraph workflow "${input.name}" was not found`)
-      if (!workflow.valid || !workflow.hash) {
-        throw new FlowgraphUnavailableError(
-          `Flowgraph workflow "${input.name}" is invalid: ${workflow.errors.map((item) => item.message).join("; ")}`,
-        )
-      }
-      if (input.expected) {
-        const differences = policyDifferences(input.expected, trusted)
-        const changed = [
-          ...(differences.config ? ["opencode configuration"] : []),
-          ...differences.plugins.map((key) => `plugin:${key}`),
-          ...(input.expected.workflowHash === workflow.hash ? [] : ["workflow definition"]),
-        ]
-        if (changed.length > 0) {
-          // Developer-side environment drift (for example a global plugin
-          // update) must not stale a job: when the worktree still matches the
-          // canonical checkout, the task did not author the difference, so the
-          // current context is adopted. Anything else stays fail-closed.
-          const recovered = await this.recoverPinnedContext(input, trusted, workflow.hash)
-          if (recovered) return recovered
-          throw new FlowgraphIsolationError(
-            `The worktree execution policy changed since admission (${changed.slice(0, 8).join(", ")})`,
-          )
-        }
-        return input.expected
-      }
-      return { ...contextDigests(trusted), workflowHash: workflow.hash }
+      const canonical = this.options.canonicalDirectory
+      return await authorizeExecutionContext(
+        current,
+        input.expected,
+        canonical && canonical !== input.directory ? () => this.contextAt(input.name, canonical) : undefined,
+      )
     } catch (error) {
-      if (error instanceof FlowgraphUnavailableError || error instanceof FlowgraphIsolationError) throw error
+      if (error instanceof FlowgraphUnavailableError) throw error
       throw new FlowgraphUnavailableError(`Flowgraph is unavailable: ${errorText(error)}`)
     }
   }
 
-  /**
-   * Adopts developer-side environment drift without staling the job. The
-   * pinned workflow must still resolve unchanged in the worktree, and the
-   * worktree's executable policy must match a fresh canonical snapshot:
-   * then the task cannot have authored the difference. Returns undefined
-   * when the drift is not provably developer-side.
-   */
-  private async recoverPinnedContext(
-    input: { name: string; directory: string; expected?: ExecutionContext },
-    trusted: TrustedContextSnapshot,
-    workflowHash: string,
-  ): Promise<ExecutionContext | undefined> {
-    const canonical = this.options.canonicalDirectory
-    if (!canonical || canonical === input.directory) return undefined
-    if (input.expected?.workflowHash !== workflowHash) return undefined
-    try {
-      const canonicalTrusted = await this.captureTrusted(canonical, this.verificationTimeoutMs)
-      const drift = policyDifferences(trusted, canonicalTrusted)
-      if (drift.config || drift.plugins.length > 0) return undefined
-      this.logger.info("adopted developer-side execution policy drift", { directory: input.directory })
-      return { ...contextDigests(trusted), workflowHash }
-    } catch {
-      return undefined
+  private async contextAt(name: string, directory: string, expected?: ExecutionContext): Promise<ExecutionContext> {
+    const trusted = await this.captureTrusted(directory, expected)
+    const { workflows } = await this.client.listWorkflows(undefined, callOptions(directory))
+    const workflow = workflows.find((item) => item.id === name)
+    if (!workflow) throw new FlowgraphUnavailableError(`Flowgraph workflow "${name}" was not found at ${directory}`)
+    if (!workflow.valid || !workflow.hash) {
+      throw new FlowgraphUnavailableError(
+        `Flowgraph workflow "${name}" is invalid: ${workflow.errors.map((item) => item.message).join("; ")}`,
+      )
     }
+    return { ...contextDigests(trusted), workflowHash: workflow.hash }
   }
 
   async start(input: {
@@ -677,10 +641,10 @@ export class FlowgraphExecutor implements Executor {
     )
   }
 
-  private async captureTrusted(directory: string, waitMs: number): Promise<TrustedContextSnapshot> {
-    const deadline = Date.now() + waitMs
+  private async captureTrusted(directory: string, expected?: ExecutionContext): Promise<TrustedContextSnapshot> {
+    const deadline = Date.now() + this.verificationTimeoutMs
     for (;;) {
-      const snapshot = await this.trust.snapshot(directory)
+      const snapshot = await this.trust.snapshot(directory, expected)
       if (Object.keys(snapshot.agents).length > 0 && Object.keys(snapshot.plugins).length > 0) return snapshot
       if (Date.now() >= deadline) {
         throw new FlowgraphUnavailableError(`The agent/plugin registry at ${directory} is not ready`)

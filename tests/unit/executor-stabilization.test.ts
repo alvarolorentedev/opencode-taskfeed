@@ -30,71 +30,6 @@ function nativeBridge(messages: readonly NativeMessage[]): NativeBridge {
   } as unknown as NativeBridge
 }
 
-describe("execution policy baseline", () => {
-  it("validates the native agent at the assigned worktree", async () => {
-    const directories: string[] = []
-    const bridge = {
-      async waitForAgent(_name: string, directory: string) {
-        directories.push(directory)
-        return { id: "build", name: "build", mode: "primary", hidden: false }
-      },
-    } as unknown as NativeBridge
-    const executor = new NativeExecutor(bridge, new MemoryLogger(), {
-      async snapshot() {
-        return { agents: { build: "agent" }, plugins: {}, configHash: "config" }
-      },
-    })
-    await expect(executor.validate({ name: "build", directory: workspace.directory })).resolves.toEqual({
-      agents: { build: "agent" },
-      plugins: {},
-      configHash: "config",
-    })
-    expect(directories).toEqual([workspace.directory])
-  })
-
-  it("fails closed when worktree executable policy changed since admission", async () => {
-    const bridge = {
-      async waitForAgent() {
-        return { id: "build", name: "build", mode: "primary", hidden: false }
-      },
-    } as unknown as NativeBridge
-    const executor = new NativeExecutor(bridge, new MemoryLogger(), {
-      async snapshot() {
-        return { agents: { build: "agent" }, plugins: {}, configHash: "changed" }
-      },
-    })
-    await expect(executor.validate({
-      name: "build",
-      directory: workspace.directory,
-      expected: { agents: { build: "agent" }, plugins: {}, configHash: "config" },
-    })).rejects.toThrow(/changed since admission/u)
-  })
-
-  it("keeps the pinned context when only OpenCode-owned agent definitions change", async () => {
-    const bridge = {
-      async waitForAgent() {
-        return { id: "build", name: "build", mode: "primary", hidden: false }
-      },
-    } as unknown as NativeBridge
-    const executor = new NativeExecutor(bridge, new MemoryLogger(), {
-      async snapshot() {
-        return { agents: { build: "updated" }, plugins: {}, configHash: "config" }
-      },
-    })
-    const expected = { agents: { build: "agent" }, plugins: {}, configHash: "config" }
-    await expect(executor.validate({ name: "build", directory: workspace.directory, expected })).resolves.toEqual(expected)
-  })
-
-  it("fails closed when a Flowgraph workflow changed since admission", async () => {
-    const executor = flowgraph(routePause([]))
-    await expect(executor.validate({
-      name: "development",
-      directory: workspace.directory,
-      expected: { agents: { build: "agent" }, plugins: { flowgraph: "plugin" }, configHash: "config", workflowHash: "other" },
-    })).rejects.toThrow(/workflow definition/u)
-  })
-})
-
 describe("native recovery identity", () => {
   it("requires the exact admitted request, not a later prompt for the same job and attempt", async () => {
     const bridge = nativeBridge([{
@@ -102,7 +37,7 @@ describe("native recovery identity", () => {
       type: "user",
       metadata: { taskfeed: { jobID, attempt: 1, kind: "primary" } },
     }])
-    const executor = new NativeExecutor(bridge, new MemoryLogger())
+    const executor = new NativeExecutor(bridge)
     const recovered = await executor.recover({ jobID, workspace, attempt: 1, requestID: "msg_exact_request" })
     expect(recovered).toMatchObject({ kind: "unknown" })
   })
@@ -113,7 +48,7 @@ describe("native recovery identity", () => {
       type: "user",
       metadata: { taskfeed: { jobID, attempt: 1, kind: "primary" } },
     }])
-    const executor = new NativeExecutor(bridge, new MemoryLogger())
+    const executor = new NativeExecutor(bridge)
     const recovered = await executor.recover({ jobID, workspace, attempt: 1, requestID: "msg_exact_request" })
     expect(recovered).toEqual({
       kind: "found",
@@ -122,115 +57,80 @@ describe("native recovery identity", () => {
   })
 })
 
-describe("pinned context recovery", () => {
-  const pinned = {
+describe("execution policy at a new admission", () => {
+  const prior = {
     agents: { build: "agent" },
-    plugins: { flowgraph: "old", other: "p" },
+    plugins: { flowgraph: "plugin" },
     configHash: "config",
     workflowHash: "workflow",
   }
+  const maintainerUpdate = {
+    agents: { build: "updated agent" },
+    plugins: { flowgraph: "updated plugin" },
+    configHash: "updated config",
+    workflowHash: "updated workflow",
+  }
 
-  function recoveringFlowgraph(options: {
-    worktreePlugins: Record<string, string>
-    canonicalPlugins: Record<string, string>
-    workflowHash?: string
-    canonicalDirectory?: string | undefined
-  }) {
+  function executors(worktree = maintainerUpdate, project = maintainerUpdate) {
+    const at = (directory: string) => directory === workspace.directory ? worktree : project
+    const trust = {
+      async snapshot(directory: string) {
+        const { workflowHash: _, ...policy } = at(directory)
+        return policy
+      },
+    }
+    const bridge = {
+      async waitForAgent() { return { id: "build", mode: "primary", hidden: false } },
+    } as unknown as NativeBridge
     const client = {
       async capabilities() {
         return { plugin: { name: "flowgraph", version: "1.3.2" }, rpc: { id: "flowgraph", version: 1 } }
       },
-      async listWorkflows() {
-        return {
-          directory: workspace.directory,
-          workflows: [{ id: "development", valid: true, hash: options.workflowHash ?? "workflow", errors: [], warnings: [] }],
-        }
+      async listWorkflows(_: unknown, options: { location: { directory: string } }) {
+        const { directory } = options.location
+        return { directory, workflows: [{ id: "development", valid: true, hash: at(directory).workflowHash }] }
       },
     }
-    return new FlowgraphExecutor({
-      client: client as never,
-      canonicalDirectory: options.canonicalDirectory,
-      sessions: { async ensureLocation() {}, async getSession() { return undefined } },
-      trust: {
-        async snapshot(directory: string) {
-          const plugins = directory === workspace.directory ? options.worktreePlugins : options.canonicalPlugins
-          return { agents: { build: "agent" }, plugins, configHash: "config" }
-        },
-      },
-      logger: new MemoryLogger(),
-      verificationTimeoutMs: 50,
-    })
+    return {
+      native: new NativeExecutor(bridge, trust, canonical),
+      flowgraph: new FlowgraphExecutor({
+        client: client as never,
+        canonicalDirectory: canonical,
+        sessions: { async ensureLocation() {}, async getSession() { return undefined } },
+        trust,
+        logger: new MemoryLogger(),
+      }),
+    }
   }
 
-  function recoveringNative(options: {
-    worktreePlugins: Record<string, string>
-    canonicalPlugins: Record<string, string>
-    canonicalDirectory?: string | undefined
-  }) {
-    const bridge = {
-      async waitForAgent() {
-        return { id: "build", name: "build", mode: "primary", hidden: false }
-      },
-    } as unknown as NativeBridge
-    return new NativeExecutor(
-      bridge,
-      new MemoryLogger(),
-      {
-        async snapshot(directory: string) {
-          const plugins = directory === workspace.directory ? options.worktreePlugins : options.canonicalPlugins
-          return { agents: { build: "agent" }, plugins, configHash: "config" }
-        },
-      },
-      options.canonicalDirectory,
-    )
-  }
+  const nativeInput = { name: "build", directory: workspace.directory, expected: prior }
+  const flowgraphInput = { name: "development", directory: workspace.directory, expected: prior }
 
-  it("adopts a developer-side plugin update when the worktree matches canonical", async () => {
-    const plugins = { flowgraph: "new", other: "p" }
-    const executor = recoveringFlowgraph({ worktreePlugins: plugins, canonicalPlugins: plugins, canonicalDirectory: canonical })
-    await expect(executor.validate({ name: "development", directory: workspace.directory, expected: pinned }))
-      .resolves.toEqual({ agents: { build: "agent" }, plugins, configHash: "config", workflowHash: "workflow" })
+  it("uses the fetched worktree for initial admission and preserves an unchanged pin", async () => {
+    const { flowgraph } = executors(prior, maintainerUpdate)
+    const { expected: _, ...initial } = flowgraphInput
+    await expect(flowgraph.validate(initial)).resolves.toEqual(prior)
+    await expect(flowgraph.validate(flowgraphInput)).resolves.toEqual(prior)
   })
 
-  it("stays fail-closed when the worktree policy differs from canonical", async () => {
-    const executor = recoveringFlowgraph({
-      worktreePlugins: { flowgraph: "new", other: "p" },
-      canonicalPlugins: { flowgraph: "old", other: "p" },
-      canonicalDirectory: canonical,
-    })
-    await expect(executor.validate({ name: "development", directory: workspace.directory, expected: pinned }))
-      .rejects.toThrow(/changed since admission/u)
+  it("accepts a canonical update to Flowgraph workflow and OpenCode policy", async () => {
+    await expect(executors().flowgraph.validate(flowgraphInput)).resolves.toEqual(maintainerUpdate)
   })
 
-  it("stays fail-closed on workflow drift even when the environment matches", async () => {
-    const plugins = { flowgraph: "new", other: "p" }
-    const executor = recoveringFlowgraph({ worktreePlugins: plugins, canonicalPlugins: plugins, workflowHash: "changed", canonicalDirectory: canonical })
-    await expect(executor.validate({ name: "development", directory: workspace.directory, expected: pinned }))
-      .rejects.toThrow(/workflow definition/u)
+  it("accepts a canonical update to native agent and plugin policy", async () => {
+    const { workflowHash: _, ...updatedPolicy } = maintainerUpdate
+    await expect(executors().native.validate(nativeInput)).resolves.toEqual(updatedPolicy)
   })
 
-  it("stays fail-closed without a canonical checkout to compare against", async () => {
-    const plugins = { flowgraph: "new", other: "p" }
-    const executor = recoveringFlowgraph({ worktreePlugins: plugins, canonicalPlugins: plugins, canonicalDirectory: undefined })
-    await expect(executor.validate({ name: "development", directory: workspace.directory, expected: pinned }))
-      .rejects.toThrow(/changed since admission/u)
-  })
-
-  it("adopts developer-side drift for native execution when the worktree matches canonical", async () => {
-    const plugins = { build: "new" }
-    const executor = recoveringNative({ worktreePlugins: plugins, canonicalPlugins: plugins, canonicalDirectory: canonical })
-    await expect(executor.validate({ name: "build", directory: workspace.directory, expected: { ...pinned, plugins: { build: "old" } } }))
-      .resolves.toEqual({ agents: { build: "agent" }, plugins, configHash: "config" })
-  })
-
-  it("stays fail-closed for native execution when the worktree differs from canonical", async () => {
-    const executor = recoveringNative({
-      worktreePlugins: { build: "new" },
-      canonicalPlugins: { build: "old" },
-      canonicalDirectory: canonical,
-    })
-    await expect(executor.validate({ name: "build", directory: workspace.directory, expected: { ...pinned, plugins: { build: "old" } } }))
-      .rejects.toThrow(/changed since admission/u)
+  it.each([
+    { workflowHash: "task-authored workflow" },
+    { agents: { build: "task-authored agent" } },
+    { plugins: { flowgraph: "task-authored plugin" } },
+    { configHash: "task-authored config" },
+  ])("rejects worktree-only changes even alongside a canonical update (%o)", async (override) => {
+    const { native, flowgraph } = executors({ ...maintainerUpdate, ...override })
+    await expect(flowgraph.validate(flowgraphInput)).rejects.toThrow(/differs from both/u)
+    if (!("workflowHash" in override)) await expect(native.validate(nativeInput)).rejects.toThrow(/differs from both/u)
   })
 })
 

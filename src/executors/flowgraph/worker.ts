@@ -7,17 +7,10 @@ import { FileMutex, isLockOwnerCurrent, projectLockPath, taskfeedRoot } from "..
 import { stableHash, uuid } from "../../util/ids.js"
 import type { TrustedContextSnapshot } from "../native/bridge.js"
 import { PreAdmissionError, type CapacityPort } from "../../core/ports.js"
-import { contextDigests, policyDifferences } from "../native/trust.js"
+import { contextDigests, sameExecutionContext, sameExecutionPolicy } from "../native/trust.js"
 import { PRE_ADMISSION_START_ERRORS } from "./executor.js"
-import { JobSchema } from "../../core/types.js"
-
-const TrustSnapshot = z
-  .object({
-    agents: z.record(z.string(), z.string()),
-    plugins: z.record(z.string(), z.string()),
-    configHash: z.string(),
-  })
-  .strict()
+import { ExecutionContextSchema, JobSchema } from "../../core/types.js"
+import { FlowgraphRpc } from "./rpc.js"
 
 export const WorkerRequestSchema = z
   .object({
@@ -38,7 +31,7 @@ export const WorkerRequestSchema = z
     createdAt: z.number().int().nonnegative(),
     expiresAt: z.number().int().nonnegative(),
     generation: z.string().min(1),
-    trust: TrustSnapshot.optional(),
+    trust: ExecutionContextSchema.optional(),
   })
   .strict()
 
@@ -107,14 +100,6 @@ function requestFingerprint(request: WorkerRequest): string {
 function requestIdentity(input: unknown): RegExpExecArray | null {
   const requestID = input && typeof input === "object" && "requestID" in input ? input.requestID : undefined
   return typeof requestID === "string" ? /^tf:([^:]+):(\d+)(?::|$)/u.exec(requestID) : null
-}
-
-function sameTrust(expected: TrustedContextSnapshot, actual: TrustedContextSnapshot): boolean {
-  // Agents resolve from OpenCode's project policy and may change independently
-  // of the worktree. The worktree-scoped executable policy and plugins remain
-  // pinned so task-authored changes cannot grant additional execution rights.
-  const differences = policyDifferences(expected, actual)
-  return !differences.config && differences.plugins.length === 0
 }
 
 /**
@@ -246,6 +231,11 @@ export class FlowgraphWorker {
           : rejected)
         return
       }
+      if (claimed.trust && !await this.verifyPolicy(claimed, claimed.trust).catch(() => false)) {
+        await this.respond(key, claimed, this.failure(claimed, "untrusted_context",
+          "Worktree execution policy changed before Flowgraph admission", admitted ? "uncertain" : "rejected"))
+        return
+      }
       if (!admitted && SIDE_EFFECTS.has(claimed.method)) {
         await this.options.kv.set(admissionKey, {
           id: claimed.id,
@@ -307,23 +297,12 @@ export class FlowgraphWorker {
     if (!job.success || job.data.workspace?.directory !== request.directory) {
       return this.failure(request, "job_mismatch", "Flowgraph request does not match the admitted job and worktree")
     }
-    if (request.method !== "cancelRun") {
-      if (job.data.executionContext) {
-        if (!request.trust || !latest.trust || !sameTrust(request.trust, latest.trust) ||
-            !sameTrust(job.data.executionContext, request.trust)) {
-          return this.failure(request, "untrusted_context", "Flowgraph request does not match the authorized execution context")
-        }
-      } else {
-        if (!request.trust || !this.options.trust) {
-          return this.failure(request, "untrusted_context", "Flowgraph side effects require a trusted context snapshot")
-        }
-        const currentTrust = await this.options.trust().catch(() => undefined)
-        if (!currentTrust || !sameTrust(request.trust, currentTrust)) {
-          return this.failure(request, "untrusted_context", "Worktree executable policy or plugin definitions no longer match the job's authorized snapshot")
-        }
-      }
+    if (request.method !== "cancelRun" &&
+        (!request.trust || !latest.trust || !job.data.executionContext ||
+          !sameExecutionContext(request.trust, latest.trust) || !sameExecutionContext(job.data.executionContext, request.trust))) {
+      return this.failure(request, "untrusted_context", "Flowgraph request does not match the authorized execution context")
     }
-    if (request.method === "startRun" && job.data.executionContext &&
+    if (request.method === "startRun" &&
         (job.data.execution.type !== "workflow" || input.workflowID !== job.data.execution.name)) {
       return this.failure(request, "job_mismatch", "Flowgraph request does not match the authorized workflow")
     }
@@ -361,6 +340,16 @@ export class FlowgraphWorker {
       return this.failure(request, "capacity_missing", "Flowgraph execution capacity reservation is no longer owned")
     }
     return undefined
+  }
+
+  private async verifyPolicy(request: WorkerRequest, expected: TrustedContextSnapshot): Promise<boolean> {
+    if (request.method !== "startRun" && request.method !== "resumeRun") return true
+    const actual = await this.options.trust?.()
+    if (!actual || !sameExecutionPolicy(expected, actual)) return false
+    if (request.method === "resumeRun") return true
+    const { workflowID } = FlowgraphRpc.methods.startRun.input.parse(request.input)
+    const { workflows } = FlowgraphRpc.methods.listWorkflows.output.parse(await this.client.listWorkflows?.())
+    return workflows.some((workflow) => workflow.id === workflowID && workflow.valid && workflow.hash && workflow.hash === expected.workflowHash)
   }
 
   private async claim(id: string) {
@@ -438,7 +427,6 @@ export class WorkerFlowgraphClient {
   private readonly timeoutMs: number
   private readonly readyTimeoutMs: number
   private readonly generation: () => string | undefined
-  private readonly trust?: () => Promise<TrustedContextSnapshot>
   private readonly now: () => number
 
   constructor(options: {
@@ -448,7 +436,6 @@ export class WorkerFlowgraphClient {
     localClient: LocalClient
     logger: Logger
     generation: () => string | undefined
-    trust?: () => Promise<TrustedContextSnapshot>
     timeoutMs?: number
     readyTimeoutMs?: number
     now?: () => number
@@ -461,7 +448,6 @@ export class WorkerFlowgraphClient {
     this.timeoutMs = options.timeoutMs ?? 60_000
     this.readyTimeoutMs = options.readyTimeoutMs ?? 20_000
     this.generation = options.generation
-    this.trust = options.trust
     this.now = options.now ?? Date.now
   }
 
@@ -494,7 +480,7 @@ export class WorkerFlowgraphClient {
     if (SIDE_EFFECTS.has(method) && method !== "cancelRun") {
       const jobID = requestIdentity(input)?.[1]
       const job = jobID ? JobSchema.safeParse(await this.kv.get(`${this.projectKey}/jobs/${jobID}`)) : undefined
-      const snapshot = (job?.success ? job.data.executionContext : undefined) ?? await this.trust?.()
+      const snapshot = job?.success ? job.data.executionContext : undefined
       if (!snapshot) throw new PreAdmissionError("Taskfeed has no authorized context for the Flowgraph worker")
       trust = contextDigests(snapshot)
     }

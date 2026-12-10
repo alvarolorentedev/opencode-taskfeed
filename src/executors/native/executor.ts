@@ -14,9 +14,8 @@ import type {
   IssueTask,
   Workspace,
 } from "../../core/types.js"
-import type { Logger } from "../../util/logger.js"
 import type { NativeBridge, NativeMessage, NativeSession } from "./bridge.js"
-import { contextDigests, policyDifferences, type TrustedContextProvider, type TrustedContextSnapshot } from "./trust.js"
+import { authorizeExecutionContext, contextDigests, sameExecutionPolicy, type TrustedContextProvider } from "./trust.js"
 
 const AGENT_READY_TIMEOUT_MS = 10_000
 
@@ -29,7 +28,6 @@ export class NativeExecutor implements Executor {
 
   constructor(
     private readonly bridge: NativeBridge,
-    private readonly logger: Logger,
     private readonly trust?: TrustedContextProvider,
     private readonly canonicalDirectory?: string,
   ) {}
@@ -39,55 +37,17 @@ export class NativeExecutor implements Executor {
     directory: string
     expected?: ExecutionContext
   }): Promise<ExecutionContext | undefined> {
-    // Agent resolution is owned by OpenCode; Taskfeed pins only the
-    // worktree-scoped executable policy (configuration and plugins).
+    const trust = this.trust
+    const current = await trust?.snapshot(input.directory, input.expected)
     await this.bridge.waitForAgent(input.name, input.directory, AGENT_READY_TIMEOUT_MS)
-    if (!this.trust) return undefined
-    const snapshot = await this.trust.snapshot(input.directory)
-    if (input.expected) {
-      // Agents resolve through OpenCode's project policy, not the worktree.
-      // Compare the worktree-scoped executable policy only; retries keep their
-      // pinned agent/workflow context while unrelated canonical changes land.
-      const differences = policyDifferences(input.expected, snapshot)
-      const changed = [
-        ...(differences.config ? ["opencode configuration"] : []),
-        ...differences.plugins.map((key) => `plugin:${key}`),
-      ]
-      if (changed.length > 0) {
-        // Developer-side environment drift (for example a global plugin
-        // update) must not stale a job: when the worktree still matches the
-        // canonical checkout, the task did not author the difference, so the
-        // current context is adopted. Anything else stays fail-closed.
-        const recovered = await this.recoverPinnedContext(input, snapshot)
-        if (recovered) return recovered
-        throw new Error(`The worktree execution policy changed since admission (${changed.slice(0, 8).join(", ")})`)
-      }
-      return input.expected
-    }
-    return contextDigests(snapshot)
-  }
-
-  /**
-   * Adopts developer-side environment drift without staling the job. When
-   * the worktree's executable policy matches a fresh canonical snapshot, the
-   * task cannot have authored the difference. Returns undefined when the
-   * drift is not provably developer-side.
-   */
-  private async recoverPinnedContext(
-    input: { name: string; directory: string; expected?: ExecutionContext },
-    snapshot: TrustedContextSnapshot,
-  ): Promise<ExecutionContext | undefined> {
+    if (!trust || !current) return undefined
     const canonical = this.canonicalDirectory
-    if (!canonical || canonical === input.directory || !this.trust) return undefined
-    try {
-      const canonicalSnapshot = await this.trust.snapshot(canonical)
-      const drift = policyDifferences(snapshot, canonicalSnapshot)
-      if (drift.config || drift.plugins.length > 0) return undefined
-      this.logger.info("adopted developer-side execution policy drift", { directory: input.directory })
-      return contextDigests(snapshot)
-    } catch {
-      return undefined
-    }
+    const previous = input.expected
+    return await authorizeExecutionContext(
+      contextDigests(current),
+      previous && { agents: previous.agents, plugins: previous.plugins, configHash: previous.configHash },
+      canonical && canonical !== input.directory ? async () => contextDigests(await trust.snapshot(canonical)) : undefined,
+    )
   }
 
   async start(input: {
@@ -104,7 +64,7 @@ export class NativeExecutor implements Executor {
   }): Promise<ExecutionHandle> {
     if (!input.prompt.trim()) throw new PreAdmissionError("native execution prompt is empty")
     try {
-      await this.bridge.ensureLocation(input.workspace.directory)
+      await this.verifyPolicy(input.workspace.directory, input.context)
       await this.bridge.waitForAgent(input.execution.name, input.workspace.directory, AGENT_READY_TIMEOUT_MS)
       await input.verifyAdmission?.()
     } catch (error) {
@@ -127,6 +87,7 @@ export class NativeExecutor implements Executor {
 
     const handle: ExecutionHandle = { sessionID: session.id }
     try {
+      await this.verifyPolicy(input.workspace.directory, input.context)
       await input.verifyAdmission?.()
       const admitted = await this.bridge.prompt({
         sessionID: session.id,
@@ -276,6 +237,7 @@ export class NativeExecutor implements Executor {
     prompt: string
     requestID: string
     attempt: number
+    context?: ExecutionContext
     verifyAdmission?: () => Promise<void>
   }): Promise<ExecutionHandle> {
     if (!input.sessionID) throw new Error("native continuation requires an existing session")
@@ -289,6 +251,7 @@ export class NativeExecutor implements Executor {
       throw new Error("The native session belongs to a different Taskfeed job")
     }
     try {
+      await this.verifyPolicy(input.workspace.directory, input.context)
       await input.verifyAdmission?.()
     } catch (error) {
       throw new PreAdmissionError(errorText(error), { cause: error })
@@ -305,6 +268,12 @@ export class NativeExecutor implements Executor {
       return { sessionID: input.sessionID, promptMessageID: admitted.messageID }
     } catch (error) {
       throw new ExecutionAdmissionError(errorText(error), { sessionID: input.sessionID }, { cause: error })
+    }
+  }
+
+  private async verifyPolicy(directory: string, context?: ExecutionContext): Promise<void> {
+    if (context && this.trust && !sameExecutionPolicy(context, await this.trust.snapshot(directory, context))) {
+      throw new PreAdmissionError("Worktree execution policy changed before admission")
     }
   }
 

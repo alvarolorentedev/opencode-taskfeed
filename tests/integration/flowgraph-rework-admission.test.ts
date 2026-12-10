@@ -46,7 +46,7 @@ const issueNumber = 1
 const labels = { running: "agent-running", review: "agent-review", blocked: "agent-blocked", completed: "agent-completed" }
 const trusted = {
   agents: { build: stableHash("build", 64) },
-  plugins: { taskfeed: stableHash("taskfeed", 64) },
+  plugins: { flowgraph: stableHash("flowgraph", 64) },
   configHash: stableHash("config", 64),
 }
 
@@ -137,6 +137,8 @@ class FakeGraph {
   readonly starts: Array<{ workflowID: string; objective: string; requestID: string }> = []
   readonly runs: RunRecord[] = []
   rejectStart?: unknown
+  workflowHash = "workflow-hash"
+  policy = trusted
   private nextRun = 1
 
   async capabilities() {
@@ -144,7 +146,7 @@ class FakeGraph {
   }
   async listWorkflows() {
     return {
-      workflows: [{ id: "development", valid: true, hash: "workflow-hash", errors: [], warnings: [] }],
+      workflows: [{ id: "development", valid: true, hash: this.workflowHash, errors: [], warnings: [] }],
       directory,
     }
   }
@@ -257,7 +259,7 @@ async function harness() {
     capacity,
     client: graphClient as never,
     schedulerLease: async (generation) => generation === "gen1",
-    trust: async () => trusted,
+    trust: async () => graph.policy,
     logger,
   })
   await worker.start()
@@ -268,7 +270,6 @@ async function harness() {
     localClient: graphClient as never,
     logger,
     generation: () => "gen1",
-    trust: async () => trusted,
     timeoutMs: 10_000,
     readyTimeoutMs: 10_000,
     now: () => clock.now,
@@ -277,7 +278,7 @@ async function harness() {
     client: client as never,
     canonicalDirectory: canonical,
     sessions: { async ensureSession() {}, async ensureLocation() {}, async getSession() { return undefined } } as never,
-    trust: { async snapshot() { return trusted } },
+    trust: { async snapshot() { return graph.policy } },
     logger,
     verificationTimeoutMs: 2_000,
   })
@@ -353,6 +354,7 @@ async function seedAwaitingApproval(h: Awaited<ReturnType<typeof harness>>, deci
     ...base,
     status: "awaiting_approval",
     attempts: 1,
+    executionContext: { ...trusted, workflowHash: "workflow-hash" },
     workspace: { directory, branch: "taskfeed/issue-1", baseBranch: "main", baseSHA, strategy: "git", createdAt: 1 },
     executionRef: { mode: "workflow", runID: "run_primary", runRevision: 1, startedAt: now },
     gate,
@@ -374,6 +376,40 @@ async function seedAwaitingApproval(h: Awaited<ReturnType<typeof harness>>, deci
 }
 
 describe("Flowgraph rework admission through the worktree worker", () => {
+  it("adopts canonical workflow and plugin updates at rework and retry boundaries", async () => {
+    const h = await harness()
+    const { job } = await seedAwaitingApproval(h, "changes_requested")
+    try {
+      h.graph.workflowHash = "review-workflow"
+      h.graph.policy = { ...trusted, plugins: { flowgraph: stableHash("review plugin", 64) } }
+      await waitFor(h, (candidate) => candidate.status === "running")
+      const rework = await h.store.get(job.jobID)
+      expect(rework).toMatchObject({
+        attempts: 1, feedbackIterations: 1, workspace: job.workspace!, publication: job.publication!,
+        executionHistory: [job.executionRef!],
+        executionContext: { ...h.graph.policy, workflowHash: "review-workflow" },
+      })
+      expect(h.graph.starts[0]?.objective).toContain("Feedback explaining the required changes")
+
+      h.graph.workflowHash = "retry-workflow"
+      h.graph.policy = { ...trusted, plugins: { flowgraph: stableHash("retry plugin", 64) } }
+      await h.engine.tick()
+      expect((await h.store.get(job.jobID))?.executionContext).toEqual(rework?.executionContext)
+      h.graph.runs[0]!.status = "failed"
+      await waitFor(h, (candidate) => candidate.status === "failed")
+      await h.engine.retry(job.jobID)
+      await waitFor(h, (candidate) => candidate.status === "running" && candidate.attempts === 2)
+      expect(await h.store.get(job.jobID)).toMatchObject({
+        attempts: 2, feedbackIterations: 1, workspace: job.workspace!, publication: job.publication!,
+        executionHistory: [job.executionRef!, expect.objectContaining({ runID: rework?.executionRef?.runID })],
+        executionContext: { ...h.graph.policy, workflowHash: "retry-workflow" },
+      })
+      expect(h.graph.starts[1]?.objective).toContain("Feedback explaining the required changes")
+    } finally {
+      await h.worker.stop()
+    }
+  })
+
   it("releases capacity when the worker confirms a pre-admission rejection", async () => {
     const h = await harness()
     const { job } = await seedAwaitingApproval(h, "changes_requested")

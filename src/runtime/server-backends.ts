@@ -8,7 +8,7 @@ import { FlowgraphExecutor, type FlowgraphClient } from "../executors/flowgraph/
 import { WorkerFlowgraphClient } from "../executors/flowgraph/worker.js"
 import { FlowgraphRpc } from "../executors/flowgraph/rpc.js"
 import type { CapacityPort } from "../core/ports.js"
-import { JobSchema } from "../core/types.js"
+import { JobSchema, type ExecutionContext } from "../core/types.js"
 import type { KVPort } from "../storage/jobs.js"
 import { GitHubClient } from "../sources/github/client.js"
 import { GitHubDelivery } from "../sources/github/delivery.js"
@@ -104,8 +104,10 @@ export class ServerBackendsProvider implements BackendsProvider {
       secretExceptions: config.publication.secret_exceptions,
     })
     const localFlowgraph = this.options.ctx.rpc(FlowgraphRpc) as never
+    const canonicalDirectory = this.options.canonicalDirectory
     const trust = {
-      snapshot: (directory: string) => this.options.bridge.trustedContext(directory),
+      snapshot: (directory: string, previous?: ExecutionContext) => this.options.bridge.trustedContext(directory,
+        previous && { configHash: previous.configHash, canonicalDirectory }),
     }
     const workerFlowgraph = new WorkerFlowgraphClient({
       kv: this.options.kv,
@@ -114,10 +116,9 @@ export class ServerBackendsProvider implements BackendsProvider {
       localClient: localFlowgraph,
       logger: this.options.logger,
       generation: this.options.schedulerGeneration ?? (() => undefined),
-      trust: () => trust.snapshot(this.options.canonicalDirectory),
     }) as unknown as FlowgraphClient
     const executors = {
-      agent: new NativeExecutor(this.options.bridge, this.options.logger, trust, this.options.canonicalDirectory),
+      agent: new NativeExecutor(this.options.bridge, trust, this.options.canonicalDirectory),
       workflow: new FlowgraphExecutor({
         client: workerFlowgraph,
         canonicalDirectory: this.options.canonicalDirectory,

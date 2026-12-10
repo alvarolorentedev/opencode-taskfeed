@@ -8,7 +8,7 @@ import { PLUGIN_ID, PLUGIN_NAME } from "../../version.js"
 export interface TrustedContextSnapshot extends ExecutionContext {}
 
 export function contextDigests(snapshot: TrustedContextSnapshot): ExecutionContext {
-  return { agents: snapshot.agents, plugins: executionPluginDigests(snapshot.plugins), configHash: snapshot.configHash }
+  return { ...snapshot, plugins: executionPluginDigests(snapshot.plugins) }
 }
 
 /** Taskfeed owns orchestration, not the policy of the job it admitted. */
@@ -20,24 +20,35 @@ export function executionPluginDigests(plugins: Readonly<Record<string, string>>
 }
 
 export interface TrustedContextProvider {
-  snapshot(directory: string): Promise<TrustedContextSnapshot>
+  snapshot(directory: string, previous?: ExecutionContext): Promise<TrustedContextSnapshot>
 }
 
-export function policyDifferences(expected: TrustedContextSnapshot, actual: TrustedContextSnapshot): {
-  config: boolean; plugins: string[]
-} {
-  return {
-    config: expected.configHash !== actual.configHash,
-    plugins: changedKeys(executionPluginDigests(expected.plugins), executionPluginDigests(actual.plugins)),
-  }
+export function sameExecutionPolicy(expected: ExecutionContext, actual: ExecutionContext): boolean {
+  return expected.configHash === actual.configHash &&
+    sameDigests(expected.agents, actual.agents) &&
+    sameDigests(executionPluginDigests(expected.plugins), executionPluginDigests(actual.plugins))
 }
 
-export function changedKeys(
+function sameDigests(
   expected: Readonly<Record<string, string>>,
   actual: Readonly<Record<string, string>>,
-): string[] {
-  const keys = new Set([...Object.keys(expected), ...Object.keys(actual)])
-  return [...keys].filter((key) => expected[key] !== actual[key])
+): boolean {
+  return Object.keys(expected).length === Object.keys(actual).length &&
+    Object.entries(expected).every(([key, digest]) => actual[key] === digest)
+}
+
+export function sameExecutionContext(expected: ExecutionContext, actual: ExecutionContext): boolean {
+  return expected.workflowHash === actual.workflowHash && sameExecutionPolicy(expected, actual)
+}
+
+export async function authorizeExecutionContext(
+  current: ExecutionContext,
+  previous?: ExecutionContext,
+  canonical?: () => Promise<ExecutionContext>,
+): Promise<ExecutionContext> {
+  if (!previous || sameExecutionContext(previous, current)) return current
+  if (canonical && sameExecutionContext(await canonical(), current)) return current
+  throw new Error("Worktree execution policy differs from both the previous execution and the canonical project")
 }
 
 /** Hashes project-controlled executable policy before a worktree location is activated. */

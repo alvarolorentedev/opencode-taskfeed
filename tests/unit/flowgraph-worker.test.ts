@@ -22,7 +22,16 @@ import { stableHash } from "../../src/util/ids.js"
 const projectKey = "project"
 const jobID = "job_1"
 const directory = "/tmp/taskfeed-worktree"
-const trust = { agents: { build: "a" }, plugins: { taskfeed: "p" }, configHash: "config" }
+const trust = {
+  agents: { build: stableHash("a", 64) },
+  plugins: { taskfeed: stableHash("p", 64) },
+  configHash: stableHash("config", 64),
+  workflowHash: "workflow",
+}
+
+function workflows(hash = trust.workflowHash) {
+  return { directory, workflows: [{ id: "wf", valid: true, hash }] }
+}
 const labels = { running: "agent-running", review: "agent-review", blocked: "agent-blocked", completed: "agent-completed" }
 
 const dirs: string[] = []
@@ -35,7 +44,7 @@ afterEach(async () => {
   await Promise.all(dirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true })))
 })
 
-async function setup(kv: MemoryKV, root: string, executionContext?: ExecutionContext) {
+async function setup(kv: MemoryKV, root: string, executionContext: ExecutionContext = trust) {
   const capacity = new CapacityManager(1, path.join(root, "capacity"))
   const slot = await capacity.acquire({ projectKey, jobID })
   const issue = {
@@ -67,7 +76,7 @@ async function setup(kv: MemoryKV, root: string, executionContext?: ExecutionCon
     attempts: 1,
     launch: "admitting",
     launchAttempt: 1,
-    ...(executionContext === undefined ? {} : { executionContext }),
+    executionContext,
     workspace: { directory, branch: "taskfeed/issue-1", baseSHA: "base", strategy: "git", createdAt: 1 },
     executionRef: { mode: "workflow", runID: "run_1", runRevision: 1, startedAt: Date.now() },
     capacity: { token: slot!.token, generation: slot!.generation, state: "active" },
@@ -81,7 +90,8 @@ async function worker(input: {
   calls: string[]
   claimRoot: string
   capacity: CapacityManager
-  trust?: () => Promise<typeof trust>
+  trust?: () => Promise<ExecutionContext>
+  workflowHash?: string
   leaseGeneration?: () => string
 }) {
   const instance = new FlowgraphWorker({
@@ -94,6 +104,7 @@ async function worker(input: {
     trust: input.trust ?? (async () => trust),
     logger: new MemoryLogger(),
     client: {
+      listWorkflows: async () => workflows(input.workflowHash),
       startRun: async () => {
         input.calls.push("startRun")
         return { runID: "run_1", status: "running", revision: 1 }
@@ -160,7 +171,6 @@ describe("Flowgraph worker lifecycle", () => {
       localClient: {},
       logger: new MemoryLogger(),
       generation: () => "gen1",
-      trust: async () => trust,
       timeoutMs: 150,
     })
     await expect(
@@ -181,7 +191,7 @@ describe("Flowgraph worker lifecycle", () => {
     const untrusted = await request(kv, {
       id: "untrusted",
       generation: "gen2",
-      trust: { agents: { build: "a" }, plugins: { taskfeed: "p" }, configHash: "changed" },
+      trust: { ...trust, configHash: stableHash("changed", 64) },
     })
     const instance = await worker({ kv, calls, claimRoot: root, capacity, leaseGeneration: () => "gen2" })
     await instance.tick()
@@ -201,9 +211,11 @@ describe("Flowgraph worker lifecycle", () => {
     const previousContext: ExecutionContext = {
       agents: { build: stableHash("a", 64) },
       plugins: { taskfeed: stableHash("plugin-v1", 64) },
-      configHash: stableHash("config", 64),
+      configHash: trust.configHash,
+      workflowHash: trust.workflowHash,
     }
     const latestContext = {
+      ...previousContext,
       agents: { build: previousContext.agents.build! },
       plugins: { taskfeed: stableHash("plugin-v2", 64) },
       configHash: previousContext.configHash,
@@ -223,6 +235,28 @@ describe("Flowgraph worker lifecycle", () => {
     expect(calls).toEqual(["startRun"])
     expect((await kv.get(workerResponseKey(projectKey, directory, queued.id))) as { ok?: boolean }).toMatchObject({ ok: true })
     await instance.stop()
+  })
+
+  it.each(["workflow", "agent", "plugin"])("rejects live %s drift after a start is queued", async (change) => {
+    const kv = new MemoryKV()
+    const root = await temp()
+    const calls: string[] = []
+    const capacity = await setup(kv, root)
+    await kv.set(schedulerGenerationKey(projectKey), "gen1" as never)
+    const queued = await request(kv)
+    const instance = await worker({
+      kv, calls, claimRoot: root, capacity,
+      trust: async () => ({
+        ...trust,
+        agents: change === "agent" ? { build: stableHash("changed", 64) } : trust.agents,
+        plugins: change === "plugin" ? { flowgraph: stableHash("changed", 64) } : trust.plugins,
+      }),
+      workflowHash: change === "workflow" ? "changed" : trust.workflowHash,
+    })
+    await instance.stop()
+    expect(calls).toEqual([])
+    expect(await kv.get(workerResponseKey(projectKey, directory, queued.id)))
+      .toMatchObject({ errorCode: "untrusted_context", admission: "rejected" })
   })
 
   it("processes a request queued before the worker restarted", async () => {
@@ -267,6 +301,7 @@ describe("Flowgraph worker lifecycle", () => {
         },
         logger: new MemoryLogger(),
         client: {
+          listWorkflows: async () => workflows(),
           startRun: async () => {
             calls.push("startRun")
             return { runID: "run_1", status: "running", revision: 1 }
@@ -439,7 +474,7 @@ describe("Flowgraph worker lifecycle", () => {
       id: "emergency-cancel",
       method: "cancelRun",
       input: { runID: "run_1", requestID: "tf:job_1:0:cancel:emergency", expectedRevision: 1 },
-      trust: { agents: { build: "changed" }, plugins: { taskfeed: "p" }, configHash: "changed" },
+      trust: { ...trust, configHash: stableHash("changed", 64) },
     })
     const instance = await worker({ kv, calls, claimRoot: root, capacity })
     await instance.tick()
@@ -463,7 +498,7 @@ describe("Flowgraph worker lifecycle", () => {
       schedulerLease: async () => true,
       trust: async () => trust,
       logger: new MemoryLogger(),
-      client: { startRun: async () => { calls.push("startRun"); return { runID: "run_1" } } },
+      client: { listWorkflows: async () => workflows(), startRun: async () => { calls.push("startRun"); return { runID: "run_1" } } },
     })
     const second = new FlowgraphWorker({
       kv,
@@ -474,7 +509,7 @@ describe("Flowgraph worker lifecycle", () => {
       schedulerLease: async () => true,
       trust: async () => trust,
       logger: new MemoryLogger(),
-      client: { startRun: async () => { calls.push("startRun"); return { runID: "run_1" } } },
+      client: { listWorkflows: async () => workflows(), startRun: async () => { calls.push("startRun"); return { runID: "run_1" } } },
     })
     await Promise.all([first.start(), second.start()])
     expect(calls).toHaveLength(1)
