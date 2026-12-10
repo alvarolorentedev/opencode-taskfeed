@@ -55,7 +55,7 @@ export function publicationInput(job: Job, workspace: NonNullable<Job["workspace
 
 export async function verifyConversation(job: Job, target: JobConversation, backend: ReadyBackends): Promise<PullRequestInfo | undefined> {
   if (!target.pullRequestURL) return
-  const pull = await backend.source.getPullRequest(target.repository, target.conversationNumber)
+  const pull = await backend.source.getPullRequest(target.repository, target.conversationNumber, { fresh: true })
   if (!pull || !matchesReviewPull(job, {
     pullRequestNumber: target.conversationNumber, pullRequestURL: target.pullRequestURL,
   }, pull)) {
@@ -68,7 +68,7 @@ export async function currentArtifact(job: Job, gate: Gate, backend: ReadyBacken
   if (!gate.pullRequestNumber) {
     throw new DecisionError("missing_remote_artifact", "The gate has no GitHub pull request number.")
   }
-  const pull = await backend.source.getPullRequest(job.task.repository, gate.pullRequestNumber)
+  const pull = await backend.source.getPullRequest(job.task.repository, gate.pullRequestNumber, { fresh: true })
   if (!pull) throw new DecisionError("artifact_changed", "The reviewed GitHub pull request no longer exists.")
   if (!matchesReviewPull(job, gate, pull) || pull.state !== "open" || pull.headSHA !== gate.remoteHeadSHA) {
     throw new DecisionError(
