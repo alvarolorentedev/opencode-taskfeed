@@ -3,7 +3,7 @@ import { usePlugin, type ServerRef } from "@opencode/plugin/gui"
 import type { JobView, TaskfeedSnapshot } from "../core/types.js"
 import { TaskfeedDashboardController, type DashboardState } from "../client/dashboard.js"
 import { resolveSessionTarget } from "../client/session-target.js"
-import { nativeProjectCapabilities } from "../client/projects.js"
+import { nativeProjectCapabilities, readSyncedProjectList, type SyncedProjectStore } from "../client/projects.js"
 import { createProjectLive } from "../client/project-live.js"
 import {
   ProjectBoardController,
@@ -74,8 +74,8 @@ export const GUI_CSS = `
 const emptyState = (): DashboardState => ({
   model: {
     projects: [], jobs: [], scope: "all", capacity: null, capacityError: null, capacityInconsistent: false,
-    configuredProjects: 0, availableProjects: 0, queued: 0, running: 0, reviews: 0,
-    integrating: 0, interventions: 0,
+    configuredProjects: 0, availableProjects: 0, queued: null, running: null, reviews: null,
+    integrating: null, interventions: null,
   },
   loading: true,
   error: null,
@@ -204,13 +204,8 @@ export function TaskfeedDashboardSurface(props: {
       listProjects: async () => {
         const active = currentServer()
         if (!active || active.client !== client) return []
-        await active.data.project.sync().catch(() => {})
-        return active.data.project.list().map((item) => ({
-          id: item.id,
-          canonical: item.canonical,
-          name: item.name,
-          archived: item.time.archived !== undefined,
-        }))
+        // Reduced hosts (e.g. OpenCode Mobile) may construct server data without the project store.
+        return readSyncedProjectList((active.data as { project?: SyncedProjectStore }).project)
       },
       onState: setDashboard,
     })

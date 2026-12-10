@@ -186,6 +186,15 @@ describe("dashboard view model", () => {
     expect(model.capacity).toBeNull()
   })
 
+  it("distinguishes a loading or failed registry from a successful empty one", () => {
+    const unknown = dashboardModel({ entries: [], overviews: new Map(), unknownCounts: true })
+    expect([unknown.queued, unknown.running, unknown.reviews, unknown.integrating, unknown.interventions])
+      .toEqual([null, null, null, null, null])
+    const empty = dashboardModel({ entries: [], overviews: new Map(), scope: "all" })
+    expect([empty.queued, empty.running, empty.reviews, empty.integrating, empty.interventions])
+      .toEqual([0, 0, 0, 0, 0])
+  })
+
   it("reports capacity limit disagreement instead of combining project limits", () => {
     const first = overview("a", "/repo/a")
     const second = { ...overview("b", "/repo/b"), scheduler: { ...overview("b", "/repo/b").scheduler, globalLimit: 4 } }

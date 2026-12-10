@@ -21,6 +21,31 @@ export interface ProjectListEntry {
   readonly archived?: boolean
 }
 
+/** The host-synced project store (`Data.project` in the GUI/TUI clients). Reduced hosts may omit it. */
+export interface SyncedProjectStore {
+  readonly list: () => readonly {
+    readonly id: string
+    readonly canonical: string
+    readonly name?: string
+    readonly time?: { readonly archived?: unknown }
+  }[]
+  readonly sync?: () => Promise<unknown>
+}
+
+/** Read the host-synced project list, or [] when this host has no such store, without throwing. */
+export async function readSyncedProjectList(
+  store: SyncedProjectStore | undefined,
+): Promise<readonly ProjectListEntry[]> {
+  if (!store || typeof store.list !== "function") return []
+  await store.sync?.().catch(() => {})
+  return store.list().map((item) => ({
+    id: item.id,
+    canonical: item.canonical,
+    name: item.name,
+    archived: item.time?.archived !== undefined,
+  }))
+}
+
 export interface NativeProjectCapabilities {
   readonly location: boolean
   readonly project: boolean

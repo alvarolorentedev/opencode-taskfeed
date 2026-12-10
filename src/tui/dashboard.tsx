@@ -54,8 +54,8 @@ export function TaskfeedDashboardPage() {
   const [state, setState] = createSignal<DashboardState>({
     model: {
       projects: [], jobs: [], scope: "all", capacity: null, capacityError: null, capacityInconsistent: false,
-      configuredProjects: 0, availableProjects: 0, queued: 0, running: 0, reviews: 0,
-      integrating: 0, interventions: 0,
+      configuredProjects: 0, availableProjects: 0, queued: null, running: null, reviews: null,
+      integrating: null, interventions: null,
     },
     loading: true,
     error: null,

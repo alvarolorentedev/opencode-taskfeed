@@ -373,6 +373,8 @@ export class TaskfeedDashboardController {
         capacity: this.capacity,
         capacityError: this.capacityError,
         scope: this.scope,
+        // An initial read or a failed registry read leaves the aggregate totals unknown, not zero.
+        unknownCounts: this.catalogError !== null || (this.loading && this.entries.length === 0),
       }),
       loading: this.loading,
       error: this.catalogError,

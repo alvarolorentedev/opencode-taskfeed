@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest"
 import type { OpenCodeClient } from "@opencode/client/promise"
 import { TaskfeedDashboardController, type DashboardState } from "../../src/client/dashboard.js"
+import { readSyncedProjectList } from "../../src/client/projects.js"
 import type { ProjectJob, ProjectOverview } from "../../src/project-contract.js"
 
 function job(id: string, canonical: string): ProjectJob {
@@ -306,6 +307,57 @@ describe("Taskfeed dashboard data controller", () => {
       model: { scope: "current", queued: null, running: null, capacity: null },
     })
     controller.dispose()
+  })
+
+  it("shows unknown totals on a host without the synced project store", async () => {
+    expect(await readSyncedProjectList(undefined)).toEqual([])
+    expect(await readSyncedProjectList({
+      list: () => [{ id: "a", canonical: "/repo/a", time: { archived: 1 } }],
+    })).toEqual([{ id: "a", canonical: "/repo/a", name: undefined, archived: true }])
+
+    const rpc = {
+      getProjectOverview: vi.fn(async () => { throw new Error("project state unavailable") }),
+      getGlobalCapacity: vi.fn(async () => ({ limit: 2, used: 1, ambiguous: 0 })),
+      events: { on: vi.fn(() => () => {}) },
+    }
+    const client = { rpc: vi.fn(() => rpc) } as unknown as OpenCodeClient
+    const states: DashboardState[] = []
+    const controller = new TaskfeedDashboardController({
+      client,
+      anchorDirectory: () => "/repo/a/.worktrees/w",
+      // Mirrors the shipped Mobile host, whose server data omits the project store.
+      listProjects: () => readSyncedProjectList(undefined),
+      onState: (state) => states.push(state),
+    })
+    await controller.refresh()
+    expect(states.at(-1)?.model).toMatchObject({
+      scope: "current", queued: null, running: null, reviews: null, integrating: null, interventions: null,
+    })
+    controller.dispose()
+  })
+
+  it("distinguishes a loading or failed registry from a successful empty one", async () => {
+    const test = setup()
+    const pending = test.controller.refresh()
+    expect(test.states.at(-1)).toMatchObject({
+      loading: true,
+      model: { scope: "all", queued: null, running: null, reviews: null },
+    })
+    vi.mocked(test.client.project.list).mockResolvedValue([])
+    await pending
+    expect(test.states.at(-1)).toMatchObject({
+      loading: false,
+      error: null,
+      model: { scope: "all", queued: 0, running: 0, reviews: 0 },
+    })
+
+    vi.mocked(test.client.project.list).mockRejectedValue(new Error("registry unavailable"))
+    await test.controller.refresh()
+    expect(test.states.at(-1)).toMatchObject({
+      error: "registry unavailable",
+      model: { scope: "all", queued: null, running: null, reviews: null },
+    })
+    test.controller.dispose()
   })
 
   it("isolates an unavailable project while keeping the other overview and shared capacity", async () => {

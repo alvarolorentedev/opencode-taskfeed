@@ -121,6 +121,8 @@ export function dashboardModel(input: {
   capacity?: GlobalCapacity | null
   capacityError?: string | null
   scope?: "all" | "current"
+  /** True while registry discovery is loading or failed: totals are unknown, not zero. */
+  unknownCounts?: boolean
 }): TaskfeedDashboardModel {
   const projects = input.entries.map((entry) => {
     const overview = input.overviews.get(projectKey(entry.project)) ?? null
@@ -153,6 +155,7 @@ export function dashboardModel(input: {
   }
   // A failed single-project read is unknown, not a zero total.
   const unknownCurrent = input.scope === "current" && projects.length === 0
+  const unknownTotals = input.unknownCounts === true || unknownCurrent
   const limits = new Set(
     projects
       .map((project) => project.overview?.scheduler.globalLimit)
@@ -197,10 +200,10 @@ export function dashboardModel(input: {
     availableProjects: projects.filter(
       (project) => !project.entry.archived && project.entry.availability === "available",
     ).length,
-    queued: unknownCurrent ? null : sum((project) => project.counts.queued),
-    running: unknownCurrent ? null : sum((project) => project.counts.running),
-    reviews: unknownCurrent ? null : sum((project) => project.counts.review),
-    integrating: unknownCurrent ? null : sum((project) => project.counts.integrating),
-    interventions: unknownCurrent ? null : sum((project) => project.counts.intervention),
+    queued: unknownTotals ? null : sum((project) => project.counts.queued),
+    running: unknownTotals ? null : sum((project) => project.counts.running),
+    reviews: unknownTotals ? null : sum((project) => project.counts.review),
+    integrating: unknownTotals ? null : sum((project) => project.counts.integrating),
+    interventions: unknownTotals ? null : sum((project) => project.counts.intervention),
   }
 }
