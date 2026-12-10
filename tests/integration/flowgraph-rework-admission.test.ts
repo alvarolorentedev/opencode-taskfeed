@@ -97,12 +97,15 @@ class FakeWorkspace implements WorkspaceProvider {
     return { directory, branch: "taskfeed/issue-1", baseBranch: "main", baseSHA, strategy: "git", createdAt: 1 }
   }
   async state() { return { exists: true, clean: true, headSHA: this.head, dirtyFiles: [] } }
+  async initialize() { return this.head }
+  async sameTree(first: string, second: string) { return first === second }
   async candidateSHA() { return this.head }
   async cleanup() {}
 }
 
 class FakePublisher implements Publisher {
   readonly enabled = true
+  async setPullRequestOpen() { return undefined }
   async publish(input: PublicationInput) {
     return {
       status: "published" as const,

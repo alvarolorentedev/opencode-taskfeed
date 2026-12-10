@@ -201,6 +201,17 @@ export function TaskfeedDashboardSurface(props: {
     const controller = new TaskfeedDashboardController({
       client,
       anchorDirectory: () => props.anchorDirectory,
+      listProjects: async () => {
+        const active = currentServer()
+        if (!active || active.client !== client) return []
+        await active.data.project.sync().catch(() => {})
+        return active.data.project.list().map((item) => ({
+          id: item.id,
+          canonical: item.canonical,
+          name: item.name,
+          archived: item.time.archived !== undefined,
+        }))
+      },
       onState: setDashboard,
     })
     controller.start()
@@ -457,7 +468,7 @@ export function TaskfeedDashboardSurface(props: {
         )}>
           <Show when={summary().scope === "current"}>
             <div class="tf-warning">
-              Project discovery is unavailable on this OpenCode host. Showing the current session's project only; other projects and their totals are unknown, not zero. Global capacity is server-wide. A host project-list capability enables the full aggregate.
+              Project discovery is unavailable on this OpenCode host. Showing the current session's project only; other projects and their totals are unknown, not zero. Global capacity is server-wide. The host synced project list was unavailable, so the full aggregate cannot be shown.
             </div>
             <Show when={props.autoResolveProject}>
               <ctx.ui.Button size="small" variant="ghost" onClick={() => setShowAll(false)}>Current project</ctx.ui.Button>

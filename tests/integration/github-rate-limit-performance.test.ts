@@ -125,7 +125,9 @@ async function measuredCurrentWorkload(): Promise<{ runners: InstrumentedRunner[
       }
       for (const job of [...jobs, ...terminals]) {
         const source = sources[REPOSITORIES.indexOf(job.repository)]!
-        await source.readDecisions({ repository: job.repository, conversationNumber: job.status === "awaiting_approval" ? 9 : job.issueNumber }, "control")
+        const conversationNumber = job.status === "awaiting_approval" ? 9
+          : job.status === "running" ? job.issueNumber + 100 : job.issueNumber
+        await source.readDecisions({ repository: job.repository, conversationNumber }, "control")
       }
     }
     for (const job of jobs.filter((item) => item.status === "awaiting_approval")) {

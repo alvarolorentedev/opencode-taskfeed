@@ -45,7 +45,7 @@ Taskfeed is an OpenCode V2 automation plugin. Read this before changing code.
 - Lease and capacity mutations are token+generation fenced under a local mutex; never let a former owner release or heartbeat a replacement.
 - Native prompt IDs are deterministic OpenCode message IDs. Recovery requires exact job/attempt/worktree metadata; never adopt an arbitrary session. Approval-agent sessions use supported OpenCode read-only permissions, not prompt instructions alone.
 - Flowgraph side effects require a live trusted-context snapshot, scheduler generation and unexpired request. Worktree workflow and plugin drift fails closed; Taskfeed does not install or mutate workflow policy.
-- Publication creates regular pull requests by default; drafts are opt-in. Inspect every committed changed path and file; reject outbound or sensitive symlinks, submodule changes, configured protected/generated paths, oversized objects and scanner findings without exact trusted exceptions.
+- Publication establishes a linked draft pull request before provider admission and promotes it for initial implementation review. Inspect every committed changed path and file; reject outbound or sensitive symlinks, submodule changes, configured protected/generated paths, oversized objects and scanner findings without exact trusted exceptions.
 
 ## Engineering rules
 

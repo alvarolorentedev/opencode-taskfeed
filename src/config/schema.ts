@@ -106,7 +106,7 @@ export const TaskfeedConfigSchema = z
         enabled: z.boolean().default(false),
         remote: z.string().min(1).max(100).regex(/^[A-Za-z0-9._-]+$/u).default("origin"),
         base_branch: Ref.optional(),
-        draft_pull_request: z.boolean().default(false),
+        draft_pull_request: z.boolean().optional(),
         branch_prefix: BranchPrefix.default("taskfeed/"),
         secret_scanning: z.boolean().default(true),
         secret_exceptions: z
@@ -129,7 +129,6 @@ export const TaskfeedConfigSchema = z
       .default({
         enabled: false,
         remote: "origin",
-        draft_pull_request: false,
         branch_prefix: "taskfeed/",
         secret_scanning: true,
         secret_exceptions: [],

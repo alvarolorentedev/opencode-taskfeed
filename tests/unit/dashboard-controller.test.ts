@@ -225,6 +225,68 @@ describe("Taskfeed dashboard data controller", () => {
     controller.dispose()
   })
 
+  it("aggregates the host synced project list on a reduced client", async () => {
+    const projects = [
+      { id: "a", name: "Project A", canonical: "/repo/a" },
+      { id: "b", name: "Project B", canonical: "/repo/b" },
+      { id: "c", name: "Project C", canonical: "/repo/c" },
+    ]
+    const rpc = {
+      inspectProject: vi.fn(async (project: { id: string; canonical: string }) => ({
+        project,
+        config: "valid" as const,
+        repository: `owner/${project.id}`,
+        automation: { enabled: true, paused: false },
+        shouldActivate: false,
+        issue: null,
+      })),
+      getProjectOverview: vi.fn(async (_input: unknown, options: { location: { directory: string } }) => {
+        const project = projects.find((item) => item.canonical === options.location.directory)!
+        return overview(project.id, project.canonical)
+      }),
+      getGlobalCapacity: vi.fn(async () => ({ limit: 3, used: 2, ambiguous: 0 })),
+      events: { on: vi.fn(() => () => {}) },
+    }
+    const client = { rpc: vi.fn(() => rpc) } as unknown as OpenCodeClient
+    const states: DashboardState[] = []
+    const controller = new TaskfeedDashboardController({
+      client,
+      anchorDirectory: () => "/repo/a/.worktrees/w",
+      listProjects: async () => projects,
+      onState: (state) => states.push(state),
+    })
+    await controller.refresh()
+    const model = states.at(-1)?.model
+    expect(model).toMatchObject({ scope: "all", capacity: { limit: 3, used: 2 }, queued: 1, running: 1 })
+    expect(rpc.getProjectOverview).toHaveBeenCalledTimes(3)
+    expect(rpc.getGlobalCapacity).toHaveBeenCalledOnce()
+    expect(model?.jobs).toHaveLength(3)
+    expect(new Set(model?.jobs.map((item) => item.key)).size).toBe(3)
+    expect(model?.jobs.map((item) => item.job.project.id).sort()).toEqual(["a", "b", "c"])
+    controller.dispose()
+  })
+
+  it("falls back to the current project when the host list is empty", async () => {
+    const value = overview("a", "/repo/a")
+    const rpc = {
+      getProjectOverview: vi.fn(async () => value),
+      getGlobalCapacity: vi.fn(async () => ({ limit: 2, used: 1, ambiguous: 0 })),
+      events: { on: vi.fn(() => () => {}) },
+    }
+    const client = { rpc: vi.fn(() => rpc) } as unknown as OpenCodeClient
+    const states: DashboardState[] = []
+    const controller = new TaskfeedDashboardController({
+      client,
+      anchorDirectory: () => "/repo/a/.worktrees/w",
+      listProjects: async () => [],
+      onState: (state) => states.push(state),
+    })
+    await controller.refresh()
+    expect(states.at(-1)?.model).toMatchObject({ scope: "current", queued: 1 })
+    expect(rpc.getProjectOverview).toHaveBeenCalledOnce()
+    controller.dispose()
+  })
+
   it("keeps a failed reduced-host read unknown instead of zero", async () => {
     const rpc = {
       getProjectOverview: vi.fn(async () => { throw new Error("project state unavailable") }),

@@ -224,6 +224,8 @@ export interface WorkspaceProvider {
     onPlan?: (plan: WorkspacePlan) => Promise<void>
   }): Promise<Workspace>
   state(workspace: Workspace): Promise<WorkspaceState>
+  initialize(workspace: Workspace, issueNumber: number, jobID: string): Promise<string | undefined>
+  sameTree(firstSHA: string, secondSHA: string): Promise<boolean>
   candidateSHA?(workspace: Workspace): Promise<string | undefined>
   /**
    * Proves that HEAD is exactly a clean merge of the approved candidate and the
@@ -247,7 +249,13 @@ export interface PublicationInput {
   readonly summary: string
   readonly evidence: readonly ExecutionEvidence[]
   readonly existingPullRequest?: { number: number; url: string; headSHA: string }
+  readonly initialize?: true
+  readonly promoteDraft?: true
+  readonly refreshOnly?: true
 }
+
+export type PublicationIdentity = Pick<PublicationInput,
+  "jobID" | "repository" | "branch" | "baseBranch" | "headSHA" | "existingPullRequest">
 
 export interface DeliveryArtifact {
   readonly repository: string
@@ -270,6 +278,7 @@ export interface DeliveryPort {
 export interface Publisher {
   readonly enabled: boolean
   publish(input: PublicationInput): Promise<PublicationResult>
+  setPullRequestOpen(input: PublicationIdentity, open: boolean): Promise<PublicationResult | undefined>
 }
 
 export interface CapacityPort {

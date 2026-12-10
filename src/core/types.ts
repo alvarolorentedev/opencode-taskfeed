@@ -150,6 +150,8 @@ export const PublicationSchema = z.object({
   retryable: z.boolean().optional(),
   retryAt: z.number().int().nonnegative().optional(),
   baseAdvanced: z.literal(true).optional(),
+  closePending: z.literal(true).optional(),
+  closedByTaskfeed: z.literal(true).optional(),
 })
 export type Publication = z.infer<typeof PublicationSchema>
 
@@ -339,6 +341,7 @@ export const JobSchema = z.object({
   labels: z.object({
     ready: z.array(z.string()),
     applied: z.array(z.string()),
+    pullApplied: z.array(z.string()).optional(),
   }),
   createdAt: z.number().int().nonnegative(),
   updatedAt: z.number().int().nonnegative(),
@@ -608,6 +611,7 @@ export interface PullRequestInfo extends LinkedPullRequest {
   readonly headSHA: string
   readonly headRef?: string
   readonly draft: boolean
+  readonly labels?: readonly string[]
 }
 
 export interface IssueContext {

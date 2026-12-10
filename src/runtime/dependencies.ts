@@ -68,7 +68,7 @@ function recordedPulls(local: DependencyLocalJob | undefined): RecordedPull[] {
     byNumber.set(number, urls)
   }
   add(local?.gate?.pullRequestNumber, local?.gate?.pullRequestURL)
-  add(local?.publication?.pullRequestNumber, local?.publication?.pullRequestURL)
+  if (local?.publication?.status !== "pending") add(local?.publication?.pullRequestNumber, local?.publication?.pullRequestURL)
   return [...byNumber.entries()]
     .sort(([left], [right]) => left - right)
     .map(([number, urls]) => ({ number, urls: [...urls] }))
@@ -253,6 +253,7 @@ export async function evaluateDependencies(input: DependencyEvaluationInput): Pr
     const associated = new Set<number>()
     let merged = false
     for (const link of links) {
+      if (local?.publication?.status === "pending" && link.number === local.publication.pullRequestNumber) continue
       if (!Number.isSafeInteger(link.number) || link.number <= 0) continue
       if (!sameRepositoryPull(link.url, repository, link.number)) continue
       associated.add(link.number)

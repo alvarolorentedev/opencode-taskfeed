@@ -42,6 +42,7 @@ import { stableHash } from "../../src/util/ids.js"
 const repository = "owner/repo"
 const baseSHA = "a".repeat(40)
 const candidateSHA = "b".repeat(40)
+const initialSHA = "0".repeat(40)
 const issueNumber = 1
 const pullNumber = 9
 const pullURL = `https://github.com/${repository}/pull/${pullNumber}`
@@ -54,6 +55,7 @@ afterEach(async () => {
 class FakeSource implements WorkSource {
   readonly repository = repository
   labels: string[] = []
+  appliedLabels = new Map<number, Set<string>>()
   decisions: DecisionComment[] = []
   comments = new Map<number, DecisionComment>()
   pulls = new Map<number, PullRequestInfo>()
@@ -73,9 +75,9 @@ class FakeSource implements WorkSource {
   async authorizeAdmission(summary: IssueSummary) {
     return { repository, issueNumber: summary.number, issueURL: summary.url, actor: "alice", admittedAt: Date.now(), labels: [] }
   }
-  async loadContext(): Promise<IssueContext> {
+  async loadContext(summary: IssueSummary): Promise<IssueContext> {
     return {
-      repository, number: issueNumber, title: "Test issue", url: `https://github.com/${repository}/issues/${issueNumber}`,
+      repository, number: summary.number, title: summary.title, url: summary.url,
       body: "Implement it.", labels: ["agent-ready"], updatedAt: new Date().toISOString(), comments: [], linkedPullRequests: [], bodyHash: "hash",
     }
   }
@@ -87,7 +89,12 @@ class FakeSource implements WorkSource {
     this.commentReads.push({ number, id })
     return (this.locations.get(id) ?? pullNumber) === number ? this.comments.get(id) : undefined
   }
-  async applyLabels() {}
+  async applyLabels(input: { issueNumber: number; add: readonly string[]; remove: readonly string[] }) {
+    const labels = this.appliedLabels.get(input.issueNumber) ?? new Set()
+    for (const label of input.remove) labels.delete(label)
+    for (const label of input.add) labels.add(label)
+    this.appliedLabels.set(input.issueNumber, labels)
+  }
   async upsertComment(input: ConversationTarget & { marker: string; body: string }): Promise<PublishedComment> {
     this.published.push(input)
     return { commentID: 1_000 + this.published.length }
@@ -105,6 +112,13 @@ class FakeWorkspace implements WorkspaceProvider {
     return { directory: `/tmp/taskfeed-worktree-${input.issueNumber}`, branch: `taskfeed/issue-${input.issueNumber}`, baseBranch: "main", baseSHA, strategy: "git", createdAt: 1 }
   }
   async state() { return { exists: true, clean: true, headSHA: this.head, dirtyFiles: [] } }
+  async initialize() {
+    if (this.head === baseSHA) this.head = initialSHA
+    return this.head === initialSHA ? this.head : undefined
+  }
+  async sameTree(first: string, second: string) {
+    return first === second || (first === baseSHA && second === initialSHA)
+  }
   async candidateSHA() { return this.head }
   async cleanup() { this.cleanups++ }
 }
@@ -122,7 +136,9 @@ class FakeExecutor implements Executor {
   cancelConfirmed = true
   validated: Array<{ name: string; directory: string; expected?: ExecutionContext }> = []
   startedContexts: Array<ExecutionContext | undefined> = []
+  beforeValidate?: () => Promise<void>
   async validate(input: { name: string; directory: string; expected?: ExecutionContext }) {
+    await this.beforeValidate?.()
     this.validated.push(input)
     if (input.directory === "/tmp/canonical") throw new Error("the canonical checkout is not an execution baseline")
     if (input.name === "integrator" && !this.integrationAvailable) throw new Error("integration agent is not available yet")
@@ -159,13 +175,25 @@ class FakeExecutor implements Executor {
 class FakePublisher implements Publisher {
   readonly enabled = true
   published = 0
+  initialized = 0
+  beforePublish?: () => Promise<void>
   constructor(private readonly source: FakeSource) {}
   async publish(input: PublicationInput) {
-    this.published++
+    if (input.initialize) this.initialized++
+    else {
+      await this.beforePublish?.()
+      this.published++
+    }
     this.source.pulls.set(pullNumber, {
-      number: pullNumber, url: pullURL, state: "open", draft: false,
+      number: pullNumber, url: pullURL, state: "open", draft: input.initialize === true,
       headSHA: input.headSHA, headRef: input.branch, baseRef: "main", baseRepository: repository, headRepository: repository,
     })
+    return { status: "published" as const, branch: input.branch, pullRequestNumber: pullNumber, pullRequestURL: pullURL, headSHA: input.headSHA }
+  }
+  async setPullRequestOpen(input: Pick<PublicationInput, "branch" | "headSHA">, open: boolean) {
+    const pull = this.source.pulls.get(pullNumber)
+    if (!pull) return
+    this.source.pulls.set(pullNumber, { ...pull, state: open ? "open" : "closed" })
     return { status: "published" as const, branch: input.branch, pullRequestNumber: pullNumber, pullRequestURL: pullURL, headSHA: input.headSHA }
   }
 }
@@ -211,13 +239,15 @@ async function harness(autonomous = false, autonomousMerge = false) {
   const capacity = new CapacityManager(2, path.join(root, "capacity"))
   const store = new ProjectStore({ kv: new MemoryKV(), projectKey: "project" })
   const clock = { now: Date.now() }
+  let ownsScheduler = true
   const restart = () => new TaskfeedEngine({
     projectID: "project", canonicalDirectory: "/tmp/canonical", projectKey: "project", store, capacity,
-    leader: { async isLeader() { return true }, async heartbeat() { return true } },
+    leader: { async isLeader() { return ownsScheduler }, async heartbeat() { return ownsScheduler } },
     provider, logger: new MemoryLogger(), decisionPollMs: 0, now: () => clock.now,
   })
   const advance = (ms: number) => { clock.now += ms }
-  return { engine: restart(), restart, source, workspace, executor, publisher, delivery, store, capacity, loaded, advance }
+  const ownScheduler = (owns: boolean) => { ownsScheduler = owns }
+  return { engine: restart(), restart, source, workspace, executor, publisher, delivery, store, capacity, loaded, advance, ownScheduler }
 }
 
 async function waitFor(
@@ -284,14 +314,53 @@ async function seedRunningRework(h: Awaited<ReturnType<typeof harness>>) {
 }
 
 describe("v0.8 lifecycle", () => {
+  it("recovers a saved draft before provider admission and reopens it after confirmed cancellation", async () => {
+    const h = await harness()
+    h.executor.beforeValidate = async () => {
+      h.ownScheduler(false)
+      throw new Error("scheduler interrupted before provider admission")
+    }
+    await h.engine.tick()
+    const [saved] = await h.store.list()
+    expect(saved).toMatchObject({
+      status: "starting", launch: "preparing", attempts: 0,
+      publication: { status: "pending", pullRequestNumber: pullNumber, headSHA: initialSHA },
+    })
+    expect(h.executor.starts).toBe(0)
+    expect(h.source.pulls.get(pullNumber)).toMatchObject({ state: "open", draft: true, headSHA: initialSHA })
+
+    h.executor.beforeValidate = undefined
+    h.ownScheduler(true)
+    h.engine = h.restart()
+    const running = await waitFor(h, (job) => job.status === "running")
+    expect(running).toMatchObject({ jobID: saved!.jobID, pullRequestNumber: pullNumber, attempts: 1 })
+    expect(h.publisher.initialized).toBe(1)
+    expect(h.executor.starts).toBe(1)
+
+    await h.engine.cancel(running.jobID)
+    expect(h.source.pulls.get(pullNumber)?.state).toBe("closed")
+    expect(h.source.appliedLabels.get(pullNumber)).toEqual(new Set())
+    expect((await h.capacity.snapshot()).used).toBe(0)
+    await h.engine.retry(running.jobID)
+    const retried = await waitFor(h, (job) => job.status === "running" && job.attempts === 2)
+    expect(retried).toMatchObject({ jobID: running.jobID, pullRequestNumber: pullNumber, branch: running.branch, workspaceDirectory: running.workspaceDirectory })
+    expect(h.publisher.initialized).toBe(1)
+    expect(h.source.pulls.get(pullNumber)).toMatchObject({ state: "open", draft: true })
+  })
+
   it("uses the PR for controls and review, ignoring issue decisions and unrelated PRs", async () => {
     const h = await harness()
     const running = await waitFor(h, (job) => job.status === "running")
     h.source.listReady = async () => ({ issues: [], skipped: [] })
     expect(h.source.published).toEqual([])
+    expect(h.source.appliedLabels.get(issueNumber)).toEqual(new Set())
+    expect(h.source.appliedLabels.get(pullNumber)).toEqual(new Set(["agent-running"]))
+    h.publisher.beforePublish = async () => expect((await h.capacity.snapshot()).used).toBe(0)
     h.workspace.head = candidateSHA
-    h.executor.state = { state: "completed", summary: "Implemented", evidence: [{ kind: "command", value: "tests passed" }] }
+    h.executor.state = { state: "completed", sessionID: "final-session", summary: "Implemented", evidence: [{ kind: "command", value: "tests passed" }] }
     const waiting = await waitFor(h, (job) => job.status === "awaiting_approval")
+    expect(waiting.sessionID).toBe("final-session")
+    expect(h.source.appliedLabels.get(pullNumber)).toEqual(new Set(["agent-review"]))
     const gate = waiting.gate!
     const at = new Date(gate.createdAt + 1_000).toISOString()
     const comment = (number: number, id: number, body: string, author = "alice") => {
@@ -456,11 +525,14 @@ describe("v0.8 lifecycle", () => {
     expect(job.blocker).toBeNull()
   })
 
-  it("completes an explicit no-change result without publishing", async () => {
+  it.each([true, false])("closes the empty draft when execution leaves its tree unchanged (provider noChanges: %s)", async (noChanges) => {
     const h = await harness()
-    h.executor.state = { state: "completed", summary: "No changes required", evidence: [], noChanges: true }
+    h.executor.state = { state: "completed", summary: "No changes required", evidence: [], noChanges }
     const job = await waitFor(h, (candidate) => candidate.status === "completed")
-    expect(job.publication).toBeNull()
+    expect(job.publication).toMatchObject({ status: "pending", pullRequestNumber: pullNumber, closedByTaskfeed: true })
+    expect(h.source.pulls.get(pullNumber)?.state).toBe("closed")
+    expect(h.source.appliedLabels.get(issueNumber)).toEqual(new Set(["agent-completed"]))
+    expect(h.source.appliedLabels.get(pullNumber)).toEqual(new Set())
     expect(h.publisher.published).toBe(0)
   })
 
@@ -641,8 +713,20 @@ describe("v0.8 lifecycle", () => {
     await h.engine.retry(job.jobID)
     const queued = (await h.store.get(job.jobID))!
     expect(queued.status).toBe("queued")
-    expect(queued.pendingDecision?.feedback).toBe("Keep the review feedback")
+    expect(queued.reworkDecision?.feedback).toBe("Keep the review feedback")
     expect(queued.gate?.status).toBe("changes_requested")
+    const at = new Date().toISOString()
+    h.source.addComment(job.task.issueNumber, { id: 1, author: "alice", body: "Keep the review feedback", createdAt: at, updatedAt: at })
+    h.source.pulls.set(pullNumber, {
+      number: pullNumber, url: pullURL, state: "open", draft: false,
+      headSHA: candidateSHA, headRef: job.workspace!.branch, baseRef: "main", baseRepository: repository, headRepository: repository,
+    })
+    h.workspace.head = candidateSHA
+    h.executor.state = { state: "running" }
+    const retried = await waitFor(h, (value) => value.status === "running" && value.attempts === 2)
+    expect(retried).toMatchObject({ status: "running", pullRequestNumber: pullNumber, workspaceDirectory: job.workspace!.directory })
+    expect(h.executor.starts).toBe(1)
+    expect(h.publisher.initialized).toBe(0)
   })
 
   it("keeps repeated recovery of a failed job idempotent", async () => {

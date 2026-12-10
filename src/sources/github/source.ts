@@ -38,6 +38,7 @@ interface GhPullRequest {
   readonly state?: string
   readonly merged_at?: string | null
   readonly draft?: boolean
+  readonly labels?: readonly GhLabel[]
   readonly base?: { readonly ref?: string; readonly repo?: { readonly full_name?: string } | null }
   readonly head?: { readonly sha?: string; readonly ref?: string; readonly repo?: { readonly full_name?: string } | null }
 }
@@ -545,6 +546,7 @@ export class GitHubSource implements WorkSource {
         ...(detail.base?.repo === undefined ? {} : { baseRepository: detail.base.repo?.full_name ?? null }),
         ...(detail.head.repo === undefined ? {} : { headRepository: detail.head.repo?.full_name ?? null }),
         draft: detail.draft === true,
+        ...(Array.isArray(detail.labels) ? { labels: detail.labels.flatMap((label) => typeof label?.name === "string" ? [label.name] : []) } : {}),
       }
     } catch (error) {
       if (error instanceof GitHubError && error.code === "not_found") return undefined

@@ -131,7 +131,6 @@ delivery:
 publication:
   enabled: false
   remote: origin
-  draft_pull_request: false
   branch_prefix: "taskfeed/"
 ```
 
@@ -190,15 +189,15 @@ While waiting:
 
 Defaults:
 
-| Label | Meaning |
-|---|---|
-| `agent-ready` | Authorized scheduling signal. Removed when work starts. |
-| `agent-running` | Taskfeed owns active execution. |
-| `agent-review` | External review or approval is required. |
-| `agent-blocked` | Permission, publication, recovery or other intervention needed. |
-| `agent-completed` | Approved/completed. |
+| Label | Where Taskfeed applies it | Meaning |
+|---|---|---|
+| `agent-ready` | Issue | Authorized scheduling signal. |
+| `agent-running` | PR | Preparing, implementing, reworking, or integrating. |
+| `agent-review` | PR | Review or approval is required. |
+| `agent-blocked` | PR | Execution, publication, or recovery needs intervention. |
+| `agent-completed` | Issue | Delivery or successful no-change completion. |
 
-Taskfeed removes and adds only its configured automation labels. It does not remove unrelated labels. Status labels can be overridden under `source.status_labels`.
+Before a PR is associated, including on local-only jobs, the issue can carry operational labels. Once the draft is associated, Taskfeed removes those labels from the issue and projects the job state on the PR. Taskfeed clears operational labels from merged or cancelled PRs. Product and priority labels are preserved. Editing an operational label does not control execution. Label names can be overridden under `source.status_labels`.
 
 ### Task priority
 
@@ -256,26 +255,17 @@ Publication is opt-in:
 publication:
   enabled: true
   remote: origin
-  draft_pull_request: false
   branch_prefix: "taskfeed/"
   # base_branch: main
 ```
 
-When enabled, Taskfeed:
+Taskfeed fetches the authorized base branch, creates an assigned worktree, and opens a linked draft PR with an empty commit before starting execution. The branch and PR stay assigned through retries, review, rework and delivery. Taskfeed checks the exact remote head, scans outgoing history, and publishes only committed changes.
 
-- refuses dirty worktrees;
-- scans outgoing history for credential markers and private keys unless `publication.secret_scanning` is `false`, and honors GitHub’s Git blob limit;
-- pushes only a recorded Taskfeed-owned branch, never force-pushes;
-- creates a regular pull request by default, or a draft when `draft_pull_request: true`, with a link to the original issue;
-- reuses the same verified PR for feedback iterations and preserves its draft state;
-- verifies the remote head SHA;
-- records the PR URL and exact SHA on the review gate.
+After successful implementation, Taskfeed updates the PR description with the summary and verification evidence, promotes the draft, and opens review for the exact published SHA. Rework updates that same PR and opens a fresh gate. Validation-only rework can keep the same candidate SHA and publish new evidence. If initial execution produces no content changes, Taskfeed closes the draft and completes the job without a merge. Failed execution keeps the draft or existing PR available for recovery. Confirmed cancellation closes the PR and preserves local work. An explicit retry can reopen the same verified PR.
 
-`draft_pull_request` defaults to `false`. Explicit `true` creates drafts; explicit `false` and omitted values create regular pull requests. The setting controls initial creation only. Taskfeed preserves the draft state of an existing PR. Autonomous delivery waits for an open, non-draft PR.
+Both execution modes complete locally when publication is disabled. Delivery failures preserve the candidate for retry. Manual delivery is the default. With `delivery.mode: autonomous`, Taskfeed merges only after approval and integration and only when GitHub reports the PR ready. Without an integration agent, behind or conflicted PRs require intervention. Autonomous approval requires `approvals.mode: autonomous` and the configured integration agent.
 
-Both execution modes complete locally when publication is disabled. Delivery failures preserve the candidate for retry. Manual delivery is the default. `delivery.mode: autonomous` makes Taskfeed perform the merge after approval and integration. Without an integration agent, only ready PRs merge; behind/conflicted PRs block. Autonomous approval requires `approvals.mode: autonomous` and the configured integration agent.
-
-For Flowgraph execution, Taskfeed publishes a successful completed run through the same publisher and final review gate used by native execution. If the workflow already created a pull request on the assigned Taskfeed branch, Taskfeed validates and reuses it. Flowgraph owns its human gates, pauses, routing and deadlines; Taskfeed observes progression automatically. Final Taskfeed review feedback uses `limits.max_feedback_iterations` and continues the configured workflow with the original requirements and review feedback.
+Flowgraph owns workflow execution and provider gates. Taskfeed applies the same publication lifecycle to native and Flowgraph execution.
 
 ## Flowgraph integration (experimental)
 
@@ -307,7 +297,7 @@ Run `/taskfeed` from OpenCode for the current project or `/taskfeed dashboard` f
 
 OpenCode Desktop shows the current project board in a native `Taskfeed` side-panel tab beside Files and Review. `Taskfeed Dashboard` opens the all-projects view in that panel. When either command is run from Home or a draft, the all-projects dashboard opens in a dismissible dock below the current view. The dashboard header names the connected server, so projects from different servers are never combined. The aggregate board filters by project and highlights one lane at a time on narrow widths, with compact lane tabs instead of horizontal overflow. If a project cannot be read, its counts remain unknown rather than zero and the other projects stay usable. Opening or closing a Taskfeed view does not enable or disable automation. When a native TUI or Desktop client connects, Taskfeed restores explicitly enabled and recoverable registered canonical projects without a slash command, session creation, or model call. Existing execution state is reconciled using its persisted session and attempt identity.
 
-Remote plugin hosts that expose only RPC and session methods (OpenCode Mobile) open the board for the session's project, including Taskfeed worktree sessions, by resolving the canonical project from Taskfeed's location-scoped RPC. Those hosts have no project registry: the dashboard shows the current session's project with an explicit notice that other projects are unknown, not zero, instead of presenting unconfirmed totals. Server-wide used/limit capacity remains available. Because live change and reconnect events may never arrive, the visible dashboard and project board also re-read their state on a bounded interval and pause while the view is hidden; both `Refresh` actions remain available. If a read fails or returns another project's state, the last board stays visible but read-only until a validated refresh succeeds. A host project-list capability enables the full cross-project aggregate. The exact Mobile gap is the absent read-only `project.list` client namespace; forwarding that namespace is the minimal upstream correction, because worktree validation and project inspection already run server-side. Until then, the current-project view above is the supported Mobile aggregate.
+Remote plugin hosts that expose only RPC and session methods (OpenCode Mobile) open the board for the session's project, including Taskfeed worktree sessions, by resolving the canonical project from Taskfeed's location-scoped RPC. When the host also exposes its synced server project list, the dashboard reuses that list for the full cross-project aggregate and reads every project through Taskfeed's server-side inspection and overview RPC, so no GitHub scan runs per card. When the synced list is unavailable, the dashboard shows the current session's project with an explicit notice that other projects are unknown, not zero, instead of presenting unconfirmed totals. Server-wide used/limit capacity remains available. Because live change and reconnect events may never arrive, the visible dashboard and project board also re-read their state on a bounded interval and pause while the view is hidden; both `Refresh` actions remain available. If a read fails or returns another project's state, the last board stays visible but read-only until a validated refresh succeeds. Worktree validation and project inspection still run server-side; a reduced client never needs the native `location`, `project` or `worktree` namespaces.
 
 Keys:
 

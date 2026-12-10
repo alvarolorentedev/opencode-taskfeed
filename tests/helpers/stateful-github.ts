@@ -27,6 +27,7 @@ export interface StatefulPull {
   head: { ref: string; sha: string; repo: { full_name: string } }
   base: { ref: string; repo: { full_name: string } }
   body?: string
+  labels?: Array<{ name: string }>
 }
 
 function result(stdout: unknown, exitCode = 0): CommandResult {
@@ -141,6 +142,18 @@ export class StatefulGitHub implements CommandRunner {
         }
       }
       return result(this.issue.labels)
+    }
+    const pullLabels = /^repos\/owner\/repo\/issues\/(\d+)\/labels(?:\/(.+))?$/u.exec(endpoint)
+    if (pullLabels && Number(pullLabels[1]) !== this.issue.number) {
+      const pull = this.pulls.find((item) => item.number === Number(pullLabels[1]))
+      if (!pull) return result("", 1)
+      const labels = new Set((pull.labels ?? []).map((label) => label.name))
+      if (method === "POST") {
+        const body = JSON.parse(options?.stdin ?? "{}") as { labels?: string[] }
+        for (const name of body.labels ?? []) labels.add(name)
+      } else if (method === "DELETE" && pullLabels[2]) labels.delete(decodeURIComponent(pullLabels[2]))
+      pull.labels = [...labels].map((name) => ({ name }))
+      return result(pull.labels)
     }
     const labelMatch = /^repos\/owner\/repo\/issues\/1\/labels\/(.+)$/u.exec(endpoint)
     if (labelMatch && method === "DELETE") {

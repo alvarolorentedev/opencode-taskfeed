@@ -10,6 +10,7 @@ import {
   mapLimit,
   nativeProjectCapabilities,
   taskfeedRpc,
+  type ProjectListEntry,
 } from "./projects.js"
 import { createProjectLive, type ProjectLive } from "./project-live.js"
 import { withRequestTimeout } from "./request.js"
@@ -58,6 +59,7 @@ function entryForOverview(overview: ProjectOverview): ProjectCatalogEntry {
 export class TaskfeedDashboardController {
   private readonly client: OpenCodeClient
   private readonly anchorDirectory: () => string
+  private readonly listProjects?: () => Promise<readonly ProjectListEntry[]> | readonly ProjectListEntry[]
   private readonly onState: (state: DashboardState) => void
   private readonly rpc: ReturnType<typeof taskfeedRpc>
   private entries: ProjectCatalogEntry[] = []
@@ -82,10 +84,13 @@ export class TaskfeedDashboardController {
   constructor(input: {
     client: OpenCodeClient
     anchorDirectory: () => string
+    /** The host's synced server project list, for reduced clients without a native project namespace. */
+    listProjects?: () => Promise<readonly ProjectListEntry[]> | readonly ProjectListEntry[]
     onState: (state: DashboardState) => void
   }) {
     this.client = input.client
     this.anchorDirectory = input.anchorDirectory
+    this.listProjects = input.listProjects
     this.onState = input.onState
     this.rpc = taskfeedRpc(input.client)
   }
@@ -152,6 +157,7 @@ export class TaskfeedDashboardController {
       const preloaded = new Map<string, ProjectOverview>()
       let directory = anchorDirectory
       let entries: ProjectCatalogEntry[]
+      let discovered = native
       if (native) {
         if (nativeProjectCapabilities(this.client).location) {
           directory = (await anchorForCurrentLocation(this.client, anchorDirectory, controller.signal)).directory
@@ -163,11 +169,28 @@ export class TaskfeedDashboardController {
           signal: controller.signal,
         })
       } else {
-        // A reduced host forwards only Taskfeed RPC: read the session's own project overview
-        // from the server instead of requiring native project/worktree discovery.
-        const overview = await loadProjectOverviewAt({ rpc: this.rpc, directory, signal: controller.signal })
-        entries = [entryForOverview(overview)]
-        preloaded.set(projectKey(overview.project), overview)
+        // A reduced client may still read the host's synced server project list, then use the
+        // same server-side inspection and RPC overview path for every project.
+        const projects = this.listProjects
+          ? await Promise.resolve().then(() => this.listProjects!()).catch(() => [])
+          : []
+        if (projects.length > 0) {
+          entries = await discoverTaskfeedProjects({
+            client: this.client,
+            anchor: this.rpc,
+            anchorDirectory: directory,
+            signal: controller.signal,
+            projects,
+          })
+          discovered = true
+          this.scope = "all"
+        } else {
+          // A reduced host forwards only Taskfeed RPC: read the session's own project overview
+          // from the server instead of requiring native project/worktree discovery.
+          const overview = await loadProjectOverviewAt({ rpc: this.rpc, directory, signal: controller.signal })
+          entries = [entryForOverview(overview)]
+          preloaded.set(projectKey(overview.project), overview)
+        }
       }
       if (this.disposed || generation !== this.generation) return
       this.entries = entries
@@ -183,7 +206,7 @@ export class TaskfeedDashboardController {
         anchorDirectory: directory,
         signal: batchController.signal,
       })
-      const results = native
+      const results = discovered
         ? await mapLimit(entries, REFRESH_CONCURRENCY, async (entry) => {
           if (!this.shouldRead(entry)) return undefined
           return await this.readProject(entry, controller.signal)

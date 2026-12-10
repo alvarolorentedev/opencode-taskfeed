@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process"
+import { randomUUID } from "node:crypto"
 import { createServer } from "node:http"
 import { chmod, cp, mkdtemp, mkdir, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises"
 import net from "node:net"
@@ -15,6 +16,7 @@ import { resolveSessionTarget } from "../../src/client/session-target.js"
 import { resolveCurrentProject } from "../../src/client/projects.js"
 import { TaskfeedDashboardController, type DashboardState } from "../../src/client/dashboard.js"
 import { filterAggregateJobs, projectFilterValue } from "../../src/ui/view-model.js"
+import { approvalCommand, changesCommand } from "../../src/core/approval.js"
 import {
   ProjectBoardController,
   projectBoardMutable,
@@ -76,6 +78,7 @@ function opencodeBin(): string {
 const fakeGh = `#!/usr/bin/env python3
 import json, os, re, sys, subprocess
 from datetime import datetime, timezone
+from urllib.parse import parse_qs, urlsplit
 args = sys.argv[1:]
 project = os.path.realpath(os.getcwd())
 project_fixture = os.path.join(os.path.dirname(project), "fake")
@@ -85,30 +88,8 @@ else:
     root = os.environ["FAKE_GH_ROOT"]
     project = os.path.realpath(os.environ.get("FAKE_PROJECT", ""))
 base_sha = open(os.path.join(root, "base-sha")).read().strip()
-def worktree_head(branch=None):
-    if project:
-        if branch:
-            try:
-                sha = subprocess.check_output(["git", "-C", project, "rev-parse", "--verify", branch], text=True).strip()
-                return sha, branch
-            except Exception:
-                pass
-        try:
-            listing = subprocess.check_output(["git", "-C", project, "worktree", "list", "--porcelain"], text=True)
-            for line in listing.splitlines():
-                if line.startswith("worktree "):
-                    candidate = line[len("worktree "):]
-                    if os.path.realpath(candidate) != project:
-                        sha = subprocess.check_output(["git", "-C", candidate, "rev-parse", "HEAD"], text=True).strip()
-                        ref = subprocess.check_output(["git", "-C", candidate, "branch", "--show-current"], text=True).strip()
-                        return sha, ref
-        except Exception:
-            pass
-    if branch:
-        return base_sha, branch
-    return base_sha, "taskfeed/issue-1"
-def head_sha(branch=None):
-    return worktree_head(branch)[0]
+def head_sha(branch):
+    return subprocess.check_output(["git", "--git-dir", os.path.join(os.path.dirname(project), "remote.git"), "rev-parse", "--verify", "refs/heads/" + branch], text=True).strip()
 def issue_numbers():
     numbers = [1]
     extra = os.path.join(root, "extra-issues.json")
@@ -121,7 +102,7 @@ def label_file(number):
     return os.path.join(root, "labels-%d.json" % number)
 def labels(number):
     stored = label_file(number)
-    return json.load(open(stored)) if os.path.exists(stored) else ["agent-ready"]
+    return json.load(open(stored)) if os.path.exists(stored) else (["agent-ready"] if number in issue_numbers() else [])
 def issue_summary(number):
     return {"number": number, "title": "Taskfeed fixture" if number == 1 else "Taskfeed fixture %d" % number, "html_url": "https://github.com/owner/repo/issues/%d" % number, "updated_at": now, "labels": [{"name": name} for name in labels(number)]}
 now = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
@@ -171,29 +152,42 @@ if m and method == "DELETE":
     json.dump(sorted(current), open(label_file(number), "w"))
     out("")
 if ep.startswith("repos/owner/repo/issues?"):
-    out([issue_summary(number) for number in issue_numbers() if "agent-ready" in labels(number)])
+    trigger = parse_qs(urlsplit(ep).query).get("labels", ["agent-ready"])[0].split(",")
+    out([issue_summary(number) for number in issue_numbers() if set(trigger).issubset(labels(number))])
 m = re.match(r"repos/owner/repo/issues/(\\d+)/timeline", ep)
 if m:
     number = int(m.group(1))
-    events = [{"id":number,"event":"labeled","actor":{"login":"alice"},"label":{"name":"agent-ready"},"created_at":stable_time}]
+    events = [{"id":10*number+index,"event":"labeled","actor":{"login":"alice"},"label":{"name":name},"created_at":stable_time}
+              for index, name in enumerate(["agent-ready", "agent-ready-second"]) if name in labels(number)]
     events.append({"event":"cross-referenced","source":{"issue":{"number":9,"html_url":"https://github.com/owner/repo/pull/9","state":"open","pull_request":{}}}})
     out(events)
+if "graphql" in args:
+    store = os.path.join(root, "pulls.json")
+    pulls = json.load(open(store))
+    pull = pulls[0]
+    pull["draft"] = False
+    json.dump(pulls, open(store, "w"))
+    out({"data":{"markPullRequestReadyForReview":{"pullRequest":{"id":pull["node_id"],"isDraft":False,"headRefOid":head_sha(pull["head"]["ref"])}}}})
 if ep.startswith("repos/owner/repo/pulls/9"):
     store = os.path.join(root, "pulls.json")
     if os.path.exists(store):
-        pull = json.load(open(store))[0]
-        sha, ref = worktree_head(pull["head"]["ref"])
-        pull["head"]["sha"] = sha
+        pulls = json.load(open(store))
+        pull = pulls[0]
+        if method == "PATCH":
+            body = json.loads(sys.stdin.read() or "{}")
+            pull.update(body)
+            json.dump(pulls, open(store, "w"))
+        pull["head"]["sha"] = head_sha(pull["head"]["ref"]) or pull["head"]["sha"]
+        pull["labels"] = [{"name": name} for name in labels(pull["number"])]
         out(pull)
-    sha, ref = worktree_head()
-    out({"number":9,"html_url":"https://github.com/owner/repo/pull/9","state":"open","draft":False,"merged":False,"merged_at":None,"merge_commit_sha":None,"mergeable_state":"clean","head":{"ref":ref,"sha":sha,"repo":{"full_name":"owner/repo"}},"base":{"ref":"main","sha":base_sha,"repo":{"full_name":"owner/repo"}}})
+    print("not found", file=sys.stderr); sys.exit(1)
 if ep.startswith("repos/owner/repo/pulls"):
     store = os.path.join(root, "pulls.json")
     pulls = json.load(open(store)) if os.path.exists(store) else []
     if method == "POST":
         body = json.loads(sys.stdin.read() or "{}")
         branch = body.get("head","")
-        pull = {"number":9,"html_url":"https://github.com/owner/repo/pull/9","state":"open","draft":bool(body.get("draft")),"merged":False,"merged_at":None,"merge_commit_sha":None,"mergeable_state":"clean","head":{"ref":branch,"sha":head_sha(branch),"repo":{"full_name":"owner/repo"}},"base":{"ref":body.get("base","main"),"sha":base_sha,"repo":{"full_name":"owner/repo"}}}
+        pull = {"number":9,"node_id":"PR_test","user":{"login":"taskfeed"},"html_url":"https://github.com/owner/repo/pull/9","state":"open","draft":bool(body.get("draft")),"merged":False,"merged_at":None,"merge_commit_sha":None,"mergeable_state":"clean","head":{"ref":branch,"sha":head_sha(branch),"repo":{"full_name":"owner/repo"}},"base":{"ref":body.get("base","main"),"sha":base_sha,"repo":{"full_name":"owner/repo"}}}
         pulls = [pull]
         json.dump(pulls, open(store, "w"))
         out(pull)
@@ -323,7 +317,12 @@ async function startFakeGitHubApi(input: { root: string; fakeRoot: string; proje
   if (!address || typeof address === "string") throw new Error("fake GitHub API failed to bind")
   return {
     url: `http://127.0.0.1:${address.port}`,
-    async close() { await new Promise<void>((resolve) => server.close(() => resolve())) },
+    async close() {
+      await new Promise<void>((resolve) => {
+        server.close(() => resolve())
+        server.closeAllConnections()
+      })
+    },
   }
 }
 
@@ -345,19 +344,21 @@ async function startServer(input: {
   xdg: string
   fakeRoot: string
   port: number
+  liveGitHubToken?: string
 }): Promise<ServerHandle> {
   const inherited = Object.fromEntries(
     Object.entries(process.env).filter(
       ([key, value]) => value !== undefined && !/^(VITEST|VITE_|NODE_ENV|NODE_OPTIONS)/u.test(key),
     ),
   )
-  const githubApi = await startFakeGitHubApi({ root: input.root, fakeRoot: input.fakeRoot, project: input.project })
+  const githubApi = input.liveGitHubToken ? undefined :
+    await startFakeGitHubApi({ root: input.root, fakeRoot: input.fakeRoot, project: input.project })
   const child = spawn(opencodeBin(), ["serve", "--hostname", "127.0.0.1", "--port", String(input.port), "--print-logs"], {
     cwd: input.project,
     env: {
       ...inherited,
       NODE_ENV: "production",
-      PATH: `${path.join(input.root, "bin")}:${process.env.PATH ?? ""}`,
+      PATH: input.liveGitHubToken ? process.env.PATH : `${path.join(input.root, "bin")}:${process.env.PATH ?? ""}`,
       XDG_CONFIG_HOME: path.join(input.xdg, "config"),
       XDG_DATA_HOME: path.join(input.xdg, "data"),
       XDG_STATE_HOME: path.join(input.xdg, "state"),
@@ -366,8 +367,8 @@ async function startServer(input: {
       OPENCODE_SERVER_PASSWORD: "",
       FAKE_GH_ROOT: input.fakeRoot,
       FAKE_PROJECT: input.project,
-      GITHUB_API_URL: githubApi.url,
-      GITHUB_TOKEN: "test",
+      GITHUB_API_URL: githubApi?.url ?? "https://api.github.com",
+      GITHUB_TOKEN: input.liveGitHubToken ?? "test",
       MOCK_API_KEY: "test",
     },
     stdio: ["ignore", "pipe", "pipe"],
@@ -414,15 +415,15 @@ async function startServer(input: {
       return value.data
     },
     async crash() {
-      await githubApi.close().catch(() => undefined)
       child.kill("SIGKILL")
+      await githubApi?.close().catch(() => undefined)
       await new Promise((resolve) => setTimeout(resolve, 500))
     },
     async close() {
-      await githubApi.close().catch(() => undefined)
       child.kill("SIGTERM")
       await new Promise((resolve) => setTimeout(resolve, 1_000))
       child.kill("SIGKILL")
+      await githubApi?.close().catch(() => undefined)
     },
   }
   await waitFor(async () => {
@@ -544,10 +545,11 @@ process.exit(spawnSync(git, args, { stdio: "inherit" }).status ?? 1)
 
 async function markPullMerged(fakeRoot: string, number = 9): Promise<void> {
   const file = path.join(fakeRoot, "pulls.json")
-  const pulls = JSON.parse(await readFile(file, "utf8")) as Array<{ number: number; state: string }>
+  const pulls = JSON.parse(await readFile(file, "utf8")) as Array<{ number: number; state: string; head: { ref: string; sha: string } }>
   const pull = pulls.find((item) => item.number === number)
   if (!pull) throw new Error(`fake pull ${number} not found`)
-  const head = (pull as { head?: { sha?: string } }).head?.sha ?? "0".repeat(40)
+  const head = await git(path.dirname(fakeRoot), "--git-dir", "remote.git", "rev-parse", `refs/heads/${pull.head.ref}`)
+  pull.head.sha = head
   pull.state = "closed"
   Object.assign(pull, { merged: true, merge_commit_sha: head, merged_at: new Date().toISOString() })
   await writeFile(file, JSON.stringify(pulls))
@@ -575,6 +577,7 @@ function mockModelServer(workflowOutcome: "done" | "no_change" = "done") {
   let calls = 0
   let toolCalls = 0
   let initialDelayMs = 0
+  let firstTurn: Promise<void> | undefined
   let hanging = false
   let slowTool = false
   const parked: import("node:http").ServerResponse[] = []
@@ -608,6 +611,10 @@ function mockModelServer(workflowOutcome: "done" | "no_change" = "done") {
       const flowgraph = JSON.stringify(messages).includes("Workflow node:")
       const id = `chatcmpl-${calls}`
       const created = Math.floor(Date.now() / 1000)
+      if (calls === 1 && firstTurn) {
+        await firstTurn
+        if (response.destroyed) return
+      }
       if (!hasToolResult && initialDelayMs > 0) {
         await new Promise((resolve) => setTimeout(resolve, initialDelayMs))
         if (response.destroyed) return
@@ -676,6 +683,11 @@ function mockModelServer(workflowOutcome: "done" | "no_change" = "done") {
           }
         },
         delay: (ms: number) => { initialDelayMs = ms },
+        holdFirstTurn: () => {
+          let release!: () => void
+          firstTurn = new Promise((resolve) => { release = resolve })
+          return release
+        },
         slow: (value: boolean) => {
           slowTool = value
         },
@@ -1117,6 +1129,11 @@ describe.skipIf(!enabled)("real OpenCode runtime", () => {
     expect(await git(first.project, "rev-parse", "--absolute-git-dir")).not.toBe(await git(second.project, "rev-parse", "--absolute-git-dir"))
     await setSchedulerEnabled(first.project, false)
     await setSchedulerEnabled(second.project, false)
+    // Both checkouts share a fake GitHub endpoint. Give them independent
+    // admission labels so A consuming its label cannot hide the task from B.
+    const secondConfig = path.join(second.project, ".taskfeed.yaml")
+    await writeFile(secondConfig, (await readFile(secondConfig, "utf8")).replace("[agent-ready]", "[agent-ready-second]"))
+    await writeFile(path.join(first.fake.fakeRoot, "labels-1.json"), JSON.stringify(["agent-ready", "agent-ready-second"]))
 
     const options = () => ({
       root: first.root,
@@ -1222,7 +1239,7 @@ describe.skipIf(!enabled)("real OpenCode runtime", () => {
           server.rpc("taskfeed", "getSnapshot", {}, second.project),
         ])
         const job = b.jobs.find((item: any) => item.task.issueNumber === 1)
-        return job?.status === "blocked" && job.sessionID && a.jobs.find((item: any) => item.jobID === firstJob.jobID)?.status === "cancelled"
+        return job?.status === "completed" && job.sessionID && a.jobs.find((item: any) => item.jobID === firstJob.jobID)?.status === "cancelled"
           ? { a, b, job }
           : undefined
       }, 120_000, "project B completion after cancelling project A")
@@ -1254,7 +1271,7 @@ describe.skipIf(!enabled)("real OpenCode runtime", () => {
           server.rpc("taskfeed", "getSnapshot", {}, second.project).catch(() => undefined),
         ])
         const job = b?.jobs?.find((item: any) => item.jobID === bJob.jobID)
-        return a && job?.status === "blocked" ? { a, b, job } : undefined
+        return a && job?.status === "completed" ? { a, b, job } : undefined
       }, 90_000, "completed project job recovery after restart")
       expect(recovered.a.scheduler.enabled).toBe(false)
       expect(recovered.job.sessionID).toBe(bJob.sessionID)
@@ -1340,6 +1357,29 @@ describe.skipIf(!enabled)("real OpenCode runtime", () => {
       expect(filtered).toHaveLength(1)
       expect(filtered[0]!.job.project.canonical).toBe(canonical[1])
       expect(filtered[0]!.job.task.issueNumber).toBe(1)
+
+      // A reduced client has no native project namespace, but the host synced list still yields the full aggregate.
+      const reducedClient = { rpc: client.rpc.bind(client) } as unknown as OpenCodeClient
+      const reducedStates: DashboardState[] = []
+      const reduced = new TaskfeedDashboardController({
+        client: reducedClient,
+        anchorDirectory: () => first.project,
+        listProjects: async () => (await client.project.list({ archived: true })).map((item) => ({
+          id: item.id,
+          canonical: item.canonical,
+          name: item.name,
+          archived: item.time.archived !== undefined,
+        })),
+        onState: (state) => reducedStates.push(state),
+      })
+      await reduced.refresh()
+      const reducedView = reducedStates.at(-1)!.model
+      expect(reducedView.scope).toBe("all")
+      expect(reducedView.projects).toHaveLength(3)
+      expect(reducedView.jobs).toHaveLength(3)
+      expect(new Set(reducedView.jobs.map((item) => item.key)).size).toBe(3)
+      expect(reducedView.capacity).toEqual({ limit: 1, used: 1, ambiguous: 0 })
+      reduced.dispose()
 
       for (const { columns, lines } of [{ columns: 160, lines: 50 }, { columns: 80, lines: 24 }]) {
         const out = path.join(first.root, `tui-aggregate-${columns}x${lines}.txt`)
@@ -1449,6 +1489,7 @@ describe.skipIf(!enabled)("real OpenCode runtime", () => {
     const modelPort = await freePort()
     const modelServer = mockModelServer()
     const model = await modelServer.start(modelPort)
+    const releaseFirstTurn = model.holdFirstTurn()
     const repo = await makeRepo({ execution: "agent", publication: true, modelBaseUrl: model.url })
     const server = await startServer({
       root: repo.root,
@@ -1460,6 +1501,14 @@ describe.skipIf(!enabled)("real OpenCode runtime", () => {
     try {
       await new Promise((resolve) => setTimeout(resolve, 8_000))
       await server.session(repo.project)
+      const initial = await waitFor(async () => {
+        const job = (await server.rpc("taskfeed", "getSnapshot", {}, repo.project)).jobs[0]
+        return job?.pullRequestNumber && model.calls() > 0 ? job : undefined
+      }, 45_000, "draft at the first native model turn")
+      const draft = JSON.parse(await readFile(path.join(repo.fake.fakeRoot, "pulls.json"), "utf8"))
+      expect(draft).toMatchObject([{ number: initial.pullRequestNumber, draft: true, state: "open" }])
+      expect(await git(initial.workspaceDirectory, "diff", repo.baseSHA, draft[0].head.sha)).toBe("")
+      releaseFirstTurn()
       const waiting = await waitFor(async () => {
         const snapshot = await server.rpc("taskfeed", "getSnapshot", {}, repo.project)
         const job = snapshot.jobs[0]
@@ -1469,6 +1518,7 @@ describe.skipIf(!enabled)("real OpenCode runtime", () => {
         throw error
       })
       expect(waiting.job.status).toBe("awaiting_approval")
+      expect(waiting.job.pullRequestNumber).toBe(initial.pullRequestNumber)
       expect(waiting.job.gate?.pullRequestURL).toContain("/pull/9")
       expect(await git(repo.project, "ls-remote", "--heads", "origin", waiting.job.branch!)).toContain(waiting.job.commitSHA!)
       const auth = { authorization: `Basic ${Buffer.from(`opencode:${server.password}`).toString("base64")}` }
@@ -1515,6 +1565,7 @@ describe.skipIf(!enabled)("real OpenCode runtime", () => {
       })
       expect(completed.jobs[0]?.status).toBe("completed")
     } finally {
+      releaseFirstTurn()
       await server.close()
       await modelServer.close()
     }
@@ -1736,7 +1787,7 @@ describe.skipIf(!enabled)("real OpenCode runtime", () => {
     }
   }, 180_000)
 
-  it("completes a canonical Flowgraph no-change outcome without a pull request", async () => {
+  it("completes a canonical Flowgraph no-change outcome and closes the draft", async () => {
     const modelServer = mockModelServer("no_change")
     const model = await modelServer.start(await freePort())
     const repo = await makeRepo({
@@ -1759,10 +1810,13 @@ describe.skipIf(!enabled)("real OpenCode runtime", () => {
         await reportNativeFailure(server, repo.project, "flowgraph no-change")
         throw error
       })
-      expect(await git(completed.workspaceDirectory, "rev-parse", "HEAD")).toBe(repo.baseSHA)
+      expect(await git(completed.workspaceDirectory, "rev-parse", "HEAD^")).toBe(repo.baseSHA)
+      expect(await git(completed.workspaceDirectory, "diff", repo.baseSHA, "HEAD")).toBe("")
       expect({ status: completed.status, blocker: completed.blocker }).toMatchObject({ status: "completed" })
       expect(completed.gate).toBeFalsy()
-      expect(completed.publication?.pullRequestURL).toBeUndefined()
+      expect(completed.publication).toMatchObject({ status: "pending", pullRequestNumber: 9, closedByTaskfeed: true })
+      const pulls = JSON.parse(await readFile(path.join(repo.fake.fakeRoot, "pulls.json"), "utf8"))
+      expect(pulls).toMatchObject([{ number: 9, draft: true, state: "closed" }])
       const detail = await server.rpc("flowgraph", "getRun", { runID: completed.runID }, completed.workspaceDirectory)
       const step = await server.rpc("flowgraph", "getRunStep", {
         runID: completed.runID, stepID: detail.run.steps[0].stepID,
@@ -1955,4 +2009,133 @@ describe.skipIf(!enabled)("real OpenCode runtime", () => {
     }
   }, 360_000)
 
+})
+
+describe.skipIf(process.env.RUN_REAL_GITHUB !== "1")("real GitHub and OpenCode Flowgraph lifecycle", () => {
+  it("opens one empty draft before implementation and keeps it through rework and delivery", async () => {
+    const repository = process.env.TASKFEED_TEST_REPOSITORY ?? ""
+    const allowlist = (process.env.TASKFEED_GITHUB_ALLOWLIST ?? "").split(",").map((value) => value.trim())
+    if (!/^[\w.-]+\/[\w.-]+$/u.test(repository) || !allowlist.includes(repository) ||
+        repository.toLowerCase() === "alvarolorentedev/opencode-taskfeed") {
+      throw new Error("The combined suite requires an explicitly allowlisted disposable GitHub repository")
+    }
+    const gh = async (...args: string[]) => (await exec("gh", args)).stdout.trim()
+    const actor = await gh("api", "user", "--jq", ".login")
+    if (!/^[a-zA-Z0-9-]+$/u.test(actor)) throw new Error("Could not verify the GitHub test account")
+    const liveGitHubToken = await gh("auth", "token")
+    const baseBranch = `taskfeed-e2e-${randomUUID()}`
+    const trigger = baseBranch
+    const modelServer = mockModelServer()
+    let server: ServerHandle | undefined
+    let project: string | undefined
+    let issueNumber: number | undefined
+    let pullNumber: number | undefined
+    let taskBranch: string | undefined
+    let pushedBase = false
+    let createdLabel = false
+    let releaseFirstTurn: (() => void) | undefined
+    try {
+      const model = await modelServer.start(await freePort())
+      releaseFirstTurn = model.holdFirstTurn()
+      const fixture = await makeRepo({
+        execution: "workflow", publication: true, workflow: true, workflowKind: "implementation", modelBaseUrl: model.url,
+      })
+      project = fixture.project
+      const configFile = path.join(project, ".taskfeed.yaml")
+      const config = (await readFile(configFile, "utf8"))
+        .replace("repository: owner/repo", `repository: ${repository}`)
+        .replace("labels: [agent-ready]", `labels: [${trigger}]`)
+        .replace("base_branch: main", `base_branch: ${baseBranch}`)
+        .replaceAll("[alice]", `[${actor}]`)
+      await writeFile(configFile, config)
+      await git(project, "add", ".taskfeed.yaml")
+      await git(project, "commit", "-m", "Configure disposable GitHub lifecycle fixture")
+      const base = await git(project, "rev-parse", "HEAD")
+      await git(project, "remote", "set-url", "origin", `https://github.com/${repository}.git`)
+      await git(project, "config", "credential.https://github.com.helper", "!gh auth git-credential")
+      await git(project, "push", "origin", `HEAD:refs/heads/${baseBranch}`)
+      pushedBase = true
+      await gh("label", "create", trigger, "--repo", repository, "--color", "BFD4F2")
+      createdLabel = true
+      const issue = await gh("issue", "create", "--repo", repository, "--title", "Taskfeed draft lifecycle fixture",
+        "--body", "Commit a fixture file and verify the result.")
+      issueNumber = Number(issue.split("/").at(-1))
+      await gh("issue", "edit", String(issueNumber), "--repo", repository, "--add-label", trigger)
+
+      server = await startServer({
+        ...fixture, fakeRoot: fixture.fake.fakeRoot, port: await freePort(), liveGitHubToken,
+      })
+      await server.session(project)
+      const snapshot = () => server!.rpc("taskfeed", "getSnapshot", {}, project)
+      const findJob = async () => (await snapshot()).jobs.find((value: { issueNumber: number }) => value.issueNumber === issueNumber)
+      const readPull = async () => JSON.parse(await gh("pr", "view", String(pullNumber), "--repo", repository,
+        "--json", "number,isDraft,headRefOid,headRefName,baseRefName,body,labels")) as {
+          number: number; isDraft: boolean; headRefOid: string; headRefName: string; baseRefName: string
+          body: string; labels: Array<{ name: string }>
+        }
+      const initial = await waitFor(async () => {
+        const job = await findJob()
+        if (!job?.pullRequestNumber || !job.runID || model.calls() < 1) return
+        return job
+      }, 100_000, "draft associated with the running Flowgraph job")
+      pullNumber = initial.pullRequestNumber
+      taskBranch = initial.branch
+      const draft = await readPull()
+      expect(draft).toMatchObject({ isDraft: true, headRefName: taskBranch, baseRefName: baseBranch })
+      expect(draft.body).toContain(issue)
+      expect(draft.body).not.toContain("## Summary")
+      expect(await git(initial.workspaceDirectory, "rev-parse", `${draft.headRefOid}^`)).toBe(base)
+      expect(await git(initial.workspaceDirectory, "diff", base, draft.headRefOid)).toBe("")
+      expect(draft.labels.map((label) => label.name)).toContain("agent-running")
+      expect(await gh("issue", "view", String(issueNumber), "--repo", repository, "--json", "labels", "--jq", ".labels[].name")).toBe("")
+      releaseFirstTurn()
+
+      const gateAfter = (revision: number) => waitFor(async () => {
+        const job = await findJob()
+        if (job?.status === "awaiting_approval" && job.gate?.commentID && job.gate.revision > revision &&
+            (await snapshot()).scheduler.globalUsed === 0 && (await readPull()).labels.some((label) => label.name === "agent-review")) return job
+      }, 100_000, "fresh Taskfeed review gate")
+      const comment = (body: string) => gh("pr", "comment", String(pullNumber), "--repo", repository, "--body", body)
+      let review = await gateAfter(0)
+      for (let iteration = 0; iteration <= 2; iteration++) {
+        const pull = await readPull()
+        expect(pull).toMatchObject({ number: pullNumber, isDraft: false, headRefName: taskBranch, headRefOid: review.gate.remoteHeadSHA })
+        expect(pull.body).toContain("## Evidence")
+        expect(pull.labels.map((label) => label.name)).toEqual(["agent-review"])
+        expect(review.workspaceDirectory).toBe(initial.workspaceDirectory)
+        if (iteration === 2) break
+        const { id, revision, remoteHeadSHA } = review.gate
+        await comment(`${changesCommand(id, revision).split("\n")[0]}\n\nAdd fixture verification marker ${iteration + 1}.`)
+        review = await gateAfter(revision)
+        expect(review.gate.remoteHeadSHA).not.toBe(remoteHeadSHA)
+      }
+      await comment(approvalCommand(review.gate.id, review.gate.revision))
+      await waitFor(async () => (await findJob())?.status === "integrating" ? true : undefined, 60_000, "exact-candidate approval")
+      await gh("pr", "merge", String(pullNumber), "--repo", repository, "--squash", "--match-head-commit", review.gate.remoteHeadSHA)
+      await waitFor(async () => {
+        const job = await findJob()
+        if (job?.status === "completed" && (await readPull()).labels.length === 0) return job
+      }, 90_000, "merged Taskfeed lifecycle")
+      expect(await gh("issue", "view", String(issueNumber), "--repo", repository, "--json", "labels", "--jq", ".labels[].name")).toBe("agent-completed")
+      expect(await gh("pr", "list", "--repo", repository, "--head", taskBranch!, "--state", "all", "--json", "number", "--jq", ".[].number")).toBe(String(pullNumber))
+    } finally {
+      releaseFirstTurn?.()
+      await server?.close()
+      await modelServer.close()
+      if (pushedBase && !pullNumber) {
+        const associated = await gh("pr", "list", "--repo", repository, "--base", baseBranch, "--state", "all",
+          "--json", "number,headRefName").catch(() => "[]")
+        const [pull, ...rest] = JSON.parse(associated) as Array<{ number: number; headRefName: string }>
+        if (pull && !rest.length && pull.headRefName.startsWith("taskfeed/")) {
+          pullNumber = pull.number
+          taskBranch = pull.headRefName
+        }
+      }
+      if (pullNumber) await gh("pr", "close", String(pullNumber), "--repo", repository).catch(() => undefined)
+      if (issueNumber) await gh("issue", "close", String(issueNumber), "--repo", repository).catch(() => undefined)
+      if (project && taskBranch) await git(project, "push", "origin", "--delete", taskBranch).catch(() => undefined)
+      if (project && pushedBase) await git(project, "push", "origin", "--delete", baseBranch).catch(() => undefined)
+      if (createdLabel) await gh("label", "delete", trigger, "--repo", repository, "--yes").catch(() => undefined)
+    }
+  }, 420_000)
 })

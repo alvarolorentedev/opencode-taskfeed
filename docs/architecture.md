@@ -54,13 +54,13 @@ Observation and cancellation use the recorded provider handle and never revalida
 
 Only the canonical checkout polls and dispatches. A project lease prevents duplicate schedulers; capacity slots are token+generation fenced under a local mutex. Global capacity is shared across projects in the local server boundary.
 
-Capacity is released only after confirmed completion/cancellation, confirmed cancellation or proven pre-admission rejection. Waiting and continuable provider blocks retain it. A workflow's execution deadline belongs to Flowgraph; Taskfeed enforces `limits.execution_timeout_seconds` only for standalone agent executions, including approval and integration runs.
+Capacity is released after confirmed execution completion or cancellation, or proven pre-admission rejection. Publication, review and delivery can wait without holding execution capacity. Waiting and continuable provider blocks retain it. A workflow's execution deadline belongs to Flowgraph; Taskfeed enforces `limits.execution_timeout_seconds` only for standalone agent executions, including approval and integration runs.
 
 ## Worktrees and publication
 
 Taskfeed creates a detached worktree at a fetched base commit, records a durable workspace plan, and creates a Taskfeed-owned branch. The canonical checkout is never modified. Cleanup is explicit and refuses dirty worktrees.
 
-Publication resolves an immutable candidate SHA, verifies fast-forward ancestry, scans every outgoing commit and newly reachable object, and pushes only the validated SHA. It never force-pushes or deploys. It creates a regular pull request by default and reuses the assigned branch's open PR when possible.
+Publication resolves an immutable candidate SHA, verifies fast-forward ancestry, scans every outgoing commit and newly reachable object, and pushes only the validated SHA. It never force-pushes or deploys. Before provider admission, it publishes a verified empty commit and records the linked draft PR. Candidate publication, review and integration reuse the recorded PR. Recovery reconciles unfinished GitHub operations from the same branch and publication record.
 
 ## Approval and integration
 

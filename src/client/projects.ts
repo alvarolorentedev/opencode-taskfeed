@@ -13,6 +13,14 @@ export interface ProjectClient {
   readonly worktree?: OpenCodeClient["worktree"]
 }
 
+/** A server-scoped project row supplied by a host's synced project list instead of a native client namespace. */
+export interface ProjectListEntry {
+  readonly id: string
+  readonly canonical: string
+  readonly name?: string
+  readonly archived?: boolean
+}
+
 export interface NativeProjectCapabilities {
   readonly location: boolean
   readonly project: boolean
@@ -76,18 +84,28 @@ export async function mapLimit<T, R>(
   return output
 }
 
-function projectName(project: Project): string {
+function projectName(project: Pick<Project, "name" | "canonical">): string {
   if (project.name?.trim()) return project.name.trim()
   return project.canonical.split(/[\\/]/u).filter(Boolean).at(-1) ?? project.canonical
 }
 
-function fallbackRef(project: Project): ProjectRef | undefined {
+function fallbackRef(project: Pick<Project, "id" | "canonical">): ProjectRef | undefined {
   const parsed = ProjectRefSchema.safeParse({ id: project.id, canonical: project.canonical })
   return parsed.success ? parsed.data : undefined
 }
 
+function listedProject(project: Project): ProjectListEntry {
+  return {
+    id: project.id,
+    canonical: project.canonical,
+    name: project.name,
+    archived: project.time.archived !== undefined,
+  }
+}
+
 function row(
-  project: Project,
+  project: Pick<ProjectListEntry, "name" | "canonical">,
+  archived: boolean,
   ref: ProjectRef,
   availability: ProjectCatalogEntry["availability"],
   issue: ProjectCatalogEntry["issue"],
@@ -97,7 +115,7 @@ function row(
   return {
     project: ref,
     name: projectName(project),
-    archived: project.time.archived !== undefined,
+    archived,
     availability,
     issue,
     inspection,
@@ -110,16 +128,19 @@ export async function discoverTaskfeedProjects(input: {
   anchor: TaskfeedRpcClient
   anchorDirectory: string
   signal: AbortSignal
+  /** Host-synced server projects, used when the client has no native project namespace. */
+  projects?: readonly ProjectListEntry[]
 }): Promise<ProjectCatalogEntry[]> {
-  const projects = await withRequestTimeout(input.signal, 12_000, (signal) =>
+  const projects = input.projects ?? (await withRequestTimeout(input.signal, 12_000, (signal) =>
     input.client.project.list({ archived: true }, { signal }),
-  )
+  )).map(listedProject)
   const entries = await mapLimit(projects, 4, async (project) => {
     const ref = fallbackRef(project)
     if (!ref) {
       return undefined
     }
-    if (project.time.archived !== undefined) return row(project, ref, "available", null, null)
+    const archived = project.archived === true
+    if (archived) return row(project, true, ref, "available", null, null)
 
     if (typeof input.client.worktree?.list === "function") {
       let worktrees
@@ -128,11 +149,11 @@ export async function discoverTaskfeedProjects(input: {
           input.client.worktree!.list({ projectID: project.id }, { signal }),
         )
       } catch {
-        return row(project, ref, "unavailable", "checkout_unavailable", null)
+        return row(project, false, ref, "unavailable", "checkout_unavailable", null)
       }
       const canonicalRows = worktrees.filter((item) => item.strategy === undefined)
       if (canonicalRows.length !== 1 || canonicalRows[0]?.directory !== project.canonical) {
-        return row(project, ref, "unavailable", "stale_project", null)
+        return row(project, false, ref, "unavailable", "stale_project", null)
       }
     }
 
@@ -142,12 +163,12 @@ export async function discoverTaskfeedProjects(input: {
         input.anchor.inspectProject(ref, { location: { directory: input.anchorDirectory }, signal }),
       )
     } catch {
-      return row(project, ref, "unavailable", "state_unavailable", null)
+      return row(project, false, ref, "unavailable", "state_unavailable", null)
     }
     if (inspection.issue !== null && inspection.issue !== "invalid_config") {
-      return row(project, ref, "unavailable", inspection.issue, inspection)
+      return row(project, false, ref, "unavailable", inspection.issue, inspection)
     }
-    return row(project, ref, "available", inspection.issue, inspection)
+    return row(project, false, ref, "available", inspection.issue, inspection)
   })
   return entries.filter((entry): entry is ProjectCatalogEntry => entry !== undefined)
 }
