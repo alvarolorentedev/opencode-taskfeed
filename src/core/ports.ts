@@ -66,7 +66,7 @@ export interface ExecutionInspectionInput {
 
 export interface Executor {
   readonly mode: ExecutionMode["type"]
-  /** Validates an execution at its assigned location and returns the context to pin for it. */
+  /** Authorizes the policy at the assigned location for a new execution or review turn. */
   validate(input: {
     name: string
     directory: string

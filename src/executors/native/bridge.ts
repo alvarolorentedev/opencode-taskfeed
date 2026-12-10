@@ -175,7 +175,7 @@ export interface NativeBridge {
     readOnlyReview?: true
   }): Promise<NativeSession>
   ensureLocation(directory: string): Promise<void>
-  trustedContext(directory: string): Promise<TrustedContextSnapshot>
+  trustedContext(directory: string, baseline?: { configHash: string; canonicalDirectory: string }): Promise<TrustedContextSnapshot>
   prompt(input: {
     sessionID: string
     text: string
@@ -312,11 +312,15 @@ export class OpenCodeNativeBridge implements NativeBridge {
     }
   }
 
-  async trustedContext(directory: string): Promise<TrustedContextSnapshot> {
-    const [agents, plugins, config] = await Promise.all([
+  async trustedContext(directory: string, baseline?: { configHash: string; canonicalDirectory: string }): Promise<TrustedContextSnapshot> {
+    const config = await executionConfigDigests(directory)
+    if (baseline && config.configHash !== baseline.configHash &&
+        config.configHash !== (await executionConfigDigests(baseline.canonicalDirectory)).configHash) {
+      throw new Error("Worktree OpenCode configuration differs from both the previous execution and the canonical project")
+    }
+    const [agents, plugins] = await Promise.all([
       this.ctx.agent.list({ location: { directory } }),
       this.ctx.plugin.list({ location: { directory } }),
-      executionConfigDigests(directory),
     ])
     const pluginEntries = await Promise.all(
       plugins.data.map(async (plugin) => {

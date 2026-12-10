@@ -3251,7 +3251,11 @@ export class TaskfeedEngine {
     try {
       // Delivery resolves the configured integration agent lazily at the assigned
       // worktree so an existing job can use an agent added after its admission.
-      context = await backend.executors.agent.validate({ name: agent, directory: workspace.directory })
+      context = await backend.executors.agent.validate({
+        name: agent,
+        directory: workspace.directory,
+        ...(job.executionContext === undefined ? {} : { expected: job.executionContext }),
+      })
     } catch (error) {
       await this.deliveryBlock(job, "integration_agent_unavailable", `The configured integration agent is unavailable: ${errorMessage(error)}`)
       return

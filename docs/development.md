@@ -5,7 +5,7 @@
 - OpenCode owns agents, sessions, permissions, models and tools.
 - Taskfeed owns GitHub discovery, authorization evidence, job state, worktree isolation, publication, approval validation and recovery.
 - GitHub is the source of truth for requirements and external decisions. Native Taskfeed storage owns execution ownership and recovery.
-- Only `.taskfeed.yaml` version 3 is read from the canonical checkout. New jobs capture execution policy from their fetched remote base commit; existing jobs keep their pinned context. A worktree cannot grant additional execution policy.
+- Only `.taskfeed.yaml` version 3 is read from the canonical checkout. Initial executions capture policy from their fetched remote base. A retry or review iteration can adopt a changed policy when the worktree matches the canonical project. Active and unresolved provider executions retain their recorded context. A worktree cannot grant additional execution policy.
 - The canonical checkout owns the scheduler. Worktree locations are observers and optional Flowgraph RPC workers.
 - Flowgraph is optional and experimental. The native agent workflow must install and run without it.
 
@@ -326,9 +326,8 @@ Do not rewrite tags. The workflow publishes exactly the tagged commit.
 
 ## Scope restriction
 
-Taskfeed does not install or mutate Flowgraph workflow source. Workflow files
-must be committed and available in the worktree; a hash mismatch fails closed.
-Taskfeed has no per-node policy admission hook inside Flowgraph, so executable
-policy is verified before location activation and at start/observation/
-cancellation boundaries. Flowgraph human gates, routing and deadlines remain
-provider-owned.
+Workflow files must be available at the execution location. A new run can use
+a changed workflow when the worktree hash matches the canonical project via
+Flowgraph RPC. The worktree worker rechecks the authorized workflow and
+OpenCode policy immediately before starting. Flowgraph owns human gates,
+routing and deadlines.
