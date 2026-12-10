@@ -4289,9 +4289,9 @@ export class TaskfeedEngine {
    * Routine GitHub external-state reads are only needed while a job owns a
    * remote decision, a live execution, or an obligation. Starting and running
    * executions still observe issue state so an external close or deletion can
-   * stop the provider. Settled failures and idle blocked jobs are observed
-   * locally; dispatch and explicit controls re-read remote state before any
-   * consequential action.
+   * stop the provider. Settled failures without an associated pull request and
+   * idle blocked jobs are observed locally; dispatch and explicit controls
+   * re-read remote state before any consequential action.
    */
   private needsExternalReconciliation(job: Job): boolean {
     if (isTerminal(job.status)) return false
@@ -4301,7 +4301,8 @@ export class TaskfeedEngine {
     if (job.status === "queued") return true
     if (job.status === "failed") {
       return Boolean(job.capacity || job.completion || job.integration || job.publication?.closePending ||
-        job.retryAt !== undefined || job.blocker?.code === "capacity_release_unconfirmed")
+        job.gate?.pullRequestNumber || job.retryAt !== undefined ||
+        job.blocker?.code === "capacity_release_unconfirmed")
     }
     if (job.status === "blocked") {
       return Boolean(job.capacity || job.gate?.pullRequestNumber || job.publication?.closePending ||

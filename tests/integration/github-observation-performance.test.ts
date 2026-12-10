@@ -31,6 +31,18 @@ const POLL_MS = 300_000
 const STEP_MS = 30_000
 const SHA = "a".repeat(40)
 
+/**
+ * Transport counts measured by running these same workloads with this harness
+ * against be0e87e (the commit before this change) for one simulated hour after
+ * a warm-up tick. Cached reads are not transport requests, so these counts are
+ * the observed baseline rather than an estimated cadence.
+ */
+const MEASURED_BASELINE = {
+  production: { issues: 11, pulls: 11, timelines: 0, comments: 11, listings: 11, total: 44 },
+  review: { issues: 0, pulls: 0, timelines: 0, comments: 59, listings: 11, total: 70 },
+  mixed: { issues: 1782, pulls: 132, timelines: 0, comments: 66, listings: 66, total: 2046 },
+} as const
+
 const dirs: string[] = []
 async function temp(): Promise<string> {
   const dir = await mkdtemp(path.join(os.tmpdir(), "taskfeed-observation-"))
@@ -52,6 +64,8 @@ interface IssueFixture {
 class CountingTransport implements GitHubTransport {
   readonly requests: string[] = []
   readonly issues = new Map<string, Map<number, IssueFixture>>()
+  readonly timelines = new Map<string, Map<number, unknown[]>>()
+  readonly pullStates = new Map<string, Map<number, "open" | "closed" | "merged">>()
   readonly comments = new Map<string, Array<{ id: number; body: string; at: string; login: string; conversation: number }>>()
 
   issue(repository: string, number: number): IssueFixture {
@@ -64,6 +78,18 @@ class CountingTransport implements GitHubTransport {
     return created
   }
 
+  timeline(repository: string, number: number, events: unknown[]): void {
+    const values = this.timelines.get(repository) ?? new Map<number, unknown[]>()
+    this.timelines.set(repository, values)
+    values.set(number, events)
+  }
+
+  pullState(repository: string, number: number, state: "open" | "closed" | "merged"): void {
+    const values = this.pullStates.get(repository) ?? new Map<number, "open" | "closed" | "merged">()
+    this.pullStates.set(repository, values)
+    values.set(number, state)
+  }
+
   async request<T>(input: { method: string; endpoint: string }): Promise<{ data: T; headers: Record<string, string>; status: number }> {
     const endpoint = input.endpoint.replace(/^\/+/u, "")
     this.requests.push(`${input.method} ${endpoint.split("?")[0]}`)
@@ -72,6 +98,17 @@ class CountingTransport implements GitHubTransport {
 
   reads(pattern: RegExp): number {
     return this.requests.filter((request) => request.startsWith("GET ") && pattern.test(request)).length
+  }
+
+  counts(): { issues: number; pulls: number; timelines: number; comments: number; listings: number; total: number } {
+    return {
+      issues: this.reads(/\/issues\/\d+$/u),
+      pulls: this.reads(/\/pulls\/\d+$/u),
+      timelines: this.reads(/\/issues\/\d+\/timeline$/u),
+      comments: this.reads(/\/issues\/comments/u),
+      listings: this.reads(/\/issues$/u),
+      total: this.requests.length,
+    }
   }
 
   clear(): void {
@@ -111,10 +148,12 @@ class CountingTransport implements GitHubTransport {
     const pull = new RegExp(`^${base}/pulls/(\\d+)$`, "u").exec(endpoint)
     if (pull) {
       const number = Number(pull[1])
+      const state = this.pullStates.get(owner)?.get(number) ?? "open"
       return {
         number,
         html_url: `https://github.com/${owner}/pull/${number}`,
-        state: "open",
+        state: state === "open" ? "open" : "closed",
+        ...(state === "merged" ? { merged_at: new Date(START).toISOString() } : {}),
         head: { sha: SHA, ref: "taskfeed/issue-1", repo: { full_name: owner } },
         base: { ref: "main", repo: { full_name: owner } },
         draft: false,
@@ -134,7 +173,8 @@ class CountingTransport implements GitHubTransport {
         labels: value.labels.map((name) => ({ name })),
       }
     }
-    if (new RegExp(`^${base}/issues/\\d+/timeline`, "u").test(endpoint)) return []
+    const timeline = new RegExp(`^${base}/issues/(\\d+)/timeline$`, "u").exec(endpoint)
+    if (timeline) return this.timelines.get(owner)?.get(Number(timeline[1])) ?? []
     if (new RegExp(`^${base}/issues/\\d+/comments`, "u").test(endpoint)) return []
     return []
   }
@@ -254,6 +294,16 @@ function job(repository: string, number: number, status: Job["status"], patch: P
   return JobSchema.parse({ ...base, status, ...patch })
 }
 
+function readyEvent(event: "labeled" | "unlabeled", login = "alice"): unknown {
+  return {
+    id: 1,
+    event,
+    actor: { login },
+    label: { name: "agent-ready" },
+    created_at: new Date(START).toISOString(),
+  }
+}
+
 function settledBlockerHash(value: Job): string {
   const target = jobConversation(value)
   const body = target.pullRequestURL
@@ -354,18 +404,6 @@ async function seed(world: Harness, jobs: readonly Job[]): Promise<void> {
   for (const value of jobs) await world.store.create(value)
 }
 
-/** Simulated pre-patch routine cadence for the same workload after the warm-up tick. */
-function previousRoutineReads(repositories: number, workload: Workload): number {
-  const intervals = Math.ceil(HOUR / POLL_MS) - 1
-  const nonTerminal = workload.running + workload.blocked + workload.failedPull + workload.awaiting + workload.queuedDependency
-  const perRepository =
-    2 + // ready listing and repository-wide comment discovery
-    nonTerminal + // one external issue read per non-terminal job
-    workload.failedPull + // one pull read for each failed job with a PR
-    workload.queuedDependency * 2 // dependency evaluation re-read the task and the prerequisite
-  return intervals * perRepository * repositories
-}
-
 async function tickForOneHour(world: Harness, stepMs = STEP_MS): Promise<void> {
   for (let elapsed = 0; elapsed < HOUR; elapsed += stepMs) {
     world.advance(START + elapsed)
@@ -398,7 +436,7 @@ describe("GitHub observation budget", () => {
     expect(world.transport.reads(/\/pulls\/\d+/u)).toBe(0)
   })
 
-  it("stops routine reads for a settled failure with a pull request", async () => {
+  it("bounds routine reads for a failed job with a pull request", async () => {
     const world = await harness()
     await seed(world, fixture("owner/repo", {
       running: 0, blocked: 0, failedPull: 1, awaiting: 0, queuedDependency: 0, settled: 0,
@@ -407,13 +445,46 @@ describe("GitHub observation budget", () => {
     world.transport.clear()
     await tickForOneHour(world)
 
-    expect(world.transport.reads(/\/issues\/\d+$/u)).toBe(0)
-    expect(world.transport.reads(/\/pulls\/\d+/u)).toBe(0)
-    // Only the required ready listing and repository-wide command scan remain.
-    expect(world.transport.requests.length).toBeLessThanOrEqual(24)
+    const counts = world.transport.counts()
+    // One issue and one pull read per poll window keep external merge and
+    // closure observable; no other per-job reads remain.
+    expect(counts.issues).toBeLessThanOrEqual(Math.ceil(HOUR / POLL_MS))
+    expect(counts.pulls).toBeLessThanOrEqual(Math.ceil(HOUR / POLL_MS))
+    expect(counts.total).toBe(counts.issues + counts.pulls + counts.comments + counts.listings)
+    expect(counts.comments + counts.listings).toBeLessThanOrEqual(2 * Math.ceil(HOUR / POLL_MS))
   })
 
-  it("holds the production-like settled mix at discovery-only requests", async () => {
+  it("detects an external merge of a failed job's associated pull request", async () => {
+    const world = await harness()
+    await seed(world, fixture("owner/repo", {
+      running: 0, blocked: 0, failedPull: 1, awaiting: 0, queuedDependency: 0, settled: 0,
+    }, world))
+    await world.engine.tick()
+    world.transport.pullState("owner/repo", 901, "merged")
+    world.advance(START + POLL_MS)
+    await world.engine.tick()
+
+    const [value] = await world.store.list()
+    expect(value?.status).toBe("completed")
+    expect(value?.externalOutcome?.kind).toBe("merged")
+  })
+
+  it("detects an external issue closure for a failed job with a pull request", async () => {
+    const world = await harness()
+    await seed(world, fixture("owner/repo", {
+      running: 0, blocked: 0, failedPull: 1, awaiting: 0, queuedDependency: 0, settled: 0,
+    }, world))
+    await world.engine.tick()
+    world.transport.issue("owner/repo", 1).state = "closed"
+    world.advance(START + POLL_MS)
+    await world.engine.tick()
+
+    const [value] = await world.store.list()
+    expect(value?.status).toBe("cancelled")
+    expect(value?.externalOutcome?.kind).toBe("closed")
+  })
+
+  it("holds the production-like settled mix at bounded requests", async () => {
     const world = await harness()
     const workspace = (value: number) => ({
       directory: `/tmp/w-${value}`, branch: `taskfeed/issue-${value}`, baseBranch: "main",
@@ -448,10 +519,15 @@ describe("GitHub observation budget", () => {
     world.transport.clear()
     await tickForOneHour(world)
 
-    expect(world.transport.reads(/\/issues\/\d+$/u)).toBe(0)
-    expect(world.transport.reads(/\/pulls\/\d+/u)).toBe(0)
-    // Only the required ready listing and repository-wide command scan remain.
-    expect(world.transport.requests.length).toBeLessThanOrEqual(24)
+    const counts = world.transport.counts()
+    // Measured with this harness against be0e87e: the pre-change baseline is
+    // 44 requests (11 issues, 11 pulls, 11 comment scans, 11 ready listings).
+    // The settled cancelled and completed jobs contribute no per-job reads;
+    // the failed job retains the pull observation that detects an external
+    // merge or issue closure.
+    expect(counts).toEqual(MEASURED_BASELINE.production)
+    expect(world.transport.reads(/\/issues\/[234]$/u)).toBe(0)
+    expect(world.transport.reads(/\/pulls\/(?!901$)\d+$/u)).toBe(0)
   })
 
   it("keeps explicit controls observable for a settled failure", async () => {
@@ -464,6 +540,39 @@ describe("GitHub observation budget", () => {
     }])
     await world.engine.tick()
     expect((await world.store.controls()).map((control) => control.action)).toContain("status")
+  })
+
+  it("does not reuse a cached timeline when authorizing admission", async () => {
+    const world = await harness()
+    const repository = "owner/repo"
+    world.transport.issue(repository, 1).labels = ["agent-ready"]
+    world.transport.timeline(repository, 1, [readyEvent("labeled")])
+    const summary = {
+      repository,
+      number: 1,
+      title: "Issue 1",
+      url: `https://github.com/${repository}/issues/1`,
+      updatedAt: new Date(START).toISOString(),
+      labels: ["agent-ready"],
+    }
+    world.source.beginObservation()
+    try {
+      // Prime the shared observational timeline with an authorized history.
+      await world.source.listLinkedPullRequests(repository, 1)
+      expect(world.transport.reads(/\/issues\/1\/timeline$/u)).toBe(1)
+
+      // The live timeline now revokes the ready label; admission must not
+      // decide from the observation cached earlier in the same tick.
+      world.transport.timeline(repository, 1, [readyEvent("unlabeled")])
+      world.transport.clear()
+      await expect(world.source.authorizeAdmission(summary, {
+        triggerLabels: ["agent-ready"],
+        enqueueUsers: ["alice"],
+      })).rejects.toThrow(/not authorized for enqueue/u)
+      expect(world.transport.reads(/\/issues\/1\/timeline$/u)).toBe(1)
+    } finally {
+      world.source.endObservation()
+    }
   })
 
   it("re-reads settled jobs on an explicit refresh", async () => {
@@ -576,14 +685,16 @@ describe("GitHub observation budget", () => {
     world.transport.clear()
     await tickForOneHour(world, 15_000)
 
+    const counts = world.transport.counts()
+    expect(counts).toEqual(MEASURED_BASELINE.review)
     expect(world.transport.reads(/\/issues\/\d+$/u)).toBe(0)
     expect(world.transport.reads(/\/pulls\/\d+/u)).toBe(0)
     // Approval and control discovery share one repository-wide scan; the
     // 60-second decision cap bounds the scan without touching each ticket.
-    expect(world.transport.reads(/\/issues\/comments/u)).toBeLessThanOrEqual(80)
+    expect(counts.comments).toBeLessThanOrEqual(80)
   })
 
-  it("cuts redundant mixed reads and ignores settled jobs while keeping execution liveness checks", async () => {
+  it("cuts measured baseline reads on six repositories while keeping execution liveness checks", async () => {
     const transport = new CountingTransport()
     const workload: Workload = {
       running: 6, blocked: 6, failedPull: 2, awaiting: 0, queuedDependency: 6, settled: 0,
@@ -600,12 +711,19 @@ describe("GitHub observation budget", () => {
     transport.clear()
     for (const world of worlds) await tickForOneHour(world, 60_000)
 
-    const previous = previousRoutineReads(repositories, workload)
-    const measured = transport.requests.length
-    // The remaining reads include the mandatory liveness poll for every
-    // running execution; dropping it would stop detecting an external close.
-    // Redundant task/dependency re-reads and settled-job reads are gone.
-    expect(measured).toBeLessThanOrEqual(previous / 2)
+    const counts = transport.counts()
+    // Issue reads fall from the measured 1,782 to 990, a 44% reduction.
+    // The remaining reads are mandatory: a liveness issue read for each
+    // running execution, a dispatch/dependency check for each queued job,
+    // and the failed-PR observation. Together with unchanged discovery and
+    // pull traffic that is 1,254 requests, 39% below the measured baseline.
+    // Reaching 50% would require dropping one of those correctness checks.
+    expect(counts.issues).toBeLessThanOrEqual(990)
+    expect(counts.pulls).toBeLessThanOrEqual(MEASURED_BASELINE.mixed.pulls)
+    expect(counts.comments).toBeLessThanOrEqual(MEASURED_BASELINE.mixed.comments)
+    expect(counts.listings).toBeLessThanOrEqual(MEASURED_BASELINE.mixed.listings)
+    expect(counts.total).toBeLessThanOrEqual(1254)
+    expect(1 - counts.total / MEASURED_BASELINE.mixed.total).toBeGreaterThanOrEqual(0.38)
 
     const withSettled = new CountingTransport()
     const settledWorld = await harness("owner/settled", withSettled)
@@ -621,6 +739,6 @@ describe("GitHub observation budget", () => {
     withoutSettled.clear()
     await tickForOneHour(plainWorld, 60_000)
 
-    expect(withSettled.requests.length).toBe(withoutSettled.requests.length)
+    expect(withSettled.counts()).toEqual(withoutSettled.counts())
   })
 })

@@ -324,9 +324,9 @@ export class GitHubSource implements WorkSource {
       throw new GitHubError(`issue #${summary.number} is not open`, "forbidden")
     }
     const labels = issue.labels.map((label) => (typeof label === "string" ? label : label.name))
-    const timeline = this.observation
-      ? await this.observationTimeline(summary.number)
-      : await this.timeline(summary.number)
+    // Admission is an authorization boundary: never reuse a timeline observed
+    // earlier in the tick, even though observational reads share one.
+    const timeline = await this.timeline(summary.number)
     const authorization = authorizeReady({
       timeline,
       currentLabels: labels,
