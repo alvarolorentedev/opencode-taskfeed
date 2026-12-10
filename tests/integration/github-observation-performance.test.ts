@@ -142,9 +142,10 @@ class CountingTransport implements GitHubTransport {
 
 class FakeExecutor implements ExecutorPort {
   readonly mode = "agent" as const
+  observation: ExecutionObservation = { state: "running" }
   async validate() { return undefined }
   async start() { return { sessionID: "s", promptMessageID: "m" } }
-  async inspect(): Promise<ExecutionObservation> { return { state: "running" } }
+  async inspect(): Promise<ExecutionObservation> { return this.observation }
   async continue() { return { sessionID: "s", promptMessageID: "m" } }
   async cancel() { return { confirmed: true } }
   async recover() { return { kind: "unknown" as const, message: "none" } }
@@ -182,6 +183,9 @@ interface Harness {
   engine: TaskfeedEngine
   store: ProjectStore
   transport: CountingTransport
+  source: GitHubSource
+  executor: FakeExecutor
+  backends: ReadyBackends
   advance(to: number): void
 }
 
@@ -196,10 +200,11 @@ async function harness(repository = "owner/repo", transport = new CountingTransp
     snapshotCacheMs: POLL_MS,
     now: () => now,
   })
+  const executor = new FakeExecutor()
   const backend: ReadyBackends = {
     config,
     source,
-    executors: { agent: new FakeExecutor(), workflow: new FakeExecutor() } as never,
+    executors: { agent: executor, workflow: executor } as never,
     workspace: new FakeWorkspace(),
     publisher: new FakePublisher(),
   }
@@ -216,7 +221,7 @@ async function harness(repository = "owner/repo", transport = new CountingTransp
     decisionPollMs: POLL_MS,
     now: () => now,
   })
-  return { engine, store, transport, advance: (to) => { now = to } }
+  return { engine, store, transport, source, executor, backends: backend, advance: (to) => { now = to } }
 }
 
 function task(repository: string, number: number): IssueTask {
@@ -408,6 +413,47 @@ describe("GitHub observation budget", () => {
     expect(world.transport.requests.length).toBeLessThanOrEqual(24)
   })
 
+  it("holds the production-like settled mix at discovery-only requests", async () => {
+    const world = await harness()
+    const workspace = (value: number) => ({
+      directory: `/tmp/w-${value}`, branch: `taskfeed/issue-${value}`, baseBranch: "main",
+      baseSHA: SHA, strategy: "git" as const, createdAt: 1,
+    })
+    const pull = (value: number) => ({
+      pullRequestNumber: 900 + value,
+      pullRequestURL: `https://github.com/owner/repo/pull/${900 + value}`,
+    })
+    const failed = job("owner/repo", 1, "failed", {
+      blocker: { code: "agent_failed", message: "failed", at: START },
+      labels: { ready: [], applied: ["agent-blocked"], pullApplied: ["agent-blocked"] },
+      workspace: workspace(1),
+      gate: {
+        id: "gate-1", createdAt: START, revision: 1, commitSHA: SHA, remoteHeadSHA: SHA,
+        status: "open", commentConversationNumber: 901, ...pull(1),
+      },
+      publication: {
+        status: "published", branch: "taskfeed/issue-1", baseBranch: "main", headSHA: SHA, ...pull(1),
+      },
+    })
+    failed.blockerCommentHash = settledBlockerHash(failed)
+    const cancelled = [2, 3].map((value) => job("owner/repo", value, "cancelled", {
+      labels: { ready: [], applied: [] }, workspace: workspace(value),
+    }))
+    const completed = job("owner/repo", 4, "completed", {
+      labels: { ready: [], applied: ["agent-completed"] }, resultCommentID: 1, workspace: workspace(4),
+    })
+    for (const value of [failed, ...cancelled, completed]) world.transport.issue("owner/repo", value.task.issueNumber)
+    await seed(world, [failed, ...cancelled, completed])
+    await world.engine.tick()
+    world.transport.clear()
+    await tickForOneHour(world)
+
+    expect(world.transport.reads(/\/issues\/\d+$/u)).toBe(0)
+    expect(world.transport.reads(/\/pulls\/\d+/u)).toBe(0)
+    // Only the required ready listing and repository-wide command scan remain.
+    expect(world.transport.requests.length).toBeLessThanOrEqual(24)
+  })
+
   it("keeps explicit controls observable for a settled failure", async () => {
     const world = await harness()
     await seed(world, fixture("owner/repo", {
@@ -445,6 +491,80 @@ describe("GitHub observation budget", () => {
     const [value] = await world.store.list()
     expect(value?.status).toBe("cancelled")
     expect(value?.externalOutcome?.kind).toBe("closed")
+  })
+
+  it("re-reads issue and pull state immediately before publication", async () => {
+    const world = await harness()
+    world.transport.issue("owner/repo", 1)
+    const value = job("owner/repo", 1, "running", {
+      attempts: 1,
+      executionRef: { mode: "agent", sessionID: "s", runID: "r", startedAt: START },
+      labels: { ready: [], applied: ["agent-blocked"], pullApplied: ["agent-blocked"] },
+      workspace: {
+        directory: "/tmp/w-1", branch: "taskfeed/issue-1", baseBranch: "main",
+        baseSHA: SHA, strategy: "git", createdAt: 1,
+      },
+      gate: {
+        id: "gate-1", createdAt: START, revision: 1, commitSHA: SHA, remoteHeadSHA: SHA,
+        pullRequestNumber: 901, pullRequestURL: "https://github.com/owner/repo/pull/901", status: "open",
+        commentConversationNumber: 901,
+      },
+      publication: {
+        status: "published", branch: "taskfeed/issue-1", baseBranch: "main",
+        pullRequestNumber: 901, pullRequestURL: "https://github.com/owner/repo/pull/901", headSHA: SHA,
+      },
+    })
+    await world.store.create(value)
+    world.executor.observation = { state: "completed", summary: "Implemented", evidence: [] }
+    await world.engine.tick()
+
+    // One read from the routine external poll, then an exact re-read from the
+    // publication guard: the cached observation must not decide publication.
+    expect(world.transport.reads(/\/issues\/1$/u)).toBe(2)
+    // The guard re-reads the pull; a later blocker artifact check may read again.
+    expect(world.transport.reads(/\/pulls\/901$/u)).toBeGreaterThanOrEqual(2)
+  })
+
+  it("re-reads the pull request when accepting an agent approval", async () => {
+    const world = await harness()
+    const value = job("owner/repo", 1, "awaiting_approval", {
+      labels: { ready: [], applied: ["agent-review"], pullApplied: ["agent-review"] },
+      workspace: {
+        directory: "/tmp/w-1", branch: "taskfeed/issue-1", baseBranch: "main",
+        baseSHA: SHA, strategy: "git", createdAt: 1,
+      },
+      gate: {
+        id: "gate-1", createdAt: START, revision: 1, commitSHA: SHA, remoteHeadSHA: SHA,
+        pullRequestNumber: 901, pullRequestURL: "https://github.com/owner/repo/pull/901", status: "open",
+        commentConversationNumber: 901,
+      },
+      publication: {
+        status: "published", branch: "taskfeed/issue-1", baseBranch: "main",
+        pullRequestNumber: 901, pullRequestURL: "https://github.com/owner/repo/pull/901", headSHA: SHA,
+      },
+      integration: {
+        agent: "integrator", purpose: "approval", candidateSHA: SHA, requestID: "approval-1",
+        executionRef: { mode: "agent", sessionID: "s", startedAt: START },
+        status: "running", startedAt: START, updatedAt: START,
+      },
+    })
+    await world.store.create(value)
+    world.source.beginObservation()
+    try {
+      await world.source.getPullRequest("owner/repo", 901)
+      world.transport.clear()
+      const finish = (world.engine as unknown as {
+        finishApprovalRun(job: Job, observation: ExecutionObservation, backend: ReadyBackends): Promise<void>
+      }).finishApprovalRun.bind(world.engine)
+      await finish(value, {
+        state: "completed",
+        summary: JSON.stringify({ headSHA: SHA, decision: "approve", rationale: "Verified the exact candidate." }),
+      }, world.backends)
+      expect(world.transport.reads(/\/pulls\/901$/u)).toBe(1)
+      expect((await world.store.get(value.jobID))?.status).toBe("integrating")
+    } finally {
+      world.source.endObservation()
+    }
   })
 
   it("bounds review polling without per-ticket issue or pull reads", async () => {

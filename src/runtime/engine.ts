@@ -2712,9 +2712,7 @@ export class TaskfeedEngine {
       ]
       for (const { number, field, labels: proposed } of operations) {
         const receipt = job.labels[field]
-        // Nothing to reconcile: do not verify the pull request just to record
-        // an empty receipt.
-        if (!proposed || (!proposed.add.length && !proposed.remove.length)) continue
+        if (!proposed || (receipt && !proposed.add.length && !proposed.remove.length)) continue
         let labels = proposed
         let previous = receipt ?? []
         if (field === "pullApplied") {

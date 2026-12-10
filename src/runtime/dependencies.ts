@@ -79,8 +79,10 @@ type RecordedPullCheck =
   | { readonly number: number; readonly merged: false; readonly reason: string }
 
 /**
- * A recorded implementation pull request is authoritative: only a fresh,
- * identity-matching, merged pull request can represent integration.
+ * A recorded implementation pull request is authoritative: only a verified,
+ * identity-matching, merged pull request can represent integration. The read
+ * may be shared with the current scheduler observation window; dispatch still
+ * re-reads remote state before admission.
  */
 async function verifyRecordedPull(
   repository: string,
