@@ -32,7 +32,7 @@ function locationIssue(error: unknown): string {
   return error instanceof Error ? error.message : "Taskfeed project state is unavailable"
 }
 
-/** A reduced host cannot list projects, so the session's own project is the only readable one. */
+/** Fallback entry for a reduced host whose synced project list is unavailable: read only the session's own project. */
 function entryForOverview(overview: ProjectOverview): ProjectCatalogEntry {
   const name = overview.config.repository?.split("/").filter(Boolean).at(-1) ??
     overview.project.canonical.split(/[\\/]/u).filter(Boolean).at(-1) ??
