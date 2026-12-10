@@ -146,6 +146,11 @@ export interface ReadyListing {
 
 export type DecisionReadPurpose = "approval" | "control"
 
+export interface ConversationTarget {
+  readonly repository: string
+  readonly conversationNumber: number
+}
+
 export type DependencyIssueState = "open" | "closed" | "missing" | "invalid"
 export type DependencyIssueStateReason = "completed" | "not_planned" | "duplicate" | "reopened" | "unknown" | null
 
@@ -178,22 +183,19 @@ export interface WorkSource extends DependencySource {
   loadContext(summary: IssueSummary, signal?: AbortSignal): Promise<IssueContext>
   getIssueState(task: { repository: string; issueNumber: number; issueURL: string }): Promise<IssueState>
   readDecisions(
-    job: { task: { repository: string; issueNumber: number } },
+    target: ConversationTarget & { since?: number },
     purpose?: DecisionReadPurpose,
     signal?: AbortSignal,
   ): Promise<readonly DecisionComment[]>
-  getComment(repository: string, issueNumber: number, commentID: number, signal?: AbortSignal): Promise<DecisionComment | undefined>
+  getComment(repository: string, conversationNumber: number, commentID: number, signal?: AbortSignal): Promise<DecisionComment | undefined>
   applyLabels(
     input: { repository: string; issueNumber: number; add: readonly string[]; remove: readonly string[] },
     signal?: AbortSignal,
   ): Promise<void>
   upsertComment(
-    input: {
-      repository: string
-      issueNumber: number
+    input: ConversationTarget & {
       marker: string
       body: string
-      commentID?: number
       signal?: AbortSignal
     },
   ): Promise<PublishedComment>

@@ -12,7 +12,7 @@ import type {
   PublishedComment,
   PullRequestInfo,
 } from "../../core/types.js"
-import type { DecisionReadPurpose, DependencyIssueSnapshot, ReadyListing, SourceValidation, WorkSource } from "../../core/ports.js"
+import type { ConversationTarget, DecisionReadPurpose, DependencyIssueSnapshot, ReadyListing, SourceValidation, WorkSource } from "../../core/ports.js"
 import { GitHubClient, GitHubError, issuePath, repositoryPath } from "./client.js"
 import { z } from "zod"
 
@@ -439,15 +439,15 @@ export class GitHubSource implements WorkSource {
   }
 
   async readDecisions(
-    job: { task: { repository: string; issueNumber: number }; gate?: { createdAt?: number } },
+    target: ConversationTarget & { since?: number },
     purpose?: DecisionReadPurpose,
   ): Promise<readonly DecisionComment[]> {
-    if (job.task.repository !== this.repository) throw new Error("comment repository does not match the configured source")
+    const url = this.conversationURL(target.repository, target.conversationNumber)
     const snapshot = await this.recentDecisionComments(
-      job.gate?.createdAt,
+      target.since,
       purpose === "approval" ? 5_000 : Math.max(5_000, this.snapshotCacheMs),
     )
-    const comments = snapshot.filter((comment) => issueNumberFromComment(comment, this.repository) === job.task.issueNumber)
+    const comments = snapshot.filter((comment) => comment.issue_url?.toLowerCase() === url)
     return comments.slice(-100).map((comment) => ({
       id: comment.id,
       author: comment.user?.login ?? "unknown",
@@ -459,13 +459,14 @@ export class GitHubSource implements WorkSource {
 
   async getComment(
     repository: string,
-    issueNumber: number,
+    conversationNumber: number,
     commentID: number,
   ): Promise<DecisionComment | undefined> {
-    if (repository !== this.repository) throw new Error("comment repository does not match the configured source")
+    const url = this.conversationURL(repository, conversationNumber)
+    if (!Number.isSafeInteger(commentID) || commentID < 1) throw new Error("invalid GitHub comment ID")
     try {
-      const comment = await this.client.api<GhComment>(`${repositoryPath(repository)}/issues/comments/${commentID}`)
-      if (comment.id !== commentID || comment.issue_url?.toLowerCase() !== `https://api.github.com/${issuePath(repository, issueNumber)}`.toLowerCase()) return undefined
+      const comment = GhCommentSnapshotSchema.parse(await this.client.api(`${repositoryPath(repository)}/issues/comments/${commentID}`))
+      if (comment.id !== commentID || comment.issue_url.toLowerCase() !== url) return undefined
       return {
         id: comment.id,
         author: comment.user?.login ?? "unknown",
@@ -479,38 +480,34 @@ export class GitHubSource implements WorkSource {
     }
   }
 
-  async upsertComment(input: {
-    repository: string
-    issueNumber: number
+  private conversationURL(repository: string, conversationNumber: number): string {
+    if (repository !== this.repository) throw new Error("comment repository does not match the configured source")
+    return `https://api.github.com/${issuePath(repository, conversationNumber)}`.toLowerCase()
+  }
+
+  async upsertComment(input: ConversationTarget & {
     marker: string
     body: string
-    commentID?: number
   }): Promise<PublishedComment> {
     if (input.repository !== this.repository) throw new Error("comment repository does not match the configured source")
+    const endpoint = issuePath(input.repository, input.conversationNumber)
     const safeBody = redact(input.body.trim())
     if (input.marker.startsWith("<!-- taskfeed:artifact:") && safeBody !== input.body.trim()) {
       throw new Error("Review content appears to contain credentials. Remove them before requesting external review.")
     }
     const body = `${safeBody}\n\n${input.marker}`
     const login = await this.commentPublisher()
-    const comments = await this.comments(input.issueNumber)
+    const comments = await this.comments(input.conversationNumber)
     const previous = comments.find((comment) =>
       comment.user?.login?.toLowerCase() === login && comment.body?.trimEnd().endsWith(input.marker),
     )
-    if (previous) {
-      if (previous.body === body) return { commentID: previous.id, url: previous.html_url }
-      const result = await this.client.api<{ id: number; html_url?: string }>(
-        `${repositoryPath(input.repository)}/issues/comments/${previous.id}`,
-        { method: "PATCH", body: { body } },
-      )
-      this.commentSnapshots.delete(input.issueNumber)
-      return { commentID: result.id, ...(result.html_url === undefined ? {} : { url: result.html_url }) }
-    }
+    if (previous?.body === body) return { commentID: previous.id, url: previous.html_url }
+    // A write can succeed even when its response is lost.
+    this.commentSnapshots.delete(input.conversationNumber)
     const result = await this.client.api<{ id: number; html_url?: string }>(
-      `${issuePath(input.repository, input.issueNumber)}/comments`,
-      { method: "POST", body: { body } },
+      previous ? `${repositoryPath(input.repository)}/issues/comments/${previous.id}` : `${endpoint}/comments`,
+      { method: previous ? "PATCH" : "POST", body: { body } },
     )
-    this.commentSnapshots.delete(input.issueNumber)
     return { commentID: result.id, ...(result.html_url === undefined ? {} : { url: result.html_url }) }
   }
 
@@ -527,6 +524,7 @@ export class GitHubSource implements WorkSource {
     repository: string,
     pullRequestNumber: number,
   ): Promise<PullRequestInfo | undefined> {
+    if (repository !== this.repository) throw new Error("pull request repository does not match the configured source")
     if (!Number.isSafeInteger(pullRequestNumber) || pullRequestNumber <= 0) {
       throw new Error("invalid pull request number")
     }
@@ -715,21 +713,6 @@ function stateReason(
     return reason
   }
   return reason ? "unknown" : null
-}
-
-function issueNumberFromComment(comment: GhComment, repository: string): number | undefined {
-  if (!comment.issue_url) return undefined
-  try {
-    const url = new URL(comment.issue_url)
-    const prefix = `/${repositoryPath(repository)}/issues/`.toLowerCase()
-    if (url.protocol !== "https:" || url.username || url.password || !url.pathname.toLowerCase().startsWith(prefix)) return undefined
-    const suffix = url.pathname.slice(prefix.length)
-    if (!/^[1-9]\d*$/u.test(suffix)) return undefined
-    const issueNumber = Number(suffix)
-    return Number.isSafeInteger(issueNumber) ? issueNumber : undefined
-  } catch {
-    return undefined
-  }
 }
 
 function isApprovalComment(body: string): boolean {

@@ -97,6 +97,10 @@ bun run test:real:github
 ```
 
 Do not execute this suite without an explicitly authorized test repository.
+The suite creates an issue and label, exercises GitHub comment routing and
+multiple rework iterations, and merges the PR into a temporary base branch.
+It cleans up its branches and label and closes the test issue. The execution
+provider is deterministic so that no model account or quota is needed.
 
 ## Package verification
 

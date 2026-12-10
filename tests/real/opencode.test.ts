@@ -211,7 +211,7 @@ if ep.startswith("repos/owner/repo/issues/comments?"):
     if os.path.exists(approval) and not os.path.exists(stored):
         sequence = int(open(approval_number).read()) if os.path.exists(approval_number) else 600
         open(approval_number, "w").write(str(sequence + 1))
-        json.dump({"id":sequence,"user":{"login":"alice"},"body":open(approval).read(),"created_at":now,"updated_at":now,"issue_url":"https://api.github.com/repos/owner/repo/issues/1"}, open(stored, "w"))
+        json.dump({"id":sequence,"user":{"login":"alice"},"body":open(approval).read(),"created_at":now,"updated_at":now,"issue_url":"https://api.github.com/repos/owner/repo/issues/9"}, open(stored, "w"))
     out(published + ([json.load(open(stored))] if os.path.exists(stored) else []))
 m = re.match(r"repos/owner/repo/issues/(\\d+)/comments", ep)
 if m:
@@ -239,7 +239,7 @@ if m:
     comments = [item for item in published if item.get("issue_url") == issue_url]
     approval = os.path.join(root, "approval.txt")
     stored = os.path.join(root, "approval.json")
-    if os.path.exists(approval):
+    if number == 9 and os.path.exists(approval):
         if os.path.exists(stored):
             comment = json.load(open(stored))
         else:

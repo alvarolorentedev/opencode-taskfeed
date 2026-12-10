@@ -5,6 +5,7 @@ import { afterEach, describe, expect, it } from "vitest"
 import { approvalCommand, changesCommand } from "../../src/core/approval.js"
 import type {
   CapacityPort,
+  ConversationTarget,
   DeliveryObservation,
   DeliveryPort,
   Executor,
@@ -36,11 +37,14 @@ import type { BackendsProvider, ReadyBackends } from "../../src/runtime/backends
 import { CapacityManager } from "../../src/storage/capacity.js"
 import { ProjectStore } from "../../src/storage/jobs.js"
 import { MemoryKV, MemoryLogger } from "../helpers/memory.js"
+import { stableHash } from "../../src/util/ids.js"
 
 const repository = "owner/repo"
 const baseSHA = "a".repeat(40)
 const candidateSHA = "b".repeat(40)
 const issueNumber = 1
+const pullNumber = 9
+const pullURL = `https://github.com/${repository}/pull/${pullNumber}`
 
 const dirs: string[] = []
 afterEach(async () => {
@@ -53,6 +57,14 @@ class FakeSource implements WorkSource {
   decisions: DecisionComment[] = []
   comments = new Map<number, DecisionComment>()
   pulls = new Map<number, PullRequestInfo>()
+  locations = new Map<number, number>()
+  published: Array<ConversationTarget & { marker: string; body: string }> = []
+  commentReads: Array<{ number: number; id: number }> = []
+  addComment(number: number, comment: DecisionComment) {
+    this.decisions.push(comment)
+    this.comments.set(comment.id, comment)
+    this.locations.set(comment.id, number)
+  }
   async validate() { return { repository, defaultBranch: "main" } }
   async ensureLabels(labels: readonly string[]) { this.labels = [...labels] }
   async listReady(): Promise<{ issues: IssueSummary[]; skipped: [] }> {
@@ -68,13 +80,17 @@ class FakeSource implements WorkSource {
     }
   }
   async getIssueState(): Promise<IssueState> { return { state: "open", labels: ["agent-ready"] } }
-  async readDecisions(): Promise<readonly DecisionComment[]> { return this.decisions }
-  async getComment(_repository: string, _issueNumber: number, commentID: number) { return this.comments.get(commentID) }
+  async readDecisions(target: ConversationTarget): Promise<readonly DecisionComment[]> {
+    return this.decisions.filter((comment) => (this.locations.get(comment.id) ?? pullNumber) === target.conversationNumber)
+  }
+  async getComment(_repository: string, number: number, id: number) {
+    this.commentReads.push({ number, id })
+    return (this.locations.get(id) ?? pullNumber) === number ? this.comments.get(id) : undefined
+  }
   async applyLabels() {}
-  async upsertComment(input: { marker: string; body: string; commentID?: number }): Promise<PublishedComment> {
-    const id = input.commentID ?? 500
-    this.comments.set(id, { id, author: "taskfeed", body: input.body, createdAt: new Date().toISOString(), updatedAt: new Date().toISOString() })
-    return { commentID: id }
+  async upsertComment(input: ConversationTarget & { marker: string; body: string }): Promise<PublishedComment> {
+    this.published.push(input)
+    return { commentID: 1_000 + this.published.length }
   }
   async getDependencyIssue(_repository: string, number: number) { return { repository, number, state: "open" as const, stateReason: null, body: "" } }
   async listLinkedPullRequests(): Promise<readonly LinkedPullRequest[]> { return [] }
@@ -143,9 +159,14 @@ class FakeExecutor implements Executor {
 class FakePublisher implements Publisher {
   readonly enabled = true
   published = 0
+  constructor(private readonly source: FakeSource) {}
   async publish(input: PublicationInput) {
     this.published++
-    return { status: "published" as const, branch: input.branch, pullRequestNumber: 1, pullRequestURL: `https://github.com/${repository}/pull/1`, headSHA: input.headSHA }
+    this.source.pulls.set(pullNumber, {
+      number: pullNumber, url: pullURL, state: "open", draft: false,
+      headSHA: input.headSHA, headRef: input.branch, baseRef: "main", baseRepository: repository, headRepository: repository,
+    })
+    return { status: "published" as const, branch: input.branch, pullRequestNumber: pullNumber, pullRequestURL: pullURL, headSHA: input.headSHA }
   }
 }
 
@@ -179,7 +200,7 @@ async function harness(autonomous = false, autonomousMerge = false) {
   const source = new FakeSource()
   const workspace = new FakeWorkspace()
   const executor = new FakeExecutor()
-  const publisher = new FakePublisher()
+  const publisher = new FakePublisher(source)
   const delivery = new FakeDelivery()
   const loaded = loadedConfig(autonomous, autonomousMerge)
   const backends: ReadyBackends = {
@@ -190,13 +211,13 @@ async function harness(autonomous = false, autonomousMerge = false) {
   const capacity = new CapacityManager(2, path.join(root, "capacity"))
   const store = new ProjectStore({ kv: new MemoryKV(), projectKey: "project" })
   const clock = { now: Date.now() }
-  const engine = new TaskfeedEngine({
+  const restart = () => new TaskfeedEngine({
     projectID: "project", canonicalDirectory: "/tmp/canonical", projectKey: "project", store, capacity,
     leader: { async isLeader() { return true }, async heartbeat() { return true } },
     provider, logger: new MemoryLogger(), decisionPollMs: 0, now: () => clock.now,
   })
   const advance = (ms: number) => { clock.now += ms }
-  return { engine, source, workspace, executor, publisher, delivery, store, capacity, loaded, advance }
+  return { engine: restart(), restart, source, workspace, executor, publisher, delivery, store, capacity, loaded, advance }
 }
 
 async function waitFor(
@@ -248,7 +269,7 @@ async function seedRunningRework(h: Awaited<ReturnType<typeof harness>>) {
     executionRef: { mode: "agent", runID: "run_rework", startedAt: Date.now() },
     gate: {
       id: "gate_rework", createdAt: 1, revision: 1, commitSHA: candidateSHA, remoteHeadSHA: candidateSHA,
-      pullRequestNumber: 1, pullRequestURL: `https://github.com/${repository}/pull/1`, status: "changes_requested",
+      pullRequestNumber: pullNumber, pullRequestURL: pullURL, status: "changes_requested",
     },
     pendingDecision: null,
     reworkDecision: {
@@ -263,10 +284,118 @@ async function seedRunningRework(h: Awaited<ReturnType<typeof harness>>) {
 }
 
 describe("v0.8 lifecycle", () => {
+  it("uses the PR for controls and review, ignoring issue decisions and unrelated PRs", async () => {
+    const h = await harness()
+    const running = await waitFor(h, (job) => job.status === "running")
+    h.source.listReady = async () => ({ issues: [], skipped: [] })
+    expect(h.source.published).toEqual([])
+    h.workspace.head = candidateSHA
+    h.executor.state = { state: "completed", summary: "Implemented", evidence: [{ kind: "command", value: "tests passed" }] }
+    const waiting = await waitFor(h, (job) => job.status === "awaiting_approval")
+    const gate = waiting.gate!
+    const at = new Date(gate.createdAt + 1_000).toISOString()
+    const comment = (number: number, id: number, body: string, author = "alice") => {
+      h.source.addComment(number, { id, author, body, createdAt: at, updatedAt: at })
+    }
+    expect(h.source.published).toEqual([
+      expect.objectContaining({ conversationNumber: pullNumber, marker: expect.stringContaining("taskfeed:gate"), body: expect.stringContaining("tests passed") }),
+    ])
+
+    const approve = approvalCommand(gate.id, gate.revision)
+    comment(issueNumber, 601, approve)
+    comment(pullNumber + 1, 602, approve)
+    comment(pullNumber, 603, approve, "mallory")
+    comment(pullNumber, 604, "Looks good to me!")
+    comment(pullNumber + 1, 605, "/taskfeed cancel")
+    comment(pullNumber, 606, "/taskfeed cancel", "mallory")
+    for (const [index, command] of ["status", "recover", "resume", "retry"].entries()) {
+      comment(pullNumber, 607 + index, `/taskfeed ${command}`)
+    }
+    h.advance(6_000)
+    await h.engine.tick()
+    expect((await h.store.get(running.jobID))?.status).toBe("awaiting_approval")
+    const controls = await h.store.controls()
+    expect(controls.map((control) => [control.action, control.status])).toEqual([
+      ["cancel", "refused"], ["status", "succeeded"], ["recover", "refused"], ["resume_job", "succeeded"], ["retry", "refused"],
+    ])
+    expect(controls.every((control) => control.remote?.kind === "comment" && control.remote.conversationNumber === pullNumber)).toBe(true)
+    expect(h.source.published.every((notice) => notice.conversationNumber === pullNumber)).toBe(true)
+    const replies = h.source.published.length
+    h.advance(6_000)
+    await h.restart().tick()
+    expect(h.source.published).toHaveLength(replies)
+
+    comment(pullNumber, 611, "/taskfeed cancel")
+    h.advance(6_000)
+    await h.engine.tick()
+    expect((await h.store.get(running.jobID))?.status).toBe("cancelled")
+    expect(h.source.published.at(-1)).toMatchObject({ conversationNumber: pullNumber, body: expect.stringContaining("cancel succeeded") })
+    expect(h.executor.starts).toBe(1)
+  })
+
+  it("replaces an open issue gate for the same candidate and rejects its old commands after restart", async () => {
+    const h = await harness()
+    await waitFor(h, (job) => job.status === "running")
+    h.workspace.head = candidateSHA
+    h.executor.state = { state: "completed", summary: "Implemented", evidence: [] }
+    const waiting = await waitFor(h, (job) => job.status === "awaiting_approval")
+    const legacy = { ...waiting.gate!, id: "legacy_gate", commentID: 901, commentConversationNumber: undefined }
+    await h.store.mutate(waiting.jobID, (job) => ({ ...job, gate: legacy }))
+    h.source.published = []
+    const at = new Date(legacy.createdAt + 1_000).toISOString()
+    const body = approvalCommand(legacy.id, legacy.revision)
+    h.source.addComment(issueNumber, { id: 700, author: "alice", body, createdAt: at, updatedAt: at })
+    h.source.addComment(pullNumber, { id: 701, author: "alice", body, createdAt: at, updatedAt: at })
+    h.advance(6_000)
+    await h.restart().tick()
+    const updated = (await h.store.get(waiting.jobID))!
+    expect(updated.status).toBe("awaiting_approval")
+    expect(updated.gate).toMatchObject({ revision: legacy.revision + 1, commitSHA: candidateSHA, commentConversationNumber: pullNumber })
+    expect(updated.gate?.id).not.toBe(legacy.id)
+    expect(h.source.published).toHaveLength(1)
+    expect(h.source.published[0]).toMatchObject({ conversationNumber: pullNumber, body: expect.stringContaining(approvalCommand(updated.gate!.id, updated.gate!.revision)) })
+
+    const decidedAt = new Date(updated.gate!.createdAt + 1_000).toISOString()
+    h.source.addComment(pullNumber, { id: 702, author: "alice", body: approvalCommand(updated.gate!.id, updated.gate!.revision), createdAt: decidedAt, updatedAt: decidedAt })
+    h.advance(6_000)
+    await h.restart().tick()
+    expect((await h.store.get(waiting.jobID))?.gate).toMatchObject({ status: "approved", decisionCommentID: 702, decisionCommentConversationNumber: pullNumber })
+    expect(h.source.published.filter((notice) => notice.marker.includes("taskfeed:gate"))).toHaveLength(1)
+    expect(h.publisher.published).toBe(1)
+  })
+
+  it("recovers feedback already admitted on the original issue after restart", async () => {
+    const h = await harness()
+    await waitFor(h, (job) => job.status === "running")
+    h.workspace.head = candidateSHA
+    h.executor.state = { state: "completed", summary: "Implemented", evidence: [] }
+    const waiting = await waitFor(h, (job) => job.status === "awaiting_approval")
+    const gate = { ...waiting.gate!, commentConversationNumber: undefined, status: "changes_requested" as const }
+    const body = changesCommand(gate.id, gate.revision)
+    const at = new Date(gate.createdAt + 1_000).toISOString()
+    h.source.addComment(issueNumber, { id: 703, author: "alice", body, createdAt: at, updatedAt: at })
+    await h.store.mutate(waiting.jobID, (job) => ({
+      ...job,
+      gate,
+      pendingDecision: {
+        source: "human", kind: "changes_requested", feedback: "Preserve the existing feedback",
+        gateID: gate.id, gateRevision: gate.revision, commentID: 703, receivedAt: gate.createdAt + 1_000,
+        commentAuthor: "alice", commentBodyHash: stableHash(body, 64), reviewedSHA: candidateSHA,
+      },
+    }))
+    h.executor.state = { state: "running" }
+    h.advance(6_000)
+    await h.restart().tick()
+    expect(h.source.commentReads).toContainEqual({ number: issueNumber, id: 703 })
+    expect(h.source.commentReads).not.toContainEqual({ number: pullNumber, id: 703 })
+    expect((await h.store.get(waiting.jobID))?.reworkDecision?.feedback).toBe("Preserve the existing feedback")
+    expect(h.executor.continues).toBe(1)
+  })
+
   it("runs discover → publish → human approval → manual merge → complete", async () => {
     const h = await harness()
-    h.source.pulls.set(1, {
-      number: 1, url: `https://github.com/${repository}/pull/1`, state: "open", draft: false,
+    h.source.pulls.set(pullNumber, {
+      number: pullNumber, url: pullURL, state: "open", draft: false,
       headSHA: candidateSHA, headRef: "taskfeed/issue-1", baseRef: "main", baseRepository: repository, headRepository: repository,
     })
     let job = await waitFor(h, (candidate) => candidate.status === "running")
@@ -276,7 +405,7 @@ describe("v0.8 lifecycle", () => {
     expect(h.executor.starts).toBe(1)
     expect(h.publisher.published).toBe(1)
     expect(job.gate?.status).toBe("open")
-    expect(job.publication?.pullRequestNumber).toBe(1)
+    expect(job.publication?.pullRequestNumber).toBe(pullNumber)
 
     const gate = job.gate!
     const at = new Date(gate.createdAt + 1_000).toISOString()
@@ -370,8 +499,8 @@ describe("v0.8 lifecycle", () => {
 
   it("integrates and merges an approved candidate under autonomous delivery", async () => {
     const h = await harness(false, true)
-    h.source.pulls.set(1, {
-      number: 1, url: `https://github.com/${repository}/pull/1`, state: "open", draft: false,
+    h.source.pulls.set(pullNumber, {
+      number: pullNumber, url: pullURL, state: "open", draft: false,
       headSHA: candidateSHA, headRef: "taskfeed/issue-1", baseRef: "main", baseRepository: repository, headRepository: repository,
     })
     let job = await waitFor(h, (candidate) => candidate.status === "running")
@@ -395,8 +524,8 @@ describe("v0.8 lifecycle", () => {
 
   it("uses the integration agent for autonomous approval and keeps the merge manual", async () => {
     const h = await harness(true)
-    h.source.pulls.set(1, {
-      number: 1, url: `https://github.com/${repository}/pull/1`, state: "open", draft: false,
+    h.source.pulls.set(pullNumber, {
+      number: pullNumber, url: pullURL, state: "open", draft: false,
       headSHA: candidateSHA, headRef: "taskfeed/issue-1", baseRef: "main", baseRepository: repository, headRepository: repository,
     })
     let job = await waitFor(h, (candidate) => candidate.status === "running")
@@ -440,8 +569,8 @@ describe("v0.8 lifecycle", () => {
 
   it("resolves the integration agent at delivery rather than execution admission", async () => {
     const h = await harness(true)
-    h.source.pulls.set(1, {
-      number: 1, url: `https://github.com/${repository}/pull/1`, state: "open", draft: false,
+    h.source.pulls.set(pullNumber, {
+      number: pullNumber, url: pullURL, state: "open", draft: false,
       headSHA: candidateSHA, headRef: "taskfeed/issue-1", baseRef: "main", baseRepository: repository, headRepository: repository,
     })
     await waitFor(h, (candidate) => candidate.status === "running")
@@ -592,8 +721,8 @@ describe("v0.8 lifecycle", () => {
 
   it("reworks with the pinned context after configuration changes", async () => {
     const h = await harness()
-    h.source.pulls.set(1, {
-      number: 1, url: `https://github.com/${repository}/pull/1`, state: "open", draft: false,
+    h.source.pulls.set(pullNumber, {
+      number: pullNumber, url: pullURL, state: "open", draft: false,
       headSHA: candidateSHA, headRef: "taskfeed/issue-1", baseRef: "main", baseRepository: repository, headRepository: repository,
     })
     await waitFor(h, (candidate) => candidate.status === "running")
@@ -615,5 +744,97 @@ describe("v0.8 lifecycle", () => {
     job = await waitFor(h, (candidate) => h.executor.continues === 1 && candidate.status === "running")
     expect(h.executor.validated.at(-1)?.expected).toEqual(pinned)
     expect((await h.store.get(job.jobID))?.executionContext).toEqual(pinned)
+  })
+
+  it("reopens review after a no-change continuation instead of retaining capacity", async () => {
+    const h = await harness()
+    const seeded = await seedRunningRework(h)
+    h.workspace.head = candidateSHA
+    h.source.pulls.set(pullNumber, {
+      number: pullNumber, url: pullURL, state: "open", draft: false,
+      headSHA: candidateSHA, headRef: "taskfeed/issue-8", baseRef: "main", baseRepository: repository, headRepository: repository,
+    })
+    await h.store.mutate(seeded.jobID, (current) => ({
+      ...current,
+      gate: current.gate ? { ...current.gate, commentID: 900 } : null,
+    }))
+    const evidence = [{ kind: "command" as const, value: "focused validation => passed" }]
+    h.executor.state = { state: "completed", summary: "Validation only", evidence, noChanges: true }
+
+    h.advance(6_000)
+    await h.engine.tick()
+
+    const job = (await h.store.get(seeded.jobID))!
+    expect(job.status).toBe("awaiting_approval")
+    expect(job.capacity).toBeNull()
+    expect((await h.capacity.snapshot()).used).toBe(0)
+    expect(job.gate?.id).not.toBe("gate_rework")
+    expect(job.gate?.status).toBe("open")
+    expect(job.gate?.commitSHA).toBe(candidateSHA)
+    expect(job.gate?.remoteHeadSHA).toBe(candidateSHA)
+    expect(job.gate?.pullRequestNumber).toBe(pullNumber)
+    expect(job.gate?.evidence).toEqual(evidence)
+    expect(job.gate?.commentID).not.toBe(900)
+    expect(job.publication?.pullRequestNumber).toBe(pullNumber)
+    expect(job.workspace).toEqual(seeded.workspace)
+    expect(job.reworkDecision).toBeUndefined()
+    expect(h.executor.continues).toBe(0)
+    expect(h.executor.starts).toBe(0)
+  })
+
+  it("returns an approved no-change execution to delivery without losing its gate", async () => {
+    const h = await harness()
+    const seeded = await seedRunningRework(h)
+    h.workspace.head = candidateSHA
+    h.source.pulls.set(pullNumber, {
+      number: pullNumber, url: pullURL, state: "open", draft: false,
+      headSHA: candidateSHA, headRef: "taskfeed/issue-8", baseRef: "main", baseRepository: repository, headRepository: repository,
+    })
+    await h.store.mutate(seeded.jobID, (current) => ({
+      ...current,
+      gate: current.gate ? { ...current.gate, status: "approved" } : null,
+    }))
+    h.executor.state = { state: "completed", summary: "Validation only", evidence: [], noChanges: true }
+
+    h.advance(6_000)
+    await h.engine.tick()
+
+    const job = (await h.store.get(seeded.jobID))!
+    expect(job.status).toBe("awaiting_approval")
+    expect(job.capacity).toBeNull()
+    expect(job.gate?.id).toBe("gate_rework")
+    expect(job.gate?.status).toBe("approved")
+  })
+
+  it("recovers a saved no-change continuation without rerunning it", async () => {
+    const h = await harness()
+    const seeded = await seedRunningRework(h)
+    h.workspace.head = candidateSHA
+    h.source.pulls.set(pullNumber, {
+      number: pullNumber, url: pullURL, state: "open", draft: false,
+      headSHA: candidateSHA, headRef: "taskfeed/issue-8", baseRef: "main", baseRepository: repository, headRepository: repository,
+    })
+    h.executor.state = { state: "running" }
+    h.advance(6_000)
+    await h.engine.tick()
+    await h.store.mutate(seeded.jobID, (current) => ({
+      ...current,
+      completion: {
+        noChanges: true,
+        summary: "Validation only",
+        evidence: [{ kind: "command", value: "focused validation => passed" }],
+        headSHA: candidateSHA,
+      },
+    }))
+
+    await h.engine.recover(seeded.jobID)
+
+    const job = (await h.store.get(seeded.jobID))!
+    expect(job.status).toBe("awaiting_approval")
+    expect(job.capacity).toBeNull()
+    expect(job.gate?.status).toBe("open")
+    expect(job.gate?.evidence).toEqual([{ kind: "command", value: "focused validation => passed" }])
+    expect(h.executor.continues).toBe(0)
+    expect(h.executor.starts).toBe(0)
   })
 })

@@ -50,10 +50,10 @@ import { verifyJobInactive as verifyRemovalInactive, type RemovalVerification } 
 import { processJobControls, Refusal } from "./job-controls.js"
 import { GitHubJobControls } from "./github-job-controls.js"
 import { buildMaintenanceReport, buildResetPreflight } from "./maintenance.js"
-import { currentArtifact, matchesReviewPull, type ArtifactState } from "./review-artifacts.js"
+import { currentArtifact, jobConversation, matchesReviewPull, verifyConversation, type ArtifactState } from "./review-artifacts.js"
 import { createJob, isTerminal, labelPlan, taskKeyFor, toJobView, transition } from "../core/state.js"
 import { compareByPriority, parsePriority, priorityConflictWarning } from "../core/priority.js"
-import { DecisionError, parseApprovalComment, validateDecision, type ParsedCommand } from "../core/approval.js"
+import { DecisionError, parseApprovalComment, validateDecision } from "../core/approval.js"
 import {
   blockerComment,
   blockerDetails,
@@ -298,9 +298,6 @@ export class TaskfeedEngine {
           }
           if (isTerminal(job.status)) {
             await this.releaseCapacity(job)
-            if (this.remoteAvailable() && (job.status === "completed" || (job.externalOutcome !== undefined && job.externalOutcome.kind !== "missing")) && job.resultCommentID === undefined) {
-              await this.publishResult(job, loaded.backends, job.externalOutcome?.message ?? job.gate?.summary ?? job.completion?.summary ?? "Execution completed", job.gate?.evidence ?? job.completion?.evidence ?? [])
-            }
             return
           }
           if (job.status === "awaiting_approval" || job.status === "integrating" ||
@@ -361,6 +358,7 @@ export class TaskfeedEngine {
             config.scheduler.poll_interval_seconds * 1_000,
           ))
           await this.isolateJob(job, () => this.publishBlocker(job, loaded.backends))
+          await this.isolateJob(job, () => this.publishResult(job, loaded.backends))
           try {
             await this.syncLabels(job, loaded.backends)
           } catch (error) {
@@ -385,9 +383,12 @@ export class TaskfeedEngine {
       const beforeDecisionStates = jobs.map((job) => ({ jobID: job.jobID, status: job.status }))
       for (const job of jobs) {
         if (pendingRemoval.has(job.jobID)) continue
-        const approval = job.deliveryPolicy?.approval ?? config.approvals.mode
-        if (this.remoteAvailable() && job.task.repository === loaded.backends.config.repository && job.status === "awaiting_approval" && job.gate?.status === "open" && approval === "human") {
-          await this.isolateJob(job, () => this.pollDecisions(job, loaded.backends))
+        if (this.remoteAvailable() && job.task.repository === loaded.backends.config.repository && job.status === "awaiting_approval" &&
+            job.gate?.status === "open" && this.effectivePolicy(job, loaded.backends).approval === "human") {
+          await this.isolateJob(job, async () => {
+            if (await this.publishGate(job, loaded.backends)) return
+            await this.pollDecisions(job, loaded.backends)
+          })
         }
       }
       if ((!enabled || settings.paused || !this.prepared) && this.remoteAvailable()) await this.githubControls.processRemoteControls(loaded.backends)
@@ -941,7 +942,7 @@ export class TaskfeedEngine {
         reason: current.pendingDecision?.feedback ?? current.blocker?.message ?? current.recovery?.reason ?? `Previous execution was ${current.status}`,
       } : undefined,
       externalOutcome: undefined,
-      ...(current.externalOutcome !== undefined ? { resultCommentID: undefined } : {}),
+      ...(current.externalOutcome !== undefined ? { resultCommentID: undefined, resultCommentHash: undefined } : {}),
       ...(overLimit ? { extraAttemptsUsed: current.extraAttemptsUsed + 1 } : {}),
     }))
   }
@@ -2731,10 +2732,6 @@ export class TaskfeedEngine {
           }))
         }
         await this.handleSuccessfulCompletion(job, observation, backend)
-        const completed = await this.options.store.get(job.jobID)
-        if (completed?.status === "completed") {
-          await this.publishResult(completed, backend, completed.completion?.summary ?? "Execution completed", completed.completion?.evidence ?? [])
-        }
         return
       }
       case "cancelled": {
@@ -2878,11 +2875,13 @@ export class TaskfeedEngine {
       }
       if (observation.noChanges) {
         const obligation = Boolean(job.publication || job.gate || job.candidateHistory?.length || job.pendingDecision || job.integration)
-        if (candidate || obligation) {
-          if (obligation) {
-            await this.reconcileDelivery(job, backend, true)
-            return
-          }
+        if (!candidate && !obligation) {
+          await this.settle(job, "completed", "Execution completed with no implementation changes", {
+            blocker: null, lastError: undefined, gate: null, pendingDecision: null, waiting: undefined,
+          })
+          return
+        }
+        if (!obligation) {
           await this.blockForPublication(job, {
             code: "no_change_with_candidate",
             message: "The provider reported no changes but the worktree contains a commit",
@@ -2890,9 +2889,28 @@ export class TaskfeedEngine {
           }, { status: "local_only", branch: workspace.branch, headSHA: candidate }, backend)
           return
         }
-        await this.settle(job, "completed", "Execution completed with no implementation changes", {
-          blocker: null, lastError: undefined, gate: null, pendingDecision: null, waiting: undefined,
-        })
+        const candidateSHA = candidate ?? job.gate?.commitSHA ?? job.gate?.remoteHeadSHA ?? job.publication?.headSHA
+        if (!candidateSHA) {
+          await this.blockForPublication(job, {
+            code: "workspace_missing",
+            message: "The completed execution has no candidate to review",
+            action: "Restore the assigned branch or adopt the existing candidate explicitly.",
+          }, job.publication ?? { status: "failed", branch: workspace.branch }, backend)
+          return
+        }
+        if (head !== undefined && head !== candidateSHA) {
+          await this.blockForPublication(job, {
+            code: "publication_head_changed",
+            message: "The assigned branch no longer contains the candidate under review",
+            action: "Restore the reviewed commit in the assigned worktree or adopt the exact replacement before continuing.",
+          }, job.publication ?? { status: "failed", reason: "candidate_changed", branch: workspace.branch, headSHA: candidateSHA }, backend)
+          return
+        }
+        if (this.integrationActive(job)) {
+          await this.reconcileDelivery(job, backend, true)
+          return
+        }
+        await this.settleReviewAfterNoChange(job, backend, candidateSHA)
         return
       }
       if (!candidate) {
@@ -2917,22 +2935,12 @@ export class TaskfeedEngine {
       }, { status: "failed", branch: workspace.branch, retryable: true }, backend)
       return
     }
-    try {
-      if (await this.reconcileExternalState(job, backend)) return
-    } catch (error) {
-      this.rememberRemoteDeferral(error)
-      const deferredUntil = error instanceof GitHubError && error.retryable ? error.retryAt : undefined
-      await this.blockForPublication(job, {
-        code: deferredUntil === undefined ? "external_state_unavailable" : "external_state_deferred",
-        message: `GitHub state could not be verified before publication: ${errorMessage(error)}`,
-        action: "Continue with the saved commit when GitHub is available.",
-      }, { status: "failed", error: errorMessage(error), retryable: error instanceof GitHubError && error.retryable }, backend, deferredUntil)
-      return
-    }
+    if (await this.verifyExternalStateBeforeDelivery(job, backend)) return
     if (!(await this.options.leader.isLeader())) return
-    const existing = job.publication?.pullRequestNumber !== undefined &&
-      job.publication.pullRequestURL !== undefined && job.publication.headSHA !== undefined
-      ? { number: job.publication.pullRequestNumber, url: job.publication.pullRequestURL, headSHA: job.publication.headSHA }
+    const conversation = jobConversation(job)
+    const publishedHead = job.gate?.remoteHeadSHA ?? job.publication?.headSHA
+    const existing = conversation.pullRequestURL && publishedHead
+      ? { number: conversation.conversationNumber, url: conversation.pullRequestURL, headSHA: publishedHead }
       : undefined
     const publication = await backend.publisher.publish({
       jobID: job.jobID,
@@ -2977,7 +2985,6 @@ export class TaskfeedEngine {
       )
       return
     }
-    const policy = job.deliveryPolicy ?? this.captureDeliveryPolicy(backend)
     const gate = this.gateForFinalReview(job, {
       headSHA: candidate,
       remoteHeadSHA: publication.headSHA,
@@ -2986,19 +2993,115 @@ export class TaskfeedEngine {
       summary: job.completion?.summary ?? "",
       evidence: job.completion?.evidence ?? [],
     })
-    await this.settle(job, "awaiting_approval", "Review artifact published", {
-      gate,
+    await this.finishReview(job, backend, { gate, publication, message: "Review artifact published" })
+  }
+
+  /**
+   * A review continuation may legitimately finish without touching the code
+   * (validation-only feedback). Its gate was consumed, so reopen review for the
+   * same candidate instead of leaving the job running with capacity reserved.
+   */
+  private async settleReviewAfterNoChange(job: Job, backend: ReadyBackends, candidateSHA: string): Promise<void> {
+    if (await this.verifyExternalStateBeforeDelivery(job, backend)) return
+    const gate = job.gate
+    if (!gate) {
+      await this.blockForPublication(job, {
+        code: "delivery_unavailable",
+        message: "The completed execution has no review gate to refresh",
+        action: "Publish the existing candidate or reset the saved delivery explicitly.",
+      }, job.publication ?? { status: "failed", branch: job.workspace?.branch, headSHA: candidateSHA }, backend)
+      return
+    }
+    let artifact: ArtifactState
+    try {
+      artifact = await currentArtifact(job, gate, backend)
+    } catch (error) {
+      if (error instanceof DecisionError && error.code === "artifact_changed") {
+        await this.invalidateReviewGate(job, gate, error.message, backend)
+      } else if (error instanceof DecisionError) {
+        await this.blockForPublication(job, {
+          code: "delivery_unavailable",
+          message: error.message,
+          action: "Restore the pull request association before requesting review.",
+        }, job.publication ?? { status: "failed", branch: job.workspace?.branch, headSHA: candidateSHA }, backend)
+      } else {
+        this.addWarning(`Could not verify the review artifact on #${job.task.issueNumber}: ${errorMessage(error)}`)
+      }
+      return
+    }
+    if (artifact.pull.headSHA !== candidateSHA) {
+      await this.blockForPublication(job, {
+        code: "publication_head_changed",
+        message: `The assigned candidate ${candidateSHA} does not match pull request #${artifact.pull.number} at ${artifact.pull.headSHA}`,
+        action: "Adopt the exact pull request commit or restore the assigned branch before requesting review.",
+      }, job.publication ?? { status: "failed", branch: job.workspace?.branch, headSHA: candidateSHA }, backend)
+      return
+    }
+    const publication = {
+      ...(job.publication ?? { status: "published" as const }),
+      ...(job.publication?.branch === undefined && job.workspace ? { branch: job.workspace.branch } : {}),
+      ...(job.publication?.baseBranch === undefined && job.workspace?.baseBranch ? { baseBranch: job.workspace.baseBranch } : {}),
+      pullRequestNumber: artifact.pull.number,
+      pullRequestURL: artifact.pull.url,
+      headSHA: artifact.pull.headSHA,
+    }
+    const gateNext = gate.status === "changes_requested" || gate.status === "stale"
+      ? this.gateForFinalReview(job, {
+          headSHA: candidateSHA,
+          remoteHeadSHA: artifact.pull.headSHA,
+          pullRequestURL: artifact.pull.url,
+          pullRequestNumber: artifact.pull.number,
+          summary: job.completion?.summary ?? "",
+          evidence: job.completion?.evidence ?? [],
+        })
+      : gate
+    await this.finishReview(job, backend, {
+      gate: gateNext,
       publication,
+      message: gate.status === "changes_requested" || gate.status === "stale"
+        ? "Review continuation completed without changes"
+        : "Completed execution returned to its review",
+    })
+  }
+
+  private async finishReview(
+    job: Job,
+    backend: ReadyBackends,
+    input: { gate: Gate; publication: NonNullable<Job["publication"]>; message: string },
+  ): Promise<void> {
+    const policy = job.deliveryPolicy ?? this.captureDeliveryPolicy(backend)
+    const settled = await this.settle(job, "awaiting_approval", input.message, {
+      gate: input.gate,
+      publication: input.publication,
       deliveryPolicy: policy,
       pendingDecision: null,
       blocker: null,
       waiting: undefined,
       lastError: undefined,
     })
-    const awaiting = await this.options.store.get(job.jobID)
-    if (awaiting?.status === "awaiting_approval") {
-      if (policy.approval === "human") await this.publishGate(awaiting, backend)
-      await this.syncLabels(awaiting, backend)
+    if (!settled) return
+    const awaiting = await this.options.store.mutate(job.jobID, (current) =>
+      current.status === "awaiting_approval" && current.reworkDecision
+        ? { ...current, reworkDecision: undefined, updatedAt: this.now() }
+        : current,
+    )
+    if (awaiting.status !== "awaiting_approval") return
+    if (policy.approval === "human") await this.publishGate(awaiting, backend)
+    await this.syncLabels(awaiting, backend)
+  }
+
+  private async verifyExternalStateBeforeDelivery(job: Job, backend: ReadyBackends): Promise<boolean> {
+    try {
+      return await this.reconcileExternalState(job, backend)
+    } catch (error) {
+      this.rememberRemoteDeferral(error)
+      const deferredUntil = error instanceof GitHubError && error.retryable ? error.retryAt : undefined
+      await this.blockForPublication(job, {
+        code: deferredUntil === undefined ? "external_state_unavailable" : "external_state_deferred",
+        message: `GitHub state could not be verified before publication: ${errorMessage(error)}`,
+        action: "Continue with the saved commit when GitHub is available.",
+      }, { status: "failed", error: errorMessage(error), retryable: error instanceof GitHubError && error.retryable }, backend, deferredUntil)
+      return true
     }
   }
 
@@ -3035,6 +3138,10 @@ export class TaskfeedEngine {
   private async reconcileDelivery(job: Job, backend: ReadyBackends, enabled: boolean): Promise<void> {
     if (this.integrationActive(job)) {
       await this.observeAgentRun(job, backend)
+      return
+    }
+    if (job.status === "awaiting_approval" && job.pendingDecision) {
+      await this.resumePendingDecision(job, backend)
       return
     }
     if (!this.remoteAvailable() || !backend.delivery || !job.workspace || !job.gate || !job.publication) return
@@ -3674,6 +3781,7 @@ export class TaskfeedEngine {
       remoteHeadSHA: input.remoteHeadSHA,
       pullRequestNumber: input.pullRequestNumber,
       pullRequestURL: input.pullRequestURL,
+      commentConversationNumber: input.pullRequestNumber,
       summary: input.summary,
       evidence: [...input.evidence],
       status: "open",
@@ -3758,17 +3866,41 @@ export class TaskfeedEngine {
     if (blocked) await this.syncLabels(blocked, backend)
   }
 
-  private async publishGate(job: Job, backend: ReadyBackends, force = false): Promise<void> {
-    if (!this.remoteAvailable() || !(await this.options.leader.isLeader())) return
-    const gate = job.gate
-    if (!gate || gate.status !== "open" || !gate.pullRequestURL) return
-    const failure = gate.noticeFailure
-    if (!force && failure && (failure.retryAt === undefined || failure.retryAt > this.now())) return
-    if (gate.commentID !== undefined && !force && !failure) return
+  private async publishGate(job: Job, backend: ReadyBackends, force = false): Promise<boolean> {
+    let gate = job.gate
+    if (!this.remoteAvailable() || job.status !== "awaiting_approval" || job.pendingDecision ||
+        !gate || gate.status !== "open" || !(await this.options.leader.isLeader())) return false
+    const target = jobConversation(job)
+    if (!target.pullRequestURL || target.conversationNumber !== gate.pullRequestNumber) return false
+    const relocate = gate.commentConversationNumber !== target.conversationNumber
+    const failure = relocate ? undefined : gate.noticeFailure
+    if (!force && failure && (failure.retryAt === undefined || failure.retryAt > this.now())) return false
+    if (!relocate && gate.commentID !== undefined && !force && !failure) return false
     try {
+      if (relocate) {
+        const previous = gate
+        const replacement: Gate = {
+          ...gate,
+          id: this.gateID(job, `conversation:${gate.id}:${target.conversationNumber}`),
+          revision: gate.revision + 1,
+          createdAt: this.now(),
+          commentID: undefined,
+          commentConversationNumber: target.conversationNumber,
+          noticeFailure: undefined,
+        }
+        const current = await this.options.store.mutate(job.jobID, (value) =>
+          value.status === "awaiting_approval" && !value.pendingDecision &&
+          value.gate?.id === previous.id && value.gate.status === "open"
+            ? { ...value, gate: replacement, updatedAt: this.now() }
+            : value,
+        )
+        if (current.gate?.id !== replacement.id || current.gate.status !== "open") return true
+        gate = current.gate
+      }
+      await currentArtifact(job, gate, backend)
+      if (!(await this.options.leader.isLeader())) return true
       const published = await backend.source.upsertComment({
-        repository: job.task.repository,
-        issueNumber: job.task.issueNumber,
+        ...target,
         marker: gateMarker(gate.id),
         body: gateComment({
           job,
@@ -3776,36 +3908,44 @@ export class TaskfeedEngine {
           summary: gate.summary ?? "No summary supplied.",
           evidence: gate.evidence ?? [],
         }),
-        ...(gate.commentID === undefined ? {} : { commentID: gate.commentID }),
       })
+      const notice = gate
       await this.options.store.mutate(job.jobID, (current) => ({
         ...current,
-        gate: current.gate?.id === gate.id && current.gate.revision === gate.revision
+        gate: current.gate?.id === notice.id && current.gate.revision === notice.revision
           ? { ...current.gate, commentID: published.commentID, noticeFailure: undefined }
           : current.gate,
         updatedAt: this.now(),
       }))
     } catch (error) {
+      if (error instanceof DecisionError && error.code === "artifact_changed") {
+        await this.invalidateReviewGate(job, gate, error.message, backend)
+        return true
+      }
       this.rememberRemoteDeferral(error)
       const attempts = (failure?.attempts ?? 0) + 1
       const message = redact(errorMessage(error))
       const retryAt = error instanceof GitHubError && error.retryAt !== undefined
         ? error.retryAt
         : this.deliveryRetryAt(job.jobID, attempts, error instanceof GitHubError && error.retryable)
+      const notice = gate
       await this.options.store.mutate(job.jobID, (current) => ({
         ...current,
-        gate: current.gate?.id === gate.id && current.gate.revision === gate.revision
+        gate: current.gate?.id === notice.id && current.gate.revision === notice.revision
           ? { ...current.gate, noticeFailure: { attempts, error: message, retryAt } }
           : current.gate,
       }))
       this.addWarning(`Could not publish approval request for #${job.task.issueNumber}: ${message}`)
     }
+    return true
   }
 
   private async pollDecisions(job: Job, backend: ReadyBackends): Promise<void> {
     if (!this.remoteAvailable() || !(await this.options.leader.isLeader())) return
     const gate = job.gate
-    if (!gate || gate.status !== "open" || gate.commentID === undefined) return
+    if (job.pendingDecision || !gate || gate.status !== "open" || gate.commentID === undefined) return
+    const target = jobConversation(job)
+    if (!target.pullRequestURL || gate.commentConversationNumber !== target.conversationNumber) return
     if (this.approvalReadsThisTick.has(job.jobID)) return
     const now = this.now()
     const last = this.decisionPollAt.get(job.jobID) ?? 0
@@ -3815,36 +3955,30 @@ export class TaskfeedEngine {
     this.approvalReadsThisTick.add(job.jobID)
     let comments: readonly DecisionComment[]
     try {
-      comments = await backend.source.readDecisions(job, "approval")
+      comments = await backend.source.readDecisions({ ...target, since: gate.createdAt }, "approval")
     } catch (error) {
       this.addWarning(`Could not read approval comments: ${errorMessage(error)}`)
       return
     }
-    if (comments.length === 0) return
-    let artifact: ArtifactState
-    try {
-      artifact = await currentArtifact(job, gate, backend)
-    } catch (error) {
-      if (error instanceof DecisionError && error.code === "artifact_changed") {
-        await this.invalidateReviewGate(job, gate, error.message, backend)
-      } else {
-        this.addWarning(`Could not verify the review artifact on #${job.task.issueNumber}: ${errorMessage(error)}`)
-      }
-      return
-    }
+    const authorizedUsers = backend.config.config.approvals.authorized_users.map((user) => user.toLowerCase())
     for (const comment of comments) {
       try {
+        const command = parseApprovalComment(comment)
+        if (!command || command.gateID !== gate.id || command.revision !== gate.revision ||
+            comment.createdAt !== comment.updatedAt || !authorizedUsers.includes(comment.author.toLowerCase())) continue
+        const live = await backend.source.getComment(target.repository, target.conversationNumber, comment.id)
+        if (!live || live.createdAt !== comment.createdAt || live.updatedAt !== comment.updatedAt ||
+            live.author !== comment.author || live.body !== comment.body) {
+          throw new DecisionError("edited", "The decision comment changed or was deleted during validation.")
+        }
+        const artifact = await currentArtifact(job, gate, backend)
         const validated = validateDecision({
           job,
           gate,
-          comment,
-          authorizedUsers: backend.config.config.approvals.authorized_users,
+          comment: live,
+          authorizedUsers,
           currentPullRequest: artifact.pull,
         })
-        const live = await backend.source.getComment(job.task.repository, job.task.issueNumber, comment.id)
-        if (!live || live.createdAt !== live.updatedAt || live.author !== comment.author || live.body !== comment.body) {
-          throw new DecisionError("edited", "The decision comment changed or was deleted during validation.")
-        }
         if (!(await this.options.leader.isLeader())) return
         this.lastMeaningfulActivityAt = now
         const decidedGate: Gate = {
@@ -3853,6 +3987,7 @@ export class TaskfeedEngine {
           decidedBy: comment.author,
           decidedAt: now,
           decisionCommentID: comment.id,
+          decisionCommentConversationNumber: target.conversationNumber,
           decisionCommentUpdatedAt: comment.updatedAt,
         }
         if (validated.decision.kind === "approved") {
@@ -3873,6 +4008,7 @@ export class TaskfeedEngine {
             gateID: gate.id,
             gateRevision: gate.revision,
             commentID: comment.id,
+            commentConversationNumber: target.conversationNumber,
             receivedAt: now,
             commentAuthor: comment.author,
             commentBodyHash: stableHash(comment.body, 64),
@@ -3955,34 +4091,30 @@ export class TaskfeedEngine {
       return
     }
     if (!this.retryAllowed(this.executionRetry, job.jobID)) return
-    if (decision.source === "agent") {
-      await this.admitRework(job, backend)
-      return
-    }
-    if (!this.remoteAvailable()) return
-    if (!job.workspace || !decision.commentID) {
+    if (decision.source === "human" && !this.remoteAvailable()) return
+    if (!job.workspace || (decision.source === "human" && !decision.commentID)) {
       await this.blockAmbiguous(job, { code: "workspace_missing", message: "An admitted external decision has no recorded worktree", action: "Inspect local Taskfeed state." })
       return
     }
-    try {
-      const original = await backend.source.getComment(job.task.repository, job.task.issueNumber, decision.commentID)
-      if (!original || original.createdAt !== original.updatedAt ||
-          (decision.commentAuthor !== undefined && original.author !== decision.commentAuthor) ||
-          (decision.commentBodyHash !== undefined && stableHash(original.body, 64) !== decision.commentBodyHash) ||
-          !backend.config.config.approvals.authorized_users.map((user) => user.toLowerCase()).includes(original.author.toLowerCase())) {
-        throw new DecisionError("artifact_changed", "The original approval comment was deleted, edited or is no longer authorized.")
-      }
-      const artifact = await currentArtifact(job, gate, backend)
-      if (decision.reviewedSHA !== undefined && decision.reviewedSHA !== artifact.pull.headSHA) {
-        throw new DecisionError("artifact_changed", "The reviewed pull request changed before the decision could be forwarded.")
-      }
-      await this.admitRework(job, backend)
-    } catch (error) {
-      if (error instanceof DecisionError) {
-        await this.invalidateReviewGate(job, gate, error.message, backend)
-      } else {
-        this.addWarning(`Could not resume review decision: ${errorMessage(error)}`)
-      }
+    await this.admitRework(job, backend)
+  }
+
+  private async verifyHumanFeedback(job: Job, gate: Gate, decision: NonNullable<Job["pendingDecision"]>, backend: ReadyBackends): Promise<void> {
+    const number = decision.commentConversationNumber ?? job.task.issueNumber
+    if (!decision.commentID || decision.gateID !== gate.id || decision.gateRevision !== gate.revision ||
+        (number !== job.task.issueNumber && number !== jobConversation(job).conversationNumber)) {
+      throw new DecisionError("artifact_changed", "The saved feedback does not match the recorded gate and conversation.")
+    }
+    const original = await backend.source.getComment(job.task.repository, number, decision.commentID)
+    if (!original || original.createdAt !== original.updatedAt ||
+        (decision.commentAuthor !== undefined && original.author !== decision.commentAuthor) ||
+        (decision.commentBodyHash !== undefined && stableHash(original.body, 64) !== decision.commentBodyHash) ||
+        !backend.config.config.approvals.authorized_users.some((user) => user.toLowerCase() === original.author.toLowerCase())) {
+      throw new DecisionError("artifact_changed", "The original review comment was deleted, edited or is no longer authorized.")
+    }
+    const artifact = await currentArtifact(job, gate, backend)
+    if (decision.reviewedSHA !== undefined && decision.reviewedSHA !== artifact.pull.headSHA) {
+      throw new DecisionError("artifact_changed", "The reviewed pull request changed before the decision could be forwarded.")
     }
   }
 
@@ -4011,7 +4143,23 @@ export class TaskfeedEngine {
       await this.deliveryBlock(job, "rework_unavailable", `The configured execution is unavailable: ${errorMessage(error)}`)
       return
     }
-    const task = await this.loadTask(job, backend)
+    const gate = job.gate
+    let task: IssueTask
+    try {
+      task = await this.loadTask(job, backend)
+      if (decision.source === "human" && gate) {
+        await this.verifyHumanFeedback(job, gate, decision, backend)
+      }
+    } catch (error) {
+      if (gate && error instanceof DecisionError) {
+        await this.invalidateReviewGate(job, gate, error.message, backend)
+      } else {
+        await this.releaseCapacity(job)
+        this.recordRetry(this.executionRetry, job.jobID, error)
+        this.addWarning(`Could not verify review feedback: ${errorMessage(error)}`)
+      }
+      return
+    }
     const decisionKey = `${decision.gateID}:${decision.gateRevision}:${decision.commentID ?? stableHash(decision.feedback, 16)}`
     const requestID = this.requestID(job.jobID, job.attempts, `decision:${stableHash(decisionKey, 16)}`, job.execution.type)
     const admittedAt = this.now()
@@ -4239,15 +4387,21 @@ export class TaskfeedEngine {
   }
 
   private async publishBlocker(job: Job, backend: ReadyBackends): Promise<void> {
-    if (!this.remoteAvailable() || !this.retryAllowed(this.blockerRetry, job.jobID) || job.externalOutcome?.kind === "missing" || job.completion?.retryAt !== undefined) return
-    if (job.status !== "blocked" && job.status !== "failed" && !job.blocker) return
-    const body = redact(blockerComment(job))
-    const hash = stableHash(body, 64)
+    if (!this.remoteAvailable() || !this.retryAllowed(this.blockerRetry, job.jobID) ||
+        job.waiting || job.retryAt !== undefined || job.completion?.retryAt !== undefined ||
+        (job.status !== "blocked" && job.status !== "failed" && !job.blocker)) return
+    const target = jobConversation(job)
+    if (!target.pullRequestURL && (job.externalOutcome || job.blocker?.code === "publication_disabled")) return
+    const body = target.pullRequestURL
+      ? redact(blockerComment(job))
+      : "Taskfeed needs maintainer intervention to continue. See the Taskfeed dashboard for the blocker and recovery instructions."
+    const hash = stableHash(`${target.conversationNumber}\0${body}`, 64)
     if (job.blockerCommentHash === hash || !(await this.options.leader.isLeader())) return
     try {
+      await verifyConversation(job, target, backend)
+      await this.requireLeader("publish a GitHub blocker")
       await backend.source.upsertComment({
-        repository: job.task.repository,
-        issueNumber: job.task.issueNumber,
+        ...target,
         marker: `<!-- taskfeed:blocker:${job.jobID} -->`,
         body,
       })
@@ -4262,50 +4416,31 @@ export class TaskfeedEngine {
   private async publishResult(
     job: Job,
     backend: ReadyBackends,
-    summary: string,
-    evidence: readonly ExecutionEvidence[],
   ): Promise<void> {
-    if (job.resultCommentID !== undefined || !this.remoteAvailable() || !this.retryAllowed(this.resultRetry, job.jobID)) return
-    // A confirmed missing/deleted issue has no durable GitHub target for a result
-    // comment. Keep the local external outcome and status instead of retrying.
-    if (job.externalOutcome?.kind === "missing") return
+    const gate = job.gate
+    if (gate?.status !== "approved" || !gate.decidedBy || job.resultCommentID !== undefined ||
+        !this.remoteAvailable() || !this.retryAllowed(this.resultRetry, job.jobID)) return
+    const target = jobConversation(job)
+    if (!target.pullRequestURL) return
+    const body = resultComment({ ...gate, decidedBy: gate.decidedBy })
+    const hash = stableHash(`${target.conversationNumber}\0${body}`, 64)
+    if (job.resultCommentHash === hash || !(await this.options.leader.isLeader())) return
     try {
-      const published = await backend.source.upsertComment({
-        repository: job.task.repository,
-        issueNumber: job.task.issueNumber,
+      await verifyConversation(job, target, backend)
+      await this.requireLeader("publish a GitHub review result")
+      await backend.source.upsertComment({
+        ...target,
         marker: resultMarker(job.jobID),
-        body: resultComment({ job, summary, evidence }),
+        body,
       })
       this.resultRetry.delete(job.jobID)
       await this.options.store.mutate(job.jobID, (current) => ({
         ...current,
-        resultCommentID: published.commentID,
-        updatedAt: this.now(),
+        resultCommentHash: hash,
       }))
     } catch (error) {
       this.recordRetry(this.resultRetry, job.jobID, error)
       this.addWarning(`Could not publish result for #${job.task.issueNumber}: ${errorMessage(error)}`)
-      if (error instanceof GitHubError && error.retryable) return
-      // Only a definitive not-found suppresses the result comment; transient,
-      // auth or rate-limit failures keep retrying at the normal terminal cadence.
-      let state: "open" | "closed" | "missing"
-      try {
-        state = (await backend.source.getIssueState(job.task)).state
-      } catch (checkError) {
-        this.addWarning(`Could not verify issue #${job.task.issueNumber} after result publication failed: ${errorMessage(checkError)}`)
-        return
-      }
-      if (state !== "missing") return
-      await this.options.store.mutate(job.jobID, (current) => current.externalOutcome?.kind === "missing"
-        ? current
-        : {
-            ...current,
-            externalOutcome: {
-              kind: "missing",
-              message: current.externalOutcome?.message ?? `GitHub issue #${job.task.issueNumber} is missing or deleted. Worktree changes and execution history were retained.`,
-            },
-            updatedAt: this.now(),
-          })
     }
   }
 }

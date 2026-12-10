@@ -98,6 +98,7 @@ export const GateSchema = z.object({
   }).strict().optional(),
   status: z.enum(["open", "approved", "changes_requested", "stale"]).default("open"),
   commentID: z.number().int().positive().optional(),
+  commentConversationNumber: z.number().int().positive().optional(),
   noticeFailure: z.object({
     attempts: z.number().int().positive(),
     error: z.string(),
@@ -106,6 +107,7 @@ export const GateSchema = z.object({
   decidedBy: z.string().optional(),
   decidedAt: z.number().int().nonnegative().optional(),
   decisionCommentID: z.number().int().positive().optional(),
+  decisionCommentConversationNumber: z.number().int().positive().optional(),
   decisionCommentUpdatedAt: z.string().optional(),
   decisionRequestID: z.string().optional(),
 })
@@ -118,6 +120,7 @@ export const PendingDecisionSchema = z.object({
   gateID: z.string(),
   gateRevision: z.number().int().nonnegative(),
   commentID: z.number().int().positive().optional(),
+  commentConversationNumber: z.number().int().positive().optional(),
   receivedAt: z.number().int().nonnegative(),
   commentAuthor: z.string().optional(),
   commentBodyHash: z.string().optional(),
@@ -345,6 +348,7 @@ export const JobSchema = z.object({
   dependencies: DependencyStateSchema.optional(),
   lastError: z.string().optional(),
   resultCommentID: z.number().int().positive().optional(),
+  resultCommentHash: z.string().optional(),
   blockerCommentHash: z.string().optional(),
   externalOutcome: ExternalOutcomeSchema.optional(),
   events: z.array(JobEventSchema).max(50).default([]),
@@ -380,7 +384,7 @@ export const ControlRequestSchema = z.object({
   at: z.number().int().nonnegative(),
   requestedBy: z.string(),
   remote: z.discriminatedUnion("kind", [
-    z.object({ kind: z.literal("comment"), id: z.number().int().positive(), digest: z.string() }),
+    z.object({ kind: z.literal("comment"), id: z.number().int().positive(), digest: z.string(), conversationNumber: z.number().int().positive().optional() }),
     z.object({ kind: z.literal("label"), digest: z.string() }),
   ]).optional(),
   startedRevision: z.number().int().nonnegative().optional(),

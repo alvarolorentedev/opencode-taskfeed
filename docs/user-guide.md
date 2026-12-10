@@ -214,7 +214,7 @@ Priority only changes the order in which queued jobs are dispatched: high, then 
 
 ## External decisions
 
-Review gates publish commands like:
+Taskfeed publishes the implementation summary, verification evidence and final review gate on the associated pull request. Post commands from the gate in the PR conversation:
 
 ```text
 /taskfeed approve <gate-id> <revision>
@@ -226,13 +226,9 @@ Review gates publish commands like:
 Explain the required change.
 ```
 
-For a Flowgraph human gate whose declared outcomes are not `approved` / `changes_requested`, the gate publishes declared outcome commands:
+Only configured `authorized_users` can submit review decisions. Each decision binds the job, verified PR, gate ID, revision and exact candidate SHA. Taskfeed fetches the live PR before accepting or forwarding a decision and checks that its head still matches the open gate. Comments must have valid, exactly matching creation and modification timestamps. Stale, duplicate, malformed, unauthorized, edited and pre-gate commands are rejected. Ordinary PR conversation and GitHub code review comments do not trigger work. Resolve Flowgraph human gates in Flowgraph.
 
-```text
-/taskfeed outcome <gate-id> <revision> <declared-outcome>
-```
-
-Only configured `authorized_users` are accepted. Decisions are bound to the repository, issue, job, current run/gate, exact revision, and the captured review artifact. Commit review fetches the live PR before acceptance and forwarding and requires it to be open, with the gate SHA, current worktree HEAD and current PR head SHA all equal. Content review publishes immutable text to GitHub and binds approval to its exact digest without requiring a PR. Comments must have valid, exactly matching creation/modification timestamps. Stale, duplicate, malformed, unauthorized, edited and pre-gate commands are rejected. Natural language is never treated as approval.
+Use the issue for requirements, feedback and label-based intake. Use the dashboard for execution progress and diagnostics. The linked PR carries implementation discussion and Taskfeed controls once it exists. Previously accepted decisions are recovered from their original comment locations.
 
 GitHub comments are attributed to an account, not to a human or bot behind that account. If ChatGPT and a developer share one GitHub identity, GitHub cannot distinguish them. Authorization is an explicit delegation to that identity.
 
@@ -270,7 +266,8 @@ When enabled, Taskfeed:
 - refuses dirty worktrees;
 - scans outgoing history for credential markers and private keys unless `publication.secret_scanning` is `false`, and honors GitHub’s Git blob limit;
 - pushes only a recorded Taskfeed-owned branch, never force-pushes;
-- creates a regular pull request by default, or a draft when `draft_pull_request: true`; reuses one open PR for that branch in its current draft state;
+- creates a regular pull request by default, or a draft when `draft_pull_request: true`, with a link to the original issue;
+- reuses the same verified PR for feedback iterations and preserves its draft state;
 - verifies the remote head SHA;
 - records the PR URL and exact SHA on the review gate.
 
