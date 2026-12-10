@@ -130,6 +130,17 @@ async function advanceRemote(repo: string, remoteName: string, file: string): Pr
   return tip
 }
 
+it("reuses the verified empty initialization commit across workspace recovery", async () => {
+  const { provider, prepare } = await fixture()
+  const workspace = await prepare({ jobID: "initialization", issueNumber: 23, title: "Verify initialization" })
+  const head = await provider.initialize(workspace, 23, "initialization")
+  expect(head).toBe(await git(workspace.directory, "rev-parse", "HEAD"))
+  expect(await git(workspace.directory, "rev-parse", "HEAD^")).toBe(workspace.baseSHA)
+  expect(await git(workspace.directory, "diff", workspace.baseSHA, "HEAD")).toBe("")
+  expect(await provider.initialize(workspace, 23, "initialization")).toBe(head)
+  expect(await provider.initialize(workspace, 23, "different-job")).toBeUndefined()
+})
+
 function planFor(workspace: { branch: string; directory: string; baseBranch?: string; baseSHA: string }): WorkspacePlan {
   return {
     branch: workspace.branch,

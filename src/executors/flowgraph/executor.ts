@@ -432,6 +432,7 @@ export class FlowgraphExecutor implements Executor {
           state: "completed",
           runID: run.runID,
           runRevision: run.revision,
+          ...(run.runSessionID ? { rootSessionID: run.runSessionID } : {}),
           summary: text,
           evidence,
           usage,
@@ -462,7 +463,10 @@ export class FlowgraphExecutor implements Executor {
         error: { code: "flowgraph_failed", message: run.failure?.message ?? "Flowgraph run failed" },
       }
     }
-    return { state: "running", runID: run.runID, runRevision: run.revision, usage }
+    return {
+      state: "running", runID: run.runID, runRevision: run.revision, usage,
+      ...(run.runSessionID ? { rootSessionID: run.runSessionID } : {}),
+    }
   }
 
   async continue(input: {

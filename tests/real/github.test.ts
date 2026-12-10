@@ -89,6 +89,14 @@ class FakeWorkspace implements WorkspaceProvider {
     const status = await git(this.value.directory, "status", "--porcelain=v1", "--untracked-files=all")
     return { exists: true, clean: status === "", headSHA: await git(this.value.directory, "rev-parse", "HEAD"), dirtyFiles: status ? [status] : [] }
   }
+  async initialize() {
+    const head = await git(this.value.directory, "rev-parse", "HEAD")
+    if (head === this.value.baseSHA) await git(this.value.directory, "commit", "--allow-empty", "-m", "chore: initialize task")
+    return await git(this.value.directory, "rev-parse", "HEAD")
+  }
+  async sameTree(first: string, second: string) {
+    return await git(this.value.directory, "rev-parse", `${first}^{tree}`) === await git(this.value.directory, "rev-parse", `${second}^{tree}`)
+  }
   async cleanup() {}
 }
 
@@ -118,9 +126,6 @@ describe.skipIf(!enabled)("real GitHub disposable repository", () => {
       await gh("issue", "edit", String(issueNumber), "--repo", repository!, "--add-label", trigger)
       const baseSHA = await git(clone, "rev-parse", "HEAD")
       await git(clone, "worktree", "add", "-q", "-b", branch, worktree, "HEAD")
-      await writeFile(path.join(worktree, "implementation.txt"), "real GitHub implementation\n")
-      await git(worktree, "add", "implementation.txt")
-      await git(worktree, "commit", "-qm", "real GitHub implementation")
       const workspace: WorkspaceInfo = {
         directory: worktree,
         branch,
@@ -172,7 +177,6 @@ describe.skipIf(!enabled)("real GitHub disposable repository", () => {
         canonicalDirectory: clone,
         remote: "origin",
         baseBranch,
-        draftPullRequest: config.publication.draft_pull_request,
         branchPrefix: "taskfeed/",
         secretScanning: config.publication.secret_scanning,
       })
@@ -185,8 +189,9 @@ describe.skipIf(!enabled)("real GitHub disposable repository", () => {
         workspace: new FakeWorkspace(workspace),
         publisher: {
           enabled: true,
+          setPullRequestOpen: (input, open) => publisher.setPullRequestOpen(input, open),
           async publish(input) {
-            if (failPublication) {
+            if (!input.initialize && failPublication) {
               failPublication = false
               return { status: "failed", error: "Injected interruption before GitHub publication" }
             }
@@ -219,14 +224,18 @@ describe.skipIf(!enabled)("real GitHub disposable repository", () => {
       const admitted = await engine.snapshot()
       expect(executor.starts, JSON.stringify({ scheduler: admitted.scheduler, config: admitted.config, warnings: admitted.warnings, jobs: admitted.jobs })).toBe(1)
       const original = admitted.jobs[0]!
+      pullNumber = original.pullRequestNumber ?? undefined
+      expect(pullNumber).toBeDefined()
       const before = await git(worktree, "rev-parse", "HEAD")
+      expect(await git(worktree, "diff", baseSHA, before)).toBe("")
+      expect(await gh("pr", "view", String(pullNumber), "--repo", repository!, "--json", "isDraft", "--jq", ".isDraft")).toBe("true")
       const pendingFile = path.join(worktree, "interrupted.txt")
       await writeFile(pendingFile, "preserved work from attempt one\n")
       engine = new TaskfeedEngine(engineOptions)
       executor.state = { state: "failed", sessionID: original.sessionID!, summary: "Interrupted with saved changes" }
       await engine.tick()
       expect((await engine.snapshot()).jobs[0]?.status).toBe("failed")
-      await gh("issue", "edit", String(issueNumber), "--repo", repository!, "--add-label", trigger)
+      await gh("pr", "comment", String(pullNumber), "--repo", repository!, "--body", "/taskfeed retry")
       for (let attempt = 0; attempt < 12 && executor.starts === 1; attempt++) {
         await engine.refresh()
         await engine.tick()
@@ -260,7 +269,7 @@ describe.skipIf(!enabled)("real GitHub disposable repository", () => {
         throw new Error(JSON.stringify(await engine.snapshot()))
       }
 
-      await command(issueNumber, "/taskfeed retry")
+      await command(pullNumber!, "/taskfeed retry")
       engine = new TaskfeedEngine(engineOptions)
       const pendingReview = await waitForJob((job) => job.status === "awaiting_approval")
       expect(pendingReview.gate?.noticeFailure).toMatchObject({ attempts: 1, retryAt: expect.any(Number) })

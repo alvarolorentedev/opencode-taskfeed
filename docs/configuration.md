@@ -48,7 +48,6 @@ publication:
   enabled: true
   remote: origin
   base_branch: main
-  draft_pull_request: false
   branch_prefix: taskfeed/
 ```
 
@@ -64,7 +63,7 @@ publication:
 | `scheduler.enabled` | `false` | Durable override can change at runtime. |
 | `scheduler.poll_interval_seconds` | `60` | Routine GitHub synchronization interval. |
 | `scheduler.concurrency` | `1` | Project cap; global cap also applies. |
-| `workspace.base_branch` | remote default | Starting branch for new worktrees. |
+| `workspace.base_branch` | remote default | Starting branch for new worktrees when publication does not specify a target. |
 | `workspace.local_only` | `false` | Never fetch; cannot be combined with publication. |
 | `limits.max_attempts` | `2` | Bounded implementation attempts. |
 | `limits.max_feedback_iterations` | `3` | Bounded changes-requested rework. |
@@ -77,8 +76,8 @@ publication:
 | `delivery.integration_agent` | unset | Optional agent used read-only for autonomous approval and write-enabled for integration. Required for `approvals.mode: autonomous`. Must differ from the execution agent. |
 | `publication.enabled` | `false` | Explicit opt-in for push and pull request. |
 | `publication.remote` | `origin` | Git remote. |
-| `publication.base_branch` | repository default | Pull-request base and workspace base fallback. |
-| `publication.draft_pull_request` | `false` | Initial creation only; existing PRs keep their draft state. |
+| `publication.base_branch` | workspace base | Target branch and starting branch for new publication-enabled jobs. |
+| `publication.draft_pull_request` | Deprecated | Accepted in version 3 configurations. Publication always starts with a draft and promotes it after successful implementation. |
 | `publication.branch_prefix` | `taskfeed/` | Taskfeed-owned branches only. |
 | `publication.secret_scanning` | `true` | Internal credential scan. Set `false` to delegate to external pre-push tooling or GitHub push protection. |
 
@@ -98,7 +97,7 @@ A base integration that provably preserves the approved candidate keeps the appr
 
 ## Workspace base freshness
 
-Every new Taskfeed task branch in a remote-backed project starts at the exact commit of its configured remote base branch, fetched immediately before worktree creation. Precedence is `workspace.base_branch`, then `publication.base_branch`, then the remote's default branch. A stale local ref is never used. The fetched SHA is persisted before any worktree side effect.
+Every new Taskfeed task branch in a remote-backed project starts at the exact commit of its authorized remote base branch, fetched immediately before worktree creation. Publication-enabled jobs use `publication.base_branch` when configured. Otherwise, Taskfeed uses `workspace.base_branch`, then `publication.base_branch`, then the remote's default branch. The fetched SHA is persisted before any worktree side effect.
 
 `workspace.local_only: true` explicitly uses the canonical checkout's branch without fetching and cannot be combined with publication.
 

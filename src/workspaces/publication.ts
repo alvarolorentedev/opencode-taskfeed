@@ -3,7 +3,7 @@ import type { CommandOptions, CommandRunner, CommandResult } from "../util/proce
 import { CommandFailure } from "../util/process.js"
 import type { Logger } from "../util/logger.js"
 import type { PublicationResult } from "../core/types.js"
-import type { PublicationInput, Publisher } from "../core/ports.js"
+import type { PublicationIdentity, PublicationInput, Publisher } from "../core/ports.js"
 import { GitHubClient, GitHubError, repositoryPath } from "../sources/github/client.js"
 import { redact } from "../util/redact.js"
 import { scanSecrets, unapprovedFinding, type SecretException } from "./secrets.js"
@@ -16,8 +16,6 @@ export interface GitHubPublisherOptions {
   readonly canonicalDirectory: string
   readonly baseBranch?: string
   readonly remote: string
-  /** Controls draft status only when Taskfeed creates a pull request. */
-  readonly draftPullRequest: boolean
   readonly branchPrefix: string
   /** Internal credential scan. Disable to delegate to external pre-push tooling or GitHub push protection. */
   readonly secretScanning: boolean
@@ -31,6 +29,9 @@ interface PullRequest {
   readonly html_url: string
   readonly state?: string
   readonly draft: boolean
+  readonly merged?: boolean
+  readonly node_id?: string
+  readonly user?: { readonly login: string }
   readonly body?: string | null
   readonly head: { readonly ref: string; readonly sha: string; readonly repo?: { readonly full_name: string } | null }
   readonly base: { readonly ref: string }
@@ -63,7 +64,7 @@ export class GitHubPublisher implements Publisher {
     }
     try {
       await this.options.client.assertAvailable()
-      const baseBranch = await this.resolveBaseBranch(input.baseBranch)
+      const baseBranch = await this.resolveBaseBranch(input.baseBranch, Boolean(input.existingPullRequest || input.initialize))
       if (input.repository !== this.options.repository ||
           !input.branch.startsWith(this.options.branchPrefix) || input.branch === baseBranch ||
           input.workspace.branch !== input.branch) {
@@ -71,11 +72,14 @@ export class GitHubPublisher implements Publisher {
       }
       await this.assertDestination()
       const ref = await this.run(this.options.canonicalDirectory, ["rev-parse", "--verify", `refs/heads/${input.branch}^{commit}`])
-      if (ref.exitCode !== 0 || ref.stdout.trim() !== input.headSHA) {
+      if (ref.exitCode !== 0 || (!input.refreshOnly && ref.stdout.trim() !== input.headSHA)) {
         return { status: "failed", reason: "candidate_changed", branch: input.branch, error: "The assigned branch no longer points at the saved candidate" }
       }
       const candidate = input.headSHA
       const { remoteHead, remoteBase } = await this.remoteBaseline(input, candidate, baseBranch)
+      if (input.refreshOnly && (remoteHead !== candidate || input.existingPullRequest?.headSHA !== candidate)) {
+        return { status: "failed", reason: "candidate_changed", error: "The review candidate no longer matches the original remote commit" }
+      }
       const reviewBase = await this.trustedScanBase(input, candidate, baseBranch, remoteBase)
       const baseAdvanced = remoteBase !== reviewBase
       let guard: Pick<PublicationResult, "reason" | "error"> | undefined
@@ -128,6 +132,39 @@ export class GitHubPublisher implements Publisher {
             .test(error.message),
         ...(error instanceof GitHubError && error.retryAt !== undefined ? { retryAt: error.retryAt } : {}),
       }
+    }
+  }
+
+  async setPullRequestOpen(input: PublicationIdentity, open: boolean): Promise<PublicationResult | undefined> {
+    if (input.repository !== this.options.repository ||
+        !input.branch.startsWith(this.options.branchPrefix) || !SHA.test(input.headSHA)) {
+      throw new Error("Cannot change the state of an unverified Taskfeed pull request")
+    }
+    const baseBranch = await this.resolveBaseBranch(input.baseBranch, true)
+    if (input.branch === baseBranch) throw new Error("The assigned branch is the base branch")
+    let pull = await this.findPullRequest(input, baseBranch)
+    if (!pull || pull.merged === true) {
+      if (open) throw new Error("The original Taskfeed pull request is missing or merged")
+      return
+    }
+    if (!SHA.test(pull.head.sha) || (pull.head.sha !== input.headSHA && (open || !input.existingPullRequest))) {
+      throw new Error(`The head of Taskfeed pull request #${pull.number} changed. Verify its state on GitHub.`)
+    }
+    const state = open ? "open" : "closed"
+    if (pull.state !== state) {
+      await this.requireLeader()
+      const { number, head } = pull
+      pull = await this.options.client.api<PullRequest>(`${repositoryPath(input.repository)}/pulls/${number}`, {
+        method: "PATCH", body: { state },
+      })
+      this.assertPullIdentity(input, pull, baseBranch)
+      if (pull.number !== number || pull.state !== state || pull.head.sha !== head.sha || pull.merged === true) {
+        throw new Error(`Could not confirm pull request #${pull.number} is ${state} at the expected commit`)
+      }
+    }
+    return {
+      status: "published", branch: input.branch, remote: this.options.remote, baseBranch,
+      pullRequestNumber: pull.number, pullRequestURL: pull.html_url, headSHA: input.headSHA,
     }
   }
 
@@ -322,18 +359,14 @@ export class GitHubPublisher implements Publisher {
     candidate: string,
     baseBranch: string,
   ): Promise<PullRequest | undefined> {
-    const pulls = await this.openPullRequests(input)
-    if (pulls.length === 0) {
-      if (input.existingPullRequest) throw new Error("Previously reviewed pull request is no longer open on the assigned branch")
-      return undefined
+    const found = await this.findPullRequest(input, baseBranch)
+    if (!found) return
+    this.assertOpen(found)
+    if (input.initialize && (!found.draft || found.head.sha !== candidate)) {
+      throw new Error("The draft pull request no longer points at the verified initialization commit")
     }
-    if (pulls.length > 1) throw new Error("Multiple open pull requests use the Taskfeed branch")
-    const found = await this.pullRequestDetail(input, pulls[0]!.number)
-    this.assertReusablePull(input, found, baseBranch)
     if (input.existingPullRequest) {
       if (
-        found.number !== input.existingPullRequest.number ||
-        found.html_url !== input.existingPullRequest.url ||
         !SHA.test(input.existingPullRequest.headSHA) ||
         (found.head.sha !== input.existingPullRequest.headSHA &&
           !(await this.isAncestor(input.existingPullRequest.headSHA, found.head.sha)))
@@ -347,11 +380,16 @@ export class GitHubPublisher implements Publisher {
     return found
   }
 
-  private assertReusablePull(input: PublicationInput, pull: PullRequest, baseBranch: string): void {
-    if (pull.state !== undefined && pull.state !== "open") {
+  private assertOpen(pull: PullRequest): void {
+    if (pull.state !== "open" || pull.merged === true || typeof pull.draft !== "boolean") {
       throw new Error(`Existing pull request #${pull.number} is not open; Taskfeed will not modify its branch`)
     }
-    if (pull.html_url !== `https://github.com/${this.options.repository}/pull/${pull.number}` ||
+  }
+
+  private assertPullIdentity(input: PublicationIdentity, pull: PullRequest, baseBranch: string): void {
+    if (!Number.isSafeInteger(pull.number) || pull.number < 1 ||
+        (input.existingPullRequest && (pull.number !== input.existingPullRequest.number || pull.html_url !== input.existingPullRequest.url)) ||
+        pull.html_url !== `https://github.com/${this.options.repository}/pull/${pull.number}` ||
         pull.head.ref !== input.branch || pull.base.ref !== baseBranch ||
         (pull.head.repo !== undefined && pull.head.repo?.full_name.toLowerCase() !== this.options.repository.toLowerCase())) {
       throw new Error(`Existing pull request #${pull.number} does not target the expected Taskfeed branch and base`)
@@ -392,7 +430,8 @@ export class GitHubPublisher implements Publisher {
     return line || undefined
   }
 
-  private async resolveBaseBranch(preferred?: string): Promise<string> {
+  private async resolveBaseBranch(preferred?: string, pinned = false): Promise<string> {
+    if (pinned && preferred) return preferred
     if (this.options.baseBranch) return this.options.baseBranch
     if (preferred) return preferred
     const repo = await this.options.client.api<{ default_branch?: string }>(
@@ -402,14 +441,32 @@ export class GitHubPublisher implements Publisher {
     return repo.default_branch
   }
 
-  private async openPullRequests(input: PublicationInput): Promise<readonly PullRequest[]> {
+  private async findPullRequest(input: PublicationIdentity, baseBranch: string): Promise<PullRequest | undefined> {
+    if (input.existingPullRequest) {
+      const { number } = input.existingPullRequest
+      if (!Number.isSafeInteger(number) || number < 1) throw new Error("Invalid recorded pull request number")
+      const pull = await this.pullRequestDetail(input, number)
+      this.assertPullIdentity(input, pull, baseBranch)
+      return pull
+    }
     const owner = this.options.repository.split("/")[0]!
-    return await this.options.client.api<PullRequest[]>(
-      `${repositoryPath(this.options.repository)}/pulls?state=open&head=${encodeURIComponent(`${owner}:${input.branch}`)}`,
+    const pulls = await this.options.client.api<PullRequest[]>(
+      `${repositoryPath(this.options.repository)}/pulls?state=all&head=${encodeURIComponent(`${owner}:${input.branch}`)}`,
     )
+    if (pulls.length === 0) return
+    if (pulls.length > 1) throw new Error("Multiple pull requests use the Taskfeed branch")
+    const pull = await this.pullRequestDetail(input, pulls[0]!.number)
+    this.assertPullIdentity(input, pull, baseBranch)
+    const publisher = await this.options.client.api<{ login: string }>("user")
+    if (!pull.body?.includes(`<!-- taskfeed:publication:${input.jobID} -->`) ||
+        !pull.user?.login || pull.user.login.toLowerCase() !== publisher.login?.toLowerCase()) {
+      throw new Error("The pull request on the assigned branch has no verified Taskfeed association")
+    }
+    return pull
   }
 
-  private async pullRequestDetail(input: PublicationInput, number: number): Promise<PullRequest> {
+  private async pullRequestDetail(input: PublicationIdentity, number: number): Promise<PullRequest> {
+    if (!Number.isSafeInteger(number) || number < 1) throw new Error("Invalid pull request number")
     return await this.options.client.api<PullRequest>(`${repositoryPath(this.options.repository)}/pulls/${number}`)
   }
 
@@ -419,43 +476,60 @@ export class GitHubPublisher implements Publisher {
     baseBranch: string,
     existing: PullRequest | undefined,
   ): Promise<PullRequest> {
-    if (existing) {
-      const found = await this.pullRequestDetail(input, existing.number)
-      this.assertReusablePull(input, found, baseBranch)
-      if (found.head.sha !== headSHA) {
-        throw new GitHubError("GitHub pull request head is temporarily behind the validated commit", "network", true)
-      }
-      const body = this.body(input, found.body ?? "")
-      if (found.body !== body) {
-        await this.requireLeader()
-        await this.updatePullRequestBody(found.number, body)
-      }
-      return found
-    }
-    const created = await this.options.client.api<PullRequest>(`${repositoryPath(this.options.repository)}/pulls`, {
+    let pull = existing && existing.head.sha !== headSHA ? await this.pullRequestDetail(input, existing.number) : existing
+    const created = pull === undefined
+    pull ??= await this.options.client.api<PullRequest>(`${repositoryPath(this.options.repository)}/pulls`, {
       method: "POST",
       body: {
         title: this.title(input),
         head: input.branch,
         base: baseBranch,
         body: this.body(input),
-        draft: this.options.draftPullRequest,
+        draft: true,
       },
     })
-    this.assertReusablePull(input, created, baseBranch)
-    if (created.head.sha !== headSHA) throw new Error("Created pull request head does not match the validated commit")
-    return created
+    this.assertPullIdentity(input, pull, baseBranch)
+    this.assertOpen(pull)
+    if (pull.head.sha !== headSHA) {
+      throw new GitHubError("GitHub pull request head has not reached the validated commit", "network", true)
+    }
+    if (input.initialize) {
+      if (!pull.draft) throw new Error("GitHub did not confirm the initial draft")
+      return pull
+    }
+    const body = this.body(input, pull.body ?? "")
+    if (!created && pull.body !== body) {
+      await this.requireLeader()
+      await this.options.client.api(`${repositoryPath(input.repository)}/pulls/${pull.number}`, { method: "PATCH", body: { body } })
+    }
+    if (pull.draft && (created || input.promoteDraft || !input.existingPullRequest)) {
+      await this.markReady(pull)
+    }
+    return pull
   }
 
-  private async updatePullRequestBody(number: number, body: string): Promise<void> {
-    await this.options.client.api(`${repositoryPath(this.options.repository)}/pulls/${number}`, {
-      method: "PATCH",
-      body: { body },
+  private async markReady(pull: PullRequest): Promise<void> {
+    if (typeof pull.node_id !== "string" || !pull.node_id) throw new Error("GitHub did not return the draft pull request node ID")
+    await this.requireLeader()
+    const result = await this.options.client.api<{
+      data?: { markPullRequestReadyForReview?: { pullRequest?: { id: string; isDraft: boolean; headRefOid: string } } }
+    }>("graphql", {
+      method: "POST",
+      body: {
+        query: `mutation($id: ID!) {
+          markPullRequestReadyForReview(input: {pullRequestId: $id}) { pullRequest { id isDraft headRefOid } }
+        }`,
+        variables: { id: pull.node_id },
+      },
     })
+    const ready = result.data?.markPullRequestReadyForReview?.pullRequest
+    if (ready?.id !== pull.node_id || ready.isDraft !== false || ready.headRefOid !== pull.head.sha) {
+      throw new GitHubError(`GitHub did not confirm pull request #${pull.number} is ready at the validated commit`, "unknown", true)
+    }
   }
 
   private title(input: PublicationInput): string {
-    return `[Taskfeed] #${input.issueNumber} ${input.title}`.slice(0, 240)
+    return redact(`[Taskfeed] #${input.issueNumber} ${input.title}`).slice(0, 240)
   }
 
   private body(input: PublicationInput, previous = ""): string {
@@ -465,26 +539,29 @@ export class GitHubPublisher implements Publisher {
     const evidence = input.evidence
       .map((item) => `- **${item.kind}**: ${item.value}`)
       .join("\n")
-    const section = [
+    const managedText = (value: string) => redact(value).replaceAll("<!--", "&lt;!--")
+    const section = input.initialize ? [
+      opening, `Refs #${input.issueNumber} (${input.issueURL})`, "", managedText(input.title), closing,
+    ].join("\n") : [
       opening,
       heading,
       "",
-      `- Issue: ${input.issueURL}`,
+      `Refs #${input.issueNumber} (${input.issueURL})`,
       `- Branch: \`${input.branch}\``,
       `- Commit: \`${input.headSHA}\``,
       "",
       "## Summary",
       "",
-      redact(input.summary.trim() || "The execution completed without a textual summary."),
+      managedText(input.summary.trim() || "The execution completed without a textual summary."),
       "",
       "## Evidence",
       "",
-      redact(evidence || "- No evidence supplied."),
+      managedText(evidence || "- No evidence supplied."),
       "",
       closing,
     ].join("\n")
     const start = previous.startsWith(`${heading}\n`) ? 0 : previous.indexOf(opening)
-    const end = previous.lastIndexOf(closing)
+    const end = previous.indexOf(closing, start)
     if (start >= 0 && end > start) {
       return previous.slice(0, start) + section + previous.slice(end + closing.length)
     }

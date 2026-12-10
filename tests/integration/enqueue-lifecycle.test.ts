@@ -62,24 +62,35 @@ class FakeExecutor implements ExecutorPort {
 }
 
 class FakeWorkspace implements WorkspaceProvider {
+  head = "b".repeat(40)
   async prepare(input: { jobID: string; issueNumber: number }): Promise<WorkspaceInfo> {
     return {
       directory: `/tmp/worktree-${input.jobID}`,
       branch: `taskfeed/issue-${input.issueNumber}`,
-      baseSHA: "base",
+      baseBranch: "main",
+      baseSHA: "b".repeat(40),
       strategy: "git",
       createdAt: 1,
     }
   }
   async state() {
-    return { exists: true, clean: true, headSHA: "a".repeat(40), dirtyFiles: [] }
+    return { exists: true, clean: true, headSHA: this.head, dirtyFiles: [] }
   }
+  async initialize() { return (this.head = "c".repeat(40)) }
+  async sameTree(first: string, second: string) { return first === second || (first === "b".repeat(40) && second === "c".repeat(40)) }
   async cleanup() {}
 }
 
 class FakePublisher implements PublisherPort {
   readonly enabled = true
+  constructor(private readonly github: StatefulGitHub) {}
+  async setPullRequestOpen() { return undefined }
   async publish(input: PublicationInput) {
+    this.github.pulls = [{
+      number: 9, html_url: "https://github.com/owner/repo/pull/9", state: "open", draft: input.initialize === true,
+      head: { ref: input.branch, sha: input.headSHA, repo: { full_name: "owner/repo" } },
+      base: { ref: "main", repo: { full_name: "owner/repo" } },
+    }]
     return {
       status: "published" as const,
       branch: input.branch,
@@ -125,7 +136,7 @@ async function setup(input: {
   })
   const executor = input.executor ?? new FakeExecutor()
   const workspace = new FakeWorkspace()
-  const publisher = new FakePublisher()
+  const publisher = new FakePublisher(input.github)
   const config = loaded()
   const backend: ReadyBackends = {
     config,
@@ -159,7 +170,7 @@ async function setup(input: {
     decisionPollMs: 0,
     ...(input.now ? { now: input.now } : {}),
   })
-  return { engine, source, executor, store, capacity, github: input.github }
+  return { engine, source, executor, workspace, store, capacity, github: input.github }
 }
 
 describe("enqueue authorization lifecycle", () => {
@@ -211,6 +222,7 @@ describe("enqueue authorization lifecycle", () => {
     const context = await setup({ github, now: () => now })
     await context.engine.tick()
     expect(github.issue.labels.some((label) => label.name === "agent-ready")).toBe(false)
+    context.workspace.head = "a".repeat(40)
     context.executor.state = { state: "completed", sessionID: "sess_1", summary: "done", evidence: [] }
     await context.engine.tick()
     const waiting = (await context.engine.snapshot()).jobs[0]!
@@ -258,6 +270,7 @@ describe("enqueue authorization lifecycle", () => {
     })
     const context = await setup({ github, now: () => now })
     await context.engine.tick()
+    context.workspace.head = "a".repeat(40)
     context.executor.state = { state: "completed", sessionID: "sess_1", summary: "done", evidence: [] }
     await context.engine.tick()
     const waiting = (await context.engine.snapshot()).jobs[0]!

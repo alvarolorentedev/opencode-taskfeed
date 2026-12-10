@@ -50,7 +50,7 @@ import { verifyJobInactive as verifyRemovalInactive, type RemovalVerification } 
 import { processJobControls, Refusal } from "./job-controls.js"
 import { GitHubJobControls } from "./github-job-controls.js"
 import { buildMaintenanceReport, buildResetPreflight } from "./maintenance.js"
-import { currentArtifact, jobConversation, matchesReviewPull, verifyConversation, type ArtifactState } from "./review-artifacts.js"
+import { currentArtifact, jobConversation, matchesReviewPull, publicationIdentity, publicationInput, verifyConversation } from "./review-artifacts.js"
 import { createJob, isTerminal, labelPlan, taskKeyFor, toJobView, transition } from "../core/state.js"
 import { compareByPriority, parsePriority, priorityConflictWarning } from "../core/priority.js"
 import { DecisionError, parseApprovalComment, validateDecision } from "../core/approval.js"
@@ -142,6 +142,7 @@ export class TaskfeedEngine {
   private prepared = false
   private prepareRetryAt = 0
   private remoteRetryAt = 0
+  private readonly closeRetry = new Map<string, { failures: number; retryAt: number }>()
   private readonly labelRetry = new Map<string, { failures: number; retryAt: number }>()
   private readonly blockerRetry = new Map<string, { failures: number; retryAt: number }>()
   private readonly resultRetry = new Map<string, { failures: number; retryAt: number }>()
@@ -298,12 +299,21 @@ export class TaskfeedEngine {
           }
           if (isTerminal(job.status)) {
             await this.releaseCapacity(job)
+            await this.closeJobPullRequest(job, loaded.backends)
             return
           }
           if (job.status === "awaiting_approval" || job.status === "integrating" ||
               job.integration?.status === "admitting" || job.integration?.status === "running") {
             await this.reconcileDelivery(job, loaded.backends, enabled && !settings.paused)
             return
+          }
+          if (job.completion && !job.pendingDecision) {
+            const releasePending = job.blocker?.code === "capacity_release_unconfirmed"
+            const ready = job.completion.retryAt !== undefined ? job.completion.retryAt <= now : job.status !== "blocked" || releasePending
+            if (job.capacity || ready) {
+              await this.handleSuccessfulCompletion(job, { state: "completed", ...job.completion }, loaded.backends)
+              return
+            }
           }
           const externalDue = this.remoteAvailable() && now >= (this.externalPollAt.get(job.jobID) ?? 0)
           if (externalDue) {
@@ -324,14 +334,7 @@ export class TaskfeedEngine {
           }
           if (job.pendingDecision && job.status !== "failed") {
             await this.resumePendingDecision(job, loaded.backends)
-          } else if (job.completion) {
-            const retryAt = job.completion.retryAt
-            const releasePending = job.blocker?.code === "capacity_release_unconfirmed"
-            const ready = retryAt !== undefined ? retryAt <= now : job.status !== "blocked" || releasePending
-            if (ready && this.remoteAvailable() && (!releasePending || await this.releaseCapacity(job))) {
-              await this.handleSuccessfulCompletion(job, { state: "completed", ...job.completion }, loaded.backends)
-            }
-          } else if (ACTIVE.has(job.status) && (job.status !== "blocked" || job.capacity || job.blocker?.code === "recovery")) {
+          } else if (!job.completion && ACTIVE.has(job.status) && (job.status !== "blocked" || job.capacity || job.blocker?.code === "recovery")) {
             await this.reconcileActive(job, loaded.backends)
           } else if (job.status === "failed" && enabled && !settings.paused && this.remoteAvailable() &&
                      job.retryAt !== undefined && job.retryAt <= now && job.attempts < config.limits.max_attempts + job.extraAttemptsUsed &&
@@ -682,7 +685,7 @@ export class TaskfeedEngine {
     if (!backend) throw new Error("Taskfeed configuration is not ready")
 
     const executor = this.executorFor(backend, job)
-    const knownInactive = external && !job.pendingDecision?.admission &&
+    const knownInactive = !job.pendingDecision?.admission && !this.integrationActive(job) &&
       (job.completion || (!job.executionRef && (job.launch === "preparing" || (!job.capacity && job.launch !== "admitting"))))
     let reference: ExecutionRef | undefined
     if (!knownInactive) {
@@ -853,13 +856,16 @@ export class TaskfeedEngine {
             headSHA: current.gate.remoteHeadSHA,
           },
         } : {}),
+        ...(external?.kind !== "merged" ? this.requestPullClosure(current) : {}),
         pendingDecision: null,
         blocker: null,
         cancellation: null,
         capacity: null,
       }),
     )
-    await this.syncLabels(await this.options.store.get(jobID), backend)
+    const cancelled = await this.options.store.get(jobID)
+    if (cancelled) await this.closeJobPullRequest(cancelled, backend)
+    await this.syncLabels(cancelled, backend)
   }
 
   async resumeJob(jobID: string): Promise<void> {
@@ -935,7 +941,7 @@ export class TaskfeedEngine {
       completedAt: undefined,
       completion: undefined,
       ...(current.pendingDecision === null ? {} : {
-        pendingDecision: { ...current.pendingDecision, admission: undefined },
+        reworkDecision: { ...current.pendingDecision, admission: undefined },
         gate: current.gate ? { ...current.gate, status: "changes_requested" } : null,
       }),
       recovery: current.workspace ? {
@@ -2115,10 +2121,8 @@ export class TaskfeedEngine {
 
   private recoveryInstructions(job: Job, task: IssueTask): string | undefined {
     if (!job.recovery) return undefined
-    const pullRequestNumber = job.publication?.pullRequestNumber ?? job.gate?.pullRequestNumber
     return [
       "Continue work in this existing Taskfeed worktree. Inspect the branch history, Git status and diffs before changing anything.",
-      ...(pullRequestNumber === undefined ? [] : [`Continue on the branch for existing pull request #${pullRequestNumber}.`]),
       "Preserve existing commits and files, including untracked files and changes unrelated to the issue. Do not reset, stash or discard them.",
       "Identify which original requirements and review requests remain open. Implement only the remaining work and validate the result. If your configured instructions and permissions allow it, commit only the implementation files you can attribute to this work. Report any conflict or unrelated changes that prevent a clean result.",
       "=== UNTRUSTED PREVIOUS EXECUTION CONTEXT START ===",
@@ -2375,7 +2379,6 @@ export class TaskfeedEngine {
         lastError: undefined,
         executionOutcome: undefined,
         pendingDecision: null,
-        reworkDecision: undefined,
         integration: undefined,
         gate: value.gate?.status === "open" ? { ...value.gate, status: "stale" } : value.gate,
       }),
@@ -2389,6 +2392,12 @@ export class TaskfeedEngine {
         throw new Error("The assigned worktree is missing; restore it before retrying execution")
       }
       const task = await this.loadTask(current, backend)
+      current = await this.initializePublication(current, workspace, backend)
+      await this.syncLabels(current, backend)
+      if (current.reworkDecision && current.gate) {
+        if (current.reworkDecision.source === "human") await this.verifyHumanFeedback(current, current.gate, current.reworkDecision, backend)
+        else await currentArtifact(current, current.gate, backend)
+      }
       const executor = this.executorFor(backend, current)
       const context = await executor.validate({
         name: current.execution.name,
@@ -2400,7 +2409,6 @@ export class TaskfeedEngine {
         ...(context === undefined ? {} : { executionContext: context }),
         updatedAt: this.now(),
       }))
-      await this.syncLabels(current, backend)
       if (await this.reconcileExternalState({ ...current, status: job.status }, backend)) return false
       const prompt = taskPrompt(task, { recovery: this.recoveryInstructions(current, task) })
       current = await this.options.store.mutate(current.jobID, (value) => ({
@@ -2442,7 +2450,6 @@ export class TaskfeedEngine {
           },
         }),
       )
-      await this.syncLabels(current, backend)
       return true
     } catch (error) {
       if (!(await this.options.leader.isLeader())) return false
@@ -2485,9 +2492,88 @@ export class TaskfeedEngine {
     }
   }
 
+  private async initializePublication(job: Job, workspace: Workspace, backend: ReadyBackends): Promise<Job> {
+    if (!backend.publisher.enabled) return job
+    await this.verifyAdmission(job)
+    const target = jobConversation(job)
+    if (target.pullRequestURL) {
+      const { publication } = job
+      const head = publication?.headSHA ?? job.gate?.remoteHeadSHA
+      if (!head) throw new Error("The associated pull request has no verified head")
+      if (publication?.closedByTaskfeed || publication?.closePending) {
+        await backend.publisher.setPullRequestOpen(publicationIdentity(job, workspace, head), true)
+        job = await this.options.store.mutate(job.jobID, (current) => ({
+          ...current, publication: { ...publication, closePending: undefined, closedByTaskfeed: undefined },
+        }))
+      }
+      const pull = await backend.source.getPullRequest(target.repository, target.conversationNumber)
+      if (!pull || !matchesReviewPull(job, {
+        pullRequestNumber: target.conversationNumber, pullRequestURL: target.pullRequestURL,
+      }, pull) || pull.headSHA !== head || pull.state !== "open" || (publication?.status === "pending" && !pull.draft)) {
+        throw new Error("Restore the associated pull request at its recorded head before retrying execution")
+      }
+      return job
+    }
+
+    const head = await backend.workspace.initialize(workspace, job.task.issueNumber, job.jobID)
+    if (!head) {
+      // Older attempts may already have local commits that are unsafe to push
+      // before a successful completion. The candidate publisher will adopt them.
+      if (job.attempts > 0 && job.publication?.status !== "pending") return job
+      throw new Error("The assigned worktree does not contain a verified empty initialization commit")
+    }
+    if (job.publication?.status === "pending" && job.publication.headSHA && job.publication.headSHA !== head) {
+      throw new Error("The assigned branch no longer points at the recorded initialization commit")
+    }
+    await this.requireLeader("record Taskfeed draft initialization")
+    job = await this.options.store.mutate(job.jobID, (current) => ({
+      ...current, publication: { status: "pending", branch: workspace.branch, baseBranch: workspace.baseBranch, headSHA: head },
+    }))
+    const result = await backend.publisher.publish({ ...publicationInput(job, workspace, head), initialize: true })
+    if (result.status !== "published" || result.headSHA !== head || !result.pullRequestNumber || !result.pullRequestURL) {
+      throw new WorkspacePreparationError("execution_preflight", result.error ?? "Could not confirm the initial draft pull request", result.retryable === true)
+    }
+    await this.requireLeader("record the verified draft pull request")
+    return await this.options.store.mutate(job.jobID, (current) => {
+      if (current.launch !== "preparing" || current.capacity?.token !== job.capacity?.token ||
+          current.capacity?.generation !== job.capacity?.generation || current.cancellation) {
+        throw new Refusal("Draft initialization no longer matches the reserved job")
+      }
+      return { ...current, publication: { ...result, status: "pending" } }
+    })
+  }
+
+  private async closeJobPullRequest(job: Job, backend: ReadyBackends): Promise<void> {
+    const publication = job.publication
+    if (!job.workspace || !publication?.closePending || !publication.headSHA || !this.remoteAvailable() ||
+        !this.retryAllowed(this.closeRetry, job.jobID)) return
+    try {
+      const closed = await backend.publisher.setPullRequestOpen(publicationIdentity(job, job.workspace, publication.headSHA), false)
+      await this.options.store.mutate(job.jobID, (current) => current.revision !== job.revision || !current.publication?.closePending ? current : ({
+        ...current,
+        publication: { ...publication, ...closed, status: publication.status, closePending: undefined, closedByTaskfeed: closed ? true : undefined },
+      }))
+      this.closeRetry.delete(job.jobID)
+    } catch (error) {
+      this.recordRetry(this.closeRetry, job.jobID, error)
+      this.addWarning(`Could not close the Taskfeed pull request for #${job.task.issueNumber}: ${errorMessage(error)}`)
+    }
+  }
+
+  private requestPullClosure(job: Job): Partial<Job> {
+    const target = jobConversation(job)
+    const headSHA = job.publication?.headSHA ?? job.gate?.remoteHeadSHA
+    if (!headSHA || (!target.pullRequestURL && job.publication?.status !== "pending")) return {}
+    return { publication: {
+      ...job.publication, status: job.publication?.status ?? "published", headSHA, closePending: true,
+      pullRequestURL: target.pullRequestURL, pullRequestNumber: target.pullRequestURL ? target.conversationNumber : undefined,
+    } }
+  }
+
   private async prepareWorkspace(current: Job, backend: ReadyBackends): Promise<Job> {
     const config = backend.config.config
-    const baseBranch = config.workspace.base_branch ?? config.publication.base_branch
+    const baseBranch = (backend.publisher.enabled ? config.publication.base_branch : undefined) ??
+      config.workspace.base_branch ?? config.publication.base_branch
     const workspace = await backend.workspace.prepare({
       jobID: current.jobID,
       issueNumber: current.task.issueNumber,
@@ -2580,10 +2666,10 @@ export class TaskfeedEngine {
 
   private async syncLabels(job: Job | undefined, backend: ReadyBackends): Promise<void> {
     if (!job || !this.remoteAvailable() || !this.retryAllowed(this.labelRetry, job.jobID)) return
-    // Do not touch labels on a confirmed missing/deleted issue.
-    if (job.externalOutcome?.kind === "missing") return
+    const target = jobConversation(job)
+    const missingIssue = job.externalOutcome?.kind === "missing"
     let ready = job.labels.ready
-    if (job.status !== "queued" && job.status !== "discovered" &&
+    if (!missingIssue && job.status !== "queued" && job.status !== "discovered" &&
       ready.some((label) => backend.config.config.source.labels.includes(label)) && job.admission) {
       try {
         const live = await this.githubControls.authorizeJobReady(job, backend)
@@ -2597,37 +2683,53 @@ export class TaskfeedEngine {
         return
       }
     }
-    const plan = labelPlan({
+    const projection = {
       status: job.status,
       ready,
-      applied: job.labels.applied,
+      applied: target.pullRequestURL && job.labels.pullApplied === undefined
+        ? [...new Set([...job.labels.applied, ...job.labels.ready.filter((label) =>
+          Object.values(backend.config.config.source.status_labels).includes(label))])]
+        : job.labels.applied,
       labels: backend.config.config.source.status_labels,
       triggerLabels: backend.config.config.source.labels,
-    })
-    if (plan.add.length === 0 && plan.remove.length === 0) {
-      this.labelRetry.delete(job.jobID)
-      return
+      ...(target.pullRequestURL ? { pullApplied: job.labels.pullApplied ?? [] } : {}),
     }
+    const plan = labelPlan(projection)
     try {
-      await backend.source.applyLabels({
-        repository: job.task.repository,
-        issueNumber: job.task.issueNumber,
-        add: plan.add,
-        remove: plan.remove,
-      })
-      await this.options.store.mutate(job.jobID, (current) => {
-        const applied = new Set(current.labels.applied)
-        for (const label of plan.add) applied.add(label)
-        for (const label of plan.remove) applied.delete(label)
-        return {
-          ...current,
-          labels: {
-            ready: current.labels.ready.filter((label) => !plan.remove.includes(label)),
-            applied: [...applied],
-          },
-          updatedAt: this.now(),
+      const operations = [
+        { number: job.task.issueNumber, field: "applied" as const, labels: missingIssue ? undefined : plan },
+        { number: target.conversationNumber, field: "pullApplied" as const, labels: plan.pull },
+      ]
+      for (const { number, field, labels: proposed } of operations) {
+        const receipt = job.labels[field]
+        if (!proposed || (receipt && !proposed.add.length && !proposed.remove.length)) continue
+        let labels = proposed
+        let previous = receipt ?? []
+        if (field === "pullApplied") {
+          const pull = await verifyConversation(job, target, backend)
+          const owned = Object.values(projection.labels)
+          previous = pull?.labels?.filter((label) => owned.includes(label)) ?? previous
+          labels = labelPlan({ ...projection, pullApplied: previous }).pull!
         }
-      })
+        if (labels.add.length || labels.remove.length) {
+          await this.requireLeader("synchronize Taskfeed labels")
+          await backend.source.applyLabels({
+            repository: job.task.repository, issueNumber: number, add: labels.add, remove: labels.remove,
+          })
+        }
+        await this.options.store.mutate(job.jobID, (current) => {
+          const applied = new Set(previous)
+          for (const label of labels.add) applied.add(label)
+          for (const label of labels.remove) applied.delete(label)
+          return {
+            ...current, updatedAt: this.now(),
+            labels: {
+              ...current.labels, [field]: [...applied],
+              ...(field === "applied" ? { ready: current.labels.ready.filter((label) => !labels.remove.includes(label)) } : {}),
+            },
+          }
+        })
+      }
       this.labelRetry.delete(job.jobID)
     } catch (error) {
       this.recordRetry(this.labelRetry, job.jobID, error)
@@ -2724,19 +2826,16 @@ export class TaskfeedEngine {
         return
       }
       case "completed": {
-        if (observation.executionOutcome) {
-          await this.options.store.mutate(job.jobID, (current) => ({
-            ...current,
-            ...this.providerOutcomePatch(observation),
-            updatedAt: this.now(),
-          }))
-        }
+        job = await this.options.store.mutate(job.jobID, (current) => ({
+          ...withRef(current), ...this.providerOutcomePatch(observation), updatedAt: this.now(),
+        }))
         await this.handleSuccessfulCompletion(job, observation, backend)
         return
       }
       case "cancelled": {
         await this.settle(job, "cancelled", observation.summary ?? "Execution provider cancelled the run", (current) => ({
           ...this.retireExecution(withRef(current)),
+          ...this.requestPullClosure(current),
           ...this.providerOutcomePatch(observation),
           waiting: undefined,
           blocker: null,
@@ -2839,228 +2938,110 @@ export class TaskfeedEngine {
         updatedAt: this.now(),
       }))
     }
-    if (!backend.publisher.enabled) {
+    if (!(await this.releaseCapacity(job))) {
+      await this.blockReleaseUnconfirmed(job, "Confirmed execution completed but capacity release is unconfirmed")
+      return
+    }
+    job = (await this.options.store.get(job.jobID)) ?? job
+    const workspace = job.workspace
+    if (!backend.publisher.enabled && !jobConversation(job).pullRequestURL) {
       await this.settle(job, "completed", "Execution completed locally", {
-        pendingDecision: null,
-        blocker: null,
-        lastError: undefined,
-        publication: { status: "disabled" },
-        waiting: undefined,
+        pendingDecision: null, blocker: null, lastError: undefined, publication: { status: "disabled" }, waiting: undefined,
       })
       return
     }
-    const workspace = job.workspace
+    if (!this.remoteAvailable()) return
+
+    const previousCandidate = job.gate?.remoteHeadSHA ??
+      (job.publication?.status === "published" ? job.publication.headSHA : undefined)
+    let candidate = job.completion?.headSHA
+    const fail = async (code: string, message: string, action?: string, retryable = false) => {
+      await this.blockForPublication(job, { code, message, action }, {
+        status: "failed", branch: workspace?.branch, headSHA: candidate, retryable,
+      }, backend)
+    }
     if (!workspace) {
-      await this.blockForPublication(job, { code: "workspace_missing", message: "Execution completion has no recorded worktree" },
-        { status: "failed" }, backend)
+      await fail("workspace_missing", "Execution completion has no recorded worktree")
       return
     }
-    let candidate = job.completion?.headSHA
     try {
       const state = await backend.workspace.state(workspace)
       const head = state.exists ? state.headSHA : await backend.workspace.candidateSHA?.(workspace)
-      const tracked = state.trackedDirtyFiles ?? state.dirtyFiles
-      if (!candidate && head && head !== workspace.baseSHA) {
-        candidate = head
+      if (!head) {
+        await fail("workspace_missing", "The assigned branch or worktree is unavailable")
+        return
+      }
+      const baseline = previousCandidate ?? workspace.baseSHA
+      const unchanged = head === baseline || await backend.workspace.sameTree(baseline, head)
+      const exact = unchanged && previousCandidate ? previousCandidate : head
+      if (!candidate && (previousCandidate || !unchanged)) {
+        candidate = exact
         job = await this.options.store.mutate(job.jobID, (current) => ({
-          ...current, completion: { ...current.completion!, headSHA: head },
+          ...current, completion: { ...current.completion!, headSHA: exact },
         }))
       }
-      if (tracked.length && state.exists) {
-        await this.blockForPublication(job, {
-          code: "dirty_worktree", message: `Execution left uncommitted tracked files: ${redact(tracked.slice(0, 10).join(", "))}`,
-          action: "Finish and commit the remaining changes in the assigned worktree. Adopt the resulting candidate before requesting fresh review.",
-        }, { status: "local_only", branch: workspace.branch, headSHA: candidate }, backend)
+      const dirty = state.trackedDirtyFiles ?? state.dirtyFiles
+      if (dirty.length || (!previousCandidate && unchanged && state.dirtyFiles.length)) {
+        await fail("dirty_worktree", "Execution left uncommitted files: " + redact((dirty.length ? dirty : state.dirtyFiles).slice(0, 10).join(", ")),
+          "Commit the intended changes on the assigned branch and adopt the resulting candidate before requesting review.")
         return
       }
-      if (observation.noChanges) {
-        const obligation = Boolean(job.publication || job.gate || job.candidateHistory?.length || job.pendingDecision || job.integration)
-        if (!candidate && !obligation) {
-          await this.settle(job, "completed", "Execution completed with no implementation changes", {
-            blocker: null, lastError: undefined, gate: null, pendingDecision: null, waiting: undefined,
-          })
-          return
-        }
-        if (!obligation) {
-          await this.blockForPublication(job, {
-            code: "no_change_with_candidate",
-            message: "The provider reported no changes but the worktree contains a commit",
-            action: "Inspect the assigned branch and decide whether to publish or reset it explicitly.",
-          }, { status: "local_only", branch: workspace.branch, headSHA: candidate }, backend)
-          return
-        }
-        const candidateSHA = candidate ?? job.gate?.commitSHA ?? job.gate?.remoteHeadSHA ?? job.publication?.headSHA
-        if (!candidateSHA) {
-          await this.blockForPublication(job, {
-            code: "workspace_missing",
-            message: "The completed execution has no candidate to review",
-            action: "Restore the assigned branch or adopt the existing candidate explicitly.",
-          }, job.publication ?? { status: "failed", branch: workspace.branch }, backend)
-          return
-        }
-        if (head !== undefined && head !== candidateSHA) {
-          await this.blockForPublication(job, {
-            code: "publication_head_changed",
-            message: "The assigned branch no longer contains the candidate under review",
-            action: "Restore the reviewed commit in the assigned worktree or adopt the exact replacement before continuing.",
-          }, job.publication ?? { status: "failed", reason: "candidate_changed", branch: workspace.branch, headSHA: candidateSHA }, backend)
-          return
-        }
-        if (this.integrationActive(job)) {
-          await this.reconcileDelivery(job, backend, true)
-          return
-        }
-        await this.settleReviewAfterNoChange(job, backend, candidateSHA)
+      if (candidate && candidate !== exact) {
+        await fail("publication_head_changed", "The assigned branch moved after the candidate was saved",
+          "Adopt the exact new commit to request fresh validation and review.")
         return
       }
-      if (!candidate) {
-        await this.blockForPublication(job, {
-          code: head ? "commit_required" : "workspace_missing",
-          message: head ? "Execution finished without a committed candidate" : "The assigned branch or worktree is unavailable",
-          action: "Preserve the existing work, commit the intended changes on the assigned branch, and continue publication.",
-        }, { status: "local_only", branch: workspace.branch }, backend)
+      if (!previousCandidate && unchanged) {
+        const settled = await this.settle(job, "completed", "Execution completed with no implementation changes", (current) => ({
+          completion: { ...current.completion!, noChanges: true },
+          ...this.requestPullClosure(current),
+          blocker: null, lastError: undefined, gate: null, pendingDecision: null, waiting: undefined,
+        }))
+        const completed = settled && await this.options.store.get(job.jobID)
+        if (completed) await this.closeJobPullRequest(completed, backend)
         return
       }
-      if (head && head !== candidate) {
-        await this.blockForPublication(job, {
-          code: "publication_head_changed", message: "The assigned branch moved after the candidate was saved",
-          action: "Adopt the exact new commit to request fresh validation and review.",
-        }, job.publication ?? { status: "failed", reason: "candidate_changed", branch: workspace.branch, headSHA: candidate }, backend)
+      if (observation.noChanges && !unchanged) {
+        await fail("no_change_with_candidate", "The provider reported no changes but the assigned branch contains committed changes",
+          "Inspect the assigned branch and verify the intended candidate before publishing.")
         return
       }
     } catch (error) {
-      await this.blockForPublication(job, {
-        code: "workspace_unavailable", message: `Taskfeed could not inspect the completed candidate: ${errorMessage(error)}`,
-        action: "Restore access to the assigned branch and continue publication.",
-      }, { status: "failed", branch: workspace.branch, retryable: true }, backend)
+      await fail("workspace_unavailable", "Taskfeed could not inspect the completed candidate: " + errorMessage(error),
+        "Restore access to the assigned branch and continue publication.", true)
       return
     }
-    if (await this.verifyExternalStateBeforeDelivery(job, backend)) return
-    if (!(await this.options.leader.isLeader())) return
-    const conversation = jobConversation(job)
-    const publishedHead = job.gate?.remoteHeadSHA ?? job.publication?.headSHA
-    const existing = conversation.pullRequestURL && publishedHead
-      ? { number: conversation.conversationNumber, url: conversation.pullRequestURL, headSHA: publishedHead }
-      : undefined
+    if (!candidate || await this.verifyExternalStateBeforeDelivery(job, backend) || !(await this.options.leader.isLeader())) return
     const publication = await backend.publisher.publish({
-      jobID: job.jobID,
-      repository: job.task.repository,
-      issueNumber: job.task.issueNumber,
-      title: job.task.title,
-      issueURL: job.task.issueURL,
-      branch: workspace.branch,
-      baseSHA: workspace.baseSHA,
-      ...(workspace.baseBranch === undefined ? {} : { baseBranch: workspace.baseBranch }),
-      headSHA: candidate,
-      workspace,
-      summary: job.completion?.summary || "The execution completed without a summary.",
-      evidence: job.completion?.evidence ?? [],
-      ...(existing === undefined ? {} : { existingPullRequest: existing }),
+      ...publicationInput(job, workspace, candidate),
+      ...(job.publication?.status === "pending" ? { promoteDraft: true } : {}),
+      ...(candidate === previousCandidate ? { refreshOnly: true } : {}),
     }).catch((error): PublicationResult => {
       this.rememberRemoteDeferral(error)
-      return {
-        status: "failed", error: errorMessage(error), retryable: error instanceof GitHubError && error.retryable,
-        retryAt: error instanceof GitHubError ? error.retryAt : undefined,
-      }
+      return { status: "failed", error: errorMessage(error), retryable: error instanceof GitHubError && error.retryable,
+        retryAt: error instanceof GitHubError ? error.retryAt : undefined }
     })
     if (publication.status !== "published" || !publication.pullRequestURL || !publication.headSHA) {
-      await this.blockForPublication(
-        job,
-        {
-          code: publication.status === "disabled" ? "publication_disabled" : "publication_failed",
-          message:
-            publication.status === "disabled"
-              ? "Publication is disabled; the execution is local-only and cannot be externally reviewed"
-              : publication.error ?? "Taskfeed could not publish a remotely accessible review artifact",
-          action:
-            publication.status === "disabled"
-              ? "Enable publication in .taskfeed.yaml and retry the job."
-              : publication.reason === "secret_finding"
-                ? "Inspect the flagged path and rule locally. Rotate any confirmed credential and remove it from outgoing history. Use an exact trusted exception for a verified synthetic fixture."
-                : "Resolve the publication failure, then retry the saved candidate.",
-        },
-        publication,
-        backend,
-        publication.retryAt,
-      )
-      return
-    }
-    const gate = this.gateForFinalReview(job, {
-      headSHA: candidate,
-      remoteHeadSHA: publication.headSHA,
-      pullRequestURL: publication.pullRequestURL,
-      pullRequestNumber: publication.pullRequestNumber,
-      summary: job.completion?.summary ?? "",
-      evidence: job.completion?.evidence ?? [],
-    })
-    await this.finishReview(job, backend, { gate, publication, message: "Review artifact published" })
-  }
-
-  /**
-   * A review continuation may legitimately finish without touching the code
-   * (validation-only feedback). Its gate was consumed, so reopen review for the
-   * same candidate instead of leaving the job running with capacity reserved.
-   */
-  private async settleReviewAfterNoChange(job: Job, backend: ReadyBackends, candidateSHA: string): Promise<void> {
-    if (await this.verifyExternalStateBeforeDelivery(job, backend)) return
-    const gate = job.gate
-    if (!gate) {
-      await this.blockForPublication(job, {
-        code: "delivery_unavailable",
-        message: "The completed execution has no review gate to refresh",
-        action: "Publish the existing candidate or reset the saved delivery explicitly.",
-      }, job.publication ?? { status: "failed", branch: job.workspace?.branch, headSHA: candidateSHA }, backend)
-      return
-    }
-    let artifact: ArtifactState
-    try {
-      artifact = await currentArtifact(job, gate, backend)
-    } catch (error) {
-      if (error instanceof DecisionError && error.code === "artifact_changed") {
-        await this.invalidateReviewGate(job, gate, error.message, backend)
-      } else if (error instanceof DecisionError) {
-        await this.blockForPublication(job, {
-          code: "delivery_unavailable",
-          message: error.message,
-          action: "Restore the pull request association before requesting review.",
-        }, job.publication ?? { status: "failed", branch: job.workspace?.branch, headSHA: candidateSHA }, backend)
-      } else {
-        this.addWarning(`Could not verify the review artifact on #${job.task.issueNumber}: ${errorMessage(error)}`)
+      if (publication.reason === "candidate_changed" && job.gate) {
+        await this.invalidateReviewGate(job, job.gate, publication.error ?? "The review candidate changed", backend)
+        return
       }
-      return
-    }
-    if (artifact.pull.headSHA !== candidateSHA) {
       await this.blockForPublication(job, {
-        code: "publication_head_changed",
-        message: `The assigned candidate ${candidateSHA} does not match pull request #${artifact.pull.number} at ${artifact.pull.headSHA}`,
-        action: "Adopt the exact pull request commit or restore the assigned branch before requesting review.",
-      }, job.publication ?? { status: "failed", branch: job.workspace?.branch, headSHA: candidateSHA }, backend)
+        code: publication.status === "disabled" ? "publication_disabled" : "publication_failed",
+        message: publication.error ?? "Taskfeed could not publish a remotely accessible review artifact",
+        action: publication.reason === "secret_finding"
+          ? "Inspect the flagged path and rule locally. Rotate any confirmed credential and remove it from outgoing history. Use an exact trusted exception for a verified synthetic fixture."
+          : "Resolve the publication failure, then retry the saved candidate.",
+      }, publication, backend)
       return
     }
-    const publication = {
-      ...(job.publication ?? { status: "published" as const }),
-      ...(job.publication?.branch === undefined && job.workspace ? { branch: job.workspace.branch } : {}),
-      ...(job.publication?.baseBranch === undefined && job.workspace?.baseBranch ? { baseBranch: job.workspace.baseBranch } : {}),
-      pullRequestNumber: artifact.pull.number,
-      pullRequestURL: artifact.pull.url,
-      headSHA: artifact.pull.headSHA,
-    }
-    const gateNext = gate.status === "changes_requested" || gate.status === "stale"
-      ? this.gateForFinalReview(job, {
-          headSHA: candidateSHA,
-          remoteHeadSHA: artifact.pull.headSHA,
-          pullRequestURL: artifact.pull.url,
-          pullRequestNumber: artifact.pull.number,
-          summary: job.completion?.summary ?? "",
-          evidence: job.completion?.evidence ?? [],
-        })
-      : gate
+    const gate = candidate === previousCandidate && job.gate?.status === "approved" ? job.gate : this.gateForFinalReview(job, {
+      headSHA: candidate, remoteHeadSHA: publication.headSHA,
+      pullRequestURL: publication.pullRequestURL, pullRequestNumber: publication.pullRequestNumber,
+      summary: job.completion?.summary ?? "", evidence: job.completion?.evidence ?? [],
+    })
     await this.finishReview(job, backend, {
-      gate: gateNext,
-      publication,
-      message: gate.status === "changes_requested" || gate.status === "stale"
-        ? "Review continuation completed without changes"
-        : "Completed execution returned to its review",
+      gate, publication, message: candidate === previousCandidate ? "Review continuation completed without changes" : "Review artifact published",
     })
   }
 
@@ -3615,21 +3596,7 @@ export class TaskfeedEngine {
     }
     const summary = preserved ? "Integrated the target branch; the approved implementation was preserved." : "Integration changed the approved candidate."
     const publication = await backend.publisher.publish({
-      jobID: job.jobID,
-      repository: job.task.repository,
-      issueNumber: job.task.issueNumber,
-      title: job.task.title,
-      issueURL: job.task.issueURL,
-      branch: job.workspace.branch,
-      baseSHA: job.workspace.baseSHA,
-      ...(job.workspace.baseBranch === undefined ? {} : { baseBranch: job.workspace.baseBranch }),
-      headSHA: head,
-      workspace: job.workspace,
-      summary,
-      evidence: observation.evidence ?? [],
-      ...(job.publication?.pullRequestNumber !== undefined && job.publication.pullRequestURL !== undefined && job.publication.headSHA !== undefined
-        ? { existingPullRequest: { number: job.publication.pullRequestNumber, url: job.publication.pullRequestURL, headSHA: job.publication.headSHA } }
-        : {}),
+      ...publicationInput(job, job.workspace, head), summary, evidence: observation.evidence ?? [],
     }).catch((error): PublicationResult => ({ status: "failed", error: errorMessage(error), retryable: error instanceof GitHubError && error.retryable }))
     if (publication.status !== "published" || !publication.headSHA) {
       await this.deliveryBlock(job, "publication_failed", publication.error ?? "Could not publish the integration result")
@@ -3829,32 +3796,10 @@ export class TaskfeedEngine {
           ? `Automatic publication retries exhausted after ${failures} failures. ${blocker.action ?? "Inspect GitHub and retry publication."}`
           : blocker.action,
     }
-    if (!(await this.releaseCapacity(job))) {
-      await this.options.store.mutate(job.jobID, (current) => {
-        const patch = {
-          capacity: current.capacity,
-          publication,
-          completion,
-          blocker: {
-            code: "capacity_release_unconfirmed",
-            message: `Taskfeed could not confirm release of the capacity slot (${blocker.message})`,
-            at: this.now(),
-            action: "Inspect local Taskfeed capacity state, then retry. The obligation is retained.",
-          },
-          lastError: blocker.message,
-        } satisfies Partial<Job>
-        if (current.status === "blocked") return { ...current, ...patch, updatedAt: this.now() }
-        if (isTerminal(current.status)) return { ...current, ...patch, updatedAt: this.now() }
-        return transition(current, "blocked", patch.blocker.message, this.now(), patch)
-      })
-      const blocked = await this.options.store.get(job.jobID)
-      if (blocked) await this.syncLabels(blocked, backend)
-      return
-    }
     await this.options.store.mutate(job.jobID, (current) => {
       const patch = {
         capacity: null,
-        publication,
+        publication: current.publication?.pullRequestNumber ? { ...current.publication, reason: publication.reason, error: publication.error } : publication,
         completion,
         blocker: { ...blocker, at: this.now() },
         lastError: blocker.message,
@@ -4418,11 +4363,13 @@ export class TaskfeedEngine {
     backend: ReadyBackends,
   ): Promise<void> {
     const gate = job.gate
-    if (gate?.status !== "approved" || !gate.decidedBy || job.resultCommentID !== undefined ||
-        !this.remoteAvailable() || !this.retryAllowed(this.resultRetry, job.jobID)) return
-    const target = jobConversation(job)
-    if (!target.pullRequestURL) return
-    const body = resultComment({ ...gate, decidedBy: gate.decidedBy })
+    if (!this.remoteAvailable() || !this.retryAllowed(this.resultRetry, job.jobID)) return
+    const noChange = job.status === "completed" && job.completion?.noChanges && !gate &&
+      job.publication?.status !== "disabled" && job.externalOutcome === undefined && !job.publication?.closePending
+    const target = noChange ? { repository: job.task.repository, conversationNumber: job.task.issueNumber, pullRequestURL: undefined } : jobConversation(job)
+    if (!noChange && (gate?.status !== "approved" || !gate.decidedBy || job.resultCommentID !== undefined || !target.pullRequestURL)) return
+    const body = noChange ? "Taskfeed completed this task without implementation changes."
+      : resultComment({ ...gate!, decidedBy: gate!.decidedBy! })
     const hash = stableHash(`${target.conversationNumber}\0${body}`, 64)
     if (job.resultCommentHash === hash || !(await this.options.leader.isLeader())) return
     try {

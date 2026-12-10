@@ -44,7 +44,7 @@ GitHub attributes comments to an account. If ChatGPT and the human share the sam
 - Publication is opt-in.
 - Only Taskfeed-owned branches are pushed.
 - Pushes never use force; non-fast-forward failures block publication.
-- Taskfeed-created pull requests are regular by default; set `publication.draft_pull_request: true` to create drafts. An existing PR must be open on the expected branch and base, with a head at or behind the validated candidate. Its draft state stays under GitHub control.
+- Taskfeed creates a verified draft before execution and promotes it for the first implementation review. Existing PRs must be open on the expected branch and base, with a head at or behind the validated candidate before a push. Rework preserves the current draft state.
 - Before push, Taskfeed verifies the Git remote against the authorized GitHub repository, checks fast-forward ancestry, and — unless `publication.secret_scanning` is disabled — scans outgoing object and commit history for probable credentials. Truncated or unsupported scanner output fails closed.
 - The exact validated commit SHA is pushed. Symbolic `HEAD` is never pushed after validation.
 - An existing PR is checked for open/branch/base state before the remote branch is modified.

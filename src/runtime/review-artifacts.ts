@@ -1,5 +1,5 @@
 import { DecisionError } from "../core/approval.js"
-import type { ConversationTarget } from "../core/ports.js"
+import type { ConversationTarget, PublicationIdentity, PublicationInput } from "../core/ports.js"
 import type { Gate, Job, PullRequestInfo } from "../core/types.js"
 import type { ReadyBackends } from "./backends.js"
 
@@ -32,7 +32,28 @@ export function jobConversation(job: Job): JobConversation {
   return { repository, conversationNumber: number, pullRequestURL: pull.pullRequestURL }
 }
 
-export async function verifyConversation(job: Job, target: JobConversation, backend: ReadyBackends): Promise<void> {
+export function publicationIdentity(job: Job, workspace: NonNullable<Job["workspace"]>, headSHA: string): PublicationIdentity {
+  const target = jobConversation(job)
+  const previous = job.publication?.headSHA ?? job.gate?.remoteHeadSHA
+  if (target.pullRequestURL && !previous) throw new Error("The associated pull request has no verified head")
+  return {
+    jobID: job.jobID, repository: target.repository, branch: workspace.branch,
+    baseBranch: job.publication?.baseBranch ?? workspace.baseBranch, headSHA,
+    ...(target.pullRequestURL && previous ? {
+      existingPullRequest: { number: target.conversationNumber, url: target.pullRequestURL, headSHA: previous },
+    } : {}),
+  }
+}
+
+export function publicationInput(job: Job, workspace: NonNullable<Job["workspace"]>, headSHA: string): PublicationInput {
+  return {
+    ...publicationIdentity(job, workspace, headSHA),
+    issueNumber: job.task.issueNumber, issueURL: job.task.issueURL, title: job.task.title,
+    baseSHA: workspace.baseSHA, workspace, summary: job.completion?.summary ?? "", evidence: job.completion?.evidence ?? [],
+  }
+}
+
+export async function verifyConversation(job: Job, target: JobConversation, backend: ReadyBackends): Promise<PullRequestInfo | undefined> {
   if (!target.pullRequestURL) return
   const pull = await backend.source.getPullRequest(target.repository, target.conversationNumber)
   if (!pull || !matchesReviewPull(job, {
@@ -40,6 +61,7 @@ export async function verifyConversation(job: Job, target: JobConversation, back
   }, pull)) {
     throw new DecisionError("artifact_changed", "The recorded pull request no longer matches the job.")
   }
+  return pull
 }
 
 export async function currentArtifact(job: Job, gate: Gate, backend: ReadyBackends): Promise<ArtifactState> {

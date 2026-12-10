@@ -33,7 +33,7 @@ flowchart LR
 
 ## Remote recovery
 
-In GitHub, reapply `agent-ready` from an authorized account or post `/taskfeed status`, `/taskfeed resume`, `/taskfeed recover`, `/taskfeed retry` or `/taskfeed cancel` on an admitted issue. In an OpenCode session at the canonical checkout, use `/taskfeed-status` or `/taskfeed-resume-job <issue-number>`. Recovery preserves the existing branch and worktree. See the [complete command list and recovery behavior](docs/operations.md#recover-resume-and-retry).
+In GitHub, reapply `agent-ready` from an authorized account or post `/taskfeed status`, `/taskfeed resume`, `/taskfeed recover`, `/taskfeed retry` or `/taskfeed cancel` on the job's PR (or the issue before a PR is associated). In an OpenCode session at the canonical checkout, use `/taskfeed-status` or `/taskfeed-resume-job <issue-number>`. Recovery preserves the existing branch and worktree. See the [complete command list and recovery behavior](docs/operations.md#recover-resume-and-retry).
 
 ## Why Taskfeed?
 
@@ -95,12 +95,11 @@ delivery:
 publication:
   enabled: false
   remote: origin
-  draft_pull_request: false
 ~~~
 
 Replace the GitHub login and choose an existing agent. Commit project-local configuration and agent definitions so they are available in worktrees. Your agent must commit the scoped changes and leave a clean worktree before publication; Taskfeed does not commit arbitrary dirty files.
 
-After verifying the repository, agent and authorized identities, set `publication.enabled: true` to opt into publication. Taskfeed creates a regular pull request by default; set `publication.draft_pull_request: true` to open drafts instead. Explicit `true` and `false` values are preserved, and existing pull requests keep their current draft state.
+After verifying the repository, agent and authorized identities, set `publication.enabled: true` to opt into publication. Taskfeed opens a linked draft pull request before execution. It publishes committed changes to the same PR and marks it ready for review after successful implementation.
 
 ### 3. Start your first task
 

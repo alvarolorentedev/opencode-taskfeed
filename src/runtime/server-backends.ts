@@ -99,7 +99,6 @@ export class ServerBackendsProvider implements BackendsProvider {
       canonicalDirectory: this.options.canonicalDirectory,
       ...(config.publication.base_branch === undefined ? {} : { baseBranch: config.publication.base_branch }),
       remote: config.publication.remote,
-      draftPullRequest: config.publication.draft_pull_request,
       branchPrefix: config.publication.branch_prefix,
       secretScanning: config.publication.secret_scanning,
       secretExceptions: config.publication.secret_exceptions,

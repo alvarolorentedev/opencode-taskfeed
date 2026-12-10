@@ -164,9 +164,9 @@ describe("configuration", () => {
     })).toThrow(/trigger/)
   })
 
-  it("defaults draft pull requests off, secret scanning on, and no secret exceptions", () => {
-    expect(TaskfeedConfigSchema.parse(base).publication.draft_pull_request).toBe(false)
-    expect(TaskfeedConfigSchema.parse({ ...base, publication: { enabled: true } }).publication.draft_pull_request).toBe(false)
+  it("accepts the deprecated draft field and defaults secret scanning on", () => {
+    expect(TaskfeedConfigSchema.parse(base).publication.draft_pull_request).toBeUndefined()
+    expect(TaskfeedConfigSchema.parse({ ...base, publication: { enabled: true, draft_pull_request: false } }).publication.draft_pull_request).toBe(false)
     expect(TaskfeedConfigSchema.parse({ ...base, publication: { enabled: true, draft_pull_request: true } }).publication.draft_pull_request).toBe(true)
     const parsed = TaskfeedConfigSchema.parse(base)
     expect(parsed.publication.secret_scanning).toBe(true)

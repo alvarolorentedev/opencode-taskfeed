@@ -120,9 +120,9 @@ export function desiredStatusLabel(status: JobStatus, labels: StatusLabels): str
       return undefined
     case "starting":
     case "running":
+    case "integrating":
       return labels.running
     case "awaiting_approval":
-    case "integrating":
       return labels.review
     case "blocked":
     case "failed":
@@ -143,22 +143,25 @@ export function labelPlan(input: {
   applied: readonly string[]
   labels: StatusLabels
   triggerLabels: readonly string[]
-}): LabelPlan {
+  pullApplied?: readonly string[]
+}): LabelPlan & { pull?: LabelPlan } {
   const statuses = Object.values(input.labels)
   const desired = desiredStatusLabel(input.status, input.labels)
-  const add = desired && !input.applied.includes(desired) ? [desired] : []
+  const issueLabel = input.pullApplied === undefined || input.status === "completed" ? desired : undefined
+  const add = issueLabel && !input.applied.includes(issueLabel) ? [issueLabel] : []
   const remove = new Set<string>()
-  for (const label of input.applied) if (label !== desired && statuses.includes(label)) remove.add(label)
+  for (const label of input.applied) if (label !== issueLabel && statuses.includes(label)) remove.add(label)
   const triggers = input.ready.filter((label) => input.triggerLabels.includes(label))
   if (input.status !== "discovered" && input.status !== "queued") {
     for (const label of triggers) remove.add(label)
   }
-  if (input.status === "cancelled") {
-    for (const label of statuses) if (input.applied.includes(label)) remove.add(label)
-    for (const label of triggers) remove.add(label)
-  }
   for (const label of add) remove.delete(label)
-  return { add, remove: [...remove].filter((label) => !add.includes(label)) }
+  const pullLabel = input.status === "completed" ? undefined : desired
+  const pull = input.pullApplied === undefined ? undefined : {
+    add: pullLabel && !input.pullApplied.includes(pullLabel) ? [pullLabel] : [],
+    remove: input.pullApplied.filter((label) => label !== pullLabel && statuses.includes(label)),
+  }
+  return { add, remove: [...remove], ...(pull === undefined ? {} : { pull }) }
 }
 
 export function toJobView(job: Job, queueReason: string | null = null): JobView {
@@ -188,7 +191,7 @@ export function toJobView(job: Job, queueReason: string | null = null): JobView 
     blocker: job.blocker,
     cancellation: job.cancellation,
     queueReason,
-    labels: [job.task.repository, ...job.labels.applied],
+    labels: [job.task.repository, ...job.labels.applied, ...(job.labels.pullApplied ?? [])],
     createdAt: job.createdAt,
     updatedAt: job.updatedAt,
     startedAt: job.startedAt ?? null,
