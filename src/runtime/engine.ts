@@ -4300,8 +4300,10 @@ export class TaskfeedEngine {
     if (job.status === "awaiting_approval" || job.status === "integrating") return true
     if (job.status === "queued") return true
     if (job.status === "failed") {
+      // A pre-gate draft is recorded on the publication, so the failed branch
+      // must observe it even before a review gate associates a pull request.
       return Boolean(job.capacity || job.completion || job.integration || job.publication?.closePending ||
-        job.gate?.pullRequestNumber || job.retryAt !== undefined ||
+        job.gate?.pullRequestNumber || job.publication?.pullRequestNumber || job.retryAt !== undefined ||
         job.blocker?.code === "capacity_release_unconfirmed")
     }
     if (job.status === "blocked") {

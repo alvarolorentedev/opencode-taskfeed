@@ -484,6 +484,36 @@ describe("GitHub observation budget", () => {
     expect(value?.externalOutcome?.kind).toBe("closed")
   })
 
+  it("settles a failed pre-gate draft when its issue is closed externally", async () => {
+    const world = await harness()
+    const value = job("owner/repo", 1, "failed", {
+      blocker: { code: "agent_failed", message: "failed", at: START },
+      labels: { ready: [], applied: ["agent-blocked"], pullApplied: ["agent-blocked"] },
+      workspace: {
+        directory: "/tmp/w-1", branch: "taskfeed/issue-1", baseBranch: "main",
+        baseSHA: SHA, strategy: "git" as const, createdAt: 1,
+      },
+      publication: {
+        status: "pending", branch: "taskfeed/issue-1", baseBranch: "main",
+        pullRequestNumber: 901, pullRequestURL: "https://github.com/owner/repo/pull/901", headSHA: SHA,
+      },
+    })
+    value.blockerCommentHash = settledBlockerHash(value)
+    world.transport.issue("owner/repo", 1)
+    await seed(world, [value])
+    await world.engine.tick()
+    expect(world.transport.reads(/\/issues\/1$/u)).toBe(1)
+    expect(world.transport.reads(/\/pulls\/901$/u)).toBe(0)
+
+    world.transport.issue("owner/repo", 1).state = "closed"
+    world.advance(START + POLL_MS)
+    await world.engine.tick()
+
+    const settled = await world.store.get(value.jobID)
+    expect(settled?.status).toBe("cancelled")
+    expect(settled?.externalOutcome?.kind).toBe("closed")
+  })
+
   it("holds the production-like settled mix at bounded requests", async () => {
     const world = await harness()
     const workspace = (value: number) => ({
