@@ -3085,7 +3085,9 @@ export class TaskfeedEngine {
 
   private async verifyExternalStateBeforeDelivery(job: Job, backend: ReadyBackends): Promise<boolean> {
     try {
-      return await this.reconcileExternalState(job, backend)
+      // Re-read immediately before publication; a stale tick observation must
+      // not decide whether the saved candidate is still publishable.
+      return await this.reconcileExternalState(job, backend, true)
     } catch (error) {
       this.rememberRemoteDeferral(error)
       const deferredUntil = error instanceof GitHubError && error.retryable ? error.retryAt : undefined
@@ -3546,7 +3548,9 @@ export class TaskfeedEngine {
       await this.deliveryBlock(job, "approval_invalid", "The integration agent did not provide a valid approval for the exact candidate")
       return
     }
-    const pull = await backend.source.getPullRequest(job.task.repository, gate.pullRequestNumber!)
+    // Accepting an agent approval is a pre-mutation decision: verify the exact
+    // candidate live instead of trusting this tick's observation.
+    const pull = await backend.source.getPullRequest(job.task.repository, gate.pullRequestNumber!, { fresh: true })
     if (!pull || pull.state !== "open" || pull.headSHA !== integration.candidateSHA || pull.url !== gate.pullRequestURL) {
       await this.deliveryBlock(job, "approval_stale", "The candidate changed before the integration agent's approval was accepted")
       return
