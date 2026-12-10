@@ -70,6 +70,15 @@ export function TaskfeedDashboardPage() {
   const controller = new TaskfeedDashboardController({
     client,
     anchorDirectory,
+    listProjects: async () => {
+      await context.data.project.sync().catch(() => {})
+      return context.data.project.list().map((item) => ({
+        id: item.id,
+        canonical: item.canonical,
+        name: item.name,
+        archived: item.time.archived !== undefined,
+      }))
+    },
     onState: setState,
   })
   let navigationController: AbortController | undefined
