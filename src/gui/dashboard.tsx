@@ -3,14 +3,20 @@ import { usePlugin, type ServerRef } from "@opencode/plugin/gui"
 import type { JobView, TaskfeedSnapshot } from "../core/types.js"
 import { TaskfeedDashboardController, type DashboardState } from "../client/dashboard.js"
 import { resolveSessionTarget } from "../client/session-target.js"
-import { waitForTaskfeed } from "../client/activation.js"
-import { withRequestTimeout } from "../client/request.js"
+import { nativeProjectCapabilities } from "../client/projects.js"
+import { createProjectLive } from "../client/project-live.js"
+import {
+  ProjectBoardController,
+  projectBoardMutable,
+  type ProjectBoardState,
+} from "../client/project-board.js"
 import type { ProjectCatalogEntry, ProjectRef } from "../project-contract.js"
 import { ProjectRefSchema } from "../project-contract.js"
 import { TaskfeedRpc } from "../rpc.js"
 import { safeGitHubUrl } from "../ui/links.js"
 import { executionOutcomeText } from "../core/comments.js"
-import { TaskfeedDesktopActions } from "./actions.js"
+import { TaskfeedDesktopActions, type TaskfeedActionUI } from "./actions.js"
+import { createProjectBoardActions } from "./project-actions.js"
 import { TASKFEED_LANES, groupJobsByLane, jobCardSummary, laneForJob, resolveKanbanSelection, type TaskfeedLaneID } from "../ui/kanban.js"
 
 export const GUI_CSS = `
@@ -79,86 +85,72 @@ function projectLabel(entry: ProjectCatalogEntry): string {
   return `${entry.inspection.automation.enabled ? "Enabled" : "Disabled"}${entry.inspection.automation.paused ? " · paused" : ""}`
 }
 
-function errorText(error: unknown): string {
-  return error instanceof Error ? error.message : String(error)
-}
-
 export function TaskfeedDashboardSurface(props: {
   serverID: string
   anchorDirectory: string
   initialProject?: ProjectRef
+  /** Resolve the project owning anchorDirectory from Taskfeed RPC instead of registry discovery. */
+  autoResolveProject?: boolean
   docked?: boolean
   onClose?: () => void
 }) {
   const ctx = usePlugin()
   const [dashboard, setDashboard] = createSignal<DashboardState>(emptyState())
+  const [showAll, setShowAll] = createSignal(!props.initialProject && !props.autoResolveProject)
   const [project, setProject] = createSignal<ProjectRef | undefined>(props.initialProject)
-  const [snapshot, setSnapshot] = createSignal<TaskfeedSnapshot>()
+  const [projectState, setProjectState] = createSignal<ProjectBoardState>({ loading: false, stale: false })
   const [selectedJobID, setSelectedJobID] = createSignal<string>()
   const [selectedLane, setSelectedLane] = createSignal<TaskfeedLaneID>("queued")
   const [laneChosen, setLaneChosen] = createSignal(false)
-  const [loadingProject, setLoadingProject] = createSignal(false)
-  const [projectError, setProjectError] = createSignal<string>()
   const [working, setWorking] = createSignal(false)
   const [navError, setNavError] = createSignal<string>()
   const [refreshVersion, setRefreshVersion] = createSignal(0)
   const [dashboardRefresh, setDashboardRefresh] = createSignal(0)
   const selectedJob = createMemo(() => {
-    const jobs = snapshot()?.jobs ?? []
+    const jobs = projectState().snapshot?.jobs ?? []
     return selectedJobID() ? jobs.find((job) => job.jobID === selectedJobID()) : undefined
   })
-  const board = createMemo(() => groupJobsByLane(snapshot()?.jobs ?? []))
+  const board = createMemo(() => groupJobsByLane(projectState().snapshot?.jobs ?? []))
   const activeLane = createMemo(() => {
     const selected = selectedJob()
     return selected ? laneForJob(board(), selected.jobID) ?? selectedLane() : selectedLane()
   })
   const currentServer = (): ServerRef | undefined => ctx.servers.get(props.serverID)
+  const nativeCapabilities = () => {
+    const server = currentServer()
+    return server ? nativeProjectCapabilities(server.client) : undefined
+  }
+  const discoveryAvailable = () => {
+    const capabilities = nativeCapabilities()
+    return Boolean(capabilities?.location && capabilities.project && capabilities.worktree && capabilities.plugin)
+  }
 
   const toast = (title: string, description?: string, variant: "default" | "success" | "error" = "default") =>
     ctx.toast.show({ title, description, variant })
 
-  const rpc = () => currentServer()?.client.rpc(TaskfeedRpc)
-
   const applySnapshot = (next: TaskfeedSnapshot) => {
-    setSnapshot(next)
     const selection = resolveKanbanSelection(next.jobs, selectedJobID(), selectedLane(), laneChosen())
     setSelectedLane(selection.lane)
     setSelectedJobID(selection.jobID)
   }
 
-  const loadSnapshot = async (target: ProjectRef, signal: AbortSignal): Promise<void> => {
-    const server = currentServer()
-    if (!server?.connected) throw new Error("OpenCode server is disconnected")
-    const location = await withRequestTimeout(signal, 12_000, (requestSignal) =>
-      server.client.location.get({ location: { directory: target.canonical } }, { signal: requestSignal }),
-    )
-    if (
-      location.directory !== target.canonical ||
-      location.project.id !== target.id ||
-      location.project.canonical !== target.canonical
-    ) throw new Error("OpenCode project identity changed; refusing to open this Taskfeed project")
-    const active = await waitForTaskfeed(server.client, target.canonical, signal)
-    if (!active) throw new Error("Taskfeed did not become active in this project")
-    const next = await withRequestTimeout(signal, 12_000, (requestSignal) =>
-      server.client.rpc(TaskfeedRpc).getSnapshot({}, { location: { directory: target.canonical }, signal: requestSignal }),
-    )
-    if (next.project.id !== target.id || next.project.canonical !== target.canonical) {
-      throw new Error("Taskfeed returned a different project than the selected registry entry")
-    }
-    const activeServer = currentServer()
-    const activeProject = project()
-    if (
-      signal.aborted ||
-      activeProject?.id !== target.id ||
-      activeProject.canonical !== target.canonical ||
-      !activeServer?.connected ||
-      activeServer.client !== server.client
-    ) return
-    applySnapshot(next)
-    setProjectError(undefined)
-  }
+  const projectBoard = new ProjectBoardController({
+    server: currentServer,
+    anchorDirectory: () => props.anchorDirectory,
+    autoResolve: Boolean(props.autoResolveProject),
+    showAll,
+    onState: setProjectState,
+    onSnapshot: applySnapshot,
+  })
+  onCleanup(() => projectBoard.dispose())
+
+  const displayProject = () => project() ?? projectState().project
+  const currentSnapshot = () => projectState().snapshot
+  const canControl = () => projectBoardMutable(projectState(), currentServer())
+  const canRefresh = () => Boolean(currentServer()?.connected && !projectState().loading)
 
   createEffect(() => {
+    if (!showAll() || !discoveryAvailable()) return
     dashboardRefresh()
     const server = currentServer()
     if (!server?.connected) {
@@ -176,76 +168,52 @@ export function TaskfeedDashboardSurface(props: {
   })
 
   createEffect(() => {
+    if (showAll()) return
     const target = project()
-    const version = refreshVersion()
+    if (!target && !props.autoResolveProject) {
+      projectBoard.reset()
+      return
+    }
+    refreshVersion()
     const server = currentServer()
-    if (!target) {
-      setSnapshot(undefined)
-      setLoadingProject(false)
-      return
-    }
     if (!server?.connected) {
-      setProjectError("OpenCode server is disconnected")
-      setLoadingProject(false)
+      projectBoard.disconnected()
       return
     }
-    const controller = new AbortController()
-    let changeTimer: ReturnType<typeof setTimeout> | undefined
-    setLoadingProject(true)
-    setProjectError(undefined)
-    const unsubscribe = server.client.rpc(TaskfeedRpc).events.on("changed", (event) => {
-      if (event.location.directory !== target.canonical) return
-      if (changeTimer) clearTimeout(changeTimer)
-      changeTimer = setTimeout(() => setRefreshVersion((value) => value + 1), 250)
+    const live = createProjectLive({
+      reduced: !discoveryAvailable(),
+      refresh: () => setRefreshVersion((value) => value + 1),
+      subscribeChanged: (onChange) =>
+        server.client.rpc(TaskfeedRpc).events.on("changed", (event) => {
+          if (target && event.location.directory !== target.canonical) return
+          onChange()
+        }),
+      subscribeConnected: (onChange) => server.data.on("server.connected", onChange),
     })
-    const unsubscribeConnected = server.data.on("server.connected", () => setRefreshVersion((value) => value + 1))
-    void loadSnapshot(target, controller.signal).catch((error) => {
-      if (!controller.signal.aborted) setProjectError(errorText(error))
-    }).finally(() => {
-      if (!controller.signal.aborted) setLoadingProject(false)
-    })
-    onCleanup(() => {
-      controller.abort()
-      unsubscribe()
-      unsubscribeConnected()
-      if (changeTimer) clearTimeout(changeTimer)
-    })
+    void projectBoard.load(target)
+    onCleanup(() => live.dispose())
   })
 
-  const actions = (): TaskfeedDesktopActions | undefined => {
-    const target = project()
-    const targetServer = currentServer()
-    if (!target || !targetServer?.connected) return undefined
-    const taskfeedRPC = rpc()
-    if (!taskfeedRPC) return undefined
-    return new TaskfeedDesktopActions({
-      rpc: () => rpc() ?? taskfeedRPC,
-      directory: target.canonical,
-      scopeCurrent: () => {
-        const currentProject = project()
-        const server = currentServer()
-        return currentProject?.id === target.id && currentProject.canonical === target.canonical &&
-          server?.connected === true && server.client === targetServer.client
-      },
-      ui: {
-        confirm: (options) => ctx.dialogs.confirm(options),
-        alert: (options) => ctx.dialogs.alert(options),
-        prompt: (options) => ctx.dialogs.prompt(options),
-        select: (options) => ctx.dialogs.select(options),
-        toast: (options) => ctx.toast.show(options),
-      },
-      onSnapshot: applySnapshot,
-    })
-  }
+  const actionUI = (): TaskfeedActionUI => ({
+    confirm: (options) => ctx.dialogs.confirm(options),
+    alert: (options) => ctx.dialogs.alert(options),
+    prompt: (options) => ctx.dialogs.prompt(options),
+    select: (options) => ctx.dialogs.select(options),
+    toast: (options) => ctx.toast.show(options),
+  })
+
+  const actions = (): TaskfeedDesktopActions | undefined =>
+    createProjectBoardActions({ board: projectBoard, ui: actionUI(), onSnapshot: applySnapshot })
 
   const chooseProject = (entry: ProjectCatalogEntry) => {
     const parsed = ProjectRefSchema.safeParse(entry.project)
     if (!parsed.success || entry.archived || entry.availability !== "available") return
     setNavError(undefined)
-    setSnapshot(undefined)
+    projectBoard.reset()
     setSelectedJobID(undefined)
     setSelectedLane("queued")
     setLaneChosen(false)
+    setShowAll(false)
     setProject(parsed.data)
   }
 
@@ -277,6 +245,10 @@ export function TaskfeedDashboardSurface(props: {
       setNavError(`No native session is associated with #${job.task.issueNumber}`)
       return
     }
+    if (!nativeCapabilities()?.location) {
+      setNavError("This OpenCode host cannot verify native session locations. Open the session from the session list.")
+      return
+    }
     setWorking(true)
     navigationController?.abort()
     const controller = new AbortController()
@@ -293,7 +265,7 @@ export function TaskfeedDashboardSurface(props: {
         setNavError(`Session navigation refused: ${result.reason}`)
         return
       }
-      const currentProject = project()
+      const currentProject = displayProject()
       if (
         currentProject?.id !== job.project.id ||
         currentProject.canonical !== job.project.canonical ||
@@ -324,10 +296,8 @@ export function TaskfeedDashboardSurface(props: {
 
   const openAttentionProject = (entry: ProjectCatalogEntry) => chooseProject(entry)
   const summary = () => dashboard().model
-  const currentSnapshot = () => snapshot()
   const job = () => selectedJob()
-  const canControl = () => Boolean(project() && snapshot() && currentServer()?.connected && !loadingProject())
-  const projectSummary = () => summary().projects.find((item) => item.entry.project.id === project()?.id && item.entry.project.canonical === project()?.canonical)
+  const projectSummary = () => summary().projects.find((item) => item.entry.project.id === displayProject()?.id && item.entry.project.canonical === displayProject()?.canonical)
   let navigationController: AbortController | undefined
   onCleanup(() => navigationController?.abort())
 
@@ -335,12 +305,13 @@ export function TaskfeedDashboardSurface(props: {
     <div class={`tf-surface${props.docked ? " tf-docked" : ""}`}>
       <header class="tf-surface-header">
         <div class="tf-main">
-          <strong>{project() ? `Taskfeed · ${snapshot()?.config.repository ?? projectSummary()?.entry.name ?? "Project"}` : "Taskfeed · All projects"}</strong>
-          <Show when={project()?.canonical}><span class="tf-muted">{project()?.canonical}</span></Show>
+          <strong>{showAll() ? "Taskfeed · All projects" : displayProject() ? `Taskfeed · ${currentSnapshot()?.config.repository ?? projectSummary()?.entry.name ?? "Project"}` : "Taskfeed · Current project"}</strong>
+          <Show when={displayProject()?.canonical}><span class="tf-muted">{displayProject()?.canonical}</span></Show>
         </div>
         <div class="tf-actions">
-          <Show when={project()}>
-            <ctx.ui.Button size="small" variant="ghost" onClick={() => { setProject(undefined); setSnapshot(undefined); setSelectedJobID(undefined); setSelectedLane("queued"); setNavError(undefined) }}>All projects</ctx.ui.Button>
+          <Show when={!showAll()}>
+            <ctx.ui.Button size="small" variant="ghost" onClick={() => { setShowAll(true); setProject(undefined); projectBoard.reset(); setSelectedJobID(undefined); setSelectedLane("queued"); setNavError(undefined) }}>All projects</ctx.ui.Button>
+            <ctx.ui.Button size="small" variant="ghost" disabled={!canRefresh()} onClick={() => setRefreshVersion((value) => value + 1)}>Refresh</ctx.ui.Button>
           </Show>
           <Show when={props.onClose}>
             <ctx.ui.Button size="small" variant="ghost" onClick={props.onClose}>Close</ctx.ui.Button>
@@ -348,10 +319,11 @@ export function TaskfeedDashboardSurface(props: {
         </div>
       </header>
       <div class="tf-dashboard">
-        <Show when={!project()} fallback={(
-          <Show when={currentSnapshot()} fallback={<div class="tf-muted">{loadingProject() ? "Loading project Taskfeed…" : projectError() ?? "No Taskfeed project state is available."}</div>}>
+        <Show when={showAll()} fallback={(
+          <Show when={currentSnapshot()} fallback={<div class="tf-muted">{projectState().loading ? "Loading project Taskfeed…" : projectState().error ?? "No Taskfeed project state is available."}</div>}>
             {(state) => (
               <>
+                <Show when={projectState().stale}><div class="tf-warning">Showing last known state — refresh to validate.</div></Show>
                 <div class="tf-summary">
                   <span>{state().config.repository ?? "Repository not configured"}</span>
                   <span>Automation {state().scheduler.enabled ? "enabled" : "disabled"}{state().scheduler.paused ? " · paused" : ""}</span>
@@ -413,14 +385,25 @@ export function TaskfeedDashboardSurface(props: {
                     onGitHub={openGitHub}
                   />}
                 </Show>
-                <Show when={projectError()}><div class="tf-error">{projectError()}</div></Show>
+                <Show when={projectState().error}><div class="tf-error">{projectState().error}</div></Show>
                 <Show when={navError()}><div class="tf-warning">{navError()}</div></Show>
               </>
             )}
           </Show>
         )}>
+          <Show when={discoveryAvailable()} fallback={(
+            <div class="tf-section">
+              <div class="tf-heading">All projects</div>
+              <div class="tf-muted">Project discovery is unavailable on this OpenCode host. Open Taskfeed from a session to see that project's board.</div>
+              <Show when={props.autoResolveProject}>
+                <ctx.ui.Button variant="ghost" onClick={() => setShowAll(false)}>Current project</ctx.ui.Button>
+              </Show>
+            </div>
+          )}>
           <div class="tf-summary">
-            <span>{summary().configuredProjects} configured · {summary().availableProjects} available</span>
+            <Show when={!dashboard().error} fallback={<span>Project discovery unavailable</span>}>
+              <span>{summary().configuredProjects} configured · {summary().availableProjects} available</span>
+            </Show>
             <span>Running {summary().running ?? "?"}/{summary().capacity?.limit ?? "?"} global</span>
             <span>Queued {summary().queued ?? "?"}</span>
             <span>Awaiting review {summary().reviews ?? "?"}</span>
@@ -434,7 +417,7 @@ export function TaskfeedDashboardSurface(props: {
           <div class="tf-section">
             <div class="tf-heading">Projects</div>
             <div class="tf-list">
-              <Show when={summary().projects.length > 0} fallback={<div class="tf-muted">No registered OpenCode projects found.</div>}>
+              <Show when={summary().projects.length > 0} fallback={<div class="tf-muted">{dashboard().loading ? "Loading registered projects…" : dashboard().error ? "Project list unavailable." : "No registered OpenCode projects found."}</div>}>
                 {summary().projects.map((item) => (
                   <div class="tf-project">
                     <div class="tf-main">
@@ -447,6 +430,7 @@ export function TaskfeedDashboardSurface(props: {
               </Show>
             </div>
           </div>
+          <Show when={!dashboard().error}>
           <div class="tf-section">
             <div class="tf-heading">Attention</div>
             <div class="tf-list">
@@ -471,7 +455,9 @@ export function TaskfeedDashboardSurface(props: {
               </Show>
             </div>
           </div>
+          </Show>
           <ctx.ui.Button variant="ghost" onClick={() => setDashboardRefresh((value) => value + 1)}>Refresh dashboard</ctx.ui.Button>
+          </Show>
         </Show>
       </div>
     </div>

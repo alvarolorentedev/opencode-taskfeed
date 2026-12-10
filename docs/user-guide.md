@@ -307,6 +307,8 @@ Run `/taskfeed` from OpenCode for the current project or `/taskfeed dashboard` f
 
 OpenCode Desktop shows the current project board in a native `Taskfeed` side-panel tab beside Files and Review. `Taskfeed Dashboard` opens the all-projects view in that panel. When either command is run from Home or a draft, the all-projects dashboard opens in a dismissible dock below the current view. Opening or closing a Taskfeed view does not enable or disable automation. When a native TUI or Desktop client connects, Taskfeed restores explicitly enabled and recoverable registered canonical projects without a slash command, session creation, or model call. Existing execution state is reconciled using its persisted session and attempt identity.
 
+Remote plugin hosts that expose only RPC and session methods (OpenCode Mobile) open the board for the session's project, including Taskfeed worktree sessions, by resolving the canonical project from Taskfeed's location-scoped RPC. Those hosts have no project registry, worktree or plugin-activation namespaces: `All projects` shows an unsupported-capability notice instead of unconfirmed zero counts. Because live change and reconnect events may never arrive, the visible project board also re-reads its state on a bounded interval and pauses while the view is hidden; the panel's `Refresh` action remains available. If a read fails or returns another project's state, the last board stays visible but read-only until a validated refresh succeeds. Desktop and TUI behavior is unchanged.
+
 Keys:
 
 | Key | Action |

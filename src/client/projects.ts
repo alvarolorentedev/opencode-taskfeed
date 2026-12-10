@@ -1,5 +1,6 @@
 import type { OpenCodeClient, Project, ProjectListOutput } from "@opencode/client/promise"
 import type { RpcClient } from "@opencode/client/promise"
+import type { TaskfeedSnapshot } from "../core/types.js"
 import { ProjectRefSchema, type ProjectCatalogEntry, type ProjectRef } from "../project-contract.js"
 import { TaskfeedRpc, type TaskfeedRpcDefinition } from "../rpc.js"
 import { withRequestTimeout } from "./request.js"
@@ -11,6 +12,46 @@ export interface ProjectClient {
   readonly worktree: OpenCodeClient["worktree"]
   readonly location: OpenCodeClient["location"]
   readonly plugin: OpenCodeClient["plugin"]
+}
+
+export interface NativeProjectCapabilities {
+  readonly location: boolean
+  readonly project: boolean
+  readonly worktree: boolean
+  readonly plugin: boolean
+}
+
+/** Remote plugin hosts expose a reduced OpenCode client, so probe native namespaces before calling them. */
+export function nativeProjectCapabilities(client: OpenCodeClient): NativeProjectCapabilities {
+  const reduced = client as Partial<OpenCodeClient>
+  return {
+    location: typeof reduced.location?.get === "function",
+    project: typeof reduced.project?.list === "function",
+    worktree: typeof reduced.worktree?.list === "function",
+    plugin: typeof reduced.plugin?.list === "function",
+  }
+}
+
+/** Registry discovery and plugin activation need every native namespace; remote hosts only forward RPC. */
+export function hasNativeProjectDiscovery(client: OpenCodeClient): boolean {
+  const capabilities = nativeProjectCapabilities(client)
+  return capabilities.location && capabilities.project && capabilities.worktree && capabilities.plugin
+}
+
+/**
+ * Resolve the canonical project that owns a session directory from Taskfeed itself. The server maps worktree
+ * directories to their canonical project, so this works without location, project or worktree namespaces.
+ */
+export async function resolveCurrentProject(input: {
+  client: OpenCodeClient
+  directory: string
+  signal: AbortSignal
+}): Promise<{ project: ProjectRef; snapshot: TaskfeedSnapshot }> {
+  const snapshot = await withRequestTimeout(input.signal, 12_000, (signal) =>
+    taskfeedRpc(input.client).getSnapshot({}, { location: { directory: input.directory }, signal }),
+  )
+  const project = ProjectRefSchema.parse({ id: snapshot.project.id, canonical: snapshot.project.canonical })
+  return { project, snapshot }
 }
 
 export async function mapLimit<T, R>(

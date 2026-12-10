@@ -11,6 +11,12 @@ import { OpenCode } from "@opencode/client"
 import { TaskfeedRpc } from "../../src/rpc.js"
 import { FlowgraphRpc } from "../../src/executors/flowgraph/rpc.js"
 import { resolveSessionTarget } from "../../src/client/session-target.js"
+import { resolveCurrentProject } from "../../src/client/projects.js"
+import {
+  ProjectBoardController,
+  projectBoardMutable,
+  type ProjectBoardState,
+} from "../../src/client/project-board.js"
 
 const exec = promisify(execFile)
 const enabled = process.env.RUN_REAL_OPENCODE === "1"
@@ -972,6 +978,50 @@ describe.skipIf(!enabled)("real OpenCode runtime", () => {
       )) as any
       const worktree = session.data.location.directory as string
       expect(worktree).not.toBe(repo.project)
+      const remoteClient = server.client()
+      const canonicalProject = await resolveCurrentProject({
+        client: remoteClient,
+        directory: repo.project,
+        signal: new AbortController().signal,
+      })
+      const worktreeProject = await resolveCurrentProject({
+        client: remoteClient,
+        directory: worktree,
+        signal: new AbortController().signal,
+      })
+      expect(canonicalProject.project.canonical).toBe(await realpath(repo.project))
+      expect(worktreeProject.project).toEqual(canonicalProject.project)
+      expect(worktreeProject.snapshot.jobs.some((job) => job.jobID === first.job.jobID)).toBe(true)
+
+      const boardScope = async (directory: string): Promise<{
+        state: ProjectBoardState
+        scope: ReturnType<ProjectBoardController["scope"]>
+        actionable: boolean
+      }> => {
+        const states: ProjectBoardState[] = []
+        const board = new ProjectBoardController({
+          server: () => ({ connected: true, client: remoteClient }),
+          anchorDirectory: () => directory,
+          autoResolve: true,
+          showAll: () => false,
+          onState: (state) => states.push(state),
+          onSnapshot: () => {},
+        })
+        await board.load(undefined)
+        const state = states.at(-1)!
+        const scope = board.scope()
+        const actionable = scope?.actionable() ?? false
+        board.dispose()
+        return { state, scope, actionable }
+      }
+      for (const directory of [repo.project, worktree]) {
+        const { state, scope, actionable } = await boardScope(directory)
+        expect(state.project).toEqual(canonicalProject.project)
+        expect(state.snapshot?.jobs.some((job) => job.jobID === first.job.jobID)).toBe(true)
+        expect(projectBoardMutable(state, { connected: true, client: remoteClient })).toBe(true)
+        expect(scope?.project).toEqual(canonicalProject.project)
+        expect(actionable).toBe(true)
+      }
       expect(await git(worktree, "rev-parse", "HEAD^")).toBe(remoteTip)
       expect(await git(repo.project, "rev-parse", "HEAD")).toBe(repo.baseSHA)
       expect(await readFile(path.join(repo.project, "README.md"), "utf8")).toBe("dirty canonical checkout\n")
