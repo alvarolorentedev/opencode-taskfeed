@@ -1,17 +1,45 @@
 import { DecisionError } from "../core/approval.js"
+import type { ConversationTarget } from "../core/ports.js"
 import type { Gate, Job, PullRequestInfo } from "../core/types.js"
 import type { ReadyBackends } from "./backends.js"
 
 export type ArtifactState = { kind: "commit"; pull: PullRequestInfo }
 
-export function matchesReviewPull(job: Job, gate: Gate, pull: PullRequestInfo): boolean {
+export function matchesReviewPull(job: Job, gate: Pick<Gate, "pullRequestNumber" | "pullRequestURL">, pull: PullRequestInfo): boolean {
   const branch = job.workspace?.branch
   const base = job.publication?.baseBranch ?? job.workspace?.baseBranch
   return Boolean(branch && pull.headRef === branch &&
-    (base === undefined || pull.baseRef === undefined || pull.baseRef === base) &&
-    (pull.baseRepository === undefined || pull.baseRepository?.toLowerCase() === job.task.repository.toLowerCase()) &&
+    (base === undefined || pull.baseRef === base) &&
+    pull.baseRepository?.toLowerCase() === job.task.repository.toLowerCase() &&
     pull.number === gate.pullRequestNumber && pull.url === gate.pullRequestURL &&
-    (pull.headRepository === undefined || pull.headRepository?.toLowerCase() === job.task.repository.toLowerCase()))
+    pull.headRepository?.toLowerCase() === job.task.repository.toLowerCase())
+}
+
+type JobConversation = ConversationTarget & { pullRequestURL?: string }
+
+export function jobConversation(job: Job): JobConversation {
+  const { repository, issueNumber } = job.task
+  const recorded = [job.publication, job.gate].filter((value) => value?.pullRequestNumber !== undefined || value?.pullRequestURL !== undefined)
+  if (recorded.length === 0) return { repository, conversationNumber: issueNumber }
+
+  const pull = recorded[0]!
+  const number = pull.pullRequestNumber
+  if (number === undefined || !Number.isSafeInteger(number) || number < 1 ||
+      pull.pullRequestURL !== `https://github.com/${repository}/pull/${number}` ||
+      recorded.some((value) => value?.pullRequestNumber !== number || value.pullRequestURL !== pull.pullRequestURL)) {
+    throw new DecisionError("missing_remote_artifact", "The recorded pull request association is inconsistent.")
+  }
+  return { repository, conversationNumber: number, pullRequestURL: pull.pullRequestURL }
+}
+
+export async function verifyConversation(job: Job, target: JobConversation, backend: ReadyBackends): Promise<void> {
+  if (!target.pullRequestURL) return
+  const pull = await backend.source.getPullRequest(target.repository, target.conversationNumber)
+  if (!pull || !matchesReviewPull(job, {
+    pullRequestNumber: target.conversationNumber, pullRequestURL: target.pullRequestURL,
+  }, pull)) {
+    throw new DecisionError("artifact_changed", "The recorded pull request no longer matches the job.")
+  }
 }
 
 export async function currentArtifact(job: Job, gate: Gate, backend: ReadyBackends): Promise<ArtifactState> {

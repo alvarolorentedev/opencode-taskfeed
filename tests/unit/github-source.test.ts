@@ -166,7 +166,7 @@ describe("GitHub source", () => {
     expect((await source.getPullRequest("owner/repo", 9))?.draft).toBe(true)
     const published = await source.upsertComment({
       repository: "owner/repo",
-      issueNumber: 1,
+      conversationNumber: 1,
       marker: "<!-- marker -->",
       body: "hello",
     })
@@ -199,19 +199,17 @@ describe("GitHub source", () => {
       snapshotCacheMs: 30_000,
       now: () => now,
     })
-    const job = {
-      task: { repository: "owner/repo", issueNumber: 1 },
-      gate: { createdAt: now - 60_000 },
-    }
+    const job = { repository: "owner/repo", conversationNumber: 1, since: now - 60_000 }
 
     const control = await source.readDecisions(job, "control")
     const approval = await source.readDecisions(job, "approval")
     expect(control).toEqual(approval)
     expect(control.map((comment) => comment.id)).toEqual(Array.from({ length: 100 }, (_, index) => index + 1))
+    expect(await source.readDecisions({ ...job, conversationNumber: 2 }, "approval")).toMatchObject([{ id: 101 }])
     expect(runner.apiRequests.filter((request) => request.endpoint.startsWith("repos/owner/repo/issues/comments?")).length).toBe(2)
 
     for (let issueNumber = 3; issueNumber <= 102; issueNumber++) {
-      await source.readDecisions({ task: { repository: "owner/repo", issueNumber } }, "control")
+      await source.readDecisions({ repository: "owner/repo", conversationNumber: issueNumber }, "control")
     }
     expect(runner.apiRequests.filter((request) => request.endpoint.startsWith("repos/owner/repo/issues/comments?")).length).toBe(2)
 

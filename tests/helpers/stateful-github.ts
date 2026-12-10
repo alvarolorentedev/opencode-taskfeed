@@ -16,6 +16,7 @@ export interface StatefulComment {
   body: string
   created_at: string
   updated_at: string
+  issue_url: string
 }
 
 export interface StatefulPull {
@@ -23,8 +24,8 @@ export interface StatefulPull {
   html_url: string
   state: "open" | "closed"
   draft: boolean
-  head: { ref: string; sha: string }
-  base: { ref: string }
+  head: { ref: string; sha: string; repo: { full_name: string } }
+  base: { ref: string; repo: { full_name: string } }
   body?: string
 }
 
@@ -160,12 +161,11 @@ export class StatefulGitHub implements CommandRunner {
     }
     if (endpoint.startsWith("repos/owner/repo/issues/1/timeline")) return result(this.timeline)
     if (endpoint.startsWith("repos/owner/repo/issues/comments?")) {
-      return result(this.comments.map((comment) => ({
-        ...comment,
-        issue_url: `https://api.github.com/repos/owner/repo/issues/${this.issue.number}`,
-      })))
+      return result(this.comments)
     }
-    if (endpoint === "repos/owner/repo/issues/1/comments" || endpoint.startsWith("repos/owner/repo/issues/1/comments?")) {
+    const conversation = /^repos\/owner\/repo\/issues\/(\d+)\/comments(?:\?.*)?$/u.exec(endpoint)
+    if (conversation) {
+      const issueURL = `https://api.github.com/repos/owner/repo/issues/${conversation[1]}`
       if (method === "POST") {
         const body = JSON.parse(options?.stdin ?? "{}") as { body: string }
         const comment: StatefulComment = {
@@ -174,11 +174,12 @@ export class StatefulGitHub implements CommandRunner {
           body: body.body,
           created_at: new Date().toISOString(),
           updated_at: new Date().toISOString(),
+          issue_url: issueURL,
         }
         this.comments.push(comment)
-        return result({ ...comment, issue_url: `https://api.github.com/repos/owner/repo/issues/${this.issue.number}` })
+        return result(comment)
       }
-      return result(this.comments)
+      return result(this.comments.filter((comment) => comment.issue_url === issueURL))
     }
     const commentMatch = /^repos\/owner\/repo\/issues\/comments\/(\d+)$/u.exec(endpoint)
     if (commentMatch) {
@@ -189,7 +190,7 @@ export class StatefulGitHub implements CommandRunner {
         comment.body = body.body
         comment.updated_at = new Date(Date.now() + 1_000).toISOString()
       }
-      return result({ ...comment, issue_url: `https://api.github.com/repos/owner/repo/issues/${this.issue.number}` })
+      return result(comment)
     }
     if (endpoint.startsWith("repos/owner/repo/pulls?")) return result(this.pulls.filter((pull) => pull.state === "open"))
     if (endpoint === "repos/owner/repo/pulls" && method === "POST") {
@@ -199,8 +200,8 @@ export class StatefulGitHub implements CommandRunner {
         html_url: "https://github.com/owner/repo/pull/9",
         state: "open",
         draft: body.draft,
-        head: { ref: body.head, sha: "abc123" },
-        base: { ref: body.base },
+        head: { ref: body.head, sha: "abc123", repo: { full_name: "owner/repo" } },
+        base: { ref: body.base, repo: { full_name: "owner/repo" } },
         body: body.body,
       }
       this.pulls.push(pull)

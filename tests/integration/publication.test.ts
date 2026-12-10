@@ -688,6 +688,28 @@ describe("GitHub publication", () => {
     expect(client.pulls[0]?.draft).toBe(false)
   })
 
+  it("adds the issue link and evidence to a reused pull request while preserving its description", async () => {
+    const { workspace, headSHA, publisher, client } = await fixture()
+    client.pulls.push({
+      number: 1, html_url: "https://github.com/owner/repo/pull/1", state: "open", draft: false,
+      head: { ref: workspace.branch, sha: headSHA }, base: { ref: "main" }, body: "Maintainer description",
+    })
+    const input = {
+      jobID: "existing-pull", repository: "owner/repo", issueNumber: 1,
+      issueURL: "https://github.com/owner/repo/issues/1", title: "Existing change",
+      branch: workspace.branch, baseSHA: workspace.baseSHA, headSHA, workspace, summary: "First summary",
+      evidence: [{ kind: "note" as const, value: "tests passed" }],
+    }
+    expect(await publisher.publish(input)).toMatchObject({ status: "published", pullRequestNumber: 1 })
+    expect(client.pulls[0]?.body).toContain(input.issueURL)
+    expect(client.pulls[0]?.body).toContain("tests passed")
+    expect(await publisher.publish({ ...input, summary: "Updated summary" })).toMatchObject({ status: "published", pullRequestNumber: 1 })
+    expect(client.pulls[0]?.body).toContain("Maintainer description")
+    expect(client.pulls[0]?.body).toContain("Updated summary")
+    expect(client.pulls[0]?.body).not.toContain("First summary")
+    expect(client.creates).toHaveLength(0)
+  })
+
   it("scans outgoing history even when the candidate already exists on the remote branch", async () => {
     const { workspace, publisher, client, tree } = await fixture()
     await writeFile(path.join(tree, ".env"), "ghp_" + "r41du9".repeat(6) + "\n")

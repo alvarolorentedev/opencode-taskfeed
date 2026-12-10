@@ -334,6 +334,7 @@ async function seedAwaitingApproval(h: Awaited<ReturnType<typeof harness>>, deci
     pullRequestNumber: 1,
     pullRequestURL: `https://github.com/${repository}/pull/1`,
     commentID: 900,
+    commentConversationNumber: 1,
     status: "open" as const,
   }
   const issue = {

@@ -110,9 +110,9 @@ Interrupted attempts with a remaining budget get a scheduled retry after backoff
 
 ### GitHub controls
 
-Reapply the configured ready labels from an account in `approvals.enqueue_users` to reconsider an existing job. Taskfeed admits new issues, keeps existing queued, running, review and completed jobs, and attempts safe recovery of failed, blocked or cancelled jobs. A fresh event produces one durable result. When no action can proceed, read the posted reason and next action.
+Reapply the configured ready labels from an account in `approvals.enqueue_users` to reconsider an existing job. Taskfeed admits new issues, keeps existing queued, running, review and completed jobs, and attempts safe recovery of failed, blocked or cancelled jobs. A fresh event produces one durable result in the dashboard.
 
-Post one of these commands on the issue associated with an existing job:
+Post these commands in the job's PR conversation. Before Taskfeed associates a PR, post them on the original issue.
 
 | Comment | Operation |
 |---|---|
@@ -122,15 +122,15 @@ Post one of these commands on the issue associated with an existing job:
 | `/taskfeed retry` | Retry execution or publication according to the saved outcome |
 | `/taskfeed cancel` | Request cancellation and report whether it is confirmed |
 
-The commands use the enqueue allowlist. Taskfeed re-fetches the exact original unedited issue comment before acting, records its outcome, and reports it on the issue. Submit a new comment for a new request. Commands older than seven days expire. Review decisions continue to use the independent approver allowlist, gate ID and revision.
+The commands use the enqueue allowlist. Taskfeed re-fetches the original unedited comment before acting and reports the outcome on the job's current conversation. Submit a new comment for a new request. Commands older than seven days expire. Review decisions use the independent approver allowlist, gate ID and revision.
 
 ### OpenCode server commands
 
 Run these in a session at the canonical checkout. They use OpenCode's authenticated, location-scoped server command catalog and deliver synthetic responses without model prompts. Project controls are `/taskfeed-status`, `/taskfeed-on`, `/taskfeed-off`, `/taskfeed-pause`, `/taskfeed-resume` and `/taskfeed-refresh`. For one issue, append its number to `/taskfeed-status`, `/taskfeed-resume-job`, `/taskfeed-recover`, `/taskfeed-retry`, `/taskfeed-cancel` or `/taskfeed-enqueue`. Enqueue still requires a current authorized ready label. A queued retry waits for scheduling and execution capacity. The interactive dashboard remains at `/taskfeed`.
 
-A blocked job publishes a single diagnostic comment per job. Taskfeed updates that comment when the blocker or capacity state changes. The comment shows the blocker code, reason, retained capacity and the next recovery action; server status commands show the blocker code, reason, retained capacity and next recovery action.
+A blocker requiring intervention posts a single concise notice on the issue before publication. Once the job has an associated PR, Taskfeed keeps the blocker, retained capacity and recovery action in one updated PR comment per job. Automatic retry progress and diagnostics are available in the dashboard and the server status command.
 
-An external merge of the associated PR at the reviewed SHA records a completed external outcome and invalidates the old gate. Closing or deleting the issue stops outstanding execution through the provider and retains ambiguous capacity until inactivity is confirmed. A closed unmerged or changed PR invalidates its gate; a draft-state change alone does not. Restore the associated open PR if review should continue, then retry publication from the saved candidate. Taskfeed publishes an actionable result comment for merged or closed issues once terminal reconciliation is confirmed. Deleted/missing issues are reconciled locally and reported through status without a GitHub result comment. Transient GitHub API failures are retried and never treated as a closed, merged or deleted resource.
+An external merge of the associated PR at the reviewed SHA records a completed external outcome and closes the gate. Closing or deleting the issue stops outstanding execution through the provider and retains ambiguous capacity until inactivity is confirmed. A closed unmerged or changed PR invalidates its gate. Restore the associated open PR if review should continue, then retry publication from the saved candidate. Review acceptance and verified integration are recorded on the PR. GitHub provides its own merge and closure notices. Transient GitHub API failures are retried.
 
 New jobs resolve OpenCode agents and Flowgraph workflows at the worktree created from the fetched remote base commit. Existing jobs retain their pinned context, so retries and rework do not require the latest main. Taskfeed does not install or mutate workflow policy; a workflow hash that differs from the pinned context fails closed.
 

@@ -6,11 +6,12 @@ import { errorMessage } from "./provider-utils.js"
 import { stableHash } from "../util/ids.js"
 import { redact } from "../util/redact.js"
 import { GitHubError } from "../sources/github/client.js"
+import { jobConversation, verifyConversation } from "./review-artifacts.js"
 
 const REQUEST_LIFETIME_MS = 7 * 86_400_000
 
 export class GitHubJobControls {
-  private readonly remotePollAt = new Map<string, number>()
+  private readonly remotePollAt = new Map<string, { number: number; at: number }>()
   private readonly operationRetry = new Map<string, { failures: number; retryAt: number }>()
 
   constructor(private readonly options: {
@@ -58,15 +59,16 @@ export class GitHubJobControls {
   }
 
   async discoverRemoteComments(job: Job, backend: ReadyBackends, pollIntervalMs = this.options.decisionPollMs): Promise<void> {
-    // A confirmed missing/deleted issue has no comments to discover.
-    if (job.externalOutcome?.kind === "missing") return
+    const target = jobConversation(job)
+    if (!target.pullRequestURL && job.externalOutcome?.kind === "missing") return
     const now = this.options.now()
-    if (now - (this.remotePollAt.get(job.jobID) ?? -Infinity) < pollIntervalMs) return
-    this.remotePollAt.set(job.jobID, now)
-    const comments = await backend.source.readDecisions(job, "control")
+    const previous = this.remotePollAt.get(job.jobID)
+    if (previous?.number === target.conversationNumber && now - previous.at < pollIntervalMs) return
+    this.remotePollAt.set(job.jobID, { number: target.conversationNumber, at: now })
+    const comments = await backend.source.readDecisions(target, "control")
     for (const comment of comments) {
       const first = comment.body.trim().split(/\s+/u)
-      if (first[0] !== "/taskfeed" || ["approve", "request-changes"].includes(first[1] ?? "")) continue
+      if (first[0] !== "/taskfeed" || ["approve", "request-changes"].includes(first[1]?.toLowerCase() ?? "")) continue
       const at = Date.parse(comment.createdAt)
       if (!Number.isSafeInteger(comment.id) || comment.id <= 0 || !Number.isFinite(at)) continue
       const actions = { status: "status", resume: "resume_job", recover: "recover", retry: "retry", cancel: "cancel" } as const
@@ -78,7 +80,7 @@ export class GitHubJobControls {
       if (at > now + 60_000) continue
       await this.options.store.enqueueControl({
         id, action, jobID: job.jobID, at, requestedBy: comment.author,
-        remote: { kind: "comment", id: comment.id, digest: stableHash(comment.body, 64) },
+        remote: { kind: "comment", id: comment.id, digest: stableHash(comment.body, 64), conversationNumber: target.conversationNumber },
       })
     }
   }
@@ -89,9 +91,12 @@ export class GitHubJobControls {
       if ((this.operationRetry.get(control.id)?.retryAt ?? 0) > this.options.now()) continue
       if (!(await this.options.isLeader())) return
       const job = await this.options.store.get(control.jobID)
-      if (!job || job.task.repository !== backend.config.repository || await this.options.store.removalForJob(job.jobID) || job.externalOutcome?.kind === "missing") continue
+      if (!job || job.task.repository !== backend.config.repository || await this.options.store.removalForJob(job.jobID)) continue
       await this.options.isolateJob(job, async () => {
         const remote = control.remote!
+        const target = jobConversation(job)
+        if (job.externalOutcome?.kind === "missing" && (!target.pullRequestURL || remote.kind === "label")) return
+        let verifiedConversation: number | undefined
         let result = control
         if (control.status === "pending") {
           let outcome: "succeeded" | "refused" | "failed" = "succeeded"
@@ -102,10 +107,16 @@ export class GitHubJobControls {
             } else {
               if (control.at < this.options.now() - REQUEST_LIFETIME_MS) throw new Refusal("The request expired. Submit a fresh command")
               if (remote.kind === "comment") {
-                const live = await backend.source.getComment(job.task.repository, job.task.issueNumber, remote.id)
-                if (!live || live.createdAt !== live.updatedAt || stableHash(live.body, 64) !== remote.digest ||
+                const number = remote.conversationNumber ?? job.task.issueNumber
+                const live = await backend.source.getComment(job.task.repository, number, remote.id)
+                if (!live || Date.parse(live.createdAt) !== control.at || live.createdAt !== live.updatedAt || stableHash(live.body, 64) !== remote.digest ||
                   live.author !== control.requestedBy || !backend.config.enqueueUsers.includes(live.author.toLowerCase())) {
                   throw new Refusal("The command was edited, deleted or its author is outside approvals.enqueue_users")
+                }
+                if (number !== job.task.issueNumber) {
+                  if (number !== target.conversationNumber) throw new Refusal("The command is outside the job's associated pull request")
+                  await verifyConversation(job, target, backend)
+                  verifiedConversation = number
                 }
               } else {
                 const live = await this.authorizeJobReady(job, backend)
@@ -137,11 +148,18 @@ export class GitHubJobControls {
         }
         if (result.status === "pending") return
         try {
-          await backend.source.upsertComment({
-            repository: job.task.repository, issueNumber: job.task.issueNumber,
-            marker: `<!-- taskfeed:control:${control.id} -->`,
-            body: `Taskfeed ${control.action} ${result.status}. ${result.message ?? ""}`,
-          })
+          if (remote.kind === "comment") {
+            const latest = (await this.options.store.get(job.jobID)) ?? job
+            const reply = jobConversation(latest)
+            if (reply.conversationNumber !== verifiedConversation) await verifyConversation(latest, reply, backend)
+            await this.options.requireLeader("report a GitHub control")
+            const detail = reply.pullRequestURL ? result.message : `Issue #${job.task.issueNumber} is ${latest.status}. See the Taskfeed dashboard for details.`
+            await backend.source.upsertComment({
+              ...reply,
+              marker: `<!-- taskfeed:control:${control.id} -->`,
+              body: `Taskfeed ${control.action} ${result.status}. ${detail ?? ""}`,
+            })
+          }
           if (remote.kind === "label") {
             const live = await this.authorizeJobReady(job, backend)
             if (live && this.readyEvidence(live) === remote.digest) {

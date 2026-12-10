@@ -425,8 +425,8 @@ export class GitHubPublisher implements Publisher {
       if (found.head.sha !== headSHA) {
         throw new GitHubError("GitHub pull request head is temporarily behind the validated commit", "network", true)
       }
-      const body = this.body(input, found.number)
-      if (input.existingPullRequest && found.body !== body) {
+      const body = this.body(input, found.body ?? "")
+      if (found.body !== body) {
         await this.requireLeader()
         await this.updatePullRequestBody(found.number, body)
       }
@@ -458,17 +458,20 @@ export class GitHubPublisher implements Publisher {
     return `[Taskfeed] #${input.issueNumber} ${input.title}`.slice(0, 240)
   }
 
-  private body(input: PublicationInput, number?: number): string {
+  private body(input: PublicationInput, previous = ""): string {
+    const opening = `<!-- taskfeed:publication-start:${input.jobID} -->`
+    const closing = `<!-- taskfeed:publication:${input.jobID} -->`
+    const heading = `Taskfeed review for #${input.issueNumber}`
     const evidence = input.evidence
       .map((item) => `- **${item.kind}**: ${item.value}`)
       .join("\n")
-    return [
-      `Taskfeed review for #${input.issueNumber}`,
+    const section = [
+      opening,
+      heading,
       "",
       `- Issue: ${input.issueURL}`,
       `- Branch: \`${input.branch}\``,
       `- Commit: \`${input.headSHA}\``,
-      ...(number === undefined ? [] : [`- Pull request: #${number}`]),
       "",
       "## Summary",
       "",
@@ -478,8 +481,13 @@ export class GitHubPublisher implements Publisher {
       "",
       redact(evidence || "- No evidence supplied."),
       "",
-      "Taskfeed does not merge or deploy this pull request. Merge remains a human decision.",
-      `<!-- taskfeed:publication:${input.jobID} -->`,
+      closing,
     ].join("\n")
+    const start = previous.startsWith(`${heading}\n`) ? 0 : previous.indexOf(opening)
+    const end = previous.lastIndexOf(closing)
+    if (start >= 0 && end > start) {
+      return previous.slice(0, start) + section + previous.slice(end + closing.length)
+    }
+    return [previous.trimEnd(), section].filter(Boolean).join("\n\n")
   }
 }

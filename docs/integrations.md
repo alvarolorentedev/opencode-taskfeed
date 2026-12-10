@@ -25,15 +25,17 @@ Taskfeed owns only the configured status labels. It removes the ready trigger wh
 
 ### Comments and gates
 
-Approval requests and results use hidden markers so a restart edits its previous comment instead of duplicating it. A decision is accepted only when:
+Taskfeed reads issue and pull request conversations through the same repository-wide incremental comment feed. Once Taskfeed verifies an associated pull request, it posts operational notices there. Hidden markers make notice publication idempotent across restarts. A decision is accepted only when:
 
-- it is a comment on the same issue, created after the gate;
+- it is a conversation comment on the associated pull request, created after the gate;
 - the actor is in `approvals.authorized_users`;
 - the gate, issue, job and revision match;
 - the live GitHub PR is open and its head SHA matches the gate's current candidate;
 - the gate is still open.
 
 Edited/replayed decisions, stale revisions and malformed commands are rejected. Re-fetching the live PR is repeated immediately before accepting, forwarding or merging. Natural language is never an approval.
+
+On upgrade, an open issue-based gate is replaced by a new gate for the same verified candidate on its PR. Taskfeed recovers previously accepted decisions from their original comment locations.
 
 ### Rate limits and failures
 

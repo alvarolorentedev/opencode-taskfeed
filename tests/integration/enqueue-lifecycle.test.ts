@@ -205,8 +205,8 @@ describe("enqueue authorization lifecycle", () => {
       html_url: "https://github.com/owner/repo/pull/9",
       state: "open",
       draft: true,
-      head: { ref: "taskfeed/issue-1", sha: "a".repeat(40) },
-      base: { ref: "main" },
+      head: { ref: "taskfeed/issue-1", sha: "a".repeat(40), repo: { full_name: "owner/repo" } },
+      base: { ref: "main", repo: { full_name: "owner/repo" } },
     })
     const context = await setup({ github, now: () => now })
     await context.engine.tick()
@@ -222,6 +222,7 @@ describe("enqueue authorization lifecycle", () => {
       body: `${changesCommand(waiting.gate!.id, waiting.gate!.revision).split("\n")[0]}\n\nAdd a test.`,
       created_at: at,
       updated_at: at,
+      issue_url: "https://api.github.com/repos/owner/repo/issues/9",
     })
     now += 6_000
     await context.engine.tick()
@@ -252,8 +253,8 @@ describe("enqueue authorization lifecycle", () => {
       html_url: "https://github.com/owner/repo/pull/9",
       state: "open",
       draft: true,
-      head: { ref: "taskfeed/issue-1", sha: "a".repeat(40) },
-      base: { ref: "main" },
+      head: { ref: "taskfeed/issue-1", sha: "a".repeat(40), repo: { full_name: "owner/repo" } },
+      base: { ref: "main", repo: { full_name: "owner/repo" } },
     })
     const context = await setup({ github, now: () => now })
     await context.engine.tick()
@@ -267,6 +268,7 @@ describe("enqueue authorization lifecycle", () => {
       body: approvalCommand(waiting.gate!.id, waiting.gate!.revision),
       created_at: at,
       updated_at: at,
+      issue_url: "https://api.github.com/repos/owner/repo/issues/9",
     })
     now += 6_000
     await context.engine.tick()

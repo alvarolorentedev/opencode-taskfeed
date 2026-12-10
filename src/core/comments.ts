@@ -61,28 +61,10 @@ export function gateComment(input: {
   ].join("\n")
 }
 
-export function resultComment(input: {
-  job: Job
-  summary: string
-  evidence: readonly ExecutionEvidence[]
-}): string {
-  const { job } = input
+export function resultComment(gate: Gate & { decidedBy: string }): string {
   return [
-    `## Taskfeed ${job.status === "cancelled" ? "stopped" : "completed"} #${job.task.issueNumber}`,
-    "",
-    `**${job.task.title}**`,
-    "",
-    ...(job.publication?.pullRequestURL ? [`- Pull request: ${job.publication.pullRequestURL}`] : []),
-    ...(job.publication?.headSHA ? [`- Candidate commit: \`${job.publication.headSHA}\``] : []),
-    ...(job.workspace ? [`- Branch: \`${job.workspace.branch}\``] : []),
-    "",
-    "### Result",
-    "",
-    quote(input.summary),
-    "",
-    "### Evidence",
-    "",
-    evidenceLines(input.evidence),
+    `Taskfeed accepted review from \`${gate.decidedBy}\` for \`${gate.commitSHA}\`.`,
+    ...(gate.preservation ? [`Taskfeed verified that integrating base \`${gate.preservation.baseSHA}\` preserved the approved changes in \`${gate.preservation.candidateSHA}\`.`] : []),
   ].join("\n")
 }
 
