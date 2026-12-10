@@ -171,6 +171,7 @@ export class TaskfeedDesktopActions {
       submit: "Re-enqueue",
     })
     if (!value) return
+    if (!this.scopeCurrent()) return
     const issueNumber = Number(value.trim())
     if (!Number.isSafeInteger(issueNumber) || issueNumber <= 0) {
       this.ui.toast({ title: "Re-enqueue issue", description: "Enter a positive GitHub issue number", variant: "error" })
@@ -184,10 +185,12 @@ export class TaskfeedDesktopActions {
   async maintenance(): Promise<void> {
     if (!this.scopeCurrent()) return
     const report = await this.rpc().maintenance({}, this.location()).catch((error) => {
-      this.ui.toast({ title: "Taskfeed maintenance", description: errorMessage(error), variant: "error" })
+      if (this.scopeCurrent()) {
+        this.ui.toast({ title: "Taskfeed maintenance", description: errorMessage(error), variant: "error" })
+      }
       return undefined
     })
-    if (!report) return
+    if (!report || !this.scopeCurrent()) return
     if (report.findings.length === 0) {
       await this.ui.alert({ title: "Taskfeed maintenance", description: "No inconsistent Taskfeed state was found for this project." })
       return
@@ -201,7 +204,7 @@ export class TaskfeedDesktopActions {
         description: `${item.detail} · ${item.kind}`,
       })),
     })
-    if (!finding) return
+    if (!finding || !this.scopeCurrent()) return
     if (finding.kind === "job") {
       if (finding.active) {
         await this.ui.alert({ title: "Taskfeed maintenance", description: `${finding.title} may still be executing. Resolve or cancel it before deleting the job record.` })
@@ -246,10 +249,12 @@ export class TaskfeedDesktopActions {
   async reset(): Promise<void> {
     if (!this.scopeCurrent()) return
     const preview = await this.rpc().reset({ dryRun: true }, this.location()).catch((error) => {
-      this.ui.toast({ title: "Taskfeed reset", description: errorMessage(error), variant: "error" })
+      if (this.scopeCurrent()) {
+        this.ui.toast({ title: "Taskfeed reset", description: errorMessage(error), variant: "error" })
+      }
       return undefined
     })
-    if (!preview) return
+    if (!preview || !this.scopeCurrent()) return
     const message = resetPreview(preview)
     if (preview.blocked.length > 0) {
       await this.ui.alert({ title: "Taskfeed reset is blocked", description: message })
@@ -263,18 +268,22 @@ export class TaskfeedDesktopActions {
     }))) return
     if (!this.scopeCurrent()) return
     const result = await this.rpc().reset({ dryRun: false }, this.location()).catch((error) => {
-      this.ui.toast({ title: "Taskfeed reset", description: errorMessage(error), variant: "error" })
+      if (this.scopeCurrent()) {
+        this.ui.toast({ title: "Taskfeed reset", description: errorMessage(error), variant: "error" })
+      }
       return undefined
     })
-    if (!result) return
+    if (!result || !this.scopeCurrent()) return
     await this.ui.alert({
       title: result.executed ? "Taskfeed reset complete" : "Taskfeed reset blocked",
       description: resetPreview(result),
     })
     if (result.executed && this.scopeCurrent()) {
       try {
-        this.onSnapshot(await this.rpc().getSnapshot({}, this.location()))
+        const next = await this.rpc().getSnapshot({}, this.location())
+        if (this.scopeCurrent()) this.onSnapshot(next)
       } catch (error) {
+        if (!this.scopeCurrent()) return
         this.ui.toast({
           title: "Taskfeed reset succeeded",
           description: `The state was reset, but the refreshed snapshot could not be loaded: ${errorMessage(error)}`,

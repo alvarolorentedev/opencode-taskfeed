@@ -993,7 +993,11 @@ describe.skipIf(!enabled)("real OpenCode runtime", () => {
       expect(worktreeProject.project).toEqual(canonicalProject.project)
       expect(worktreeProject.snapshot.jobs.some((job) => job.jobID === first.job.jobID)).toBe(true)
 
-      const boardState = async (directory: string): Promise<ProjectBoardState> => {
+      const boardScope = async (directory: string): Promise<{
+        state: ProjectBoardState
+        scope: ReturnType<ProjectBoardController["scope"]>
+        actionable: boolean
+      }> => {
         const states: ProjectBoardState[] = []
         const board = new ProjectBoardController({
           server: () => ({ connected: true, client: remoteClient }),
@@ -1004,14 +1008,19 @@ describe.skipIf(!enabled)("real OpenCode runtime", () => {
           onSnapshot: () => {},
         })
         await board.load(undefined)
+        const state = states.at(-1)!
+        const scope = board.scope()
+        const actionable = scope?.actionable() ?? false
         board.dispose()
-        return states.at(-1)!
+        return { state, scope, actionable }
       }
       for (const directory of [repo.project, worktree]) {
-        const state = await boardState(directory)
+        const { state, scope, actionable } = await boardScope(directory)
         expect(state.project).toEqual(canonicalProject.project)
         expect(state.snapshot?.jobs.some((job) => job.jobID === first.job.jobID)).toBe(true)
         expect(projectBoardMutable(state, { connected: true, client: remoteClient })).toBe(true)
+        expect(scope?.project).toEqual(canonicalProject.project)
+        expect(actionable).toBe(true)
       }
       expect(await git(worktree, "rev-parse", "HEAD^")).toBe(remoteTip)
       expect(await git(repo.project, "rev-parse", "HEAD")).toBe(repo.baseSHA)

@@ -21,6 +21,14 @@ export interface ProjectBoardServer {
   readonly client: OpenCodeClient
 }
 
+/** An action scope bound to the validated connection and project that opened it. */
+export interface ProjectBoardActionScope {
+  readonly client: OpenCodeClient
+  readonly project: ProjectRef
+  readonly actionable: () => boolean
+  readonly apply: (snapshot: TaskfeedSnapshot) => boolean
+}
+
 export interface ProjectBoardInput {
   readonly server: () => ProjectBoardServer | undefined
   readonly anchorDirectory: () => string
@@ -144,10 +152,41 @@ export class ProjectBoardController {
     }
   }
 
-  /** Accept a snapshot returned by an action only while the active board is still valid. */
-  apply(snapshot: TaskfeedSnapshot): boolean {
+  /**
+   * Bind actions to the validated connection and project. A later reconnect or project switch makes an
+   * outstanding action inert instead of redirecting it or letting its late response replace the new board.
+   */
+  scope(): ProjectBoardActionScope | undefined {
+    if (this.disposed || this.input.showAll()) return undefined
+    const server = this.input.server()
+    if (!server || !this.state.project || !projectBoardMutable(this.state, server)) return undefined
+    const client = server.client
+    const project = this.state.project
+    return {
+      client,
+      project,
+      actionable: () =>
+        this.input.server()?.client === client &&
+        projectBoardActionable(this.state, project, this.input.server()),
+      apply: (snapshot) => this.apply(snapshot, { client, project }),
+    }
+  }
+
+  /**
+   * Accept a snapshot returned by an action only while the active board is still valid.
+   * When the action's origin is given, the board must still be bound to that exact client and project.
+   */
+  apply(snapshot: TaskfeedSnapshot, origin?: { client: OpenCodeClient; project: ProjectRef }): boolean {
     if (this.disposed || this.input.showAll()) return false
-    if (!projectBoardMutable(this.state, this.input.server())) return false
+    const server = this.input.server()
+    if (
+      origin &&
+      (!server?.connected ||
+        server.client !== origin.client ||
+        this.state.client !== origin.client ||
+        !sameProject(this.state.project, origin.project))
+    ) return false
+    if (!projectBoardMutable(this.state, server)) return false
     if (!sameProject(this.state.project, snapshot.project)) return false
     this.publish({ ...this.state, snapshot, error: undefined, stale: false })
     return true

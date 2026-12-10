@@ -7,7 +7,6 @@ import { nativeProjectCapabilities } from "../client/projects.js"
 import { createProjectLive } from "../client/project-live.js"
 import {
   ProjectBoardController,
-  projectBoardActionable,
   projectBoardMutable,
   type ProjectBoardState,
 } from "../client/project-board.js"
@@ -16,7 +15,8 @@ import { ProjectRefSchema } from "../project-contract.js"
 import { TaskfeedRpc } from "../rpc.js"
 import { safeGitHubUrl } from "../ui/links.js"
 import { executionOutcomeText } from "../core/comments.js"
-import { TaskfeedDesktopActions } from "./actions.js"
+import { TaskfeedDesktopActions, type TaskfeedActionUI } from "./actions.js"
+import { createProjectBoardActions } from "./project-actions.js"
 import { TASKFEED_LANES, groupJobsByLane, jobCardSummary, laneForJob, resolveKanbanSelection, type TaskfeedLaneID } from "../ui/kanban.js"
 
 export const GUI_CSS = `
@@ -128,8 +128,6 @@ export function TaskfeedDashboardSurface(props: {
   const toast = (title: string, description?: string, variant: "default" | "success" | "error" = "default") =>
     ctx.toast.show({ title, description, variant })
 
-  const rpc = () => currentServer()?.client.rpc(TaskfeedRpc)
-
   const applySnapshot = (next: TaskfeedSnapshot) => {
     const selection = resolveKanbanSelection(next.jobs, selectedJobID(), selectedLane(), laneChosen())
     setSelectedLane(selection.lane)
@@ -146,9 +144,6 @@ export function TaskfeedDashboardSurface(props: {
   })
   onCleanup(() => projectBoard.dispose())
 
-  const applyActionSnapshot = (next: TaskfeedSnapshot) => {
-    if (projectBoard.apply(next)) applySnapshot(next)
-  }
   const displayProject = () => project() ?? projectState().project
   const currentSnapshot = () => projectState().snapshot
   const canControl = () => projectBoardMutable(projectState(), currentServer())
@@ -199,26 +194,16 @@ export function TaskfeedDashboardSurface(props: {
     onCleanup(() => live.dispose())
   })
 
-  const actions = (): TaskfeedDesktopActions | undefined => {
-    const target = displayProject()
-    const targetServer = currentServer()
-    if (!target || !targetServer?.connected) return undefined
-    const taskfeedRPC = rpc()
-    if (!taskfeedRPC) return undefined
-    return new TaskfeedDesktopActions({
-      rpc: () => rpc() ?? taskfeedRPC,
-      directory: target.canonical,
-      scopeCurrent: () => projectBoardActionable(projectState(), target, currentServer()),
-      ui: {
-        confirm: (options) => ctx.dialogs.confirm(options),
-        alert: (options) => ctx.dialogs.alert(options),
-        prompt: (options) => ctx.dialogs.prompt(options),
-        select: (options) => ctx.dialogs.select(options),
-        toast: (options) => ctx.toast.show(options),
-      },
-      onSnapshot: applyActionSnapshot,
-    })
-  }
+  const actionUI = (): TaskfeedActionUI => ({
+    confirm: (options) => ctx.dialogs.confirm(options),
+    alert: (options) => ctx.dialogs.alert(options),
+    prompt: (options) => ctx.dialogs.prompt(options),
+    select: (options) => ctx.dialogs.select(options),
+    toast: (options) => ctx.toast.show(options),
+  })
+
+  const actions = (): TaskfeedDesktopActions | undefined =>
+    createProjectBoardActions({ board: projectBoard, ui: actionUI(), onSnapshot: applySnapshot })
 
   const chooseProject = (entry: ProjectCatalogEntry) => {
     const parsed = ProjectRefSchema.safeParse(entry.project)

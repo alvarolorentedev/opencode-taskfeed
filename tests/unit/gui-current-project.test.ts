@@ -13,6 +13,8 @@ import {
   type ProjectBoardState,
 } from "../../src/client/project-board.js"
 import { TaskfeedDashboardController } from "../../src/client/dashboard.js"
+import type { TaskfeedActionUI } from "../../src/gui/actions.js"
+import { createProjectBoardActions } from "../../src/gui/project-actions.js"
 import { JobViewSchema, type JobView, type TaskfeedSnapshot } from "../../src/core/types.js"
 
 function jobView(jobID: string, issueNumber: number): JobView {
@@ -430,6 +432,122 @@ describe("current project board freshness", () => {
     expect(states.some((state) => state.snapshot?.project.id === projectA.id)).toBe(false)
     expect(projectBoardActionable(active, projectA, { connected: true, client: host.client })).toBe(false)
     expect(projectBoardMutable(active, { connected: true, client: host.client })).toBe(true)
+    controller.dispose()
+  })
+})
+
+function actionHost() {
+  const rpc = {
+    events: { on: () => () => {}, subscribe: async function* empty() {} },
+    getSnapshot: vi.fn(async (): Promise<TaskfeedSnapshot> => { throw new Error("not scripted") }),
+    cancel: vi.fn(async (): Promise<TaskfeedSnapshot> => { throw new Error("not scripted") }),
+    dispatch: vi.fn(async (): Promise<TaskfeedSnapshot> => { throw new Error("not scripted") }),
+  }
+  return { client: { rpc: () => rpc } as unknown as OpenCodeClient, rpc }
+}
+
+function testUI(overrides: Partial<TaskfeedActionUI> = {}): TaskfeedActionUI {
+  return {
+    confirm: async () => true,
+    alert: async () => undefined,
+    prompt: async () => undefined,
+    select: async () => undefined,
+    toast: () => undefined,
+    ...overrides,
+  }
+}
+
+describe("origin-bound project actions", () => {
+  const projectA = { id: "project-1", canonical: "/repo" }
+
+  it("does not send a cancel confirmed after the project validated on a replaced server", async () => {
+    const hostA = actionHost()
+    const hostB = actionHost()
+    hostA.rpc.getSnapshot.mockResolvedValue(snapshot({ ...projectA, jobs: [jobView("job-a", 33)] }))
+    hostB.rpc.getSnapshot.mockResolvedValue(snapshot({ ...projectA, jobs: [jobView("job-b", 44)] }))
+    let server: { connected: boolean; client: OpenCodeClient } | undefined = { connected: true, client: hostA.client }
+    const states: ProjectBoardState[] = []
+    const applied: TaskfeedSnapshot[] = []
+    const controller = boardController({
+      server: () => server,
+      onState: (state) => states.push(state),
+      onSnapshot: (next) => applied.push(next),
+    })
+    await controller.load(projectA)
+
+    let answer!: (value: boolean) => void
+    const confirmed = new Promise<boolean>((resolve) => { answer = resolve })
+    const actionsA = createProjectBoardActions({
+      board: controller,
+      ui: testUI({ confirm: () => confirmed }),
+      onSnapshot: (next) => applied.push(next),
+    })!
+    const pending = actionsA.cancel(jobView("job-a", 33))
+
+    server = { connected: true, client: hostB.client }
+    await controller.load(projectA)
+    expect(states.at(-1)?.snapshot?.jobs.map((job) => job.jobID)).toEqual(["job-b"])
+
+    answer(true)
+    await pending
+    expect(hostA.rpc.cancel).not.toHaveBeenCalled()
+    expect(hostB.rpc.cancel).not.toHaveBeenCalled()
+    expect(states.at(-1)?.snapshot?.jobs.map((job) => job.jobID)).toEqual(["job-b"])
+
+    hostB.rpc.cancel.mockResolvedValue(snapshot({ ...projectA, jobs: [jobView("job-b", 44)] }))
+    const actionsB = createProjectBoardActions({
+      board: controller,
+      ui: testUI(),
+      onSnapshot: (next) => applied.push(next),
+    })!
+    await actionsB.cancel(jobView("job-b", 44))
+    expect(hostB.rpc.cancel).toHaveBeenCalledOnce()
+    controller.dispose()
+  })
+
+  it("drops an in-flight action snapshot that resolves after the project validated on a replaced server", async () => {
+    const hostA = actionHost()
+    const hostB = actionHost()
+    hostA.rpc.getSnapshot.mockResolvedValue(snapshot({ ...projectA, jobs: [jobView("job-a", 33)] }))
+    hostB.rpc.getSnapshot.mockResolvedValue(snapshot({ ...projectA, jobs: [jobView("job-b", 44)] }))
+    let server: { connected: boolean; client: OpenCodeClient } | undefined = { connected: true, client: hostA.client }
+    const states: ProjectBoardState[] = []
+    const applied: TaskfeedSnapshot[] = []
+    const controller = boardController({
+      server: () => server,
+      onState: (state) => states.push(state),
+      onSnapshot: (next) => applied.push(next),
+    })
+    await controller.load(projectA)
+
+    let resolveDispatch!: (value: TaskfeedSnapshot) => void
+    hostA.rpc.dispatch.mockImplementation(() => new Promise((resolve) => { resolveDispatch = resolve }))
+    const actionsA = createProjectBoardActions({
+      board: controller,
+      ui: testUI(),
+      onSnapshot: (next) => applied.push(next),
+    })!
+    const pending = actionsA.dispatch(jobView("job-a", 33))
+    expect(hostA.rpc.dispatch).toHaveBeenCalledOnce()
+
+    server = { connected: true, client: hostB.client }
+    await controller.load(projectA)
+    expect(states.at(-1)?.snapshot?.jobs.map((job) => job.jobID)).toEqual(["job-b"])
+
+    resolveDispatch(snapshot({ ...projectA, jobs: [jobView("job-a", 33)] }))
+    await pending
+    expect(states.at(-1)?.snapshot?.jobs.map((job) => job.jobID)).toEqual(["job-b"])
+    expect(applied.at(-1)?.jobs.map((job) => job.jobID)).toEqual(["job-b"])
+
+    hostB.rpc.dispatch.mockResolvedValue(snapshot({ ...projectA, jobs: [jobView("job-b", 44), jobView("job-c", 55)] }))
+    const actionsB = createProjectBoardActions({
+      board: controller,
+      ui: testUI(),
+      onSnapshot: (next) => applied.push(next),
+    })!
+    await actionsB.dispatch(jobView("job-b", 44))
+    expect(hostB.rpc.dispatch).toHaveBeenCalledOnce()
+    expect(states.at(-1)?.snapshot?.jobs.map((job) => job.jobID)).toEqual(["job-b", "job-c"])
     controller.dispose()
   })
 })
