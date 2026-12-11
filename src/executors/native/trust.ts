@@ -102,7 +102,8 @@ export async function executionConfigDigests(directory: string): Promise<{ confi
         .replace(/"(?:[^"\\]|\\[\s\S])*"|\/\*[\s\S]*?\*\/|\/\/[^\r\n]*/gu, (token) => token.startsWith("/") ? " " : token)
         .replace(/"(?:[^"\\]|\\[\s\S])*"|,\s*(?=[}\]])/gu, (token) => token.startsWith(",") ? "" : token))
       if (config === null || typeof config !== "object" || Array.isArray(config)) throw new Error(`Invalid OpenCode configuration: ${file}`)
-      const { $schema: _schema, ...policy } = config as Record<string, unknown>
+      // Slash commands are user-invoked templates, not agent execution policy; Taskfeed never runs them.
+      const { $schema: _schema, commands: _commands, ...policy } = config as Record<string, unknown>
       return [{ file, value: JSON.stringify(Object.fromEntries(Object.keys(policy).sort().map((key) => [key, policy[key]]))) }]
     }
     return [{ file, mode: mode & 0o111, value }]
