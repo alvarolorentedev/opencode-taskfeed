@@ -135,6 +135,7 @@ export class TaskfeedEngine {
   private readonly decisionPollAt = new Map<string, number>()
   private readonly approvalReadsThisTick = new Set<string>()
   private readonly externalPollAt = new Map<string, number>()
+  private forceExternalOnce = false
   private readonly deliveryPollAt = new Map<string, number>()
   private readonly integrationCancelAt = new Map<string, number>()
   private readonly decisionPollMs: number
@@ -268,6 +269,7 @@ export class TaskfeedEngine {
         return
       }
       this.backend = loaded.backends
+      loaded.backends.source.beginObservation?.()
       await this.refreshRemoteStatus(loaded.backends)
       if (this.prepared) this.lastError = null
       const settings = await this.options.store.settings()
@@ -315,7 +317,9 @@ export class TaskfeedEngine {
               return
             }
           }
-          const externalDue = this.remoteAvailable() && now >= (this.externalPollAt.get(job.jobID) ?? 0)
+          const externalDue = this.remoteAvailable() &&
+            (this.forceExternalOnce || this.needsExternalReconciliation(job)) &&
+            now >= (this.externalPollAt.get(job.jobID) ?? 0)
           if (externalDue) {
             const interval = job.pendingDecision
               ? Math.min(60_000, config.scheduler.poll_interval_seconds * 1_000)
@@ -403,6 +407,9 @@ export class TaskfeedEngine {
       this.lastError = errorMessage(error)
       this.addWarning(`Tick failed: ${this.lastError}`)
       this.options.logger.error("scheduler tick failed", { error: this.lastError })
+    } finally {
+      this.forceExternalOnce = false
+      this.backend?.source.endObservation?.()
     }
   }
 
@@ -549,6 +556,8 @@ export class TaskfeedEngine {
   async refresh(): Promise<void> {
     this.assertSchedulerOwner("refresh automation")
     this.backend?.source.refreshRemoteSnapshots?.()
+    this.externalPollAt.clear()
+    this.forceExternalOnce = true
     this.nextPollAt = 0
   }
 
@@ -559,6 +568,7 @@ export class TaskfeedEngine {
       this.nextPollAt = 0
       this.githubControls.refresh()
       this.externalPollAt.clear()
+      this.forceExternalOnce = true
       this.backend?.source.refreshRemoteSnapshots?.()
       await this.runTick(true)
     })
@@ -903,7 +913,7 @@ export class TaskfeedEngine {
       throw new Refusal(`Issue #${job.task.issueNumber} cannot be retried from ${job.status}`)
     }
     if (manual && job.status !== "cancelled" && await this.reconcileExternalState(job, backend)) return
-    if (job.status === "cancelled" && (await backend.source.getIssueState(job.task)).state !== "open") {
+    if (job.status === "cancelled" && (await backend.source.getIssueState(job.task, { fresh: true })).state !== "open") {
       throw new Refusal("Reopen the GitHub issue before retrying this job.")
     }
     if (job.status !== "cancelled" && !job.completion && (job.executionRef || job.capacity?.state === "ambiguous" || job.launch === "admitting")) {
@@ -2409,7 +2419,7 @@ export class TaskfeedEngine {
         ...(context === undefined ? {} : { executionContext: context }),
         updatedAt: this.now(),
       }))
-      if (await this.reconcileExternalState({ ...current, status: job.status }, backend)) return false
+      if (await this.reconcileExternalState({ ...current, status: job.status }, backend, true)) return false
       const prompt = taskPrompt(task, { recovery: this.recoveryInstructions(current, task) })
       current = await this.options.store.mutate(current.jobID, (value) => ({
         ...value,
@@ -2506,7 +2516,7 @@ export class TaskfeedEngine {
           ...current, publication: { ...publication, closePending: undefined, closedByTaskfeed: undefined },
         }))
       }
-      const pull = await backend.source.getPullRequest(target.repository, target.conversationNumber)
+      const pull = await backend.source.getPullRequest(target.repository, target.conversationNumber, { fresh: true })
       if (!pull || !matchesReviewPull(job, {
         pullRequestNumber: target.conversationNumber, pullRequestURL: target.pullRequestURL,
       }, pull) || pull.headSHA !== head || pull.state !== "open" || (publication?.status === "pending" && !pull.draft)) {
@@ -3073,7 +3083,9 @@ export class TaskfeedEngine {
 
   private async verifyExternalStateBeforeDelivery(job: Job, backend: ReadyBackends): Promise<boolean> {
     try {
-      return await this.reconcileExternalState(job, backend)
+      // Re-read immediately before publication; a stale tick observation must
+      // not decide whether the saved candidate is still publishable.
+      return await this.reconcileExternalState(job, backend, true)
     } catch (error) {
       this.rememberRemoteDeferral(error)
       const deferredUntil = error instanceof GitHubError && error.retryable ? error.retryAt : undefined
@@ -3534,7 +3546,9 @@ export class TaskfeedEngine {
       await this.deliveryBlock(job, "approval_invalid", "The integration agent did not provide a valid approval for the exact candidate")
       return
     }
-    const pull = await backend.source.getPullRequest(job.task.repository, gate.pullRequestNumber!)
+    // Accepting an agent approval is a pre-mutation decision: verify the exact
+    // candidate live instead of trusting this tick's observation.
+    const pull = await backend.source.getPullRequest(job.task.repository, gate.pullRequestNumber!, { fresh: true })
     if (!pull || pull.state !== "open" || pull.headSHA !== integration.candidateSHA || pull.url !== gate.pullRequestURL) {
       await this.deliveryBlock(job, "approval_stale", "The candidate changed before the integration agent's approval was accepted")
       return
@@ -4271,9 +4285,37 @@ export class TaskfeedEngine {
     await this.admitRework(updated, backend)
   }
 
-  private async reconcileExternalState(job: Job, backend: ReadyBackends): Promise<boolean> {
+  /**
+   * Routine GitHub external-state reads are only needed while a job owns a
+   * remote decision, a live execution, or an obligation. Starting and running
+   * executions still observe issue state so an external close or deletion can
+   * stop the provider. Settled failures without an associated pull request and
+   * idle blocked jobs are observed locally; dispatch and explicit controls
+   * re-read remote state before any consequential action.
+   */
+  private needsExternalReconciliation(job: Job): boolean {
+    if (isTerminal(job.status)) return false
+    if (job.status === "starting" || job.status === "running") return true
+    if (job.pendingDecision) return true
+    if (job.status === "awaiting_approval" || job.status === "integrating") return true
+    if (job.status === "queued") return true
+    if (job.status === "failed") {
+      // A pre-gate draft is recorded on the publication, so the failed branch
+      // must observe it even before a review gate associates a pull request.
+      return Boolean(job.capacity || job.completion || job.integration || job.publication?.closePending ||
+        job.gate?.pullRequestNumber || job.publication?.pullRequestNumber || job.retryAt !== undefined ||
+        job.blocker?.code === "capacity_release_unconfirmed")
+    }
+    if (job.status === "blocked") {
+      return Boolean(job.capacity || job.gate?.pullRequestNumber || job.publication?.closePending ||
+        job.completion || job.blocker?.code === "recovery")
+    }
+    return Boolean(job.gate?.pullRequestNumber || job.publication?.pullRequestURL)
+  }
+
+  private async reconcileExternalState(job: Job, backend: ReadyBackends, fresh = false): Promise<boolean> {
     this.assertRemoteAvailable()
-    const issue = await backend.source.getIssueState(job.task)
+    const issue = await backend.source.getIssueState(job.task, fresh ? { fresh: true } : undefined)
     // A missing issue has no durable GitHub target. Settle locally before any
     // pull-request lookup so a deleted issue is never reported as merged.
     if (issue.state === "missing") {
@@ -4286,7 +4328,11 @@ export class TaskfeedEngine {
     await this.refreshPriority(job, issue.labels)
     const gate = job.gate
     if (gate?.pullRequestNumber && gate.remoteHeadSHA) {
-      const pull = await backend.source.getPullRequest(job.task.repository, gate.pullRequestNumber)
+      const pull = await backend.source.getPullRequest(
+        job.task.repository,
+        gate.pullRequestNumber,
+        fresh ? { fresh: true } : undefined,
+      )
       const associated = pull && matchesReviewPull(job, gate, pull)
       if (associated && pull.state === "merged" && pull.headSHA === gate.remoteHeadSHA &&
           job.status !== "queued" && job.status !== "discovered") {
