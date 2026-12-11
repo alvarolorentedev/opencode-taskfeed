@@ -4,9 +4,9 @@ The baseline is `cb276a9` (0.10.2). Counts use physical lines under `src` and in
 
 | Measurement | 0.10.2 | 2.0 |
 |---|---:|---:|
-| Production lines | 19,514 | 10,828 (44.5% fewer) |
-| Orchestration driver | 4,443 in the runtime engine | 409 in the scheduler |
-| Portable core | 1,664 | 815 |
+| Production lines | 19,514 | 10,829 (44.5% fewer) |
+| Orchestration driver | 4,443 in the runtime engine | 410 in the scheduler |
+| Portable core | 1,664 | 816 |
 | Lifecycle | 10 statuses, 45 edges | 5 phases, 11 edges |
 | Configuration | v3, 30 field paths | v4, 22 field paths |
 | Authoritative job state | Native KV jobs, separate capacity files, control queues and reconciliation checkpoints | One SQLite job row, transactional reservation, durable action receipts |

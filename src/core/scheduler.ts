@@ -139,15 +139,16 @@ export class Scheduler {
       return true
     } catch (error) {
       this.error = this.options.report(error)
-      this.nextPoll = Math.max(this.nextPoll, this.backoff(++this.failures, error instanceof ActionError ? error.retryAt : undefined))
+      this.nextPoll = error instanceof ActionError && !error.retryable ? Number.POSITIVE_INFINITY
+        : Math.max(this.nextPoll, this.backoff(++this.failures, error instanceof ActionError ? error.retryAt : undefined))
       return false
     }
   }
 
   async enqueue(candidate: Intake) {
     const { source, store } = this.options
-    const policy = this.options.policy()
     if (store.seen(candidate.issue.key)) return
+    const policy = await this.livePolicy()
     const intake = await source.authorize(candidate)
     const job = createJob(intake, {
       id: this.options.id(), project: this.options.project, now: this.options.clock(),
