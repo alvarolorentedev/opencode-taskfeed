@@ -1,7 +1,36 @@
 import { describe, expect, it, vi } from "vitest"
 import type { OpenCodeClient } from "@opencode/client/promise"
-import { TaskfeedDashboardController } from "../../src/client/dashboard.js"
-import type { ProjectOverview } from "../../src/project-contract.js"
+import { TaskfeedDashboardController, type DashboardState } from "../../src/client/dashboard.js"
+import { readSyncedProjectList } from "../../src/client/projects.js"
+import type { ProjectJob, ProjectOverview } from "../../src/project-contract.js"
+
+function job(id: string, canonical: string): ProjectJob {
+  return {
+    project: { id, canonical },
+    jobID: "shared",
+    status: id === "a" ? "queued" : "running",
+    priority: "normal",
+    execution: { type: "agent", name: "build" },
+    attempts: 1,
+    sessionID: null,
+    runID: null,
+    workspaceDirectory: null,
+    pullRequestURL: null,
+    pullRequestNumber: null,
+    integrationStatus: null,
+    blocker: null,
+    lastError: null,
+    executionOutcome: null,
+    queueReason: null,
+    updatedAt: 1,
+    task: {
+      repository: `owner/${id}`,
+      issueNumber: 1,
+      issueURL: `https://github.com/owner/${id}/issues/1`,
+      title: "Same issue number",
+    },
+  }
+}
 
 function overview(id: string, canonical: string): ProjectOverview {
   return {
@@ -35,15 +64,16 @@ function overview(id: string, canonical: string): ProjectOverview {
       failed: 0,
       cancelled: 0,
     },
-    attention: [],
+    jobs: [job(id, canonical)],
   }
 }
 
-function setup(input: { failLocation?: string } = {}) {
+function setup(input: { failLocation?: string; extraProject?: { id: string; name: string; canonical: string; time: object } } = {}) {
   let changed: ((event: { location: { directory: string } }) => void) | undefined
   const projects = [
     { id: "a", name: "Project A", canonical: "/repo/a", time: {} },
     { id: "b", name: "Project B", canonical: "/repo/b", time: {} },
+    ...(input.extraProject ? [input.extraProject] : []),
   ]
   const getOverview = vi.fn(async (_input: unknown, options: { location: { directory: string } }) => {
     const project = projects.find((item) => item.canonical === options.location.directory)!
@@ -90,11 +120,11 @@ function setup(input: { failLocation?: string } = {}) {
     },
     plugin: { list: vi.fn(async () => ({ data: [{ id: "taskfeed", state: { status: "active" } }] })) },
   } as unknown as OpenCodeClient
-  const states: Array<{ model: { queued: number | null; running: number | null }; loading: boolean }> = []
+  const states: DashboardState[] = []
   const controller = new TaskfeedDashboardController({
     client,
     anchorDirectory: () => "/home/current",
-    onState: (state) => states.push({ model: state.model, loading: state.loading }),
+    onState: (state) => states.push(state),
   })
   return { controller, client, getOverview, getGlobalCapacity, projects, states, emit: (directory: string) => changed?.({ location: { directory } }) }
 }
@@ -108,6 +138,20 @@ describe("Taskfeed dashboard data controller", () => {
     expect(test.getOverview).toHaveBeenCalledTimes(2)
     expect(test.getGlobalCapacity).toHaveBeenCalledOnce()
     expect(test.states.at(-1)).toMatchObject({ model: { queued: 1, running: 1 }, loading: false })
+    expect(test.states.at(-1)?.model.jobs).toHaveLength(2)
+    expect(new Set(test.states.at(-1)?.model.jobs.map((item) => item.key)).size).toBe(2)
+    test.controller.dispose()
+  })
+
+  it("aggregates three projects without merging identical job identities", async () => {
+    const test = setup({ extraProject: { id: "c", name: "Project C", canonical: "/repo/c", time: {} } })
+    await test.controller.refresh()
+    const model = test.states.at(-1)?.model
+    expect(test.getOverview).toHaveBeenCalledTimes(3)
+    expect(test.getGlobalCapacity).toHaveBeenCalledOnce()
+    expect(model?.jobs).toHaveLength(3)
+    expect(new Set(model?.jobs.map((item) => item.key)).size).toBe(3)
+    expect(model?.jobs.map((item) => item.job.project.id).sort()).toEqual(["a", "b", "c"])
     test.controller.dispose()
   })
 
@@ -126,6 +170,194 @@ describe("Taskfeed dashboard data controller", () => {
     test.emit("/repo/a")
     await new Promise((resolve) => setTimeout(resolve, 300))
     expect(test.getOverview).toHaveBeenCalledTimes(calls)
+  })
+
+  it("refreshes the aggregate for a worktree change event", async () => {
+    const test = setup()
+    test.controller.start()
+    await vi.waitFor(() => expect(test.states.at(-1)?.loading).toBe(false))
+    expect(test.client.project.list).toHaveBeenCalledOnce()
+
+    test.emit("/repo/a/.worktrees/task")
+    await vi.waitFor(() => expect(test.client.project.list).toHaveBeenCalledTimes(2))
+    expect(test.getOverview).toHaveBeenCalledTimes(4)
+    test.controller.dispose()
+  })
+
+  it("rejects an overview that reports a different project identity", async () => {
+    const test = setup()
+    test.getOverview.mockImplementation(async (_input: unknown, options: { location: { directory: string } }) => {
+      const project = test.projects.find((item) => item.canonical === options.location.directory)!
+      return overview(project.id === "a" ? "wrong" : project.id, project.canonical)
+    })
+    await test.controller.refresh()
+    const model = test.states.at(-1)?.model
+    const first = model?.projects.find((item) => item.entry.project.id === "a")
+    expect(first?.overview).toBeNull()
+    expect(first?.error).toBe("Taskfeed returned a different project overview")
+    expect(model?.jobs).toHaveLength(1)
+    test.controller.dispose()
+  })
+
+  it("reads the session project and shared capacity on a reduced host", async () => {
+    const value = overview("a", "/repo/a")
+    const rpc = {
+      getProjectOverview: vi.fn(async () => value),
+      getGlobalCapacity: vi.fn(async () => ({ limit: 2, used: 1, ambiguous: 0 })),
+      events: { on: vi.fn(() => () => {}) },
+    }
+    const client = { rpc: vi.fn(() => rpc) } as unknown as OpenCodeClient
+    const states: DashboardState[] = []
+    const controller = new TaskfeedDashboardController({
+      client,
+      anchorDirectory: () => "/repo/a/.worktrees/w",
+      onState: (state) => states.push(state),
+    })
+    await controller.refresh()
+    const model = states.at(-1)?.model
+    expect(rpc.getProjectOverview).toHaveBeenCalledWith(
+      {},
+      expect.objectContaining({ location: { directory: "/repo/a/.worktrees/w" } }),
+    )
+    expect(model).toMatchObject({ scope: "current", capacity: { limit: 2, used: 1 }, queued: 1, capacityInconsistent: false })
+    expect(model?.projects).toHaveLength(1)
+    expect(model?.projects[0]?.entry).toMatchObject({ project: { id: "a", canonical: "/repo/a" }, availability: "available" })
+    expect(model?.jobs.map((item) => item.key)).toHaveLength(1)
+    controller.dispose()
+  })
+
+  it("aggregates the host synced project list on a reduced client", async () => {
+    const projects = [
+      { id: "a", name: "Project A", canonical: "/repo/a" },
+      { id: "b", name: "Project B", canonical: "/repo/b" },
+      { id: "c", name: "Project C", canonical: "/repo/c" },
+    ]
+    const rpc = {
+      inspectProject: vi.fn(async (project: { id: string; canonical: string }) => ({
+        project,
+        config: "valid" as const,
+        repository: `owner/${project.id}`,
+        automation: { enabled: true, paused: false },
+        shouldActivate: false,
+        issue: null,
+      })),
+      getProjectOverview: vi.fn(async (_input: unknown, options: { location: { directory: string } }) => {
+        const project = projects.find((item) => item.canonical === options.location.directory)!
+        return overview(project.id, project.canonical)
+      }),
+      getGlobalCapacity: vi.fn(async () => ({ limit: 3, used: 2, ambiguous: 0 })),
+      events: { on: vi.fn(() => () => {}) },
+    }
+    const client = { rpc: vi.fn(() => rpc) } as unknown as OpenCodeClient
+    const states: DashboardState[] = []
+    const controller = new TaskfeedDashboardController({
+      client,
+      anchorDirectory: () => "/repo/a/.worktrees/w",
+      listProjects: async () => projects,
+      onState: (state) => states.push(state),
+    })
+    await controller.refresh()
+    const model = states.at(-1)?.model
+    expect(model).toMatchObject({ scope: "all", capacity: { limit: 3, used: 2 }, queued: 1, running: 1 })
+    expect(rpc.getProjectOverview).toHaveBeenCalledTimes(3)
+    expect(rpc.getGlobalCapacity).toHaveBeenCalledOnce()
+    expect(model?.jobs).toHaveLength(3)
+    expect(new Set(model?.jobs.map((item) => item.key)).size).toBe(3)
+    expect(model?.jobs.map((item) => item.job.project.id).sort()).toEqual(["a", "b", "c"])
+    controller.dispose()
+  })
+
+  it("falls back to the current project when the host list is empty", async () => {
+    const value = overview("a", "/repo/a")
+    const rpc = {
+      getProjectOverview: vi.fn(async () => value),
+      getGlobalCapacity: vi.fn(async () => ({ limit: 2, used: 1, ambiguous: 0 })),
+      events: { on: vi.fn(() => () => {}) },
+    }
+    const client = { rpc: vi.fn(() => rpc) } as unknown as OpenCodeClient
+    const states: DashboardState[] = []
+    const controller = new TaskfeedDashboardController({
+      client,
+      anchorDirectory: () => "/repo/a/.worktrees/w",
+      listProjects: async () => [],
+      onState: (state) => states.push(state),
+    })
+    await controller.refresh()
+    expect(states.at(-1)?.model).toMatchObject({ scope: "current", queued: 1 })
+    expect(rpc.getProjectOverview).toHaveBeenCalledOnce()
+    controller.dispose()
+  })
+
+  it("keeps a failed reduced-host read unknown instead of zero", async () => {
+    const rpc = {
+      getProjectOverview: vi.fn(async () => { throw new Error("project state unavailable") }),
+      getGlobalCapacity: vi.fn(async () => ({ limit: 2, used: 1, ambiguous: 0 })),
+      events: { on: vi.fn(() => () => {}) },
+    }
+    const client = { rpc: vi.fn(() => rpc) } as unknown as OpenCodeClient
+    const states: DashboardState[] = []
+    const controller = new TaskfeedDashboardController({
+      client,
+      anchorDirectory: () => "/repo/a/.worktrees/w",
+      onState: (state) => states.push(state),
+    })
+    await controller.refresh()
+    expect(states.at(-1)).toMatchObject({
+      error: "project state unavailable",
+      model: { scope: "current", queued: null, running: null, capacity: null },
+    })
+    controller.dispose()
+  })
+
+  it("shows unknown totals on a host without the synced project store", async () => {
+    expect(await readSyncedProjectList(undefined)).toEqual([])
+    expect(await readSyncedProjectList({
+      list: () => [{ id: "a", canonical: "/repo/a", time: { archived: 1 } }],
+    })).toEqual([{ id: "a", canonical: "/repo/a", name: undefined, archived: true }])
+
+    const rpc = {
+      getProjectOverview: vi.fn(async () => { throw new Error("project state unavailable") }),
+      getGlobalCapacity: vi.fn(async () => ({ limit: 2, used: 1, ambiguous: 0 })),
+      events: { on: vi.fn(() => () => {}) },
+    }
+    const client = { rpc: vi.fn(() => rpc) } as unknown as OpenCodeClient
+    const states: DashboardState[] = []
+    const controller = new TaskfeedDashboardController({
+      client,
+      anchorDirectory: () => "/repo/a/.worktrees/w",
+      // Mirrors the shipped Mobile host, whose server data omits the project store.
+      listProjects: () => readSyncedProjectList(undefined),
+      onState: (state) => states.push(state),
+    })
+    await controller.refresh()
+    expect(states.at(-1)?.model).toMatchObject({
+      scope: "current", queued: null, running: null, reviews: null, integrating: null, interventions: null,
+    })
+    controller.dispose()
+  })
+
+  it("distinguishes a loading or failed registry from a successful empty one", async () => {
+    const test = setup()
+    const pending = test.controller.refresh()
+    expect(test.states.at(-1)).toMatchObject({
+      loading: true,
+      model: { scope: "all", queued: null, running: null, reviews: null },
+    })
+    vi.mocked(test.client.project.list).mockResolvedValue([])
+    await pending
+    expect(test.states.at(-1)).toMatchObject({
+      loading: false,
+      error: null,
+      model: { scope: "all", queued: 0, running: 0, reviews: 0 },
+    })
+
+    vi.mocked(test.client.project.list).mockRejectedValue(new Error("registry unavailable"))
+    await test.controller.refresh()
+    expect(test.states.at(-1)).toMatchObject({
+      error: "registry unavailable",
+      model: { scope: "all", queued: null, running: null, reviews: null },
+    })
+    test.controller.dispose()
   })
 
   it("isolates an unavailable project while keeping the other overview and shared capacity", async () => {

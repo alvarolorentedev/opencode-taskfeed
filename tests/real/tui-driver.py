@@ -19,7 +19,7 @@ parser = argparse.ArgumentParser()
 parser.add_argument("--root", required=True)
 parser.add_argument("--project", required=True)
 parser.add_argument("--out", required=True)
-parser.add_argument("--mode", choices=["escape", "delete", "dashboard", "kanban", "activate"], required=True)
+parser.add_argument("--mode", choices=["escape", "delete", "dashboard", "kanban", "aggregate", "activate"], required=True)
 parser.add_argument("--columns", type=int, default=160)
 parser.add_argument("--lines", type=int, default=50)
 parser.add_argument("--binary", required=True)
@@ -124,11 +124,39 @@ try:
                 raise SystemExit("Taskfeed dashboard did not open")
         if not wait_for("owner/repo", 30):
             raise SystemExit("registered project did not appear in Taskfeed dashboard")
+        if not wait_for("Filter:", 10):
+            raise SystemExit("Taskfeed dashboard did not render the aggregate project filter")
+        if not wait_for("Queued", 10):
+            raise SystemExit("Taskfeed dashboard did not render aggregate lanes")
         time.sleep(0.5)
         send(b"\r")
         if not wait_for("Automation:", 30):
             raise SystemExit("dashboard project did not open its Taskfeed page")
         time.sleep(1.0)
+        raise SystemExit(0)
+    if args.mode == "aggregate":
+        send(b"/taskfeed dashboard\r")
+        if not wait_for("Allprojects", 30):
+            send(b"\r")
+            if not wait_for("Allprojects", 30):
+                raise SystemExit("Taskfeed aggregate dashboard did not open")
+        if not wait_for("Filter:", 30):
+            raise SystemExit("Taskfeed aggregate dashboard did not render the project filter")
+        for name in ("alpha", "beta", "gamma"):
+            if not wait_for(name, 30):
+                raise SystemExit(f"Taskfeed aggregate dashboard did not render project {name}")
+        if not wait_for("Taskfeed fixture", 30) or not wait_for("owner/repo#1", 30):
+            raise SystemExit("Taskfeed aggregate dashboard did not render the overlapping issue card")
+        for lane in ("Queued", "Running", "Review", "Needs attention"):
+            if not wait_for(lane, 10):
+                raise SystemExit(f"Taskfeed aggregate dashboard did not render the {lane} lane")
+        buffer = b""
+        send(b"f")
+        if not pump(0.5):
+            raise SystemExit("Taskfeed aggregate dashboard exited after project filter")
+        send(b"\x1b[C")
+        if not pump(0.5):
+            raise SystemExit("Taskfeed aggregate dashboard exited after lane navigation")
         raise SystemExit(0)
     if args.mode == "kanban":
         send(b"/taskfeed dashboard\r")

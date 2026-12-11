@@ -11,18 +11,26 @@ import { withRequestTimeout } from "./request.js"
 
 const REQUEST_TIMEOUT_MS = 12_000
 
-export async function loadProjectOverview(input: {
+export async function loadProjectOverviewAt(input: {
   rpc: RpcClient<TaskfeedRpcDefinition>
-  project: ProjectRef
+  directory: string
   signal: AbortSignal
 }): Promise<ProjectOverview> {
   const value = await withRequestTimeout(input.signal, REQUEST_TIMEOUT_MS, (signal) =>
     input.rpc.getProjectOverview(
       {},
-      { location: { directory: input.project.canonical }, signal },
+      { location: { directory: input.directory }, signal },
     ),
   )
   return ProjectOverviewSchema.parse(value)
+}
+
+export async function loadProjectOverview(input: {
+  rpc: RpcClient<TaskfeedRpcDefinition>
+  project: ProjectRef
+  signal: AbortSignal
+}): Promise<ProjectOverview> {
+  return await loadProjectOverviewAt({ rpc: input.rpc, directory: input.project.canonical, signal: input.signal })
 }
 
 export async function loadGlobalCapacity(input: {

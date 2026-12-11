@@ -1,16 +1,17 @@
 import { JobStatusSchema, type TaskfeedSnapshot } from "../core/types.js"
 import { executionOutcomeText } from "../core/comments.js"
 import {
-  AttentionJobSchema,
   GlobalCapacitySchema,
+  ProjectJobSchema,
   ProjectOverviewSchema,
   ProjectRefSchema,
   type GlobalCapacity,
+  type ProjectJob,
   type ProjectOverview,
 } from "../project-contract.js"
 import type { CapacitySnapshot } from "../storage/capacity.js"
 
-const ATTENTION = new Set(["starting", "running", "awaiting_approval", "integrating", "blocked"])
+const TERMINAL = new Set(["completed", "cancelled"])
 
 export function projectOverview(snapshot: TaskfeedSnapshot): ProjectOverview {
   const project = ProjectRefSchema.parse({
@@ -21,21 +22,28 @@ export function projectOverview(snapshot: TaskfeedSnapshot): ProjectOverview {
     (typeof JobStatusSchema.options)[number],
     number
   >
-  const attention = []
+  const jobs: ProjectJob[] = []
   for (const job of snapshot.jobs) {
     counts[job.status]++
-    if (!ATTENTION.has(job.status)) continue
-    attention.push(
-      AttentionJobSchema.parse({
+    if (TERMINAL.has(job.status)) continue
+    jobs.push(
+      ProjectJobSchema.parse({
         project,
         jobID: job.jobID,
         status: job.status,
+        priority: job.priority,
+        execution: job.execution,
+        attempts: job.attempts,
         sessionID: job.sessionID,
+        runID: job.runID,
         workspaceDirectory: job.workspaceDirectory,
         pullRequestURL: job.pullRequestURL,
         pullRequestNumber: job.pullRequestNumber,
-        blocker: job.blocker?.message ?? job.lastError,
+        integrationStatus: job.integrationStatus ?? null,
+        blocker: job.blocker?.message ?? null,
+        lastError: job.lastError,
         executionOutcome: executionOutcomeText(job.executionOutcome) ?? null,
+        queueReason: job.queueReason,
         updatedAt: job.updatedAt,
         task: {
           repository: job.task.repository,
@@ -51,7 +59,7 @@ export function projectOverview(snapshot: TaskfeedSnapshot): ProjectOverview {
     config: snapshot.config,
     scheduler: snapshot.scheduler,
     counts,
-    attention,
+    jobs,
   })
 }
 

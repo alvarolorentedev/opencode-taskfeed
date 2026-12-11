@@ -177,10 +177,14 @@ export default Plugin.define({
         return
       }
       if (!hasNativeProjectDiscovery(server.client)) {
-        setDock({
-          serverID: server.id,
-          error: "All projects requires a desktop OpenCode host with project discovery. Open Taskfeed from a session to see its project board.",
-        })
+        // Reduced hosts can read the session's own project through Taskfeed RPC, but not list projects.
+        const anchor = anchorDirectory(server.id)
+        setDock(anchor
+          ? { serverID: server.id, anchorDirectory: anchor }
+          : {
+            serverID: server.id,
+            error: "All-project discovery is unavailable on this OpenCode host and no session directory is known. Open Taskfeed from a session to see its project's ongoing jobs.",
+          })
         return
       }
       setDock({ serverID: server.id })
