@@ -1,9 +1,8 @@
 import type { OpenCodePluginContext } from "../executors/native/bridge.js"
-import type { JobView, TaskfeedSnapshot } from "../core/types.js"
-import { blockerDetails, executionOutcomeText } from "../core/comments.js"
+import type { JobView, TaskfeedSnapshot } from "../ui/contracts.js"
+import { blockerDetails, executionOutcomeText } from "../ui/job-text.js"
 import { SERVER_STATUS_COMMAND } from "../commands.js"
 import { redact } from "../util/redact.js"
-import { Refusal } from "./job-controls.js"
 import type { TaskfeedService } from "./service.js"
 
 const commands = {
@@ -37,11 +36,7 @@ export function jobStatus(job: JobView): string {
     ...blockerDetails(job, Boolean(job.sessionID || job.runID)),
     executionOutcomeText(job.executionOutcome),
     job.externalOutcome?.message,
-    job.integrationStatus && `Independent review: ${job.integrationStatus}`,
     job.publication?.mergeCommitSHA && `Merged commit: ${job.publication.mergeCommitSHA}`,
-    job.gate?.noticeFailure && (job.gate.noticeFailure.retryAt
-      ? `Review notice retry at ${new Date(job.gate.noticeFailure.retryAt).toISOString()}`
-      : `Review notice requires retry after ${job.gate.noticeFailure.attempts} attempt(s): ${job.gate.noticeFailure.error}`),
     job.queueReason,
     job.publication?.baseAdvanced && "The remote base advanced beyond this candidate. The original task branch was preserved.",
     job.pullRequestURL,
@@ -159,7 +154,7 @@ export async function registerServerCommands(ctx: OpenCodePluginContext, service
           try {
             result = await execute(service, name as Name, prompt.text ?? "")
           } catch (error) {
-            result = `Taskfeed ${error instanceof Refusal ? "refused" : "failed"}. ${error instanceof Error ? error.message : String(error)}`
+            result = `Taskfeed failed. ${error instanceof Error ? error.message : String(error)}`
           }
           await ctx.session.synthetic({ sessionID, text: redact(result), description, delivery, resume: false })
         },

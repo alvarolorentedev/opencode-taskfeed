@@ -55,7 +55,7 @@ export function TaskfeedDashboardPage() {
     model: {
       projects: [], jobs: [], scope: "all", capacity: null, capacityError: null, capacityInconsistent: false,
       configuredProjects: 0, availableProjects: 0, queued: null, running: null, reviews: null,
-      integrating: null, interventions: null,
+      publishing: null, interventions: null,
     },
     loading: true,
     error: null,
@@ -257,7 +257,7 @@ export function TaskfeedDashboardPage() {
       <text fg={context.theme.text.muted}>
         {model().scope === "current"
           ? "Current project"
-          : `Projects: ${model().configuredProjects} configured · ${model().availableProjects} available`} · Global {capacityLabel()} · Running {model().running ?? "?"} · Queued {model().queued ?? "?"} · Review {model().reviews ?? "?"} · Integrating {model().integrating ?? "?"} · Attention {model().interventions ?? "?"}
+          : `Projects: ${model().configuredProjects} configured · ${model().availableProjects} available`} · Global {capacityLabel()} · Running {model().running ?? "?"} · Queued {model().queued ?? "?"} · Review {model().reviews ?? "?"} · Publishing {model().publishing ?? "?"} · Attention {model().interventions ?? "?"}
       </text>
       <Show when={model().scope === "current"}>
         <text fg={context.theme.text.feedback.warning.base}>
@@ -335,9 +335,7 @@ export function TaskfeedDashboardPage() {
               {terminalText(item().project.canonical)} · {item().status} · priority {item().priority} · attempt {item().attempts} ·{" "}
               {item().execution.type} {terminalText(item().execution.name)} · session {terminalText(item().sessionID ?? "none")}
             </text>
-            <Show when={item().integrationStatus}>
-              <text fg={context.theme.text.muted}>Integration {item().integrationStatus}</text>
-            </Show>
+
             <Show when={item().queueReason}>
               <text fg={context.theme.text.muted}>{terminalText(item().queueReason ?? "")}</text>
             </Show>

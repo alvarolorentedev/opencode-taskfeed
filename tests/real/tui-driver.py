@@ -24,7 +24,7 @@ parser.add_argument("--columns", type=int, default=160)
 parser.add_argument("--lines", type=int, default=50)
 parser.add_argument("--binary", required=True)
 parser.add_argument("--server")
-parser.add_argument("--password")
+parser.add_argument("--password", default=os.environ.get("TASKFEED_TUI_TEST_PASSWORD"))
 args = parser.parse_args()
 
 root = args.root
@@ -145,7 +145,7 @@ try:
         for name in ("alpha", "beta", "gamma"):
             if not wait_for(name, 30):
                 raise SystemExit(f"Taskfeed aggregate dashboard did not render project {name}")
-        if not wait_for("Taskfeed fixture", 30) or not wait_for("owner/repo#1", 30):
+        if not wait_for("Taskfeed fixture", 30) or not wait_for("owner/beta#1", 30):
             raise SystemExit("Taskfeed aggregate dashboard did not render the overlapping issue card")
         for lane in ("Queued", "Running", "Review", "Needs attention"):
             if not wait_for(lane, 10):

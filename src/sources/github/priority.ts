@@ -1,4 +1,4 @@
-import type { JobPriority } from "./types.js"
+type JobPriority = "high" | "normal" | "low"
 
 /** Fixed priority labels. They are read-only inputs and are never created by Taskfeed. */
 export const PRIORITY_LABELS: Readonly<Record<JobPriority, string>> = {

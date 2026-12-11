@@ -1,10 +1,10 @@
+import { ExecutionModeSchema } from "./core/types.js"
 import { z } from "zod"
 import {
-  ExecutionModeSchema,
   JobPrioritySchema,
   JobStatusSchema,
   TaskfeedSnapshotSchema,
-} from "./core/types.js"
+} from "./ui/contracts.js"
 
 const SafeText = z.string().min(1).max(4096).regex(/^[^\u0000-\u001f\u007f]+$/u)
 
@@ -53,7 +53,6 @@ export const ProjectJobSchema = z
     workspaceDirectory: z.string().nullable(),
     pullRequestURL: z.string().url().nullable(),
     pullRequestNumber: z.number().int().positive().nullable(),
-    integrationStatus: z.enum(["admitting", "running", "completed", "failed"]).nullable(),
     blocker: z.string().nullable(),
     lastError: z.string().nullable(),
     executionOutcome: z.string().nullable(),

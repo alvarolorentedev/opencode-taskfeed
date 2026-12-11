@@ -1,0 +1,224 @@
+import { lstatSync, mkdirSync, openSync, closeSync, constants } from "node:fs"
+import { homedir } from "node:os"
+import path from "node:path"
+import { randomUUID } from "node:crypto"
+import { DatabaseSync } from "node:sqlite"
+import { z } from "zod"
+import { JobRecord, type Job } from "../core/job.js"
+import type { SchedulerStore } from "../core/scheduler.js"
+
+const Settings = z.object({ enabled: z.boolean().optional(), paused: z.boolean().default(false), cutover: z.number().optional() })
+export const WorkerCall = z.object({
+  id: z.string().uuid(), project: z.string(), owner: z.string().uuid(), directory: z.string(),
+  expires: z.number(), method: z.enum(["capabilities", "listWorkflows", "listRuns", "getRun", "getRunStep", "startRun", "cancelRun"]),
+  input: z.unknown().optional(), job: z.string().optional(), revision: z.number().optional(),
+})
+export type WorkerCall = z.infer<typeof WorkerCall>
+export type WorkerResult = { output: unknown } | { error: string; rejected: boolean }
+const leaseMs = 20_000
+
+function secureFile(filename: string) {
+  const parent = path.dirname(filename)
+  mkdirSync(parent, { recursive: true, mode: 0o700 })
+  const directory = lstatSync(parent)
+  const uid = process.getuid?.()
+  if (!directory.isDirectory() || (uid !== undefined && directory.uid !== uid) || (directory.mode & 0o077)) {
+    throw new Error("Taskfeed requires a private local state directory")
+  }
+  closeSync(openSync(filename, constants.O_WRONLY | constants.O_CREAT | constants.O_NOFOLLOW, 0o600))
+  const file = lstatSync(filename)
+  if (!file.isFile() || (uid !== undefined && file.uid !== uid) || (file.mode & 0o077)) {
+    throw new Error("Taskfeed state must be a private regular file")
+  }
+}
+
+export function stateDirectory() {
+  const home = process.env.XDG_STATE_HOME ?? path.join(homedir(), ".local", "state")
+  if (!path.isAbsolute(home)) throw new Error("XDG_STATE_HOME must be absolute")
+  return path.join(home, "opencode-taskfeed")
+}
+
+export class ProjectDatabase implements SchedulerStore {
+  readonly owner = randomUUID()
+  private readonly db: DatabaseSync
+
+  constructor(readonly project: string, readonly globalLimit: number, filename = path.join(stateDirectory(), "v4.sqlite")) {
+    if (filename !== ":memory:") secureFile(filename)
+    this.db = new DatabaseSync(filename)
+    this.db.exec(`
+      PRAGMA busy_timeout=3000;
+      PRAGMA journal_mode=WAL;
+      PRAGMA synchronous=FULL;
+      CREATE TABLE IF NOT EXISTS jobs (id TEXT PRIMARY KEY, project TEXT NOT NULL, issue TEXT UNIQUE NOT NULL, body TEXT NOT NULL);
+      CREATE INDEX IF NOT EXISTS jobs_project ON jobs(project);
+      CREATE INDEX IF NOT EXISTS jobs_reservations ON jobs(project) WHERE json_extract(body, '$.reserved')=1;
+      CREATE TABLE IF NOT EXISTS leases (project TEXT PRIMARY KEY, owner TEXT NOT NULL, expires INTEGER NOT NULL, global_limit INTEGER NOT NULL);
+      CREATE TABLE IF NOT EXISTS remote_state (host TEXT PRIMARY KEY, body TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS settings (project TEXT PRIMARY KEY, body TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS worker_calls (
+        id TEXT PRIMARY KEY, project TEXT NOT NULL, directory TEXT NOT NULL, expires INTEGER NOT NULL,
+        body TEXT NOT NULL, claimed INTEGER NOT NULL DEFAULT 0, result TEXT
+      );
+    `)
+  }
+
+  private tx<T>(run: () => T): T {
+    this.db.exec("BEGIN IMMEDIATE")
+    try {
+      const result = run()
+      this.db.exec("COMMIT")
+      return result
+    } catch (error) {
+      this.db.exec("ROLLBACK")
+      throw error
+    }
+  }
+
+  lease(now = Date.now()): boolean {
+    const row = this.db.prepare(`INSERT INTO leases VALUES (?, ?, ?, ?)
+      ON CONFLICT(project) DO UPDATE SET owner=excluded.owner, expires=excluded.expires, global_limit=excluded.global_limit
+      WHERE leases.owner=excluded.owner OR leases.expires<=?`).run(this.project, this.owner, now + leaseMs, this.globalLimit, now)
+    return Number(row.changes) === 1
+  }
+
+  owns(owner: string = this.owner, now = Date.now()): boolean {
+    return Boolean(this.db.prepare("SELECT 1 FROM leases WHERE project=? AND owner=? AND expires>?").get(this.project, owner, now))
+  }
+
+  hasLeader(now = Date.now()): boolean {
+    return Boolean(this.db.prepare("SELECT 1 FROM leases WHERE project=? AND expires>?").get(this.project, now))
+  }
+
+  close(release = false) {
+    if (release) this.db.prepare("DELETE FROM leases WHERE project=? AND owner=?").run(this.project, this.owner)
+    this.db.close()
+  }
+
+  jobs(): Job[] {
+    return this.db.prepare("SELECT body FROM jobs WHERE project=?").all(this.project)
+      .map((row) => JobRecord.parse(JSON.parse(String(row.body))))
+  }
+
+  get(id: string): Job | undefined {
+    const row = this.db.prepare("SELECT body FROM jobs WHERE project=? AND id=?").get(this.project, id)
+    return row && JobRecord.parse(JSON.parse(String(row.body)))
+  }
+
+  seen(issue: string): boolean {
+    return Boolean(this.db.prepare("SELECT 1 FROM jobs WHERE issue=?").get(issue))
+  }
+
+  insert(job: Job): boolean {
+    const body = JSON.stringify(JobRecord.parse(job))
+    return this.tx(() => job.project === this.project && this.owns() &&
+      Number(this.db.prepare("INSERT INTO jobs VALUES (?, ?, ?, ?) ON CONFLICT(issue) DO NOTHING")
+        .run(job.id, this.project, job.issue.key, body).changes) === 1)
+  }
+
+  save(before: Job, after: Job, limit?: number): boolean {
+    return this.tx(() => {
+      if (!this.owns() || before.project !== this.project || after.project !== this.project ||
+          before.id !== after.id || before.issue.key !== after.issue.key || after.revision !== before.revision + 1) return false
+      if (!before.reserved && after.reserved) {
+        const used = this.capacity()
+        if (limit === undefined || used.used >= used.limit || used.projects >= limit) return false
+      }
+      return Number(this.db.prepare(`UPDATE jobs SET body=? WHERE project=? AND id=? AND json_extract(body,'$.revision')=?`)
+        .run(JSON.stringify(JobRecord.parse(after)), this.project, before.id, before.revision).changes) === 1
+    })
+  }
+
+  assertCurrent(job: Job): void {
+    if (!this.owns() || this.get(job.id)?.revision !== job.revision) throw new Error("Taskfeed action no longer owns its job")
+  }
+
+  capacity() {
+    const row = this.db.prepare(`SELECT count(*) AS used,
+      count(*) FILTER (WHERE project=?) AS projects,
+      count(*) FILTER (WHERE json_extract(body, '$.health.kind')='unknown') AS ambiguous
+      FROM jobs WHERE json_extract(body, '$.reserved')=1`).get(this.project)!
+    const active = this.db.prepare("SELECT min(global_limit) AS minimum FROM leases WHERE expires>?").get(Date.now())
+    const limit = active?.minimum == null ? this.globalLimit : Math.min(this.globalLimit, Number(active.minimum))
+    return { limit, used: Number(row.used), projects: Number(row.projects), ambiguous: Number(row.ambiguous) }
+  }
+
+  available(projectLimit: number): number {
+    const { projects, used, limit } = this.capacity()
+    return Math.max(0, Math.min(projectLimit - projects, limit - used))
+  }
+
+  settings() {
+    const row = this.db.prepare("SELECT body FROM settings WHERE project=?").get(this.project)
+    return Settings.parse(row ? JSON.parse(String(row.body)) : {})
+  }
+
+  setSettings(patch: Partial<z.infer<typeof Settings>>) {
+    this.tx(() => {
+      if (!this.owns()) throw new Error("The canonical Taskfeed scheduler is unavailable")
+      this.db.prepare(`INSERT INTO settings VALUES (?, ?) ON CONFLICT(project) DO UPDATE SET body=excluded.body`)
+        .run(this.project, JSON.stringify(Settings.parse({ ...this.settings(), ...patch })))
+    })
+  }
+
+  readRemoteState(host: string): string | undefined {
+    const row = this.db.prepare("SELECT body FROM remote_state WHERE host=?").get(host)
+    return row?.body === undefined ? undefined : String(row.body)
+  }
+
+  remoteState<T>(host: string, update: (value: string | undefined) => { body: string; result: T }): T {
+    return this.tx(() => {
+      const changed = update(this.readRemoteState(host))
+      this.db.prepare("INSERT INTO remote_state VALUES (?, ?) ON CONFLICT(host) DO UPDATE SET body=excluded.body")
+        .run(host, changed.body)
+      return changed.result
+    })
+  }
+
+  enqueue(call: WorkerCall) {
+    this.tx(() => {
+      if (call.project !== this.project || call.owner !== this.owner || !this.owns()) throw new Error("The worker request is stale")
+      this.db.prepare("DELETE FROM worker_calls WHERE expires<?").run(Date.now() - 60_000)
+      this.db.prepare("INSERT INTO worker_calls (id, project, directory, expires, body) VALUES (?, ?, ?, ?, ?)")
+        .run(call.id, call.project, call.directory, call.expires, JSON.stringify(WorkerCall.parse(call)))
+    })
+  }
+
+  claim(directory: string): WorkerCall | undefined {
+    return this.tx(() => {
+      const row = this.db.prepare(`SELECT body FROM worker_calls WHERE project=? AND directory=?
+        AND claimed=0 AND expires>? ORDER BY expires LIMIT 1`).get(this.project, directory, Date.now())
+      if (!row) return undefined
+      const call = WorkerCall.parse(JSON.parse(String(row.body)))
+      this.db.prepare("UPDATE worker_calls SET claimed=1 WHERE id=?").run(call.id)
+      return call
+    })
+  }
+
+  verifyWorker(call: WorkerCall) {
+    const job = call.job ? this.get(call.job) : undefined
+    const row = this.db.prepare("SELECT claimed, result FROM worker_calls WHERE id=? AND project=? AND directory=?")
+      .get(call.id, this.project, call.directory)
+    if (!row || row.claimed !== 1 || row.result !== null || call.expires <= Date.now() || !this.owns(call.owner) ||
+        (call.job && (!job?.reserved || job.workspace?.directory !== call.directory || job.revision !== call.revision ||
+         (call.method === "startRun" && (job.cancellation || !job.request?.dispatched)) ||
+         (call.method === "cancelRun" && !job.cancellation)))) {
+      throw new Error("The Flowgraph worker claim is stale")
+    }
+    return job
+  }
+
+  answer(call: WorkerCall, result: WorkerResult) {
+    this.db.prepare("UPDATE worker_calls SET result=? WHERE id=? AND project=? AND claimed=1 AND result IS NULL")
+      .run(JSON.stringify(result), call.id, this.project)
+  }
+
+  response(id: string): WorkerResult | undefined {
+    const row = this.db.prepare("SELECT result FROM worker_calls WHERE id=? AND project=?").get(id, this.project)
+    if (!row?.result) return undefined
+    return JSON.parse(String(row.result)) as WorkerResult
+  }
+
+  removeCall(id: string) {
+    this.db.prepare("DELETE FROM worker_calls WHERE id=? AND project=? AND claimed=0").run(id, this.project)
+  }
+}

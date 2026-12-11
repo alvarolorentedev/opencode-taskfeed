@@ -1,41 +1,28 @@
-version: 3
-
+version: 4
 source:
   repository: auto
   labels:
     - agent-ready
-
+  enqueue_users:
+    - your-github-login
 execution:
   type: agent
   name: build
-
 scheduler:
-  # Keep automation off until the repository and identities are verified.
   enabled: false
   poll_interval_seconds: 60
   concurrency: 1
-
 workspace:
   base_branch: main
-
+  remote: origin
+  branch_prefix: taskfeed/
 limits:
   max_attempts: 2
   max_feedback_iterations: 3
   execution_timeout_seconds: 14400
-  retry_backoff_seconds: 30
-
-approvals:
-  mode: human
-  authorized_users:
-    - your-github-login
-  enqueue_users:
-    - your-github-login
-
+publication:
+  enabled: false
 delivery:
   mode: manual
-
-publication:
-  # Pull requests are regular by default; set draft_pull_request: true to open drafts.
-  enabled: false
-  remote: origin
-  branch_prefix: taskfeed/
+  reviewers:
+    - your-github-login

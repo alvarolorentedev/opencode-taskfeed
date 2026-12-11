@@ -1,4 +1,4 @@
-import type { TaskfeedSnapshot } from "../core/types.js"
+import type { TaskfeedSnapshot } from "../ui/contracts.js"
 import type { ProjectBoardController } from "../client/project-board.js"
 import { TaskfeedRpc } from "../rpc.js"
 import { TaskfeedDesktopActions, type TaskfeedActionUI } from "./actions.js"

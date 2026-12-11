@@ -1,6 +1,6 @@
 import { Show, createEffect, createMemo, createSignal, onCleanup } from "solid-js"
 import { usePlugin, type ServerRef } from "@opencode/plugin/gui"
-import type { JobView, TaskfeedSnapshot } from "../core/types.js"
+import type { JobView, TaskfeedSnapshot } from "../ui/contracts.js"
 import { TaskfeedDashboardController, type DashboardState } from "../client/dashboard.js"
 import { resolveSessionTarget } from "../client/session-target.js"
 import { nativeProjectCapabilities, readSyncedProjectList, type SyncedProjectStore } from "../client/projects.js"
@@ -14,7 +14,7 @@ import type { ProjectCatalogEntry, ProjectRef } from "../project-contract.js"
 import { ProjectRefSchema } from "../project-contract.js"
 import { TaskfeedRpc } from "../rpc.js"
 import { safeGitHubUrl } from "../ui/links.js"
-import { executionOutcomeText } from "../core/comments.js"
+import { executionOutcomeText } from "../ui/job-text.js"
 import { filterAggregateJobs, projectFilterValue, type AggregateJob } from "../ui/view-model.js"
 import { TaskfeedDesktopActions, type TaskfeedActionUI } from "./actions.js"
 import { createProjectBoardActions } from "./project-actions.js"
@@ -75,7 +75,7 @@ const emptyState = (): DashboardState => ({
   model: {
     projects: [], jobs: [], scope: "all", capacity: null, capacityError: null, capacityInconsistent: false,
     configuredProjects: 0, availableProjects: 0, queued: null, running: null, reviews: null,
-    integrating: null, interventions: null,
+    publishing: null, interventions: null,
   },
   loading: true,
   error: null,
@@ -414,7 +414,6 @@ export function TaskfeedDashboardSurface(props: {
                     <ctx.ui.Button size="small" disabled={!canControl()} onClick={() => void actions()?.pause(state())}>{state().scheduler.paused ? "Resume scheduling" : "Pause scheduling"}</ctx.ui.Button>
                     <ctx.ui.Button size="small" disabled={!canControl()} onClick={() => void actions()?.enqueue()}>Re-enqueue issue</ctx.ui.Button>
                     <ctx.ui.Button size="small" disabled={!canControl()} onClick={() => void actions()?.maintenance()}>Maintenance</ctx.ui.Button>
-                    <ctx.ui.Button size="small" disabled={!canControl()} variant="danger" onClick={() => void actions()?.reset()}>Reset project</ctx.ui.Button>
                   </div>
                 </div>
                 <Show when={state().jobs.length === 0}><div class="tf-muted">No Taskfeed jobs yet. Label an issue ready from an authorized account.</div></Show>
@@ -481,7 +480,7 @@ export function TaskfeedDashboardSurface(props: {
             <span>Running {summary().running ?? "?"}</span>
             <span>Queued {summary().queued ?? "?"}</span>
             <span>Awaiting review {summary().reviews ?? "?"}</span>
-            <span>Integrating {summary().integrating ?? "?"}</span>
+            <span>Publishing {summary().publishing ?? "?"}</span>
             <span>Intervention {summary().interventions ?? "?"}</span>
             <Show when={summary().capacity?.ambiguous}><span>Retained capacity {summary().capacity?.ambiguous}</span></Show>
           </div>
@@ -584,11 +583,10 @@ function AggregateJobDetails(props: {
       <div class="tf-title">#{job().task.issueNumber} {job().task.title}</div>
       <div class="tf-muted">{props.item.projectName} · {job().task.repository} · {job().project.canonical}</div>
       <div class="tf-muted">{job().status} · priority {job().priority} · attempt {job().attempts} · execution {job().execution.type} {job().execution.name}</div>
-      <Show when={job().integrationStatus}>{(status) => <div class="tf-muted">Integration {status()}</div>}</Show>
       <Show when={job().queueReason}><div class="tf-muted">{job().queueReason}</div></Show>
       <Show when={job().workspaceDirectory}><div class="tf-muted">Worktree: {job().workspaceDirectory}</div></Show>
       <Show when={job().blocker}><div class="tf-warning">{job().blocker}</div></Show>
-      <Show when={job().lastError}><div class="tf-error">{job().lastError}</div></Show>
+      <Show when={job().lastError && !job().blocker}><div class="tf-error">{job().lastError}</div></Show>
       <Show when={job().executionOutcome}><div class="tf-muted">{job().executionOutcome}</div></Show>
       <Show when={job().pullRequestNumber}><div class="tf-muted">Pull request #{job().pullRequestNumber}</div></Show>
       <div class="tf-heading">Navigation</div>
@@ -625,7 +623,9 @@ function JobDetails(props: {
       <Show when={job().workspaceDirectory}><div class="tf-muted">Worktree: {job().workspaceDirectory}</div></Show>
       <Show when={job().blocker}><div class="tf-warning">Blocker {job().blocker?.code}: {job().blocker?.message}</div><Show when={job().blocker?.action}><div class="tf-muted">{job().blocker?.action}</div></Show></Show>
       <Show when={executionOutcomeText(job().executionOutcome)}>{(outcome) => <div class="tf-muted">{outcome()}</div>}</Show>
-      <Show when={job().lastError}><div class="tf-error">{job().lastError}</div></Show>
+      <Show when={job().waiting}><div class="tf-muted">{job().waiting?.message}</div></Show>
+      <Show when={job().summary}><div class="tf-muted">{job().summary}</div></Show>
+      <Show when={job().lastError && !job().blocker}><div class="tf-error">{job().lastError}</div></Show>
       <div class="tf-heading">Actions</div>
       <div class="tf-actions">
         <ctx.ui.Button size="small" disabled={props.disabled} onClick={props.onOpenSession} busy={props.working}>Open native session</ctx.ui.Button>
@@ -641,7 +641,7 @@ function JobDetails(props: {
         </Show>
         <Show when={job().status === "blocked"}><ctx.ui.Button size="small" disabled={props.disabled} onClick={() => void props.actions?.recover(job())}>Recover</ctx.ui.Button></Show>
         <Show when={job().workspaceDirectory}><ctx.ui.Button size="small" disabled={props.disabled} onClick={() => void props.actions?.cleanupWorkspace(job())}>Clean worktree</ctx.ui.Button></Show>
-                <ctx.ui.Button size="small" disabled={props.disabled} variant="danger" onClick={() => void props.actions?.deleteJob(job())}>Delete job</ctx.ui.Button>
+        <Show when={job().phase === "done"}><ctx.ui.Button size="small" disabled={props.disabled} variant="danger" onClick={() => void props.actions?.deleteJob(job())}>Archive job</ctx.ui.Button></Show>
       </div>
     </div>
   )

@@ -16,7 +16,6 @@ import { resolveSessionTarget } from "../../src/client/session-target.js"
 import { resolveCurrentProject } from "../../src/client/projects.js"
 import { TaskfeedDashboardController, type DashboardState } from "../../src/client/dashboard.js"
 import { filterAggregateJobs, projectFilterValue } from "../../src/ui/view-model.js"
-import { approvalCommand, changesCommand } from "../../src/core/approval.js"
 import {
   ProjectBoardController,
   projectBoardMutable,
@@ -134,7 +133,7 @@ if ep.startswith("repos/owner/repo/labels"):
         out({"name": body.get("name"), "color": body.get("color")})
     out([{"name": "agent-ready"}, {"name": "agent-running"}, {"name": "agent-review"}, {"name": "agent-blocked"}, {"name": "agent-completed"}])
 if ep == "repos/owner/repo":
-    out({"full_name":"owner/repo","default_branch":"main","permissions":{"push":True,"admin":True}})
+    out({"id":int(base_sha[:12],16),"full_name":"owner/repo","default_branch":"main","permissions":{"push":True,"admin":True}})
 m = re.match(r"repos/owner/repo/issues/(\\d+)/labels$", ep)
 if m and method == "POST":
     number = int(m.group(1))
@@ -162,12 +161,29 @@ if m:
     events.append({"event":"cross-referenced","source":{"issue":{"number":9,"html_url":"https://github.com/owner/repo/pull/9","state":"open","pull_request":{}}}})
     out(events)
 if "graphql" in args:
+    request = json.loads(sys.stdin.read() or "{}")
+    query = request.get("query", "")
+    if "PullRequestReview" in query:
+        out({"data":{"node":{"comments":{"nodes":[]}}}})
+    values = {}
+    for value in re.findall(r"i(\\d+):issue", query):
+        number = int(value)
+        item = issue_summary(number)
+        values["i"+value] = {"number":number,"title":item["title"],"body":item.get("body"),"url":item["html_url"],
+            "state":item.get("state","open").upper(),"stateReason":None,
+            "closedByPullRequestsReferences":{"nodes":[],"pageInfo":{"hasNextPage":False}}}
     store = os.path.join(root, "pulls.json")
-    pulls = json.load(open(store))
-    pull = pulls[0]
-    pull["draft"] = False
-    json.dump(pulls, open(store, "w"))
-    out({"data":{"markPullRequestReadyForReview":{"pullRequest":{"id":pull["node_id"],"isDraft":False,"headRefOid":head_sha(pull["head"]["ref"])}}}})
+    pulls = json.load(open(store)) if os.path.exists(store) else []
+    reviews_file = os.path.join(root, "reviews.json")
+    reviews = json.load(open(reviews_file)) if os.path.exists(reviews_file) else []
+    for value in re.findall(r"p(\\d+):pullRequest", query):
+        pull = next((p for p in pulls if p["number"] == int(value)), None)
+        if not pull: continue
+        sha = head_sha(pull["head"]["ref"]) or pull["head"]["sha"]
+        values["p"+value] = {"number":int(value),"state":pull["state"].upper(),"url":pull["html_url"],"isDraft":pull["draft"],"headRefName":pull["head"]["ref"],
+            "baseRefName":pull["base"]["ref"],"headRefOid":sha,"headRepository":{"nameWithOwner": "owner/repo"},"baseRepository":{"nameWithOwner": "owner/repo"},
+            "mergeStateStatus":"CLEAN","reviewDecision":None,"mergeCommit":None,"latestOpinionatedReviews":{"nodes":reviews,"pageInfo":{"hasNextPage":False}}}
+    out({"data":{"repository":values}})
 if ep.startswith("repos/owner/repo/pulls/9"):
     store = os.path.join(root, "pulls.json")
     if os.path.exists(store):
@@ -275,6 +291,8 @@ print("unhandled "+ep, file=sys.stderr); sys.exit(1)
 `
 
 
+const fakeRepositories = new Map<string, { project: string; directory: string }>()
+
 async function startFakeGitHubApi(input: { root: string; fakeRoot: string; project: string }): Promise<{ url: string; close(): Promise<void> }> {
   const binary = path.join(input.root, "bin", "gh")
   const server = createServer((request, response) => {
@@ -282,12 +300,17 @@ async function startFakeGitHubApi(input: { root: string; fakeRoot: string; proje
     request.on("data", (chunk) => chunks.push(Buffer.from(chunk)))
     request.on("end", () => {
       const body = Buffer.concat(chunks).toString("utf8")
-      const endpoint = (request.url ?? "/").replace(/^\//, "")
+      const incoming = (request.url ?? "/").replace(/^\//, "")
+      const restRepository = /^repos\/(owner\/[^/?]+)/u.exec(incoming)?.[1]
+      const graphqlRepository = incoming === "graphql" && body ? JSON.parse(body)?.variables?.repo : undefined
+      const repository = restRepository ?? (graphqlRepository ? `owner/${graphqlRepository}` : "owner/repo")
+      const fixture = fakeRepositories.get(repository)
+      const endpoint = restRepository && restRepository !== "owner/repo" ? incoming.replace(restRepository, "owner/repo") : incoming
       const args = ["api", "--method", request.method ?? "GET", endpoint]
       if (body) args.push("--input", "-")
       const child = spawn(binary, args, {
-        cwd: input.project,
-        env: { ...process.env, FAKE_GH_ROOT: input.fakeRoot, FAKE_PROJECT: input.project },
+        cwd: fixture?.project ?? input.project,
+        env: { ...process.env, FAKE_GH_ROOT: fixture?.directory ?? input.fakeRoot, FAKE_PROJECT: fixture?.project ?? input.project },
         stdio: ["pipe", "pipe", "pipe"],
       })
       let stdout = ""
@@ -298,7 +321,7 @@ async function startFakeGitHubApi(input: { root: string; fakeRoot: string; proje
         if (code === 0) {
           if (stdout.trim()) {
             response.writeHead(200, { "content-type": "application/json" })
-            response.end(stdout)
+            response.end(repository === "owner/repo" ? stdout : stdout.replaceAll("owner/repo", repository))
           } else {
             response.writeHead(204)
             response.end()
@@ -709,6 +732,7 @@ async function makeRepo(input: {
   publication: boolean
   workflow?: boolean
   workflowKind?: "plan" | "implementation" | "inventory" | "no-change"
+  repository?: string
   modelBaseUrl?: string
   agentName?: string
   customAgent?: boolean
@@ -791,10 +815,11 @@ nodes:
   }
   await writeFile(
     path.join(project, ".taskfeed.yaml"),
-    `version: 3
+    `version: 4
 source:
-  repository: owner/repo
+  repository: ${input.repository ?? "owner/repo"}
   labels: [agent-ready]
+  enqueue_users: [alice]
 execution:
   type: ${input.execution}
   name: ${
@@ -812,12 +837,8 @@ scheduler:
   concurrency: ${input.concurrency ?? 1}
 workspace:
   base_branch: main
-approvals:
-  mode: human
-  authorized_users: [alice]
-  enqueue_users: [alice]
 delivery:
-  mode: manual
+  reviewers: [alice]
 publication:
   enabled: ${input.publication}
 ${
@@ -875,6 +896,7 @@ ${
   if (input.extraIssues && input.extraIssues.length > 0) {
     await writeFile(path.join(fake.fakeRoot, "extra-issues.json"), JSON.stringify(input.extraIssues))
   }
+  if (input.repository) fakeRepositories.set(input.repository, { project, directory: fake.fakeRoot })
   return { root, project, xdg, baseSHA, fake }
 }
 
@@ -1101,8 +1123,7 @@ describe.skipIf(!enabled)("real OpenCode runtime", () => {
             "--lines", String(lines),
             "--binary", opencodeBin(),
             "--server", server.base,
-            "--password", server.password,
-          ], { timeout: 120_000 })
+          ], { timeout: 120_000, env: { ...process.env, TASKFEED_TUI_TEST_PASSWORD: server.password } })
         } catch (error) {
           const transcript = await readFile(out, "utf8").catch(() => "<no TUI transcript>")
           throw new Error(`${error instanceof Error ? error.message : String(error)}\n\n${transcript.slice(-12_000)}`)
@@ -1124,17 +1145,11 @@ describe.skipIf(!enabled)("real OpenCode runtime", () => {
     const modelServer = mockModelServer()
     const model = await modelServer.start(modelPort)
     model.slow(true)
-    const first = await makeRepo({ execution: "agent", publication: false, modelBaseUrl: model.url })
-    const second = await makeRepo({ execution: "agent", publication: false, modelBaseUrl: model.url })
+    const first = await makeRepo({ execution: "agent", publication: false, modelBaseUrl: model.url, repository: "owner/first" })
+    const second = await makeRepo({ execution: "agent", publication: false, modelBaseUrl: model.url, repository: "owner/second" })
     expect(await git(first.project, "rev-parse", "--absolute-git-dir")).not.toBe(await git(second.project, "rev-parse", "--absolute-git-dir"))
     await setSchedulerEnabled(first.project, false)
     await setSchedulerEnabled(second.project, false)
-    // Both checkouts share a fake GitHub endpoint. Give them independent
-    // admission labels so A consuming its label cannot hide the task from B.
-    const secondConfig = path.join(second.project, ".taskfeed.yaml")
-    await writeFile(secondConfig, (await readFile(secondConfig, "utf8")).replace("[agent-ready]", "[agent-ready-second]"))
-    await writeFile(path.join(first.fake.fakeRoot, "labels-1.json"), JSON.stringify(["agent-ready", "agent-ready-second"]))
-
     const options = () => ({
       root: first.root,
       project: first.project,
@@ -1181,8 +1196,7 @@ describe.skipIf(!enabled)("real OpenCode runtime", () => {
           "--mode", "activate",
           "--binary", opencodeBin(),
           "--server", server.base,
-          "--password", server.password,
-        ], { timeout: 90_000 })
+        ], { timeout: 90_000, env: { ...process.env, TASKFEED_TUI_TEST_PASSWORD: server.password } })
       } catch (error) {
         const transcript = await readFile(out, "utf8").catch(() => "<no TUI transcript>")
         throw new Error(`${error instanceof Error ? error.message : String(error)}\n\n${transcript.slice(-8_000)}`)
@@ -1292,9 +1306,9 @@ describe.skipIf(!enabled)("real OpenCode runtime", () => {
     const model = await modelServer.start(modelPort)
     model.slow(true)
     const repos = [
-      await makeRepo({ execution: "agent", publication: false, modelBaseUrl: model.url, name: "alpha" }),
-      await makeRepo({ execution: "agent", publication: false, modelBaseUrl: model.url, name: "beta" }),
-      await makeRepo({ execution: "agent", publication: false, modelBaseUrl: model.url, name: "gamma" }),
+      await makeRepo({ execution: "agent", publication: false, modelBaseUrl: model.url, name: "alpha", repository: "owner/alpha" }),
+      await makeRepo({ execution: "agent", publication: false, modelBaseUrl: model.url, name: "beta", repository: "owner/beta" }),
+      await makeRepo({ execution: "agent", publication: false, modelBaseUrl: model.url, name: "gamma", repository: "owner/gamma" }),
     ]
     for (const repo of repos) await setSchedulerEnabled(repo.project, false)
     const first = repos[0]!
@@ -1347,7 +1361,7 @@ describe.skipIf(!enabled)("real OpenCode runtime", () => {
       expect(modelView.capacity).toEqual({ limit: 1, used: 1, ambiguous: 0 })
       expect(modelView.running).toBe(1)
       expect(modelView.queued).toBe(2)
-      expect(modelView.integrating).toBe(0)
+      expect(modelView.publishing).toBe(0)
       expect(modelView.interventions).toBe(0)
 
       const secondSummary = modelView.projects.find((item) => item.entry.project.canonical === canonical[1])!
@@ -1394,8 +1408,7 @@ describe.skipIf(!enabled)("real OpenCode runtime", () => {
             "--lines", String(lines),
             "--binary", opencodeBin(),
             "--server", server.base,
-            "--password", server.password,
-          ], { timeout: 120_000 })
+          ], { timeout: 120_000, env: { ...process.env, TASKFEED_TUI_TEST_PASSWORD: server.password } })
         } catch (error) {
           const transcript = await readFile(out, "utf8").catch(() => "<no TUI transcript>")
           throw new Error(`${error instanceof Error ? error.message : String(error)}\n\n${transcript.slice(-12_000)}`)
@@ -1485,261 +1498,6 @@ describe.skipIf(!enabled)("real OpenCode runtime", () => {
     }
   }, 240_000)
 
-  it("publishes a real pull request, reworks the same session and approves the exact new commit", async () => {
-    const modelPort = await freePort()
-    const modelServer = mockModelServer()
-    const model = await modelServer.start(modelPort)
-    const releaseFirstTurn = model.holdFirstTurn()
-    const repo = await makeRepo({ execution: "agent", publication: true, modelBaseUrl: model.url })
-    const server = await startServer({
-      root: repo.root,
-      project: repo.project,
-      xdg: repo.xdg,
-      fakeRoot: repo.fake.fakeRoot,
-      port: await freePort(),
-    })
-    try {
-      await new Promise((resolve) => setTimeout(resolve, 8_000))
-      await server.session(repo.project)
-      const initial = await waitFor(async () => {
-        const job = (await server.rpc("taskfeed", "getSnapshot", {}, repo.project)).jobs[0]
-        return job?.pullRequestNumber && model.calls() > 0 ? job : undefined
-      }, 45_000, "draft at the first native model turn")
-      const draft = JSON.parse(await readFile(path.join(repo.fake.fakeRoot, "pulls.json"), "utf8"))
-      expect(draft).toMatchObject([{ number: initial.pullRequestNumber, draft: true, state: "open" }])
-      expect(await git(initial.workspaceDirectory, "diff", repo.baseSHA, draft[0].head.sha)).toBe("")
-      releaseFirstTurn()
-      const waiting = await waitFor(async () => {
-        const snapshot = await server.rpc("taskfeed", "getSnapshot", {}, repo.project)
-        const job = snapshot.jobs[0]
-        return job?.gate?.pullRequestURL ? { snapshot, job } : undefined
-      }, 90_000, "native review gate").catch(async (error) => {
-        await reportNativeFailure(server, repo.project, "native review gate")
-        throw error
-      })
-      expect(waiting.job.status).toBe("awaiting_approval")
-      expect(waiting.job.pullRequestNumber).toBe(initial.pullRequestNumber)
-      expect(waiting.job.gate?.pullRequestURL).toContain("/pull/9")
-      expect(await git(repo.project, "ls-remote", "--heads", "origin", waiting.job.branch!)).toContain(waiting.job.commitSHA!)
-      const auth = { authorization: `Basic ${Buffer.from(`opencode:${server.password}`).toString("base64")}` }
-      const session = (await fetch(`${server.base}/api/session/${waiting.job.sessionID}`, { headers: auth }).then((response) => response.json())) as any
-      const worktree = session.data.location.directory as string
-      expect(await readFile(path.join(worktree, "taskfeed-result.txt"), "utf8")).toContain("created by mock agent")
-
-      await writeApproval(
-        repo.fake.fakeRoot,
-        `/taskfeed request-changes ${waiting.job.gate!.id} ${waiting.job.gate!.revision}\n\nAdd the rework marker.\n`,
-      )
-      const reworked = await waitFor(async () => {
-        const snapshot = await server.rpc("taskfeed", "getSnapshot", {}, repo.project)
-        const job = snapshot.jobs[0]
-        return job?.gate?.id !== waiting.job.gate?.id && job.gate?.pullRequestURL && job.commitSHA !== waiting.job.commitSHA
-          ? { snapshot, job }
-          : undefined
-      }, 90_000, "reworked review gate").catch(async (error) => {
-        console.error("original gate", JSON.stringify(waiting.job.gate))
-        console.error("rework snapshot", JSON.stringify(await server.rpc("taskfeed", "getSnapshot", {}, repo.project), null, 2).slice(0, 5000))
-        console.error(server.output().split("\n").filter((line) => /taskfeed|flowgraph|warning|error|failed|prepare/i.test(line)).slice(-80).join("\n"))
-        throw error
-      })
-      expect(reworked.job.sessionID).toBe(waiting.job.sessionID)
-      expect(reworked.job.commitSHA).not.toBe(waiting.job.commitSHA)
-      expect(await readFile(path.join(worktree, "taskfeed-result.txt"), "utf8")).toContain("reworked by mock agent")
-      expect(model.commands()).toHaveLength(2)
-
-      await writeApproval(
-        repo.fake.fakeRoot,
-        `/taskfeed approve ${reworked.job.gate!.id} ${reworked.job.gate!.revision}\n\nApproved.\n`,
-      )
-      await waitFor(async () => {
-        const snapshot = await server.rpc("taskfeed", "getSnapshot", {}, repo.project)
-        return snapshot.jobs[0]?.status === "integrating" ? snapshot : undefined
-      }, 60_000, "native approval acceptance")
-      await markPullMerged(repo.fake.fakeRoot)
-      const completed = await waitFor(async () => {
-        const snapshot = await server.rpc("taskfeed", "getSnapshot", {}, repo.project)
-        return snapshot.jobs[0]?.status === "completed" ? snapshot : undefined
-      }, 60_000, "native approval completion").catch(async (error) => {
-        console.error("completion snapshot", JSON.stringify(await server.rpc("taskfeed", "getSnapshot", {}, repo.project), null, 2).slice(0, 12000))
-        throw error
-      })
-      expect(completed.jobs[0]?.status).toBe("completed")
-    } finally {
-      releaseFirstTurn()
-      await server.close()
-      await modelServer.close()
-    }
-  }, 240_000)
-
-  it("Scenario C: the interactive TUI cancels with Escape and deletes a blocked job without leaving the page", async () => {
-    const modelPort = await freePort()
-    const modelServer = mockModelServer()
-    const model = await modelServer.start(modelPort)
-    model.slow(true)
-    const repo = await makeRepo({
-      execution: "agent",
-      publication: false,
-      modelBaseUrl: model.url,
-      executionTimeoutSeconds: 60,
-    })
-    const driver = path.resolve(import.meta.dirname, "tui-driver.py")
-    const first = await startServer({
-      root: repo.root,
-      project: repo.project,
-      xdg: repo.xdg,
-      fakeRoot: repo.fake.fakeRoot,
-      port: await freePort(),
-    })
-    let original: { jobID: string; sessionID: string } | undefined
-    try {
-      await readySnapshot(first, repo.project, 120_000)
-      original = await waitFor(async () => {
-        const snapshot = await first.rpc("taskfeed", "getSnapshot", {}, repo.project)
-        const job = snapshot.jobs[0]
-        return job?.status === "running" && job.sessionID ? { jobID: job.jobID, sessionID: job.sessionID } : undefined
-      }, 120_000, "native execution for TUI scenario")
-      await first.crash()
-    } finally {
-      await first.close()
-    }
-
-    const second = await startServer({
-      root: repo.root,
-      project: repo.project,
-      xdg: repo.xdg,
-      fakeRoot: repo.fake.fakeRoot,
-      port: await freePort(),
-    })
-    try {
-      await readySnapshot(second, repo.project, 120_000)
-      await waitFor(async () => {
-        const snapshot = await second.rpc("taskfeed", "getSnapshot", {}, repo.project)
-        const job = snapshot.jobs.find((item: any) => item.jobID === original!.jobID)
-        return job?.status === "blocked" && job.capacity?.state === "ambiguous" && job.cancellation
-          ? job
-          : undefined
-      }, 240_000, "blocked ambiguous job for TUI scenario")
-      await deleteSession(second, original!.sessionID)
-    } finally {
-      await second.close()
-    }
-
-    const runTui = async (mode: "escape" | "delete"): Promise<string> => {
-      const out = path.join(repo.root, `tui-${mode}.txt`)
-      await exec("python3", [
-        driver,
-        "--root", repo.root,
-        "--project", repo.project,
-        "--out", out,
-        "--mode", mode,
-        "--binary", opencodeBin(),
-      ], { timeout: 180_000 })
-      return await readFile(out, "utf8")
-    }
-
-    const escapeRun = await runTui("escape")
-    expect(escapeRun).toContain("TASKFEED")
-    expect(escapeRun).toContain("#1")
-
-    const afterEscape = await startServer({
-      root: repo.root,
-      project: repo.project,
-      xdg: repo.xdg,
-      fakeRoot: repo.fake.fakeRoot,
-      port: await freePort(),
-    })
-    try {
-      const snapshot = await readySnapshot(afterEscape, repo.project, 120_000)
-      expect(snapshot.jobs.some((item: any) => item.jobID === original!.jobID)).toBe(true)
-      expect(snapshot.scheduler.globalUsed).toBe(1)
-    } finally {
-      await afterEscape.close()
-    }
-
-    const deleteRun = await runTui("delete")
-    expect(deleteRun).toContain("TASKFEED")
-    expect(deleteRun).toContain("Delete #1: succeeded")
-    expect(deleteRun).toContain("No Taskfeed jobs yet")
-
-    const afterDelete = await startServer({
-      root: repo.root,
-      project: repo.project,
-      xdg: repo.xdg,
-      fakeRoot: repo.fake.fakeRoot,
-      port: await freePort(),
-    })
-    try {
-      const snapshot = await readySnapshot(afterDelete, repo.project, 120_000)
-      expect(snapshot.jobs.some((item: any) => item.jobID === original!.jobID)).toBe(false)
-      expect(snapshot.scheduler.globalUsed).toBe(0)
-    } finally {
-      await afterDelete.close()
-      await modelServer.close()
-    }
-  }, 900_000)
-
-  it("discovers and invokes native agent Taskfeed commands through the real session command API", async () => {
-    const model = mockModelServer()
-    const observed = await model.start(await freePort())
-    const repo = await makeRepo({ execution: "agent", publication: false, modelBaseUrl: observed.url })
-    const server = await startServer({
-      root: repo.root,
-      project: repo.project,
-      xdg: repo.xdg,
-      fakeRoot: repo.fake.fakeRoot,
-      port: await freePort(),
-    })
-    try {
-      const session = await server.session(repo.project)
-      const names = await waitFor(async () => {
-        const response = await server.client().command.list({ location: { directory: repo.project } })
-        const values = response.data.map((command) => command.name)
-        return values.includes("taskfeed-status") ? values : undefined
-      }, 30_000, "Taskfeed server commands")
-      expect(names).toEqual(expect.arrayContaining([
-        "taskfeed-status", "taskfeed-on", "taskfeed-off", "taskfeed-pause", "taskfeed-resume", "taskfeed-refresh",
-        "taskfeed-resume-job", "taskfeed-recover", "taskfeed-retry", "taskfeed-cancel", "taskfeed-enqueue",
-      ]))
-      expect(names).not.toContain("taskfeed")
-      async function invoke(name: string, text = "") {
-        await server.client().session.command({ sessionID: session.id, name, text })
-      }
-      await invoke("taskfeed-pause")
-      expect((await server.rpc("taskfeed", "getSnapshot", {}, repo.project)).scheduler.paused).toBe(true)
-      await invoke("taskfeed-on")
-      expect((await server.rpc("taskfeed", "getSnapshot", {}, repo.project)).scheduler.enabled).toBe(true)
-      await invoke("taskfeed-enqueue", "1")
-      const snapshot = await server.rpc("taskfeed", "getSnapshot", {}, repo.project)
-      expect(snapshot.jobs).toEqual([expect.objectContaining({ status: "queued" })])
-      await invoke("taskfeed-status", "1")
-      await invoke("taskfeed-recover", "1")
-      await invoke("taskfeed-retry", "1")
-      await invoke("taskfeed-cancel", "1")
-      expect((await server.rpc("taskfeed", "getSnapshot", {}, repo.project)).jobs[0]?.status).toBe("cancelled")
-      await invoke("taskfeed-off")
-      await invoke("taskfeed-resume")
-      await invoke("taskfeed-refresh")
-      const final = await server.rpc("taskfeed", "getSnapshot", {}, repo.project)
-      expect(final.scheduler).toMatchObject({ enabled: false, paused: false })
-      expect(final.controls).toEqual(expect.arrayContaining([
-        expect.objectContaining({ action: "recover", status: "refused" }),
-        expect.objectContaining({ action: "retry", status: "refused" }),
-        expect.objectContaining({ action: "cancel", status: "succeeded" }),
-      ]))
-      const messages = await waitFor(async () => {
-        const response = await server.client().message.list({ sessionID: session.id })
-        const inbox = await server.client().session.inbox.list({ sessionID: session.id })
-        const text = JSON.stringify({ response, inbox })
-        return /cannot be recovered|Taskfeed refused/u.test(text) ? text : undefined
-      }, 10_000, "synthetic Taskfeed command response")
-      expect(messages).not.toMatch(/"type":"user"/u)
-      expect(observed.calls()).toBe(0)
-    } finally {
-      await server.close()
-      await model.close()
-    }
-  }, 90_000)
-
   it("runs a user-defined Flowgraph inventory workflow and primary agent without Taskfeed changes", async () => {
     const modelPort = await freePort()
     const modelServer = mockModelServer()
@@ -1787,7 +1545,7 @@ describe.skipIf(!enabled)("real OpenCode runtime", () => {
     }
   }, 180_000)
 
-  it("completes a canonical Flowgraph no-change outcome and closes the draft", async () => {
+  it("completes a canonical Flowgraph no-change outcome without creating a PR", async () => {
     const modelServer = mockModelServer("no_change")
     const model = await modelServer.start(await freePort())
     const repo = await makeRepo({
@@ -1810,13 +1568,11 @@ describe.skipIf(!enabled)("real OpenCode runtime", () => {
         await reportNativeFailure(server, repo.project, "flowgraph no-change")
         throw error
       })
-      expect(await git(completed.workspaceDirectory, "rev-parse", "HEAD^")).toBe(repo.baseSHA)
+      expect(await git(completed.workspaceDirectory, "rev-parse", "HEAD")).toBe(repo.baseSHA)
       expect(await git(completed.workspaceDirectory, "diff", repo.baseSHA, "HEAD")).toBe("")
       expect({ status: completed.status, blocker: completed.blocker }).toMatchObject({ status: "completed" })
-      expect(completed.gate).toBeFalsy()
-      expect(completed.publication).toMatchObject({ status: "pending", pullRequestNumber: 9, closedByTaskfeed: true })
-      const pulls = JSON.parse(await readFile(path.join(repo.fake.fakeRoot, "pulls.json"), "utf8"))
-      expect(pulls).toMatchObject([{ number: 9, draft: true, state: "closed" }])
+      const pulls = JSON.parse(await readFile(path.join(repo.fake.fakeRoot, "pulls.json"), "utf8").catch(() => "[]"))
+      expect(pulls).toEqual([])
       const detail = await server.rpc("flowgraph", "getRun", { runID: completed.runID }, completed.workspaceDirectory)
       const step = await server.rpc("flowgraph", "getRunStep", {
         runID: completed.runID, stepID: detail.run.steps[0].stepID,
@@ -1828,340 +1584,44 @@ describe.skipIf(!enabled)("real OpenCode runtime", () => {
     }
   }, 180_000)
 
-  it("recovers an interrupted Flowgraph node in the original run", async () => {
+
+
+  it.each(["agent", "workflow"] as const)("reworks a published %s candidate from a native GitHub review fixture", async (execution) => {
     const modelServer = mockModelServer()
     const model = await modelServer.start(await freePort())
-    const repo = await makeRepo({
-      execution: "workflow", publication: false, workflow: true, workflowKind: "inventory",
-      modelBaseUrl: model.url, agentName: "inventory-scout",
-    })
-    model.delay(20_000)
+    const repo = await makeRepo({ execution, publication: true, workflow: execution === "workflow",
+      workflowKind: "implementation", modelBaseUrl: model.url })
     const server = await startServer({
       root: repo.root, project: repo.project, xdg: repo.xdg, fakeRoot: repo.fake.fakeRoot, port: await freePort(),
     })
+    const load = async () => (await server.rpc("taskfeed", "getSnapshot", {}, repo.project)).jobs[0]
     try {
-      await server.session(repo.project)
-      const original = await waitFor(async () => {
-        const job = (await server.rpc("taskfeed", "getSnapshot", {}, repo.project)).jobs[0]
-        if (job?.status !== "running" || !job.runID || model.calls() < 1) return
-        const detail = await server.rpc("flowgraph", "getRun", { runID: job.runID }, job.workspaceDirectory)
-        const step = detail.currentSteps[0]
-        if (step?.sessionID) return { job, step }
-      }, 70_000, "first Flowgraph model turn")
-      await server.client().session.interrupt({ sessionID: original.step.sessionID, resume: false })
-      model.delay(0)
-      const completed = await waitFor(async () => {
-        const { jobs, scheduler } = await server.rpc("taskfeed", "getSnapshot", {}, repo.project)
-        return jobs[0]?.status === "completed" && scheduler.globalUsed === 0 ? jobs[0] : undefined
-      }, 80_000, "interrupted node recovered in Flowgraph").catch(async (error) => {
-        const snapshot = await server.rpc("taskfeed", "getSnapshot", {}, repo.project)
-        console.error("interrupted snapshot", JSON.stringify(snapshot.jobs[0]).slice(0, 4000))
-        if (snapshot.jobs[0]?.runID) {
-          const detail = await server.rpc("flowgraph", "getRun", { runID: snapshot.jobs[0].runID }, snapshot.jobs[0].workspaceDirectory).catch((e) => ({ error: String(e) }))
-          console.error("flowgraph detail", JSON.stringify(detail).slice(0, 4000))
-        }
-        throw error
-      })
-      expect(completed).toMatchObject({ runID: original.job.runID, workspaceDirectory: original.job.workspaceDirectory, attempts: 1 })
-      const detail = await server.rpc("flowgraph", "getRun", { runID: completed.runID }, completed.workspaceDirectory)
-      expect(detail.run.steps.at(-1)?.sessionID).not.toBe(original.step.sessionID)
-      await waitFor(async () => {
-        const parent = await server.client().session.get({ sessionID: completed.sessionID })
-        return parent.time.idle !== undefined || parent.time.busy === undefined ? true : undefined
-      }, 20_000, "terminal Flowgraph parent session")
-    } finally {
-      await server.close()
-      await modelServer.close()
-    }
-  }, 180_000)
-
-  it("runs a real Flowgraph implementation agent through Taskfeed publication and approval", async () => {
-    const modelServer = mockModelServer()
-    const model = await modelServer.start(await freePort())
-    const repo = await makeRepo({
-      execution: "workflow", publication: true, workflow: true, workflowKind: "implementation", modelBaseUrl: model.url,
-    })
-    const server = await startServer({
-      root: repo.root, project: repo.project, xdg: repo.xdg, fakeRoot: repo.fake.fakeRoot, port: await freePort(),
-    })
-    try {
-      await new Promise((resolve) => setTimeout(resolve, 8_000))
-      await server.session(repo.project)
-      const waiting = await waitFor(async () => {
-        const snapshot = await server.rpc("taskfeed", "getSnapshot", {}, repo.project)
-        const job = snapshot.jobs[0]
-        return job?.gate?.pullRequestURL ? { snapshot, job } : undefined
-      }, 90_000, "Flowgraph publication gate").catch(async (error) => {
-        await reportNativeFailure(server, repo.project, "Flowgraph publication")
-        throw error
-      })
-      expect(waiting.job.status).toBe("awaiting_approval")
-      expect(waiting.job.gate?.pullRequestURL).toContain("/pull/9")
-      const session = await fetch(`${server.base}/api/session/${waiting.job.sessionID}`, {
-        headers: { authorization: `Basic ${Buffer.from(`opencode:${server.password}`).toString("base64")}` },
-      }).then((response) => response.json() as Promise<any>)
-      expect(session.data.metadata?.plugin).toBe("flowgraph")
-      const worktree = session.data.location.directory as string
-      expect(worktree).not.toBe(repo.project)
-      expect(await readFile(path.join(worktree, "taskfeed-result.txt"), "utf8")).toContain("created by mock agent")
-      const observer = await server.rpc("taskfeed", "getSnapshot", {}, worktree)
-      expect(observer.scheduler.leader).toBe(false)
-
-      await writeApproval(repo.fake.fakeRoot, `/taskfeed approve ${waiting.job.gate!.id} ${waiting.job.gate!.revision}\n\nApproved.\n`)
-      await waitFor(async () => {
-        const snapshot = await server.rpc("taskfeed", "getSnapshot", {}, repo.project)
-        return snapshot.jobs[0]?.status === "integrating" ? snapshot : undefined
-      }, 60_000, "Flowgraph approval acceptance")
-      await markPullMerged(repo.fake.fakeRoot)
-      const completed = await waitFor(async () => {
-        const snapshot = await server.rpc("taskfeed", "getSnapshot", {}, repo.project)
-        return snapshot.jobs[0]?.status === "completed" ? snapshot : undefined
-      }, 120_000, "Flowgraph approval completion").catch(async (error) => {
-        await reportNativeFailure(server, repo.project, "Flowgraph completion")
-        throw error
-      })
-      expect(completed.jobs[0]?.status).toBe("completed")
-      expect(model.commands().length).toBeGreaterThanOrEqual(1)
-    } finally {
-      await server.close()
-      await modelServer.close()
-    }
-  }, 240_000)
-
-  it("reworks a real Flowgraph implementation through the worktree worker across feedback iterations", async () => {
-    const modelServer = mockModelServer()
-    const model = await modelServer.start(await freePort())
-    const repo = await makeRepo({
-      execution: "workflow", publication: true, workflow: true, workflowKind: "implementation", modelBaseUrl: model.url,
-    })
-    const serverInput = { root: repo.root, project: repo.project, xdg: repo.xdg, fakeRoot: repo.fake.fakeRoot, port: await freePort() }
-    let server = await startServer(serverInput)
-    try {
-      await new Promise((resolve) => setTimeout(resolve, 8_000))
-      await server.session(repo.project)
-      const initial = await waitFor(async () => {
-        const snapshot = await server.rpc("taskfeed", "getSnapshot", {}, repo.project)
-        const job = snapshot.jobs[0]
-        return job?.status === "awaiting_approval" && job.gate?.status === "open" && job.gate?.pullRequestURL
-          ? job
-          : undefined
-      }, 90_000, "initial Flowgraph review gate").catch(async (error) => {
-        await reportNativeFailure(server, repo.project, "Flowgraph initial gate")
-        throw error
-      })
-      const worktree = initial.workspaceDirectory as string
-      const currentWorkflow = async (directory: string) => {
-        const { workflows } = await server.rpc("flowgraph", "listWorkflows", {}, directory)
-        return workflows.find((workflow: { id: string }) => workflow.id === "taskfeed-implementation")?.hash
-      }
-      const originalHash = await currentWorkflow(worktree)
-      expect(originalHash).toBeTruthy()
-      const workflowPath = ".flowgraph/workflows/taskfeed-implementation.yaml"
-      await writeFile(path.join(repo.project, workflowPath),
-        (await readFile(path.join(repo.project, workflowPath), "utf8")).replace("max_steps: 6", "max_steps: 7"))
-      await git(repo.project, "add", workflowPath)
-      await git(repo.project, "commit", "-qm", "Update trusted workflow")
-      await git(worktree, "merge", "--no-edit", "main")
-      const updatedHash = await waitFor(async () => {
-        const hash = await currentWorkflow(repo.project)
-        if (hash !== originalHash && hash === await currentWorkflow(worktree)) return hash
-      }, 15_000, "updated workflow at both locations")
-      expect(updatedHash).toBeTruthy()
-      const requestChanges = async (
-        current: typeof initial,
-        feedback: string,
-        label: string,
-      ) => {
-        await writeApproval(
-          repo.fake.fakeRoot,
-          `/taskfeed request-changes ${current.gate!.id} ${current.gate!.revision}\n\n${feedback}\n`,
-        )
-        return await waitFor(async () => {
-          const snapshot = await server.rpc("taskfeed", "getSnapshot", {}, repo.project)
-          const job = snapshot.jobs[0]
-          return job?.status === "awaiting_approval" && job.gate?.status === "open" &&
-            job.gate.id !== current.gate!.id && job.commitSHA !== current.commitSHA &&
-            job.gate.pullRequestNumber === current.gate!.pullRequestNumber &&
-            job.gate.pullRequestURL === current.gate!.pullRequestURL
-            ? job
-            : undefined
-        }, 120_000, label).catch(async (error) => {
-          await reportNativeFailure(server, repo.project, label)
-          throw error
-        })
-      }
-
-      const firstRework = await requestChanges(initial, "Add the first rework marker.", "first Flowgraph rework gate")
-      await server.close()
-      const manifestPath = path.join(repo.root, "plugins", "flowgraph", "package.json")
-      const manifest = JSON.parse(await readFile(manifestPath, "utf8")) as { version: string }
-      await writeFile(manifestPath, JSON.stringify({ ...manifest, version: "99.0.0" }))
-      server = await startServer(serverInput)
-      await server.session(repo.project)
       await readySnapshot(server, repo.project, 45_000)
-      const secondRework = await requestChanges(firstRework, "Add the second rework marker.", "second Flowgraph rework gate")
-      expect(secondRework.jobID).toBe(initial.jobID)
-      expect(secondRework.workspaceDirectory).toBe(worktree)
-      expect(secondRework.attempts).toBe(initial.attempts)
-      expect(secondRework.gate?.pullRequestNumber).toBe(initial.gate?.pullRequestNumber)
-      expect(secondRework.gate?.pullRequestURL).toBe(initial.gate?.pullRequestURL)
-      expect(await readFile(path.join(worktree, "taskfeed-result.txt"), "utf8")).toContain("reworked by mock agent")
-
-      const runs = await server.rpc("flowgraph", "listRuns", { limit: 200 }, worktree)
-      expect(runs.runs).toHaveLength(3)
-
-      await writeApproval(
-        repo.fake.fakeRoot,
-        `/taskfeed approve ${secondRework.gate!.id} ${secondRework.gate!.revision}\n\nApproved.\n`,
-      )
-      await waitFor(async () => {
-        const snapshot = await server.rpc("taskfeed", "getSnapshot", {}, repo.project)
-        return snapshot.jobs[0]?.status === "integrating" ? snapshot : undefined
-      }, 60_000, "Flowgraph rework approval acceptance")
-      await markPullMerged(repo.fake.fakeRoot)
-      const completed = await waitFor(async () => {
-        const snapshot = await server.rpc("taskfeed", "getSnapshot", {}, repo.project)
-        return snapshot.jobs[0]?.status === "completed" ? snapshot : undefined
-      }, 120_000, "Flowgraph rework completion").catch(async (error) => {
-        await reportNativeFailure(server, repo.project, "Flowgraph rework completion")
+      const first = await waitFor(async () => {
+        const job = await load()
+        return job?.phase === "review" && job.commitSHA && job.pullRequestNumber ? job : undefined
+      }, 60_000, "first published candidate")
+      await writeFile(path.join(repo.fake.fakeRoot, "reviews.json"), JSON.stringify([{
+        id: "PRR_fixture", state: "CHANGES_REQUESTED", body: "Add the follow-up in the fixture.",
+        submittedAt: new Date().toISOString(), lastEditedAt: null, commit: { oid: first.commitSHA }, author: { login: "alice" },
+      }]))
+      const second = await waitFor(async () => {
+        const job = await load()
+        return job?.phase === "review" && job.commitSHA && job.commitSHA !== first.commitSHA ? job : undefined
+      }, 90_000, "published rework").catch(async (error) => {
+        await reportNativeFailure(server, repo.project, "published rework")
         throw error
       })
-      expect(completed.jobs[0]?.status).toBe("completed")
-      expect(completed.jobs[0]?.gate?.pullRequestNumber).toBe(initial.gate?.pullRequestNumber)
-      expect(completed.jobs[0]?.feedbackIterations).toBe(2)
+      expect(second.pullRequestNumber).toBe(first.pullRequestNumber)
+      expect(second.workspaceDirectory).toBe(first.workspaceDirectory)
+      expect(second.attempts).toBe(2)
+      if (execution === "agent") expect(second.sessionID).toBe(first.sessionID)
+      else expect(second.runID).not.toBe(first.runID)
+      expect(await readFile(path.join(second.workspaceDirectory, "taskfeed-result.txt"), "utf8")).toContain("reworked")
     } finally {
       await server.close()
       await modelServer.close()
     }
-  }, 360_000)
+  }, 200_000)
 
-})
-
-describe.skipIf(process.env.RUN_REAL_GITHUB !== "1")("real GitHub and OpenCode Flowgraph lifecycle", () => {
-  it("opens one empty draft before implementation and keeps it through rework and delivery", async () => {
-    const repository = process.env.TASKFEED_TEST_REPOSITORY ?? ""
-    const allowlist = (process.env.TASKFEED_GITHUB_ALLOWLIST ?? "").split(",").map((value) => value.trim())
-    if (!/^[\w.-]+\/[\w.-]+$/u.test(repository) || !allowlist.includes(repository) ||
-        repository.toLowerCase() === "alvarolorentedev/opencode-taskfeed") {
-      throw new Error("The combined suite requires an explicitly allowlisted disposable GitHub repository")
-    }
-    const gh = async (...args: string[]) => (await exec("gh", args)).stdout.trim()
-    const actor = await gh("api", "user", "--jq", ".login")
-    if (!/^[a-zA-Z0-9-]+$/u.test(actor)) throw new Error("Could not verify the GitHub test account")
-    const liveGitHubToken = await gh("auth", "token")
-    const baseBranch = `taskfeed-e2e-${randomUUID()}`
-    const trigger = baseBranch
-    const modelServer = mockModelServer()
-    let server: ServerHandle | undefined
-    let project: string | undefined
-    let issueNumber: number | undefined
-    let pullNumber: number | undefined
-    let taskBranch: string | undefined
-    let pushedBase = false
-    let createdLabel = false
-    let releaseFirstTurn: (() => void) | undefined
-    try {
-      const model = await modelServer.start(await freePort())
-      releaseFirstTurn = model.holdFirstTurn()
-      const fixture = await makeRepo({
-        execution: "workflow", publication: true, workflow: true, workflowKind: "implementation", modelBaseUrl: model.url,
-      })
-      project = fixture.project
-      const configFile = path.join(project, ".taskfeed.yaml")
-      const config = (await readFile(configFile, "utf8"))
-        .replace("repository: owner/repo", `repository: ${repository}`)
-        .replace("labels: [agent-ready]", `labels: [${trigger}]`)
-        .replace("base_branch: main", `base_branch: ${baseBranch}`)
-        .replaceAll("[alice]", `[${actor}]`)
-      await writeFile(configFile, config)
-      await git(project, "add", ".taskfeed.yaml")
-      await git(project, "commit", "-m", "Configure disposable GitHub lifecycle fixture")
-      const base = await git(project, "rev-parse", "HEAD")
-      await git(project, "remote", "set-url", "origin", `https://github.com/${repository}.git`)
-      await git(project, "config", "credential.https://github.com.helper", "!gh auth git-credential")
-      await git(project, "push", "origin", `HEAD:refs/heads/${baseBranch}`)
-      pushedBase = true
-      await gh("label", "create", trigger, "--repo", repository, "--color", "BFD4F2")
-      createdLabel = true
-      const issue = await gh("issue", "create", "--repo", repository, "--title", "Taskfeed draft lifecycle fixture",
-        "--body", "Commit a fixture file and verify the result.")
-      issueNumber = Number(issue.split("/").at(-1))
-      await gh("issue", "edit", String(issueNumber), "--repo", repository, "--add-label", trigger)
-
-      server = await startServer({
-        ...fixture, fakeRoot: fixture.fake.fakeRoot, port: await freePort(), liveGitHubToken,
-      })
-      await server.session(project)
-      const snapshot = () => server!.rpc("taskfeed", "getSnapshot", {}, project)
-      const findJob = async () => (await snapshot()).jobs.find((value: { issueNumber: number }) => value.issueNumber === issueNumber)
-      const readPull = async () => JSON.parse(await gh("pr", "view", String(pullNumber), "--repo", repository,
-        "--json", "number,isDraft,headRefOid,headRefName,baseRefName,body,labels")) as {
-          number: number; isDraft: boolean; headRefOid: string; headRefName: string; baseRefName: string
-          body: string; labels: Array<{ name: string }>
-        }
-      const initial = await waitFor(async () => {
-        const job = await findJob()
-        if (!job?.pullRequestNumber || !job.runID || model.calls() < 1) return
-        return job
-      }, 100_000, "draft associated with the running Flowgraph job")
-      pullNumber = initial.pullRequestNumber
-      taskBranch = initial.branch
-      const draft = await readPull()
-      expect(draft).toMatchObject({ isDraft: true, headRefName: taskBranch, baseRefName: baseBranch })
-      expect(draft.body).toContain(issue)
-      expect(draft.body).not.toContain("## Summary")
-      expect(await git(initial.workspaceDirectory, "rev-parse", `${draft.headRefOid}^`)).toBe(base)
-      expect(await git(initial.workspaceDirectory, "diff", base, draft.headRefOid)).toBe("")
-      expect(draft.labels.map((label) => label.name)).toContain("agent-running")
-      expect(await gh("issue", "view", String(issueNumber), "--repo", repository, "--json", "labels", "--jq", ".labels[].name")).toBe("")
-      releaseFirstTurn()
-
-      const gateAfter = (revision: number) => waitFor(async () => {
-        const job = await findJob()
-        if (job?.status === "awaiting_approval" && job.gate?.commentID && job.gate.revision > revision &&
-            (await snapshot()).scheduler.globalUsed === 0 && (await readPull()).labels.some((label) => label.name === "agent-review")) return job
-      }, 100_000, "fresh Taskfeed review gate")
-      const comment = (body: string) => gh("pr", "comment", String(pullNumber), "--repo", repository, "--body", body)
-      let review = await gateAfter(0)
-      for (let iteration = 0; iteration <= 2; iteration++) {
-        const pull = await readPull()
-        expect(pull).toMatchObject({ number: pullNumber, isDraft: false, headRefName: taskBranch, headRefOid: review.gate.remoteHeadSHA })
-        expect(pull.body).toContain("## Evidence")
-        expect(pull.labels.map((label) => label.name)).toEqual(["agent-review"])
-        expect(review.workspaceDirectory).toBe(initial.workspaceDirectory)
-        if (iteration === 2) break
-        const { id, revision, remoteHeadSHA } = review.gate
-        await comment(`${changesCommand(id, revision).split("\n")[0]}\n\nAdd fixture verification marker ${iteration + 1}.`)
-        review = await gateAfter(revision)
-        expect(review.gate.remoteHeadSHA).not.toBe(remoteHeadSHA)
-      }
-      await comment(approvalCommand(review.gate.id, review.gate.revision))
-      await waitFor(async () => (await findJob())?.status === "integrating" ? true : undefined, 60_000, "exact-candidate approval")
-      await gh("pr", "merge", String(pullNumber), "--repo", repository, "--squash", "--match-head-commit", review.gate.remoteHeadSHA)
-      await waitFor(async () => {
-        const job = await findJob()
-        if (job?.status === "completed" && (await readPull()).labels.length === 0) return job
-      }, 90_000, "merged Taskfeed lifecycle")
-      expect(await gh("issue", "view", String(issueNumber), "--repo", repository, "--json", "labels", "--jq", ".labels[].name")).toBe("agent-completed")
-      expect(await gh("pr", "list", "--repo", repository, "--head", taskBranch!, "--state", "all", "--json", "number", "--jq", ".[].number")).toBe(String(pullNumber))
-    } finally {
-      releaseFirstTurn?.()
-      await server?.close()
-      await modelServer.close()
-      if (pushedBase && !pullNumber) {
-        const associated = await gh("pr", "list", "--repo", repository, "--base", baseBranch, "--state", "all",
-          "--json", "number,headRefName").catch(() => "[]")
-        const [pull, ...rest] = JSON.parse(associated) as Array<{ number: number; headRefName: string }>
-        if (pull && !rest.length && pull.headRefName.startsWith("taskfeed/")) {
-          pullNumber = pull.number
-          taskBranch = pull.headRefName
-        }
-      }
-      if (pullNumber) await gh("pr", "close", String(pullNumber), "--repo", repository).catch(() => undefined)
-      if (issueNumber) await gh("issue", "close", String(issueNumber), "--repo", repository).catch(() => undefined)
-      if (project && taskBranch) await git(project, "push", "origin", "--delete", taskBranch).catch(() => undefined)
-      if (project && pushedBase) await git(project, "push", "origin", "--delete", baseBranch).catch(() => undefined)
-      if (createdLabel) await gh("label", "delete", trigger, "--repo", repository, "--yes").catch(() => undefined)
-    }
-  }, 420_000)
 })

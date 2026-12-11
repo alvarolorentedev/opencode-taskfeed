@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest"
-import { JobViewSchema, type JobStatus, type JobView } from "../../src/core/types.js"
+import { JobViewSchema, type JobStatus, type JobView } from "../../src/ui/contracts.js"
 import {
   TASKFEED_LANES,
   groupJobsByLane,
@@ -55,7 +55,7 @@ describe("Taskfeed Kanban", () => {
   it("groups each job status into one of the five lanes and preserves input order", () => {
     const jobs = [
       job("discovered"), job("queued"), job("starting"), job("running"),
-      job("awaiting_approval"), job("integrating"), job("blocked"), job("failed"),
+      job("awaiting_approval"), job("publishing"), job("blocked"), job("failed"),
       job("completed"), job("cancelled"),
     ]
     const lanes = groupJobsByLane(jobs)
@@ -63,7 +63,7 @@ describe("Taskfeed Kanban", () => {
     expect(TASKFEED_LANES.map((lane) => lane.id)).toEqual(["queued", "running", "review", "attention", "done"])
     expect(lanes.queued.map((item) => item.status)).toEqual(["discovered", "queued"])
     expect(lanes.running.map((item) => item.status)).toEqual(["starting", "running"])
-    expect(lanes.review.map((item) => item.status)).toEqual(["awaiting_approval", "integrating"])
+    expect(lanes.review.map((item) => item.status)).toEqual(["awaiting_approval", "publishing"])
     expect(lanes.attention.map((item) => item.status)).toEqual(["blocked", "failed"])
     expect(lanes.done.map((item) => item.status)).toEqual(["completed", "cancelled"])
   })

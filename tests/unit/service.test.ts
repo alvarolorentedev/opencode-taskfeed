@@ -7,12 +7,12 @@ import { MemoryKV, MemoryLogger } from "../helpers/memory.js"
 import type { OpenCodePluginContext } from "../../src/executors/native/bridge.js"
 
 const temporaryDirectories: string[] = []
-const previousRuntimeDirectory = process.env.XDG_RUNTIME_DIR
+const previousRuntimeDirectory = process.env.XDG_STATE_HOME
 
 afterEach(async () => {
   vi.useRealTimers()
-  if (previousRuntimeDirectory === undefined) delete process.env.XDG_RUNTIME_DIR
-  else process.env.XDG_RUNTIME_DIR = previousRuntimeDirectory
+  if (previousRuntimeDirectory === undefined) delete process.env.XDG_STATE_HOME
+  else process.env.XDG_STATE_HOME = previousRuntimeDirectory
   await Promise.all(temporaryDirectories.splice(0).map((directory) => rm(directory, { recursive: true, force: true })))
 })
 
@@ -41,10 +41,11 @@ describe("TaskfeedService lifecycle", () => {
     temporaryDirectories.push(root)
     const directory = path.join(root, "repo")
     await mkdir(directory)
-    process.env.XDG_RUNTIME_DIR = root
+    process.env.XDG_STATE_HOME = root
     vi.useFakeTimers()
 
     const ctx = {
+      rpc: () => ({}),
       options: { globalConcurrency: 1 },
       location: {
         directory,
@@ -56,7 +57,7 @@ describe("TaskfeedService lifecycle", () => {
     const service = await TaskfeedService.create({ ctx, logger: new MemoryLogger() })
 
     await service.start()
-    expect(vi.getTimerCount()).toBe(2)
+    expect(vi.getTimerCount()).toBe(1)
     await service.stop()
     expect(vi.getTimerCount()).toBe(0)
     await expect(service.stop()).resolves.toBeUndefined()

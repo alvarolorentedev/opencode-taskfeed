@@ -17,7 +17,7 @@ function job(id: string, canonical: string): ProjectJob {
     workspaceDirectory: null,
     pullRequestURL: null,
     pullRequestNumber: null,
-    integrationStatus: null,
+
     blocker: null,
     lastError: null,
     executionOutcome: null,
@@ -58,7 +58,7 @@ function overview(id: string, canonical: string): ProjectOverview {
       starting: 0,
       running: id === "b" ? 1 : 0,
       awaiting_approval: 0,
-      integrating: 0,
+      publishing: 0,
       blocked: 0,
       completed: 0,
       failed: 0,
@@ -331,7 +331,7 @@ describe("Taskfeed dashboard data controller", () => {
     })
     await controller.refresh()
     expect(states.at(-1)?.model).toMatchObject({
-      scope: "current", queued: null, running: null, reviews: null, integrating: null, interventions: null,
+      scope: "current", queued: null, running: null, reviews: null, publishing: null, interventions: null,
     })
     controller.dispose()
   })

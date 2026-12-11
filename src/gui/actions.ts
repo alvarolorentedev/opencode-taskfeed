@@ -5,9 +5,9 @@ import type {
   SelectOptions,
   ToastOptions,
 } from "@opencode/plugin/gui"
-import type { MaintenanceFinding, ResetReport, TaskfeedOperation, TaskfeedSnapshot } from "../core/types.js"
+import type { TaskfeedOperation, TaskfeedSnapshot } from "../ui/contracts.js"
 import type { TaskfeedRpcClient } from "../client/projects.js"
-import type { JobView } from "../core/types.js"
+import type { JobView } from "../ui/contracts.js"
 
 export interface TaskfeedActionUI {
   confirm(options: ConfirmOptions): Promise<boolean>
@@ -113,7 +113,7 @@ export class TaskfeedDesktopActions {
   async retry(job: JobView): Promise<void> {
     if (!(await this.ui.confirm({
       title: "Retry job",
-      description: `Retry #${job.task.issueNumber}? Attempts are not reset. If the configured limit is exhausted, this authorizes one additional attempt.`,
+      description: `Retry #${job.task.issueNumber}? This resumes the saved step or starts a new attempt once inactivity is confirmed.`,
       confirm: "Retry",
     }))) return
     await this.apply("Retry job", () =>
@@ -145,28 +145,18 @@ export class TaskfeedDesktopActions {
 
   async deleteJob(job: JobView): Promise<void> {
     if (!(await this.ui.confirm({
-      title: "Delete Taskfeed job",
-      description: `Delete the Taskfeed job for #${job.task.issueNumber}? The worktree, branch and commits are kept.`,
-      confirm: "Delete job",
+      title: "Archive Taskfeed job",
+      description: `Archive the settled Taskfeed job for #${job.task.issueNumber}? The worktree, branch and commits are kept.`,
+      confirm: "Archive job",
       danger: true,
     }))) return
-    if (job.capacity?.state === "ambiguous") {
-      if (!(await this.ui.confirm({
-        title: "Delete ambiguous execution",
-        description: "The provider did not prove that this execution is inactive. Deleting the record does not stop any work that may still be running. Accept this override?",
-        confirm: "Delete with override",
-        danger: true,
-      }))) return
-      await this.apply("Delete job", () => this.rpc().deleteJob({ jobID: job.jobID, authorizeAmbiguous: true }, this.location()))
-      return
-    }
-    await this.apply("Delete job", () => this.rpc().deleteJob({ jobID: job.jobID }, this.location()))
+    await this.apply("Archive job", () => this.rpc().deleteJob({ jobID: job.jobID }, this.location()))
   }
 
   async enqueue(): Promise<void> {
     const value = await this.ui.prompt({
       title: "Explicitly re-enqueue a ready GitHub issue",
-      description: "The issue must still carry an authorized ready label. This clears any removal tombstone for the issue.",
+      description: "The issue must still carry an authorized ready label. Existing jobs keep their original authorization and history.",
       placeholder: "Issue number",
       submit: "Re-enqueue",
     })
@@ -183,130 +173,12 @@ export class TaskfeedDesktopActions {
   }
 
   async maintenance(): Promise<void> {
-    if (!this.scopeCurrent()) return
-    const report = await this.rpc().maintenance({}, this.location()).catch((error) => {
-      if (this.scopeCurrent()) {
-        this.ui.toast({ title: "Taskfeed maintenance", description: errorMessage(error), variant: "error" })
-      }
-      return undefined
-    })
-    if (!report || !this.scopeCurrent()) return
-    if (report.findings.length === 0) {
-      await this.ui.alert({ title: "Taskfeed maintenance", description: "No inconsistent Taskfeed state was found for this project." })
-      return
-    }
-    const finding = await this.ui.select<MaintenanceFinding>({
-      title: "Taskfeed maintenance",
-      placeholder: "Select a finding to remove",
-      options: report.findings.map((item) => ({
-        title: item.title + (item.active ? " · ACTIVE" : item.requiresOverride ? " · override required" : ""),
-        value: item,
-        description: `${item.detail} · ${item.kind}`,
-      })),
-    })
-    if (!finding || !this.scopeCurrent()) return
-    if (finding.kind === "job") {
-      if (finding.active) {
-        await this.ui.alert({ title: "Taskfeed maintenance", description: `${finding.title} may still be executing. Resolve or cancel it before deleting the job record.` })
-        return
-      }
-      if (!(await this.ui.confirm({
-        title: "Delete inconsistent Taskfeed job",
-        description: `${finding.title}\n${finding.detail}\n\nThis removes the job record and its Taskfeed state. Git branches, commits, worktrees, pull requests and native OpenCode sessions are preserved.`,
-        confirm: "Delete job",
-        danger: true,
-      }))) return
-      if (finding.requiresOverride && !(await this.ui.confirm({
-        title: "Administrative override",
-        description: "Execution inactivity is ambiguous. Taskfeed will check the exact job and attempt for a discoverable active execution and will refuse if one may still be running. If it proceeds, you accept responsibility for that uncertainty.",
-        confirm: "Accept override",
-        danger: true,
-      }))) return
-      await this.apply("Delete inconsistent job", () => this.rpc().deleteJob(
-        { jobID: finding.id, ...(finding.requiresOverride ? { authorizeAmbiguous: true } : {}) },
-        this.location(),
-      ))
-      return
-    }
-    if (finding.kind !== "capacity" && finding.kind !== "index" && finding.kind !== "control") return
-    const kind = finding.kind
-    if (!(await this.ui.confirm({
-      title: kind === "capacity" ? "Remove orphaned capacity reservation" : "Remove inconsistent Taskfeed record",
-      description: `${finding.title}\n${finding.detail}\n\nOnly this project's Taskfeed record is removed. No Git or OpenCode data is changed.`,
-      confirm: "Remove",
-      danger: true,
-    }))) return
-    await this.apply("Remove maintenance record", () => this.rpc().maintenanceAction(
-      {
-        kind,
-        id: finding.id,
-        ...(kind === "capacity" ? { authorizeAmbiguous: true } : {}),
-      },
-      this.location(),
-    ))
-  }
-
-  async reset(): Promise<void> {
-    if (!this.scopeCurrent()) return
-    const preview = await this.rpc().reset({ dryRun: true }, this.location()).catch((error) => {
-      if (this.scopeCurrent()) {
-        this.ui.toast({ title: "Taskfeed reset", description: errorMessage(error), variant: "error" })
-      }
-      return undefined
-    })
-    if (!preview || !this.scopeCurrent()) return
-    const message = resetPreview(preview)
-    if (preview.blocked.length > 0) {
-      await this.ui.alert({ title: "Taskfeed reset is blocked", description: message })
-      return
-    }
-    if (!(await this.ui.confirm({
-      title: "Reset Taskfeed project state",
-      description: `${message}\n\nThis removes only this project's Taskfeed job records, indexes, controls, removal tombstones and runtime settings, and releases only verified inactive capacity reservations. Git branches, commits, worktrees, configuration, pull requests, native OpenCode sessions and other Taskfeed projects are preserved.`,
-      confirm: "Reset Taskfeed",
-      danger: true,
-    }))) return
-    if (!this.scopeCurrent()) return
-    const result = await this.rpc().reset({ dryRun: false }, this.location()).catch((error) => {
-      if (this.scopeCurrent()) {
-        this.ui.toast({ title: "Taskfeed reset", description: errorMessage(error), variant: "error" })
-      }
-      return undefined
-    })
-    if (!result || !this.scopeCurrent()) return
+    const report = await this.rpc().maintenance({}, this.location())
     await this.ui.alert({
-      title: result.executed ? "Taskfeed reset complete" : "Taskfeed reset blocked",
-      description: resetPreview(result),
+      title: "Taskfeed maintenance",
+      description: report.findings.map((item) => `${item.title}
+${item.detail}`).join("\n\n") ||
+        "All execution reservations have a known state.",
     })
-    if (result.executed && this.scopeCurrent()) {
-      try {
-        const next = await this.rpc().getSnapshot({}, this.location())
-        if (this.scopeCurrent()) this.onSnapshot(next)
-      } catch (error) {
-        if (!this.scopeCurrent()) return
-        this.ui.toast({
-          title: "Taskfeed reset succeeded",
-          description: `The state was reset, but the refreshed snapshot could not be loaded: ${errorMessage(error)}`,
-          variant: "default",
-        })
-      }
-    }
   }
-}
-
-function resetPreview(report: ResetReport): string {
-  return [
-    `Project: ${report.projectKey}`,
-    `Automation: ${report.automationEnabled ? "ENABLED (must be disabled)" : "disabled"}`,
-    `Jobs: ${report.jobs.length}`,
-    ...report.jobs.slice(0, 12).map((job) => `- ${job.jobID} · #${job.issueNumber} · ${job.status} · session/run ${job.sessionID ?? "none"} · worktree ${job.workspaceDirectory ?? "none"}`),
-    ...(report.jobs.length > 12 ? [`- … ${report.jobs.length - 12} more jobs`] : []),
-    `Issue indexes: ${report.indexes.length}`,
-    `Pending controls: ${report.controls.length}`,
-    `Removal tombstones: ${report.tombstones.length}`,
-    `Runtime settings override: ${report.settings ? "yes" : "no"}`,
-    `Capacity reservations: ${report.capacity.length}`,
-    ...(report.blocked.length > 0 ? ["", "Blocked:", ...report.blocked.map((reason) => `- ${reason}`)] : []),
-    ...(report.warnings.length > 0 ? ["", "Warnings:", ...report.warnings.map((warning) => `- ${warning}`)] : []),
-  ].join("\n")
 }

@@ -145,59 +145,10 @@ export class NativeWorkspaceProvider implements WorkspaceProvider {
     }
   }
 
-  async candidateSHA(workspace: Workspace): Promise<string | undefined> {
-    const branch = assertSafeRef(workspace.branch, "assigned branch")
-    if (!branch.startsWith(this.options.branchPrefix)) throw new Error("The branch is not Taskfeed-owned")
-    const sha = await this.revParse(this.options.canonicalDirectory, `refs/heads/${branch}`, true)
-    return SHA.test(sha) ? sha : undefined
-  }
-
-  async initialize(workspace: Workspace, issueNumber: number, jobID: string): Promise<string | undefined> {
-    const state = await this.state(workspace)
-    if (!state.headSHA || !SHA.test(workspace.baseSHA) || !Number.isSafeInteger(issueNumber) || issueNumber < 1 ||
-        !/^[a-zA-Z0-9_-]+$/u.test(jobID)) throw new Error("Cannot verify the worktree initialization context")
-    const subject = `chore: initialize task for #${issueNumber}`
-    const marker = `Taskfeed-Job: ${jobID}`
-    if (state.headSHA === workspace.baseSHA) {
-      if ((state.trackedDirtyFiles ?? state.dirtyFiles).length) throw new Error("The assigned worktree has tracked changes before initialization")
-      await this.git(workspace.directory, ["commit", "--allow-empty", "--only", "-m", subject, "-m", marker])
-    }
-    const head = await this.git(workspace.directory, ["--no-replace-objects", "show", "-s", "--format=%H%n%P%n%B", "HEAD"])
-    const [sha, parent, ...message] = head.trimEnd().split("\n")
-    if (!sha || !SHA.test(sha) || parent !== workspace.baseSHA || !message.includes(marker) ||
-        !await this.sameTree(workspace.baseSHA, sha)) return undefined
-    return sha
-  }
-
   async sameTree(firstSHA: string, secondSHA: string): Promise<boolean> {
     if (![firstSHA, secondSHA].every((sha) => SHA.test(sha))) throw new Error("Invalid commit for worktree tree comparison")
-    const trees = await Promise.all([firstSHA, secondSHA].map((sha) =>
-      this.git(this.options.canonicalDirectory, ["--no-replace-objects", "rev-parse", "--verify", `${sha}^{tree}`]),
-    ))
-    return trees[0] === trees[1]
-  }
-
-  async verifyCleanBaseMerge(workspace: Workspace, candidateSHA: string, baseBranch: string): Promise<{ baseSHA: string; candidateSHA: string } | undefined> {
-    if (!SHA.test(candidateSHA)) return undefined
-    const state = await this.state(workspace)
-    if (!state.exists || !state.clean || !state.headSHA) return undefined
-    const remote = await this.effectiveRemote()
-    if (!remote) return undefined
-    const branch = assertSafeRef(baseBranch, "integration base")
-    await this.fetchBase(remote, branch)
-    const baseSHA = await this.baseSHA(`refs/remotes/${remote}/${branch}`, "Integration base is unavailable")
-    if (!SHA.test(baseSHA)) return undefined
-    const parents = (await this.git(workspace.directory, ["rev-list", "--parents", "-1", "HEAD"])).trim().split(" ")
-    if (parents.length !== 3 || parents[1] !== candidateSHA || parents[2] !== baseSHA || !SHA.test(parents[0]!)) return undefined
-    const merged = await this.options.runner.run("git", ["merge-tree", "--write-tree", candidateSHA, baseSHA], {
-      cwd: workspace.directory,
-      timeoutMs: 30_000,
-    })
-    if (merged.exitCode !== 0 || merged.truncated) return undefined
-    const expectedTree = merged.stdout.split(/\r?\n/u)[0]?.trim()
-    const actualTree = (await this.git(workspace.directory, ["rev-parse", "HEAD^{tree}"])).trim()
-    if (!expectedTree || expectedTree !== actualTree) return undefined
-    return { baseSHA, candidateSHA: state.headSHA }
+    return (await this.git(this.options.canonicalDirectory, ["rev-parse", `${firstSHA}^{tree}`])).trim() ===
+      (await this.git(this.options.canonicalDirectory, ["rev-parse", `${secondSHA}^{tree}`])).trim()
   }
 
   async cleanup(workspace: Workspace): Promise<void> {

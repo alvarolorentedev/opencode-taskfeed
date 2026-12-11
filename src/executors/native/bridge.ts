@@ -172,7 +172,6 @@ export interface NativeBridge {
     directory: string
     agent: string
     attempt: number
-    readOnlyReview?: true
   }): Promise<NativeSession>
   ensureLocation(directory: string): Promise<void>
   trustedContext(directory: string, baseline?: { configHash: string; canonicalDirectory: string }): Promise<TrustedContextSnapshot>
@@ -236,7 +235,6 @@ export class OpenCodeNativeBridge implements NativeBridge {
     directory: string
     agent: string
     attempt: number
-    readOnlyReview?: true
   }): Promise<NativeSession> {
     const session = await this.ctx.session.create({
       title: input.title.slice(0, 200),
@@ -253,8 +251,6 @@ export class OpenCodeNativeBridge implements NativeBridge {
         { action: "external_directory", resource: "*", effect: "deny" },
         { action: "edit", resource: ".taskfeed.yaml", effect: "deny" },
         { action: "edit", resource: ".taskfeed/**", effect: "deny" },
-        ...(input.readOnlyReview ? ["edit", "shell", "bash", "subagent", "task", "codemode"].map((action) =>
-          ({ action, resource: "*", effect: "deny" as const })) : []),
       ],
     })
     return session as unknown as NativeSession

@@ -1,8 +1,10 @@
-version: 3
+version: 4
 source:
   repository: owner/repository
   labels:
     - agent-ready
+  enqueue_users:
+    - your-login
 execution:
   type: agent
   name: build
@@ -10,14 +12,11 @@ scheduler:
   enabled: false
   poll_interval_seconds: 60
   concurrency: 1
-approvals:
-  mode: human
-  authorized_users:
-    - your-login
-  enqueue_users:
-    - your-login
-delivery:
-  mode: manual
-
+workspace: {}
+limits: {}
 publication:
   enabled: false
+delivery:
+  mode: manual
+  reviewers:
+    - your-login

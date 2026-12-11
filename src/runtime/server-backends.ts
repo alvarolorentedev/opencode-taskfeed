@@ -1,152 +1,63 @@
-import type { BackendsProvider, BackendsResult, ReadyBackends } from "./backends.js"
-import { loadConfig, type ConfigState } from "../config/load.js"
-import type { Logger } from "../util/logger.js"
-import type { CommandRunner } from "../util/process.js"
-import type { OpenCodePluginContext, NativeBridge } from "../executors/native/bridge.js"
-import { NativeExecutor } from "../executors/native/executor.js"
-import { FlowgraphExecutor, type FlowgraphClient } from "../executors/flowgraph/executor.js"
-import { WorkerFlowgraphClient } from "../executors/flowgraph/worker.js"
-import { FlowgraphRpc } from "../executors/flowgraph/rpc.js"
-import type { CapacityPort } from "../core/ports.js"
-import { JobSchema, type ExecutionContext } from "../core/types.js"
-import type { KVPort } from "../storage/jobs.js"
+import type { ProjectDatabase } from "../storage/database.js"
+import type { LoadedConfig } from "../config/load.js"
+import type { Job } from "../core/job.js"
+import { ActionError, type WorkspacePort } from "../core/scheduler.js"
+import { WorkspacePreparationError } from "../core/ports.js"
 import { GitHubClient } from "../sources/github/client.js"
-import { GitHubDelivery } from "../sources/github/delivery.js"
+import { GitHubRepository } from "../sources/github/repository.js"
 import { GitHubSource } from "../sources/github/source.js"
-import { GitHubRateLimitStore, githubRateLimitPath } from "../storage/github-rate-limit.js"
+import { GitHubRateLimitStore } from "../storage/github-rate-limit.js"
 import { GitHubPublisher } from "../workspaces/publication.js"
 import { NativeWorkspaceProvider } from "../workspaces/native.js"
+import type { OpenCodePluginContext } from "../executors/native/bridge.js"
+import type { Logger } from "../util/logger.js"
+import type { CommandRunner } from "../util/process.js"
 
-export interface ServerBackendsOptions {
-  readonly ctx: OpenCodePluginContext
-  readonly bridge: NativeBridge
-  readonly runner: CommandRunner
-  readonly logger: Logger
-  readonly projectID: string
-  readonly projectKey: string
-  readonly canonicalDirectory: string
-  readonly kv: KVPort
-  readonly capacity: CapacityPort
-  readonly schedulerOwnsLocation?: () => Promise<boolean>
-  readonly schedulerGeneration?: () => string | undefined
-}
-
-export class ServerBackendsProvider implements BackendsProvider {
-  private cached?: { hash: string; backends: ReadyBackends }
-
-  constructor(private readonly options: ServerBackendsOptions) {}
-
-  async get(): Promise<BackendsResult> {
-    const state = await loadConfig({
-      canonicalDirectory: this.options.canonicalDirectory,
-      runner: this.options.runner,
-    })
-    if (state.status !== "valid") {
-      this.cached = undefined
-      return { kind: "unavailable", configState: state }
-    }
-    if (this.cached?.hash === state.contentHash) {
-      return { kind: "ready", configState: state, backends: this.cached.backends }
-    }
-    try {
-      const backends = await this.build(state)
-      this.cached = { hash: state.contentHash, backends }
-      return { kind: "ready", configState: state, backends }
-    } catch (error) {
-      this.cached = undefined
-      return {
-        kind: "unavailable",
-        configState: state,
-        error: error instanceof Error ? error.message : String(error),
+export async function serverBackends(state: LoadedConfig, ctx: OpenCodePluginContext, runner: CommandRunner, logger: Logger, database: ProjectDatabase) {
+  const { config, canonicalDirectory, repository } = state
+  const githubHost = "github.com"
+  const rateLimit = new GitHubRateLimitStore(githubHost, database)
+  const client = new GitHubClient({ runner, cwd: canonicalDirectory, repository, logger, rateLimit })
+  const source = new GitHubSource({ client, repository, logger })
+  const git = new NativeWorkspaceProvider({
+    worktree: ctx.worktree, runner, logger, projectID: ctx.location.project.id, canonicalDirectory,
+    branchPrefix: config.workspace.branch_prefix, remote: config.workspace.remote, localOnly: config.workspace.local_only,
+  })
+  const repositoryAdapter = new GitHubRepository(state, client, source, (verify) => new GitHubPublisher({
+    runner, client, logger, repository, canonicalDirectory, enabled: config.publication.enabled, isLeader: verify,
+    remote: config.workspace.remote, branchPrefix: config.workspace.branch_prefix, protectedPaths: config.publication.protected_paths,
+    secretExceptions: config.publication.secret_exceptions,
+  }))
+  const workspace: WorkspacePort = {
+    async prepare(job, savePlan) {
+      if (job.issue.repository !== repository) throw new ActionError("The configured repository changed")
+      try {
+        return await git.prepare({ jobID: job.id, issueNumber: job.issue.number, title: job.issue.title,
+          baseBranch: config.workspace.base_branch, plan: job.plan,
+          onPlan: async (plan) => savePlan(plan),
+        })
+      } catch (error) {
+        if (error instanceof WorkspacePreparationError) throw new ActionError(error.message, error.transient)
+        throw error
       }
-    }
+    },
+    async candidate(job) {
+      const current = await git.state(job.workspace!)
+      if (!current.exists || !current.headSHA) throw new ActionError("The recorded worktree is unavailable")
+      if (!current.clean) throw new ActionError("The provider left uncommitted changes in the assigned worktree")
+      const base = job.artifact?.sha ?? job.workspace!.baseSHA
+      return { sha: current.headSHA, unchanged: current.headSHA === base || await git.sameTree(base, current.headSHA) }
+    },
   }
-
-  private async build(state: Extract<ConfigState, { status: "valid" }>): Promise<ReadyBackends> {
-    const config = state.config
-    const githubHost = "github.com"
-    const rateLimit = new GitHubRateLimitStore(githubHost, await githubRateLimitPath(githubHost))
-    const client = new GitHubClient({
-      runner: this.options.runner,
-      cwd: this.options.canonicalDirectory,
-      repository: state.repository,
-      logger: this.options.logger,
-      rateLimit,
-    })
-    const source = new GitHubSource({
-      client,
-      repository: state.repository,
-      logger: this.options.logger,
-      snapshotCacheMs: config.scheduler.poll_interval_seconds * 1_000,
-    })
-    const workspace = new NativeWorkspaceProvider({
-      worktree: this.options.ctx.worktree,
-      runner: this.options.runner,
-      logger: this.options.logger,
-      projectID: this.options.projectID,
-      canonicalDirectory: this.options.canonicalDirectory,
-      branchPrefix: config.publication.branch_prefix,
-      remote: config.publication.remote,
-      localOnly: config.workspace.local_only,
-    })
-    const publisher = new GitHubPublisher({
-      enabled: config.publication.enabled,
-      isLeader: this.options.schedulerOwnsLocation,
-      runner: this.options.runner,
-      client,
-      logger: this.options.logger,
-      repository: state.repository,
-      canonicalDirectory: this.options.canonicalDirectory,
-      ...(config.publication.base_branch === undefined ? {} : { baseBranch: config.publication.base_branch }),
-      remote: config.publication.remote,
-      branchPrefix: config.publication.branch_prefix,
-      secretScanning: config.publication.secret_scanning,
-      secretExceptions: config.publication.secret_exceptions,
-    })
-    const localFlowgraph = this.options.ctx.rpc(FlowgraphRpc) as never
-    const canonicalDirectory = this.options.canonicalDirectory
-    const trust = {
-      snapshot: (directory: string, previous?: ExecutionContext) => this.options.bridge.trustedContext(directory,
-        previous && { configHash: previous.configHash, canonicalDirectory }),
-    }
-    const workerFlowgraph = new WorkerFlowgraphClient({
-      kv: this.options.kv,
-      projectKey: this.options.projectKey,
-      canonicalDirectory: this.options.canonicalDirectory,
-      localClient: localFlowgraph,
-      logger: this.options.logger,
-      generation: this.options.schedulerGeneration ?? (() => undefined),
-    }) as unknown as FlowgraphClient
-    const executors = {
-      agent: new NativeExecutor(this.options.bridge, trust, this.options.canonicalDirectory),
-      workflow: new FlowgraphExecutor({
-        client: workerFlowgraph,
-        canonicalDirectory: this.options.canonicalDirectory,
-        verifyCancellation: async (input) => {
-          const job = JobSchema.parse(await this.options.kv.get(`${this.options.projectKey}/jobs/${input.jobID}`))
-          if (job.workspace?.directory !== input.workspaceDirectory ||
-              job.executionRef?.runID !== input.runID || !job.cancellation ||
-              (job.capacity && !await this.options.capacity.heartbeat({
-                projectKey: this.options.projectKey,
-                jobID: job.jobID,
-                token: job.capacity.token,
-                generation: job.capacity.generation,
-              })) || !await this.options.schedulerOwnsLocation?.()) {
-            throw new Error("Flowgraph cancellation no longer matches an owned Taskfeed execution")
-          }
-        },
-        sessions: this.options.bridge,
-        trust,
-        logger: this.options.logger,
-      }),
-    } as const
-    return {
-      config: state,
-      source,
-      executors,
-      workspace,
-      publisher,
-      delivery: new GitHubDelivery(client, state.repository),
-    }
+  return {
+    source: repositoryAdapter, delivery: repositoryAdapter, workspace,
+    async cleanup(job: Job) {
+      const current = await git.state(job.workspace!)
+      if (current.headSHA !== job.workspace!.baseSHA && (!job.mergeCommit || current.headSHA !== job.artifact?.sha)) {
+        throw new ActionError("Preserve the current worktree commit before cleanup")
+      }
+      await git.cleanup(job.workspace!)
+    },
+    status: () => source.remoteStatus(),
   }
 }

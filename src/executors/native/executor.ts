@@ -60,7 +60,7 @@ export class NativeExecutor implements Executor {
     attempt: number
     requestID: string
     context?: ExecutionContext
-    readOnly?: boolean
+    saveHandle?: (handle: ExecutionHandle) => void
     verifyAdmission?: () => Promise<void>
   }): Promise<ExecutionHandle> {
     if (!input.prompt.trim()) throw new PreAdmissionError("native execution prompt is empty")
@@ -79,14 +79,14 @@ export class NativeExecutor implements Executor {
         title: `Taskfeed #${input.task.number} ${input.task.title}`.slice(0, 200),
         directory: input.workspace.directory,
         agent: input.execution.name,
-        readOnlyReview: input.readOnly ? true : undefined,
         attempt: input.attempt,
       })
     } catch (error) {
       throw new PreAdmissionError(errorText(error), { cause: error })
     }
 
-    const handle: ExecutionHandle = { sessionID: session.id }
+    const handle: ExecutionHandle = { sessionID: session.id, promptMessageID: input.requestID }
+    input.saveHandle?.(handle)
     try {
       await this.verifyPolicy(input.workspace.directory, input.context)
       await input.verifyAdmission?.()
@@ -119,12 +119,16 @@ export class NativeExecutor implements Executor {
     if (input.workspaceDirectory && session.location.directory !== input.workspaceDirectory) {
       return { state: "blocked", error: { code: "workspace_isolation_failed", message: "Native session is outside the assigned worktree" } }
     }
-    if (!this.ownsSession(session, input)) {
+    if (!this.ownsSession(session, { ...input, attempt: input.promptMessageID ? undefined : input.attempt })) {
       return { state: "blocked", error: { code: "workspace_isolation_failed", message: "Native session belongs to a different Taskfeed job" } }
     }
     const allMessages = input.promptMessageID ? await this.bridge.messages(session.id) : undefined
     const promptObserved = input.promptMessageID
-      ? allMessages?.some((message) => message.id === input.promptMessageID)
+      ? allMessages?.some((message) => {
+          const metadata = message.metadata?.taskfeed as { jobID?: string; attempt?: number } | undefined
+          return message.id === input.promptMessageID && metadata?.jobID === input.jobID &&
+            (input.attempt === undefined || metadata.attempt === input.attempt)
+        })
       : undefined
     const ref = {
       sessionID: session.id,
@@ -248,7 +252,7 @@ export class NativeExecutor implements Executor {
       throw new Error("The native session no longer matches the assigned worktree")
     }
     const metadata = session.metadata?.taskfeed as { jobID?: string; attempt?: number } | undefined
-    if (metadata?.jobID && metadata.jobID !== input.jobID) {
+    if (metadata?.jobID !== input.jobID) {
       throw new Error("The native session belongs to a different Taskfeed job")
     }
     try {
@@ -279,7 +283,7 @@ export class NativeExecutor implements Executor {
   }
 
   async cancel(input: ExecutionInspectionInput): Promise<{ confirmed: boolean }> {
-    if (!input.sessionID) return { confirmed: true }
+    if (!input.sessionID) return { confirmed: false }
     const session = await this.bridge.getSession(input.sessionID)
     return { confirmed: !!session && this.ownsSession(session, input) && await this.bridge.interrupt(input.sessionID) }
   }
@@ -288,7 +292,7 @@ export class NativeExecutor implements Executor {
     const metadata = session.metadata?.taskfeed as { jobID?: string; attempt?: number } | undefined
     return session.id === input.sessionID &&
       (!input.workspaceDirectory || session.location.directory === input.workspaceDirectory) &&
-      (!metadata?.jobID || metadata.jobID === input.jobID) &&
+      metadata?.jobID === input.jobID &&
       (input.attempt === undefined || metadata?.attempt === undefined || metadata.attempt === input.attempt)
   }
 

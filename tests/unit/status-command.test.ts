@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest"
-import { JobViewSchema } from "../../src/core/types.js"
+import { JobViewSchema } from "../../src/ui/contracts.js"
 import { jobStatus } from "../../src/runtime/server-commands.js"
 
 const job = JobViewSchema.parse({

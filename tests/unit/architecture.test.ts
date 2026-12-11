@@ -26,7 +26,7 @@ describe("architecture boundaries", () => {
       /from\s+["']\.\.\/executors\//u,
       /from\s+["']\.\.\/workspaces\//u,
       /from\s+["']\.\.\/runtime\//u,
-      /from\s+["']\.\.\/tui/u,
+      /from\s+["']\.\.\/(?:tui|gui|ui|client|storage)/u,
       /from\s+["']\.\.\/index/u,
       /from\s+["']child_process["']/u,
       /from\s+["']node:child_process["']/u,
@@ -38,4 +38,11 @@ describe("architecture boundaries", () => {
       }
     }
   })
+
+  it("keeps the production scheduler free of provider and presentation names", async () => {
+    const scheduler = await readFile(path.join(core, "scheduler.ts"), "utf8")
+    expect(scheduler).not.toMatch(/github|flowgraph|opencode|kanban|dashboard/iu)
+    expect(scheduler.split("\n").length).toBeLessThan(500)
+  })
+
 })

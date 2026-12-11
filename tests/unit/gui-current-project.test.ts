@@ -15,7 +15,7 @@ import {
 import { TaskfeedDashboardController } from "../../src/client/dashboard.js"
 import type { TaskfeedActionUI } from "../../src/gui/actions.js"
 import { createProjectBoardActions } from "../../src/gui/project-actions.js"
-import { JobViewSchema, type JobView, type TaskfeedSnapshot } from "../../src/core/types.js"
+import { JobViewSchema, type JobView, type TaskfeedSnapshot } from "../../src/ui/contracts.js"
 import { projectOverview } from "../../src/runtime/overview.js"
 
 function jobView(jobID: string, issueNumber: number): JobView {

@@ -1,4 +1,4 @@
-import type { IssueTask } from "./types.js"
+import type { IssueTask } from "../../core/types.js"
 
 const MAX_PROMPT_BYTES = 24_000
 const MAX_FEEDBACK_BYTES = 4_000
@@ -40,36 +40,4 @@ export function taskPrompt(task: IssueTask, options: { feedback?: string; recove
   const recoverySection = recovery ? `\n\n${utf8Prefix(recovery, MAX_PROMPT_BYTES - Buffer.byteLength(feedbackSection) - 2)}` : ""
   const available = MAX_PROMPT_BYTES - Buffer.byteLength(feedbackSection + recoverySection)
   return `${utf8Prefix(requirements, available)}${feedbackSection}${recoverySection}`
-}
-
-export function approvalPrompt(input: {
-  repository: string
-  pullRequestNumber: number
-  baseBranch: string
-  candidateSHA: string
-  title: string
-}): string {
-  return [
-    `Independently review GitHub pull request #${input.pullRequestNumber} in ${input.repository}: "${input.title}".`,
-    `The approved candidate is ${input.candidateSHA} against ${input.baseBranch}.`,
-    "Read the worktree and verify that the committed changes satisfy the issue requirements and do not contain unrelated or unsafe changes.",
-    "Do not edit files, run mutating commands, push, merge or deploy.",
-    'Return only a JSON object with "headSHA", "decision" ("approve" or "changes_requested") and a short "rationale".',
-  ].join(" ")
-}
-
-export function integrationPrompt(input: {
-  repository: string
-  pullRequestNumber: number
-  baseBranch: string
-  candidateSHA: string
-  title: string
-}): string {
-  return [
-    `Prepare approved GitHub pull request #${input.pullRequestNumber} in ${input.repository} for integration: "${input.title}".`,
-    `The approved candidate is ${input.candidateSHA}. The target branch is ${input.baseBranch}.`,
-    "If the target branch can be merged cleanly, merge it into the current branch. Resolve ordinary merge conflicts while preserving the approved implementation.",
-    "Run the project's verification. Commit all intended changes and leave the worktree clean.",
-    "Do not push, merge the pull request, deploy, or modify unrelated files. Report what changed and the verification evidence.",
-  ].join(" ")
 }
