@@ -19,8 +19,8 @@ const job = {
 describe("Taskfeed Desktop actions", () => {
   const calls: Array<{ name: string; input: unknown; options: unknown }> = []
   const rpc = {
-    dispatch: vi.fn(async (input, options) => {
-      calls.push({ name: "dispatch", input, options })
+    retry: vi.fn(async (input, options) => {
+      calls.push({ name: "retry", input, options })
       return snapshot
     }),
     reEnqueue: vi.fn(async (input, options) => {
@@ -73,10 +73,10 @@ describe("Taskfeed Desktop actions", () => {
     })
   })
 
-  it("routes project mutations through the exact canonical location", async () => {
-    await actions.dispatch(job)
+  it("routes retries through the exact canonical location", async () => {
+    await actions.retry(job)
     expect(calls).toEqual([{
-      name: "dispatch",
+      name: "retry",
       input: { jobID: "job-1" },
       options: { location: { directory: "/repos/project-a" } },
     }])

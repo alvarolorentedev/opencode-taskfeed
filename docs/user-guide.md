@@ -6,4 +6,4 @@
 4. Open Taskfeed from the current session to see the project board and its job details. Open **All projects** for the cross-project dashboard and shared capacity. On reduced Mobile hosts the current project remains available when the global project catalog cannot be loaded.
 5. If publication is enabled, review the PR once committed work is available. Use a GitHub **Request changes** review to rework the same branch, or approve its current commit. The project still uses its usual GitHub checks and merge flow.
 
-In an OpenCode server session, `/taskfeed-status 123`, `/taskfeed-recover 123`, `/taskfeed-retry 123`, and `/taskfeed-cancel 123` address a job by issue number. Use the job detail actions for session navigation, PR links, cancellation, retry and worktree cleanup. Full setup and recovery are in [operations](operations.md).
+In an OpenCode server session, `/taskfeed-status 123`, `/taskfeed-retry 123`, and `/taskfeed-cancel 123` address a job by issue number. Use `/taskfeed-refresh` to request immediate synchronization. Job details provide session navigation, PR links, retry and worktree cleanup. Full setup and recovery are in [operations](operations.md).

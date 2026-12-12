@@ -13,7 +13,7 @@ import type {
   ExecutionContext,
   ExecutionObservation,
   ExecutionMode,
-  IssueTask,
+  ExecutionTask,
   Workspace,
 } from "../../core/types.js"
 import type { Logger } from "../../util/logger.js"
@@ -136,7 +136,7 @@ export class FlowgraphExecutor implements Executor {
 
   async start(input: {
     jobID: string
-    task: IssueTask
+    task: ExecutionTask
     workspace: Workspace
     execution: ExecutionMode
     prompt: string
@@ -242,7 +242,6 @@ export class FlowgraphExecutor implements Executor {
       `Flowgraph run ${runID} ${run.status}`).slice(0, 8000)
     const settled = {
       ...ref, inactive: true, summary,
-      executionOutcome: { status: run.status, node: last?.nodeID, outcome, reason: summary },
     }
     if (run.status === "completed") return { ...settled, state: "completed", noChanges: outcome === "no_change" }
     if (run.status === "cancelled") return { ...settled, state: "cancelled" }
@@ -390,7 +389,7 @@ export class FlowgraphExecutor implements Executor {
     runID: string,
     step: FlowgraphStep,
     directory: string,
-  ): Promise<{ result?: { outcome?: string; summary?: string; feedback?: string; evidence?: readonly { kind: string; value: string }[] } } | undefined> {
+  ): Promise<{ result?: { outcome?: string; summary?: string; feedback?: string } } | undefined> {
     try {
       return await this.client.getRunStep({ runID, stepID: step.stepID }, this.observationLocation(directory))
     } catch (error) {

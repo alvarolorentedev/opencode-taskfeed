@@ -1,9 +1,8 @@
 import type {
   ExecutionContext,
-  ExecutionEvidence,
   ExecutionMode,
   ExecutionObservation,
-  IssueTask,
+  ExecutionTask,
   Workspace,
   WorkspacePlan,
 } from "./types.js"
@@ -41,7 +40,7 @@ export interface ExecutionHandle {
 
 export type ExecutionRecovery =
   | { readonly kind: "found"; readonly handle: ExecutionHandle }
-  | { readonly kind: "not_admitted"; readonly evidence?: string }
+  | { readonly kind: "not_admitted" }
   | { readonly kind: "unknown"; readonly message: string; readonly handle?: ExecutionHandle }
 
 export interface ExecutionInspectionInput {
@@ -64,7 +63,7 @@ export interface Executor {
   /** Creates and admits an execution. Returns only after admission. */
   start(input: {
     jobID: string
-    task: IssueTask
+    task: ExecutionTask
     workspace: Workspace
     execution: ExecutionMode
     prompt: string
@@ -142,7 +141,6 @@ export interface PublicationInput {
   readonly headSHA: string
   readonly workspace: Workspace
   readonly summary: string
-  readonly evidence: readonly ExecutionEvidence[]
   readonly existingPullRequest?: { number: number; url: string; headSHA: string }
   readonly refreshOnly?: true
 }

@@ -125,8 +125,6 @@ export interface NativeSession {
   readonly outcome?: "succeeded" | "failed" | "interrupted"
   readonly metadata?: Record<string, unknown>
   readonly agent?: string
-  readonly cost?: number
-  readonly tokens?: { readonly input?: number; readonly output?: number }
 }
 
 export interface NativeMessage {

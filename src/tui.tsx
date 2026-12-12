@@ -239,14 +239,6 @@ function TaskfeedPage(props: { data?: Record<string, unknown> }) {
     )
   }
 
-  const dispatch = () => {
-    const job = selected()
-    if (!job) return
-    void action("Dispatch job", () =>
-      rpc().dispatch({ jobID: job.jobID }, { location: { directory: scopeDirectory() } }),
-    )
-  }
-
   const cancel = () => {
     const job = selected()
     if (!job) return
@@ -264,29 +256,12 @@ function TaskfeedPage(props: { data?: Record<string, unknown> }) {
       "Retry job",
       () =>
         rpc().retry(
-          { jobID: job.jobID, authorizeExtraAttempt: true },
+          { jobID: job.jobID },
           { location: { directory: scopeDirectory() } },
         ),
       {
         title: "Retry job",
         message: `Retry #${job.task.issueNumber}? This resumes the saved step or starts a new attempt once inactivity is confirmed.`,
-      },
-    )
-  }
-
-  const recover = () => {
-    const job = selected()
-    if (!job) return
-    if (job.blocker?.code === "workflow_route") {
-      setOperation({ label: "Recover job", outcome: "refused", message: job.blocker.action ?? "This workflow route has no continuation" })
-      return
-    }
-    void action(
-      "Recover job",
-      () => rpc().recover({ jobID: job.jobID }, { location: { directory: scopeDirectory() } }),
-      {
-        title: "Recover blocked job",
-        message: `Verify that Taskfeed #${job.task.issueNumber} has no active prompt, background work or permission, then release its retained capacity? The worktree is kept.`,
       },
     )
   }
@@ -421,14 +396,8 @@ function TaskfeedPage(props: { data?: Record<string, unknown> }) {
       { id: "taskfeed.open", title: "Open Taskfeed session", bind: "s", run: openSession },
       { id: "taskfeed.automation", title: "Toggle Taskfeed automation", bind: "a", run: toggleAutomation },
       { id: "taskfeed.pause", title: "Pause Taskfeed scheduling", bind: "p", run: togglePaused },
-      { id: "taskfeed.dispatch", title: "Dispatch Taskfeed job", bind: "d", run: dispatch },
       { id: "taskfeed.cancel", title: "Cancel Taskfeed job", bind: "x", run: cancel },
-      { id: "taskfeed.continue", title: "Continue Taskfeed job", run: async () => {
-        const job = selected()
-        if (job) await action("Continue job", () => rpc().continueJob({ jobID: job.jobID }, { location: { directory: scopeDirectory() } }))
-      } },
       { id: "taskfeed.retry", title: "Retry Taskfeed job", bind: "t", run: retry },
-      { id: "taskfeed.recover", title: "Recover blocked Taskfeed job", bind: "g", run: recover },
       { id: "taskfeed.delete", title: "Archive Taskfeed job record", bind: "z", run: deleteJob },
       { id: "taskfeed.enqueue", title: "Explicitly re-enqueue a ready GitHub issue", bind: "e", run: enqueue },
       { id: "taskfeed.cleanup", title: "Clean Taskfeed worktree", bind: "c", run: cleanup },
@@ -604,14 +573,6 @@ function TaskfeedPage(props: { data?: Record<string, unknown> }) {
                       <text fg={context.theme.text.faint}>{terminalText(item().blocker?.action ?? "")}</text>
                     </Show>
                   </Show>
-                  <Show when={item().cancellation}>
-                    {(cancellation) => (
-                      <text fg={context.theme.text.feedback.warning.base}>
-                        Cancellation: {cancellation().state} (attempt {cancellation().attempt}, {cancellation().cancelAttempts}{" "}
-                        request{cancellation().cancelAttempts === 1 ? "" : "s"})
-                      </text>
-                    )}
-                  </Show>
                   <Show when={item().summary}>
                     <text fg={context.theme.text.muted}>{terminalText(item().summary ?? "")}</text>
                   </Show>
@@ -630,7 +591,7 @@ function TaskfeedPage(props: { data?: Record<string, unknown> }) {
             </Show>
             <text> </text>
             <text fg={context.theme.text.faint}>
-              ←/→ lane · ↑/↓ card · Enter details · Esc back · s session · a automation · p pause · r refresh · d dispatch · x cancel · t retry · g recover · o orphan · z delete · e enqueue · c cleanup · w workflow
+              ←/→ lane · ↑/↓ card · Enter details · Esc back · s session · a automation · p pause · r refresh · x cancel · t retry · o orphan · z delete · e enqueue · c cleanup · w workflow
             </text>
             <Show when={job() && !detailsOpen()}><text fg={context.theme.text.faint}>Selected #{job()?.task.issueNumber}. Press Enter to show card details.</text></Show>
             <Show when={busy()}>

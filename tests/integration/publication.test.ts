@@ -140,7 +140,7 @@ describe("GitHub publication", () => {
       jobID: "older-worktree", repository: "owner/repo", issueNumber: 1,
       issueURL: "https://github.com/owner/repo/issues/1", title: "Older worktree",
       branch: workspace.branch, baseSHA: workspace.baseSHA, headSHA, workspace,
-      summary: "Ready for review", evidence: [],
+      summary: "Ready for review",
     }
     const outcome = await publisher.publish(input)
     expect(outcome).toMatchObject({ status: "published", headSHA })
@@ -164,7 +164,7 @@ describe("GitHub publication", () => {
       headSHA,
       workspace,
       summary: "Uses the recorded base.",
-      evidence: [],
+
     })
     expect(result.status).toBe("published")
     expect(client.pulls[0]?.base.ref).toBe("main")
@@ -176,7 +176,7 @@ describe("GitHub publication", () => {
       jobID: "job-partial-publication", repository: "owner/repo", issueNumber: 1,
       issueURL: "https://github.com/owner/repo/issues/1", title: "Partial publication",
       branch: workspace.branch, baseSHA: workspace.baseSHA, baseBranch: "main", headSHA, workspace,
-      summary: "Recover the pushed branch.", evidence: [],
+      summary: "Recover the pushed branch.",
     }
     client.failCreate = true
     expect(await publisher.recover({ ...input, existingPullRequest: undefined })).toEqual({ kind: "absent" })
@@ -205,7 +205,7 @@ describe("GitHub publication", () => {
       headSHA,
       workspace,
       summary: "Uses the configured publication base.",
-      evidence: [],
+
     })
     expect(result.status).toBe("published")
     expect(client.pulls[0]?.base.ref).toBe("release")
@@ -227,7 +227,7 @@ describe("GitHub publication", () => {
       headSHA,
       workspace,
       summary: "Uses the GitHub default.",
-      evidence: [],
+
     })
     expect(result.status).toBe("published")
     expect(client.pulls[0]?.base.ref).toBe("main")
@@ -249,7 +249,7 @@ describe("GitHub publication", () => {
       headSHA,
       workspace,
       summary: "Behind remote.",
-      evidence: [],
+
     })
     expect(result.status).toBe("failed")
     expect(result.error).toMatch(/behind/iu)
@@ -272,7 +272,7 @@ describe("GitHub publication", () => {
       headSHA,
       workspace,
       summary: "Diverged from remote.",
-      evidence: [],
+
     })
     expect(result.status).toBe("failed")
     expect(result.error).toMatch(/diverged/iu)
@@ -294,7 +294,7 @@ describe("GitHub publication", () => {
         headSHA: sha,
         workspace,
         summary: "history",
-        evidence: [],
+
       })
     await writeFile(path.join(tree, "intermediate.key"), "ghp_" + "r41du9".repeat(6) + "\n")
     await git(tree, "add", ".")
@@ -333,7 +333,7 @@ describe("GitHub publication", () => {
     const publish = async (headSHA: string) => await publisher.publish({
       jobID: "job-exception", repository: "owner/repo", issueNumber: 1, title: "Synthetic fixture",
       issueURL: "https://github.com/owner/repo/issues/1", workspace, branch: workspace.branch,
-      headSHA, baseSHA: workspace.baseSHA, summary: "review", evidence: [],
+      headSHA, baseSHA: workspace.baseSHA, summary: "review",
     })
     const first = await publish(candidate)
     expect(first).toMatchObject({ status: "local_only", reason: "secret_finding" })
@@ -373,7 +373,7 @@ describe("GitHub publication", () => {
       headSHA: candidate,
       workspace,
       summary: "multi",
-      evidence: [],
+
     })
     expect(result.status).toBe("published")
     expect(await git(repo, "ls-remote", "--heads", "origin", workspace.branch)).toContain(candidate)
@@ -414,7 +414,7 @@ describe("GitHub publication", () => {
       headSHA,
       workspace,
       summary: "race",
-      evidence: [],
+
     })
     expect(result.status).toBe("published")
     expect(result.headSHA).toBe(headSHA)
@@ -451,7 +451,7 @@ describe("GitHub publication", () => {
       headSHA,
       workspace,
       summary: "truncated",
-      evidence: [],
+
     })
     expect(result.status).toBe("failed")
     expect(result.reason).toBe("scanner_unavailable")
@@ -470,7 +470,7 @@ describe("GitHub publication", () => {
       headSHA,
       workspace,
       summary: "created",
-      evidence: [],
+
     }
     expect((await publisher.publish(input)).status).toBe("published")
     await writeFile(path.join(tree, "next.txt"), "next\n")
@@ -513,7 +513,7 @@ describe("GitHub publication", () => {
     const input = {
       jobID: "recover-publication", repository: "owner/repo", issueNumber: 1,
       issueURL: "https://github.com/owner/repo/issues/1", title: "Recover publication",
-      branch: workspace.branch, baseSHA: workspace.baseSHA, headSHA, workspace, summary: "Complete", evidence: [],
+      branch: workspace.branch, baseSHA: workspace.baseSHA, headSHA, workspace, summary: "Complete",
     }
     expect(await publisher.publish(input)).toMatchObject({ status: "failed" })
     expect(await git(repo, "ls-remote", "--heads", "origin", workspace.branch)).toContain(headSHA)
@@ -533,7 +533,7 @@ describe("GitHub publication", () => {
     const result = await publisher.publish({
       jobID: "unverified-remote-head", repository: "owner/repo", issueNumber: 1,
       issueURL: "https://github.com/owner/repo/issues/1", title: "Recover publication",
-      branch: workspace.branch, baseSHA: workspace.baseSHA, headSHA, workspace, summary: "Complete", evidence: [],
+      branch: workspace.branch, baseSHA: workspace.baseSHA, headSHA, workspace, summary: "Complete",
     })
     expect(result).toMatchObject({ status: "local_only", error: expect.stringMatching(/secret/u) })
     expect(client.pulls).toHaveLength(0)
@@ -552,7 +552,7 @@ describe("GitHub publication", () => {
       headSHA,
       workspace,
       summary: "Implemented.",
-      evidence: [],
+
     })
     const second = await publisher.publish({
       jobID: "job-2",
@@ -565,7 +565,7 @@ describe("GitHub publication", () => {
       headSHA,
       workspace,
       summary: "Updated.",
-      evidence: [],
+
     })
     expect(first.pullRequestURL).toBe(second.pullRequestURL)
     await writeFile(path.join(tree, ".env"), "ghp_" + "r41du9".repeat(6) + "\n")
@@ -583,7 +583,7 @@ describe("GitHub publication", () => {
       headSHA: unsafeSHA,
       workspace,
       summary: "Credential.",
-      evidence: [],
+
     })
     expect(blocked.status).toBe("local_only")
     expect(blocked.error).toMatch(/probable secret/i)
@@ -610,7 +610,7 @@ describe("GitHub publication", () => {
         headSHA: changedSHA,
         workspace,
         summary: "Changed Taskfeed configuration.",
-        evidence: [],
+
       })
       expect(result.status).toBe("published")
       expect(result.headSHA).toBe(changedSHA)
@@ -634,7 +634,7 @@ describe("GitHub publication", () => {
     const result = await publisher.publish({
       jobID: "guard-check", repository: "owner/repo", issueNumber: 1, title: "Work",
       issueURL: "https://github.com/owner/repo/issues/1", branch: workspace.branch, workspace,
-      baseSHA: workspace.baseSHA, headSHA, summary: "", evidence: [],
+      baseSHA: workspace.baseSHA, headSHA, summary: "",
     })
     expect(result).toMatchObject({ status: "local_only", reason: "artifact_policy" })
     expect(client.creates).toHaveLength(0)

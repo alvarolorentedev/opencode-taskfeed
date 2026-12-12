@@ -31,7 +31,6 @@ const RunSummary = z
     }).nullable().optional(),
     blocker: z.any().nullable().optional(),
     failure: z.any().nullable().optional(),
-    usage: z.any().optional(),
   })
   .passthrough()
 
@@ -113,7 +112,6 @@ export const FlowgraphRpc = Rpc.define({
               outcome: z.string().optional(),
               summary: z.string().optional(),
               feedback: z.string().optional(),
-              evidence: z.array(z.object({ kind: z.string(), value: z.string() })).optional(),
             })
             .passthrough()
             .optional(),

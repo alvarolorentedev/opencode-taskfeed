@@ -55,7 +55,6 @@ export const ProjectJobSchema = z
     pullRequestNumber: z.number().int().positive().nullable(),
     blocker: z.string().nullable(),
     lastError: z.string().nullable(),
-    executionOutcome: z.string().nullable(),
     queueReason: z.string().nullable(),
     updatedAt: z.number().int().nonnegative(),
     task: z

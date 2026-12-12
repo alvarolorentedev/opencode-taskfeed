@@ -4,9 +4,9 @@ The baseline is `cb276a9` (0.10.2). Counts use physical lines under `src` and in
 
 | Measurement | 0.10.2 | 2.0 |
 |---|---:|---:|
-| Production lines | 19,514 | 10,829 (44.5% fewer) |
-| Orchestration driver | 4,443 in the runtime engine | 410 in the scheduler |
-| Portable core | 1,664 | 816 |
+| Production lines | 19,514 | 10,648 (45.4% fewer) |
+| Orchestration driver | 4,443 in the runtime engine | 445 in the scheduler |
+| Portable core | 1,664 | 831 |
 | Lifecycle | 10 statuses, 45 edges | 5 phases, 11 edges |
 | Configuration | v3, 30 field paths | v4, 22 field paths |
 | Authoritative job state | Native KV jobs, separate capacity files, control queues and reconciliation checkpoints | One SQLite job row, transactional reservation, durable action receipts |
@@ -14,6 +14,18 @@ The baseline is `cb276a9` (0.10.2). Counts use physical lines under `src` and in
 | Review | Taskfeed gate comments, revision protocol, separate integration states | GitHub native reviews and rules, exact candidate validation, one delivery operation |
 
 The total reduction fell short of the 50% target. The runtime engine, custom gate state and authority, special delivery agents, synthetic draft bootstrapping, legacy approval comments, and destructive capacity overrides were removed. The existing GUI and TUI layouts, project discovery and reduced-host client behavior, and Git publication and policy checks account for much of the remaining production code. Changing the source, provider, publication check or visualization client does not require adding a scheduler branch. The architecture and fixture-adapter tests enforce that boundary.
+
+## Final corrections
+
+Counts use the same physical-line method over tracked files under `src`. The baseline is the reviewed PR head `c89bc0754be1212d5cdb17ddb2c21994cbc4968f`.
+
+| Measurement | Reviewed head | Corrected tree |
+|---|---:|---:|
+| Production lines | 10,895 | 10,648 (247 fewer; 2.3%) |
+| Scheduler | 445 | 445 |
+| Portable core | 851 | 831 |
+
+`bun run check` passed with 168 tests passed and 12 skipped. The focused GitHub dependency, merge, scheduler, provider and worktree publication regressions passed (62 tests). `bun run build` passed. `bun run verify:pack` installed and verified the package; its OpenCode plugin-load smoke was skipped because `OPENCODE_BIN` was unset. The real OpenCode mock-model suites passed for native execution (8 tests) and Flowgraph execution (3 tests), including temporary worktree use.
 
 ## GitHub observation
 
@@ -30,6 +42,4 @@ One repository-wide command scan remains available with completed history. An ac
 
 ## Verification and limitations
 
-The deterministic suite, build and pack smoke passed. OpenCode 2.4.6 ran native worktree execution, restart recovery, project-defined agents, Flowgraph execution and no-change completion, and rework for both providers with mocked model and GitHub endpoints. Real TUI runs covered project and aggregate navigation, compact layouts, and multi-project restoration. The reduced-host project and aggregate paths were exercised against a real OpenCode server.
-
-The live GitHub playground verified intake, exact publication, PR reuse, review data, and refusal to merge without the required review or at a different SHA. A positive protected merge and the external supervisor's production cutover require an independent review identity and remain unverified. The packed GUI bundle loaded through real OpenCode. Desktop rendering and physical Mobile were outside that smoke test. SQLite coordination is local to one state directory. See [development](development.md) for reproduction.
+The live GitHub playground validation recorded earlier in this report covered intake, exact publication, PR reuse, review data, and refusal to merge without the required review or at a different SHA. No live GitHub validation was rerun for these corrections. A positive protected merge and the external supervisor's production cutover require an independent review identity and remain unverified. The corrected GUI bundle was built and its package installed in the pack check, but OpenCode plugin loading was skipped because `OPENCODE_BIN` was unset. Desktop rendering and physical Mobile were outside the corrected run. SQLite coordination is local to one state directory. See [development](development.md) for reproduction.

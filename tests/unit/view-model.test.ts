@@ -74,7 +74,6 @@ function job(project: ProjectOverview["project"], jobID: string, overrides: Part
 
     blocker: null,
     lastError: null,
-    executionOutcome: null,
     queueReason: null,
     updatedAt: 1,
     task: {

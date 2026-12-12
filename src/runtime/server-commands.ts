@@ -1,6 +1,6 @@
 import type { OpenCodePluginContext } from "../executors/native/bridge.js"
 import type { JobView, TaskfeedSnapshot } from "../ui/contracts.js"
-import { blockerDetails, executionOutcomeText } from "../ui/job-text.js"
+import { blockerDetails } from "../ui/job-text.js"
 import { SERVER_STATUS_COMMAND } from "../commands.js"
 import { redact } from "../util/redact.js"
 import type { TaskfeedService } from "./service.js"
@@ -12,10 +12,7 @@ const commands = {
   "taskfeed-pause": "Pause Taskfeed scheduling",
   "taskfeed-resume": "Resume Taskfeed scheduling",
   "taskfeed-refresh": "Refresh the Taskfeed queue",
-  "taskfeed-resume-job": "Continue the current Taskfeed obligation for an issue",
-  "taskfeed-continue": "Continue the current Taskfeed obligation for an issue",
   "taskfeed-adopt-candidate": "Adopt an exact replacement commit for a finished Taskfeed job",
-  "taskfeed-recover": "Reconcile a Taskfeed job by GitHub issue number",
   "taskfeed-retry": "Retry a Taskfeed job by GitHub issue number",
   "taskfeed-cancel": "Cancel a Taskfeed job by GitHub issue number",
   "taskfeed-enqueue": "Enqueue an authorized GitHub issue by number",
@@ -23,9 +20,6 @@ const commands = {
 
 type Name = keyof typeof commands
 const jobActions = {
-  "taskfeed-resume-job": "resume_job",
-  "taskfeed-continue": "resume_job",
-  "taskfeed-recover": "recover",
   "taskfeed-retry": "retry",
   "taskfeed-cancel": "cancel",
 } as const
@@ -34,11 +28,8 @@ export function jobStatus(job: JobView): string {
   return [
     `#${job.task.issueNumber} ${job.status} (attempt ${job.attempts}) · priority ${job.priority}`,
     ...blockerDetails(job, Boolean(job.sessionID || job.runID)),
-    executionOutcomeText(job.executionOutcome),
-    job.externalOutcome?.message,
     job.publication?.mergeCommitSHA && `Merged commit: ${job.publication.mergeCommitSHA}`,
     job.queueReason,
-    job.publication?.baseAdvanced && "The remote base advanced beyond this candidate. The original task branch was preserved.",
     job.pullRequestURL,
   ].filter(Boolean).join(" · ")
 }
@@ -82,7 +73,6 @@ function projectStatus(snapshot: TaskfeedSnapshot): string {
     `Capacity ${scheduler.running}/${scheduler.concurrency} · Global ${scheduler.globalUsed}/${scheduler.globalLimit}`,
     githubStatus(snapshot),
     snapshot.config.error ?? scheduler.lastError,
-    ...snapshot.warnings.slice(-5),
     ...snapshot.jobs.slice(0, 20).map(jobStatus),
     ...(snapshot.jobs.length > 20 ? [`Showing 20 of ${snapshot.jobs.length} jobs. Use /taskfeed-status <issue-number> for a specific job.`] : []),
   ].filter(Boolean).join("\n")
@@ -119,7 +109,7 @@ async function execute(service: TaskfeedService, name: Name, text: string): Prom
     }
     const action = jobActions[name as keyof typeof jobActions]
     const operation = await service.requestControl({
-      action, jobID: job.jobID, requestedBy: "server-command",
+      action, jobID: job.jobID,
     })
     const after = operation.snapshot.jobs.find((item) => item.jobID === job.jobID)
     return [`Taskfeed ${operation.outcome === "pending" ? "queued" : operation.outcome}. ${operation.message ?? "Request queued"}`, after ? jobStatus(after) : undefined].filter(Boolean).join("\n")

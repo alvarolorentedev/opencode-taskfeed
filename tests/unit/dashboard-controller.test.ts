@@ -20,7 +20,6 @@ function job(id: string, canonical: string): ProjectJob {
 
     blocker: null,
     lastError: null,
-    executionOutcome: null,
     queueReason: null,
     updatedAt: 1,
     task: {

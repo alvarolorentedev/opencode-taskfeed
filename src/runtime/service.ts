@@ -181,7 +181,6 @@ export class TaskfeedService {
         lastPollAt: scheduler?.lastPoll ?? null, lastSuccessfulPollAt: scheduler?.lastSuccess ?? null, lastError: scheduler?.error ?? null,
         remote: await this.backend?.status() },
       jobs: this.db.jobs().filter((job) => !job.archived).map(projectJob),
-      controls: [], warnings: [],
     }
     return TaskfeedSnapshotSchema.parse(JSON.parse(JSON.stringify(snapshot)))
   }
@@ -224,13 +223,13 @@ export class TaskfeedService {
     return await this.refreshNow()
   }
 
-  async requestControl(input: { action: string; jobID: string; requestedBy?: string; authorizeExtraAttempt?: boolean }): Promise<TaskfeedOperation> {
+  async requestControl(input: { action: "cancel" | "retry" | "cleanup_workspace"; jobID: string }): Promise<TaskfeedOperation> {
     await this.requireCommandOwner()
     const job = this.requireJob(input.jobID)
     await this.configure()
     let accepted = false
-    if (input.action === "cancel" || input.action === "retry" || input.action === "resume_job") {
-      accepted = Boolean(this.scheduler?.control(job, input.action === "cancel" ? "cancel" : "retry"))
+    if (input.action === "cancel" || input.action === "retry") {
+      accepted = Boolean(this.scheduler?.control(job, input.action))
     } else if (input.action === "cleanup_workspace") {
       if (job.phase !== "done" || !job.workspace || !["merged", "no_change", "cancelled"].includes(job.outcome!)) {
         throw new Error("Cleanup requires settled work and a protected commit")
@@ -238,12 +237,9 @@ export class TaskfeedService {
       if (!this.backend) throw new Error("Taskfeed workspace configuration is unavailable")
       await this.backend.cleanup(job)
       accepted = this.db.save(job, change(job, Date.now(), { workspace: undefined }))
-    } else if (input.action === "recover" || input.action === "dispatch") {
-      this.scheduler?.refresh()
-      accepted = true
     }
     if (accepted) await this.tick()
-    return { outcome: accepted ? "succeeded" : "refused", message: accepted ? "Request recorded" : "This action is unavailable in the current job state", controlID: null, snapshot: await this.snapshot() }
+    return { outcome: accepted ? "succeeded" : "refused", message: accepted ? "Request recorded" : "This action is unavailable in the current job state", snapshot: await this.snapshot() }
   }
 
   private requireJob(id: string) {
@@ -273,9 +269,8 @@ export class TaskfeedService {
 
   async maintenance(): Promise<MaintenanceReport> {
     await this.requireCommandOwner()
-    return { projectKey: this.db.project, checkedAt: Date.now(), warnings: [], findings: this.db.jobs().filter((job) => job.reserved && job.health?.kind === "unknown").map((job) => ({
-      kind: "job", id: job.id, jobID: job.id, title: job.issue.title, detail: job.health!.message,
-      active: true, requiresOverride: false, capacity: projectJob(job).capacity,
+    return { findings: this.db.jobs().filter((job) => job.reserved && job.health?.kind === "unknown").map((job) => ({
+      title: job.issue.title, detail: job.health!.message,
     })) }
   }
 

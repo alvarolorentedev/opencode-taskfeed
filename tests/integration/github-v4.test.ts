@@ -23,8 +23,9 @@ function fixture() {
   let bypass: unknown[] = []
   let merges = false
   let mergeCommitAvailable = true
-  let mergeResponse: "success" | "rejected" | "lost" = "success"
+  let mergeResponse: "success" | "rejected" | "lost" | "opaque" = "success"
   let prerequisiteState: "OPEN" | "CLOSED" = "OPEN"
+  let prerequisitePullState: "OPEN" | "MERGED" | undefined
   let prerequisitePulls: string[] = []
   const client = new GitHubClient({
     runner: new NodeCommandRunner(), cwd: "/tmp", logger: new MemoryLogger(), repository,
@@ -38,7 +39,7 @@ function fixture() {
         })
         const pull = (number: number) => ({
           number, url: `https://github.com/${repository}/pull/${number}`, headRefName: "task/1", baseRefName: "main",
-          state: merges ? "MERGED" : "OPEN", isDraft: false, headRefOid: oid, headRepository: { nameWithOwner: repository },
+          state: number === 1 ? prerequisitePullState ?? (merges ? "MERGED" : "OPEN") : merges ? "MERGED" : "OPEN", isDraft: false, headRefOid: oid, headRepository: { nameWithOwner: repository },
           baseRepository: { nameWithOwner: repository }, mergeStateStatus: githubStatus,
           reviewDecision: reviewState === "APPROVED" ? "APPROVED" : "CHANGES_REQUESTED",
           mergeCommit: merges && mergeCommitAvailable ? { oid: oldSHA } : null,
@@ -60,6 +61,7 @@ function fixture() {
         if (request.method === "PUT") {
           mutations.push(request.body)
           if (mergeResponse === "rejected") throw Object.assign(new Error("GitHub rejected the merge"), { status: 422 })
+          if (mergeResponse === "opaque") throw new Error("opaque transport failure")
           merges = true
           if (mergeResponse === "lost") throw new Error("socket reset after merge")
           body = { merged: true, sha: oldSHA }
@@ -83,6 +85,7 @@ function fixture() {
       prerequisiteState = state
       prerequisitePulls = pullStates
     },
+    prerequisitePull: (state: typeof prerequisitePullState) => { prerequisitePullState = state },
     review: (patch: { head?: string; commit?: string; state?: string; author?: string; edited?: string | null; githubStatus?: string; bypass?: unknown[] }) => {
       oid = patch.head ?? oid
       reviewOid = patch.commit ?? reviewOid
@@ -149,6 +152,17 @@ describe("GitHub repository observation and native review", () => {
     expect((await adapter.observe([dependent, prerequisite], true)).waiting.has(dependent.issue.key)).toBe(false)
   })
 
+  it("observes a terminal prerequisite PR and releases a dependent after confirmed delivery", async () => {
+    const { adapter, dependencyEvidence, prerequisitePull } = fixture()
+    const dependent = job(2, "queued")
+    const prerequisite = job(1, "done", "cancelled")
+    dependencyEvidence("CLOSED", [])
+    expect((await adapter.observe([dependent, prerequisite], true)).waiting.get(dependent.issue.key))
+      .toContain("Waiting for prerequisite #1")
+    prerequisitePull("MERGED")
+    expect((await adapter.observe([dependent, prerequisite], true)).waiting.has(dependent.issue.key)).toBe(false)
+  })
+
   it("merges only the verified head once GitHub reports ready and effective protection denies bypass", async () => {
     const { adapter, mutations, review } = fixture()
     const active = job(1, "review")
@@ -182,5 +196,14 @@ describe("GitHub repository observation and native review", () => {
     mergeCommit(false)
     expect((await adapter.observe([pending], true)).pulls.get(pending.id)).toEqual({ kind: "merged" })
     expect(mutations).toEqual([{ sha }, { sha }])
+  })
+
+  it("does not treat an unrecognized merge transport failure as a definitive rejection", async () => {
+    const { adapter, review, mergeResponse } = fixture()
+    const active = job(1, "review")
+    review({ state: "APPROVED" })
+    await adapter.observe([active], true)
+    mergeResponse("opaque")
+    await expect(adapter.merge(active, async () => {})).rejects.toMatchObject({ retryable: true })
   })
 })

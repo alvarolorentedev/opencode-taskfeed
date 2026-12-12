@@ -348,9 +348,6 @@ export function TaskfeedDashboardPage() {
             <Show when={item().lastError}>
               <text fg={context.theme.text.feedback.error.base}>{terminalText(item().lastError ?? "")}</text>
             </Show>
-            <Show when={item().executionOutcome}>
-              <text fg={context.theme.text.muted}>{terminalText(item().executionOutcome ?? "")}</text>
-            </Show>
             <text fg={context.theme.text.faint}>
               Issue {safeGitHubUrl(item().task.issueURL)
                 ? <a href={safeGitHubUrl(item().task.issueURL)!}>#{item().task.issueNumber}</a>

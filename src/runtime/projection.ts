@@ -20,13 +20,10 @@ export function projectJob(job: Job): JobView {
     priority: (["high", "normal", "low"] as const)[job.priority]!, feedbackIterations: job.iterations,
     task: {
       source: "github", repository: job.issue.repository, issueNumber: job.issue.number, title: job.issue.title, issueURL: job.issue.url,
-      enqueuedAt: job.authorization.at, enqueuedBy: job.authorization.actor, updatedAt: new Date(job.updated).toISOString(),
-      bodyHash: "",
     },
     branch: job.workspace?.branch ?? null, commitSHA: job.candidate ?? job.artifact?.sha ?? null,
     pullRequestURL: job.artifact?.url ?? null, pullRequestNumber: job.artifact?.number ?? null,
-    publication: job.artifact ? { status: "published", headSHA: job.artifact.sha,
-      pullRequestURL: job.artifact.url, pullRequestNumber: job.artifact.number, mergeCommitSHA: job.mergeCommit }
+    publication: job.artifact ? { status: "published", mergeCommitSHA: job.mergeCommit }
       : !job.publication ? { status: "disabled" } : null,
     workspaceDirectory: job.workspace?.directory ?? null, sessionID: job.handle?.sessionID ?? job.handle?.rootSessionID ?? job.previous?.sessionID ?? null,
     runID: job.handle?.runID ?? job.previous?.runID ?? null,
@@ -35,8 +32,7 @@ export function projectJob(job: Job): JobView {
     queueReason: phase === "queued" ? message ?? "Waiting for execution capacity" : null,
     blocker: status === "blocked" || status === "failed" ? { code: health?.code ?? "external_change", message: message ?? "The remote artifact changed", at: job.updated } : null,
     waiting: health?.kind === "waiting" ? { scope: phase === "executing" ? "execution" : "delivery", code: health.code, message: message!, since: job.updated } : null,
-    cancellation: null,
-    labels: [job.issue.repository], createdAt: job.created, updatedAt: job.updated, startedAt: job.started ?? null,
+    createdAt: job.created, updatedAt: job.updated, startedAt: job.started ?? null,
     completedAt: phase === "done" ? job.updated : null, lastError: status === "blocked" || status === "failed" ? message ?? null : null,
   }
 }

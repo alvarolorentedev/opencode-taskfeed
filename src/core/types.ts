@@ -56,15 +56,6 @@ export type AdmissionAuthorization = z.infer<typeof AdmissionAuthorizationSchema
 
 export const PublicationIssueSchema = z.enum(["secret_finding", "scanner_unavailable", "candidate_changed", "artifact_policy"])
 
-export const ExecutionOutcomeSchema = z.object({
-  status: z.string().min(1).max(64),
-  node: z.string().min(1).max(128).optional(),
-  outcome: z.string().min(1).max(64).optional(),
-  reason: z.string().min(1).max(8_000),
-  at: z.number().int().nonnegative(),
-}).strict()
-export type ExecutionOutcome = z.infer<typeof ExecutionOutcomeSchema>
-
 export interface IssueComment {
   readonly id: number
   readonly author: string
@@ -110,6 +101,11 @@ export interface IssueTask extends IssueContext {
   readonly enqueuedAt: number
 }
 
+export interface ExecutionTask {
+  readonly number: number
+  readonly title: string
+}
+
 export interface IssueSummary {
   readonly repository: string
   readonly number: number
@@ -124,11 +120,6 @@ export interface IssueState {
   readonly labels: readonly string[]
 }
 
-export interface ExecutionEvidence {
-  readonly kind: "file" | "command" | "url" | "note" | "commit"
-  readonly value: string
-}
-
 export interface ExecutionObservation {
   readonly state: "running" | "waiting" | "completed" | "failed" | "cancelled" | "blocked"
   readonly sessionID?: string
@@ -137,19 +128,10 @@ export interface ExecutionObservation {
   readonly runRevision?: number
   readonly summary?: string
   readonly noChanges?: boolean
-  readonly evidence?: readonly ExecutionEvidence[]
-  readonly executionOutcome?: Omit<ExecutionOutcome, "at">
   readonly inactive?: boolean
   readonly error?: { code: string; message: string; action?: string }
   readonly admitted?: boolean
   readonly pendingPermission?: { requestID: string; action: string; resources: readonly string[] }
-  readonly usage?: {
-    input?: number
-    output?: number
-    costUSD?: number
-    source?: string
-    enforced?: boolean
-  }
 }
 
 export interface PublicationResult {

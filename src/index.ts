@@ -42,19 +42,9 @@ export default Plugin.define({
       setAutomation: async (input) => await current.setEnabled(input.enabled),
       setPaused: async (input) => await current.setPaused(input.paused),
       refresh: async () => await current.refresh(),
-      dispatch: async (input) => await current.requestControl({ action: "dispatch", jobID: input.jobID }),
       cancel: async (input) => await current.requestControl({ action: "cancel", jobID: input.jobID }),
-      retry: async (input) =>
-        await current.requestControl({
-          action: "retry",
-          jobID: input.jobID,
-          ...(input.authorizeExtraAttempt === undefined
-            ? {}
-            : { authorizeExtraAttempt: input.authorizeExtraAttempt }),
-        }),
-      continueJob: async (input) => await current.requestControl({ action: "resume_job", jobID: input.jobID }),
+      retry: async (input) => await current.requestControl({ action: "retry", jobID: input.jobID }),
       adoptCandidate: async (input) => await current.adoptCandidate(input),
-      recover: async (input) => await current.requestControl({ action: "recover", jobID: input.jobID }),
       deleteJob: async (input) => await current.deleteJob(input.jobID),
       maintenance: async () => await current.maintenance(),
       reEnqueue: async (input) => await current.reEnqueue(input.issueNumber),

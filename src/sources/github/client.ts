@@ -282,7 +282,7 @@ function classify(error: unknown, headers: RateLimitHeaders = {}, status?: numbe
       /timed out|network|socket|ECONN|ENOTFOUND|abort/iu.test(detail)) {
     return new GitHubError(message, "network", true)
   }
-  return new GitHubError(message, "unknown", false)
+  return new GitHubError(message, "unknown", status === undefined)
 }
 
 function parseRateLimitHeaders(headers: Record<string, string>): RateLimitHeaders {

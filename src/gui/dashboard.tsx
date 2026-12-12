@@ -14,7 +14,6 @@ import type { ProjectCatalogEntry, ProjectRef } from "../project-contract.js"
 import { ProjectRefSchema } from "../project-contract.js"
 import { TaskfeedRpc } from "../rpc.js"
 import { safeGitHubUrl } from "../ui/links.js"
-import { executionOutcomeText } from "../ui/job-text.js"
 import { filterAggregateJobs, projectFilterValue, type AggregateJob } from "../ui/view-model.js"
 import { TaskfeedDesktopActions, type TaskfeedActionUI } from "./actions.js"
 import { createProjectBoardActions } from "./project-actions.js"
@@ -587,7 +586,6 @@ function AggregateJobDetails(props: {
       <Show when={job().workspaceDirectory}><div class="tf-muted">Worktree: {job().workspaceDirectory}</div></Show>
       <Show when={job().blocker}><div class="tf-warning">{job().blocker}</div></Show>
       <Show when={job().lastError && !job().blocker}><div class="tf-error">{job().lastError}</div></Show>
-      <Show when={job().executionOutcome}><div class="tf-muted">{job().executionOutcome}</div></Show>
       <Show when={job().pullRequestNumber}><div class="tf-muted">Pull request #{job().pullRequestNumber}</div></Show>
       <div class="tf-heading">Navigation</div>
       <div class="tf-actions">
@@ -622,7 +620,6 @@ function JobDetails(props: {
       <Show when={job().commitSHA}><div class="tf-muted">Commit: {job().commitSHA}</div></Show>
       <Show when={job().workspaceDirectory}><div class="tf-muted">Worktree: {job().workspaceDirectory}</div></Show>
       <Show when={job().blocker}><div class="tf-warning">Blocker {job().blocker?.code}: {job().blocker?.message}</div><Show when={job().blocker?.action}><div class="tf-muted">{job().blocker?.action}</div></Show></Show>
-      <Show when={executionOutcomeText(job().executionOutcome)}>{(outcome) => <div class="tf-muted">{outcome()}</div>}</Show>
       <Show when={job().waiting}><div class="tf-muted">{job().waiting?.message}</div></Show>
       <Show when={job().summary}><div class="tf-muted">{job().summary}</div></Show>
       <Show when={job().lastError && !job().blocker}><div class="tf-error">{job().lastError}</div></Show>
@@ -631,15 +628,12 @@ function JobDetails(props: {
         <ctx.ui.Button size="small" disabled={props.disabled} onClick={props.onOpenSession} busy={props.working}>Open native session</ctx.ui.Button>
         <ctx.ui.Button size="small" variant="ghost" onClick={() => props.onGitHub(job().task.issueURL)}>GitHub issue</ctx.ui.Button>
         <Show when={job().pullRequestURL}><ctx.ui.Button size="small" variant="ghost" onClick={() => props.onGitHub(job().pullRequestURL)}>Pull request</ctx.ui.Button></Show>
-        <Show when={job().status === "queued"}><ctx.ui.Button size="small" disabled={props.disabled} onClick={() => void props.actions?.dispatch(job())}>Dispatch</ctx.ui.Button></Show>
         <Show when={!(["completed", "failed", "cancelled"] as const).includes(job().status as "completed" | "failed" | "cancelled")}>
           <ctx.ui.Button size="small" disabled={props.disabled} onClick={() => void props.actions?.cancel(job())}>Cancel</ctx.ui.Button>
         </Show>
-        <ctx.ui.Button size="small" disabled={props.disabled} onClick={() => void props.actions?.continueJob(job())}>Continue</ctx.ui.Button>
-        <Show when={!job().commitSHA && job().status === "failed"}>
-          <ctx.ui.Button size="small" disabled={props.disabled} onClick={() => void props.actions?.retry(job())}>Retry execution</ctx.ui.Button>
+        <Show when={job().status === "blocked" || job().status === "failed"}>
+          <ctx.ui.Button size="small" disabled={props.disabled} onClick={() => void props.actions?.retry(job())}>Retry</ctx.ui.Button>
         </Show>
-        <Show when={job().status === "blocked"}><ctx.ui.Button size="small" disabled={props.disabled} onClick={() => void props.actions?.recover(job())}>Recover</ctx.ui.Button></Show>
         <Show when={job().workspaceDirectory}><ctx.ui.Button size="small" disabled={props.disabled} onClick={() => void props.actions?.cleanupWorkspace(job())}>Clean worktree</ctx.ui.Button></Show>
         <Show when={job().phase === "done"}><ctx.ui.Button size="small" disabled={props.disabled} variant="danger" onClick={() => void props.actions?.deleteJob(job())}>Archive job</ctx.ui.Button></Show>
       </div>

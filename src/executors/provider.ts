@@ -1,7 +1,6 @@
 import { AdmissionRejected, type ExecutionProvider, type ExecutionStatus } from "../core/scheduler.js"
 import type { Job } from "../core/job.js"
 import { ExecutionAdmissionError, PreAdmissionError, type Executor } from "../core/ports.js"
-import type { IssueTask } from "../core/types.js"
 import { stableHash } from "../util/ids.js"
 import type { NativeExecutor } from "./native/executor.js"
 import type { FlowgraphLocation } from "./flowgraph/location.js"
@@ -20,8 +19,7 @@ export class Provider implements ExecutionProvider {
 
   async admit(job: Job, verify: () => Promise<void>, saveHandle: (handle: NonNullable<Job["handle"]>) => void) {
     const { issue } = job
-    const task: IssueTask = { ...issue, body: "", bodyHash: "", updatedAt: "", labels: [], comments: [],
-      linkedPullRequests: [], enqueuedBy: job.authorization.actor, enqueuedAt: job.authorization.at }
+    const task = { number: issue.number, title: issue.title }
     const input = {
       jobID: job.id, task, workspace: job.workspace!, execution: { type: this.executor.mode, name: job.selection.name },
       prompt: job.request!.prompt, attempt: job.attempt, requestID: job.request!.id, context: job.policy, verifyAdmission: verify,

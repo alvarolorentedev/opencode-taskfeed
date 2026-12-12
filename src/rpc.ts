@@ -59,27 +59,12 @@ export const TaskfeedRpc = Rpc.define({
       output: TaskfeedSnapshotSchema,
       errors: { unavailable: DeclaredError },
     },
-    dispatch: {
-      input: z.object({ jobID: z.string().min(1) }).strict(),
-      output: TaskfeedOperationSchema,
-      errors: { not_found: DeclaredError, unavailable: DeclaredError },
-    },
     cancel: {
       input: z.object({ jobID: z.string().min(1) }).strict(),
       output: TaskfeedOperationSchema,
       errors: { not_found: DeclaredError, unavailable: DeclaredError },
     },
     retry: {
-      input: z
-        .object({
-          jobID: z.string().min(1),
-          authorizeExtraAttempt: z.boolean().optional(),
-        })
-        .strict(),
-      output: TaskfeedOperationSchema,
-      errors: { not_found: DeclaredError, unavailable: DeclaredError },
-    },
-    continueJob: {
       input: z.object({ jobID: z.string().min(1) }).strict(),
       output: TaskfeedOperationSchema,
       errors: { not_found: DeclaredError, unavailable: DeclaredError },
@@ -89,11 +74,6 @@ export const TaskfeedRpc = Rpc.define({
         candidateSHA: z.string().regex(/^[0-9a-f]{40}$/u) }).strict(),
       output: TaskfeedSnapshotSchema,
       errors: { unavailable: DeclaredError },
-    },
-    recover: {
-      input: z.object({ jobID: z.string().min(1) }).strict(),
-      output: TaskfeedOperationSchema,
-      errors: { not_found: DeclaredError, unavailable: DeclaredError },
     },
     deleteJob: {
       input: z.object({ jobID: z.string().min(1) }).strict(),

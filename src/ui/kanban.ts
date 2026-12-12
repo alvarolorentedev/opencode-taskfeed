@@ -73,7 +73,7 @@ export function jobCardSummary(job: JobView): string {
     return job.pullRequestNumber ? `PR #${job.pullRequestNumber}` : "Awaiting approval"
   }
   if (job.blocker) return job.blocker.message
-  if (job.status === "failed") return job.lastError ?? job.executionOutcome?.reason ?? "Failed"
+  if (job.status === "failed") return job.lastError ?? "Failed"
   if (job.waiting) return job.waiting.message
   if (job.queueReason) return job.queueReason
   if (job.status === "starting" || job.status === "running") {

@@ -8,10 +8,9 @@ import {
 } from "../../core/ports.js"
 import type {
   ExecutionContext,
-  ExecutionEvidence,
   ExecutionObservation,
   ExecutionMode,
-  IssueTask,
+  ExecutionTask,
   Workspace,
 } from "../../core/types.js"
 import type { NativeBridge, NativeMessage, NativeSession } from "./bridge.js"
@@ -53,7 +52,7 @@ export class NativeExecutor implements Executor {
 
   async start(input: {
     jobID: string
-    task: IssueTask
+    task: ExecutionTask
     workspace: Workspace
     execution: ExecutionMode
     prompt: string
@@ -179,21 +178,11 @@ export class NativeExecutor implements Executor {
       return { state: "running", ...ref }
     }
     const text = this.summary(messages)
-    const evidence = this.evidence(messages)
-    const usage = {
-      input: session.tokens?.input ?? 0,
-      output: session.tokens?.output ?? 0,
-      costUSD: session.cost ?? 0,
-      source: "provider_reported",
-      enforced: false,
-    }
     if (session.outcome === "succeeded") {
       return {
         state: "completed",
         ...ref,
         summary: text,
-        evidence,
-        usage,
       }
     }
     if (session.outcome === "interrupted") {
@@ -201,8 +190,6 @@ export class NativeExecutor implements Executor {
         state: "failed",
         ...ref,
         summary: text,
-        evidence,
-        usage,
         error: { code: "interrupted", message: "Native session was interrupted" },
       }
     }
@@ -211,8 +198,6 @@ export class NativeExecutor implements Executor {
         state: "failed",
         ...ref,
         summary: text,
-        evidence,
-        usage,
         error: {
           code: "agent_failed",
           message: this.lastError(messages) ?? "Native session failed",
@@ -223,8 +208,6 @@ export class NativeExecutor implements Executor {
       state: "blocked",
       ...ref,
       summary: text,
-      evidence,
-      usage,
       error: {
         code: "outcome_unknown",
         message: "Native session is idle but has no provable outcome",
@@ -235,7 +218,7 @@ export class NativeExecutor implements Executor {
 
   async continue(input: {
     jobID: string
-    task: IssueTask
+    task: ExecutionTask
     workspace: Workspace
     sessionID?: string
     runID?: string
@@ -372,17 +355,6 @@ export class NativeExecutor implements Executor {
       if (text) return text.slice(0, 8_000)
     }
     return "The configured agent completed without a textual summary."
-  }
-
-  private evidence(messages: readonly NativeMessage[]): ExecutionEvidence[] {
-    const tools = new Set<string>()
-    for (const message of messages) {
-      if (message.type !== "assistant") continue
-      for (const part of message.content ?? []) {
-        if (part.type === "tool" && part.name) tools.add(part.name)
-      }
-    }
-    return [...tools].slice(0, 20).map((name) => ({ kind: "note" as const, value: `native tool: ${name}` }))
   }
 
   private lastError(messages: readonly NativeMessage[]): string | undefined {

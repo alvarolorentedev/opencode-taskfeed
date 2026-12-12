@@ -2,9 +2,9 @@
 
 ## Day-to-day operations
 
-Use the canonical project board or an OpenCode server command to pause scheduling, refresh, enqueue an authorized issue, cancel, retry, inspect or archive a job. Disabled scheduling stops new admission. Provider observation and recovery continue for active work.
+Use the canonical project board or an OpenCode server command to pause scheduling, refresh, enqueue an authorized issue, cancel, retry, inspect or archive a job. Disabled scheduling stops new admission. Provider observation continues for active work.
 
-- **Recover** refreshes provider and GitHub observations. If inactivity remains ambiguous, keep the linked session, run, worktree and reservation available for inspection.
+- **Refresh** requests immediate provider and GitHub observation. If inactivity remains ambiguous, keep the linked session, run, worktree and reservation available for inspection.
 - **Retry** resumes the saved phase. An execution retry can only start after proven inactivity. Use a fresh authorized PR review for new rework.
 - **Adopt candidate** records an explicitly selected repaired SHA in a blocked publication job. It goes through full scanning and fresh review.
 - **Archive** hides settled jobs while retaining their intake and action receipts. **Clean worktree** only removes a verified, clean Taskfeed worktree with preserved history.

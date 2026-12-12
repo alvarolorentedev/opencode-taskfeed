@@ -93,10 +93,6 @@ export class TaskfeedDesktopActions {
     return this.apply("Refresh Taskfeed", () => this.rpc().refresh({}, this.location()))
   }
 
-  dispatch(job: JobView): Promise<void> {
-    return this.apply("Dispatch job", () => this.rpc().dispatch({ jobID: job.jobID }, this.location()))
-  }
-
   async cancel(job: JobView): Promise<void> {
     if (!(await this.ui.confirm({
       title: "Cancel execution",
@@ -106,10 +102,6 @@ export class TaskfeedDesktopActions {
     await this.apply("Cancel job", () => this.rpc().cancel({ jobID: job.jobID }, this.location()))
   }
 
-  async continueJob(job: JobView): Promise<void> {
-    await this.apply("Continue job", () => this.rpc().continueJob({ jobID: job.jobID }, this.location()))
-  }
-
   async retry(job: JobView): Promise<void> {
     if (!(await this.ui.confirm({
       title: "Retry job",
@@ -117,17 +109,8 @@ export class TaskfeedDesktopActions {
       confirm: "Retry",
     }))) return
     await this.apply("Retry job", () =>
-      this.rpc().retry({ jobID: job.jobID, authorizeExtraAttempt: true }, this.location()),
+      this.rpc().retry({ jobID: job.jobID }, this.location()),
     )
-  }
-
-  async recover(job: JobView): Promise<void> {
-    if (!(await this.ui.confirm({
-      title: "Recover blocked job",
-      description: `Verify that Taskfeed #${job.task.issueNumber} has no active prompt, background work or permission, then release its retained capacity? The worktree is kept.`,
-      confirm: "Recover job",
-    }))) return
-    await this.apply("Recover job", () => this.rpc().recover({ jobID: job.jobID }, this.location()))
   }
 
   async cleanupWorkspace(job: JobView): Promise<void> {

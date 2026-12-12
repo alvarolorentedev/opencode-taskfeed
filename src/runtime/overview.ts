@@ -1,5 +1,4 @@
 import { JobStatusSchema, type TaskfeedSnapshot } from "../ui/contracts.js"
-import { executionOutcomeText } from "../ui/job-text.js"
 import {
   GlobalCapacitySchema,
   ProjectJobSchema,
@@ -40,7 +39,6 @@ export function projectOverview(snapshot: TaskfeedSnapshot): ProjectOverview {
         pullRequestNumber: job.pullRequestNumber,
         blocker: job.blocker?.message ?? null,
         lastError: job.lastError,
-        executionOutcome: executionOutcomeText(job.executionOutcome) ?? null,
         queueReason: job.queueReason,
         updatedAt: job.updatedAt,
         task: {

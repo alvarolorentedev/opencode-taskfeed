@@ -1,5 +1,5 @@
 import { z } from "zod"
-import { ExecutionModeSchema, ExecutionOutcomeSchema, PublicationIssueSchema } from "../core/types.js"
+import { ExecutionModeSchema } from "../core/types.js"
 import { Sha } from "../core/job.js"
 
 export const JobStatusSchema = z.enum([
@@ -20,22 +20,8 @@ export const JobPrioritySchema = z.enum(["high", "normal", "low"])
 export type JobPriority = z.infer<typeof JobPrioritySchema>
 
 export const PublicationSchema = z.object({
-  reason: PublicationIssueSchema.optional(),
   status: z.enum(["disabled", "pending", "published", "failed", "local_only"]),
-  baseBranch: z.string().optional(),
   mergeCommitSHA: Sha.optional(),
-  mergedAt: z.number().int().nonnegative().optional(),
-  branch: z.string().optional(),
-  remote: z.string().optional(),
-  pullRequestNumber: z.number().int().positive().optional(),
-  pullRequestURL: z.string().url().optional(),
-  headSHA: z.string().optional(),
-  error: z.string().optional(),
-  retryable: z.boolean().optional(),
-  retryAt: z.number().int().nonnegative().optional(),
-  baseAdvanced: z.literal(true).optional(),
-  closePending: z.literal(true).optional(),
-  closedByTaskfeed: z.literal(true).optional(),
 })
 export type Publication = z.infer<typeof PublicationSchema>
 
@@ -54,19 +40,6 @@ export const CapacityRefSchema = z.object({
 })
 export type CapacityRef = z.infer<typeof CapacityRefSchema>
 
-export const CancellationSchema = z.object({
-  kind: z.enum(["timeout", "developer"]),
-  attempt: z.number().int().nonnegative(),
-  state: z.enum(["requested", "confirmed", "unverified"]),
-  requestedAt: z.number().int().nonnegative(),
-  lastAttemptAt: z.number().int().nonnegative(),
-  cancelAttempts: z.number().int().nonnegative().default(0),
-  sessionID: z.string().optional(),
-  runID: z.string().optional(),
-  message: z.string().optional(),
-})
-export type Cancellation = z.infer<typeof CancellationSchema>
-
 export const BlockerSchema = z.object({
   code: z.string().min(1),
   message: z.string().min(1),
@@ -75,46 +48,17 @@ export const BlockerSchema = z.object({
 })
 export type Blocker = z.infer<typeof BlockerSchema>
 
-const ExternalOutcomeSchema = z.object({
-  kind: z.enum(["merged", "closed", "missing"]),
-  message: z.string().min(1),
-})
-export type ExternalOutcome = z.infer<typeof ExternalOutcomeSchema>
-
 export const JobTaskSchema = z.object({
   source: z.literal("github"),
   repository: z.string(),
   issueNumber: z.number().int().positive(),
   issueURL: z.string().url(),
   title: z.string(),
-  bodyHash: z.string(),
-  enqueuedBy: z.string(),
-  enqueuedAt: z.number().int().nonnegative(),
-  updatedAt: z.string(),
 })
 export type JobTask = z.infer<typeof JobTaskSchema>
 
-const CompletionSchema = z.object({
-  noChanges: z.boolean().optional(),
-  summary: z.string(),
-  evidence: z.array(z.object({ kind: z.enum(["file", "command", "url", "note", "commit"]), value: z.string() })),
-  headSHA: z.string().optional(),
-  retryAt: z.number().int().nonnegative().optional(),
-  failures: z.number().int().nonnegative().optional(),
-})
-
 export const ControlOutcomeSchema = z.enum(["pending", "succeeded", "refused", "failed"])
 export type ControlOutcome = z.infer<typeof ControlOutcomeSchema>
-
-export const ControlViewSchema = z.object({
-  id: z.string(),
-  action: z.string(),
-  jobID: z.string().nullable(),
-  status: ControlOutcomeSchema,
-  message: z.string().nullable(),
-  at: z.number().int().nonnegative(),
-})
-export type ControlView = z.infer<typeof ControlViewSchema>
 
 export const JobViewSchema = z.object({
   phase: z.enum(["queued", "executing", "publishing", "review", "done"]).optional(),
@@ -137,39 +81,26 @@ export const JobViewSchema = z.object({
   runID: z.string().nullable(),
   workspaceDirectory: z.string().nullable(),
   capacity: CapacityRefSchema.nullable(),
-  executionOutcome: ExecutionOutcomeSchema.optional(),
   waiting: WaitingSchema.nullable().optional(),
   blocker: BlockerSchema.nullable(),
-  cancellation: CancellationSchema.nullable(),
   queueReason: z.string().nullable(),
-  labels: z.array(z.string()),
   createdAt: z.number().int().nonnegative(),
   updatedAt: z.number().int().nonnegative(),
   startedAt: z.number().int().nonnegative().nullable(),
   completedAt: z.number().int().nonnegative().nullable(),
   lastError: z.string().nullable(),
-  externalOutcome: ExternalOutcomeSchema.optional(),
 })
 export type JobView = z.infer<typeof JobViewSchema>
 
 export const MaintenanceFindingSchema = z.object({
-  kind: z.enum(["job", "capacity", "index", "control"]),
-  id: z.string().min(1),
-  jobID: z.string().nullable(),
   title: z.string().min(1),
   detail: z.string().min(1),
-  active: z.boolean().default(false),
-  requiresOverride: z.boolean().default(false),
-  capacity: CapacityRefSchema.nullable(),
-})
+}).strict()
 export type MaintenanceFinding = z.infer<typeof MaintenanceFindingSchema>
 
 export const MaintenanceReportSchema = z.object({
-  projectKey: z.string(),
-  checkedAt: z.number().int().nonnegative(),
   findings: z.array(MaintenanceFindingSchema),
-  warnings: z.array(z.string()),
-})
+}).strict()
 export type MaintenanceReport = z.infer<typeof MaintenanceReportSchema>
 
 const RemoteResourceStatusSchema = z.object({
@@ -244,15 +175,12 @@ export const TaskfeedSnapshotSchema = z.object({
   }),
   scheduler: SchedulerViewSchema,
   jobs: z.array(JobViewSchema),
-  controls: z.array(ControlViewSchema),
-  warnings: z.array(z.string()),
 })
 export type TaskfeedSnapshot = z.infer<typeof TaskfeedSnapshotSchema>
 
 export const TaskfeedOperationSchema = z.object({
   outcome: ControlOutcomeSchema,
   message: z.string().nullable(),
-  controlID: z.string().nullable(),
   snapshot: TaskfeedSnapshotSchema,
 })
 export type TaskfeedOperation = z.infer<typeof TaskfeedOperationSchema>

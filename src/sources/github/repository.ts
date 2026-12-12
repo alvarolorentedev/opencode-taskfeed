@@ -100,9 +100,16 @@ export class GitHubRepository implements TaskSource, Delivery {
           const job = tracked.get(number)
           return !issue.has(number) && !(job?.phase === "done" && (job.outcome === "merged" || job.outcome === "no_change"))
         })
-      for (let offset = 0; offset < dependencies.length; offset += 20) {
-        for (const [number, value] of (await this.query(dependencies.slice(offset, offset + 20), [])).issues) issue.set(number, value)
+      const dependencyPullNumbers = [...new Set(dependencies.flatMap((number) => {
+        const job = tracked.get(number)
+        return job?.artifact ? [job.artifact.number] : []
+      }))].filter((number) => !pulls.has(number))
+      for (let offset = 0; offset < Math.max(dependencies.length, dependencyPullNumbers.length); offset += 20) {
+        const batch = await this.query(dependencies.slice(offset, offset + 20), dependencyPullNumbers.slice(offset, offset + 20))
+        for (const [number, value] of batch.issues) issue.set(number, value)
+        for (const [number, value] of batch.pulls) pulls.set(number, value)
       }
+      this.pulls = pulls
       for (const [number, declaration] of requirements) {
         const pending = declaration.declared.filter((ref) => {
           if (ref === number) return true
@@ -332,7 +339,7 @@ export class GitHubRepository implements TaskSource, Delivery {
     const result = await this.publisher(guard).publish({
       jobID: job.id, repository: this.repository, issueNumber: job.issue.number, title: job.issue.title, issueURL: job.issue.url,
       branch: workspace.branch, baseSHA: workspace.baseSHA, baseBranch: workspace.baseBranch, headSHA: job.candidate!,
-      workspace, summary: job.summary ?? "", evidence: [],
+      workspace, summary: job.summary ?? "",
       existingPullRequest: job.artifact && { number: job.artifact.number, url: job.artifact.url, headSHA: job.artifact.sha },
       refreshOnly: job.candidate === job.artifact?.sha ? true : undefined,
     })
