@@ -1,5 +1,9 @@
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import os from "node:os"
+import path from "node:path"
 import { describe, expect, it } from "vitest"
 import {
+  applyVersion,
   bumpVersion,
   candidatePublicationDecision,
   compareVersions,
@@ -9,6 +13,8 @@ import {
   npmSupportsDistTags,
   parseReleaseNotes,
   promotionDecision,
+  readPackageVersion,
+  readRuntimeVersion,
   registryState,
   releaseInfo,
   versionInfo,
@@ -73,6 +79,23 @@ describe("candidate version allocation", () => {
     expect(npmSupportsDistTags("12.2.0")).toBe(true)
     expect(npmSupportsDistTags("13.0.0")).toBe(true)
     expect(npmSupportsDistTags("not-a-version")).toBe(false)
+  })
+
+  it("writes the candidate version and source identity into the packed metadata", () => {
+    const directory = mkdtempSync(path.join(os.tmpdir(), "taskfeed-release-"))
+    try {
+      mkdirSync(path.join(directory, "src"))
+      writeFileSync(path.join(directory, "package.json"), `${JSON.stringify({ name: "probe", version: "1.0.0" }, null, 2)}\n`)
+      writeFileSync(path.join(directory, "src", "version.ts"), 'export const PLUGIN_VERSION = "1.0.0"\n')
+      const source = "0123456789abcdef0123456789abcdef01234567"
+      applyVersion("1.0.1", directory, source)
+      expect(readPackageVersion(directory)).toBe("1.0.1")
+      expect(readRuntimeVersion(directory)).toBe("1.0.1")
+      const manifest = JSON.parse(readFileSync(path.join(directory, "package.json"), "utf8")) as { gitHead?: string }
+      expect(manifest.gitHead).toBe(source)
+    } finally {
+      rmSync(directory, { recursive: true, force: true })
+    }
   })
 })
 

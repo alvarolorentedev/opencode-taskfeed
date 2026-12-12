@@ -142,12 +142,15 @@ export function assertConsistentVersions(directory = root): ReleaseInfo {
   return info
 }
 
-export function applyVersion(version: string, directory = root): void {
+export function applyVersion(version: string, directory = root, source?: string): void {
   parseVersion(version)
   const packagePath = path.join(directory, "package.json")
-  const source = JSON.parse(readFileSync(packagePath, "utf8")) as Record<string, unknown>
-  source.version = version
-  writeFileSync(packagePath, `${JSON.stringify(source, null, 2)}\n`)
+  const manifest = JSON.parse(readFileSync(packagePath, "utf8")) as Record<string, unknown>
+  manifest.version = version
+  // npm publish from a tarball does not add gitHead, so record the validated
+  // source identity in the packed manifest before publication.
+  if (source) manifest.gitHead = source
+  writeFileSync(packagePath, `${JSON.stringify(manifest, null, 2)}\n`)
   const runtimePath = path.join(directory, "src", "version.ts")
   const runtime = readFileSync(runtimePath, "utf8")
   if (!/export const PLUGIN_VERSION = "[^"]+"/u.test(runtime)) {
@@ -430,7 +433,7 @@ function main(): void {
   }
   if (command === "apply-version") {
     const version = process.argv[3] ?? ""
-    applyVersion(version)
+    applyVersion(version, root, process.env.SOURCE_SHA?.trim() || undefined)
     console.log(`release: set package and runtime versions to ${version}`)
     return
   }
