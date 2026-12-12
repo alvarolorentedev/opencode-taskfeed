@@ -45,6 +45,18 @@ describe("release workflows", () => {
     expect(source).not.toMatch(/git push[^\n]*--force|git tag[^\n]*-f/u)
   })
 
+  it("runs every mandatory check before publishing the candidate", () => {
+    const { source } = readWorkflow("release.yml")
+    const checks = ["bun run typecheck", "bun run test", "bun run build", "bun run verify:pack"]
+    const publish = source.indexOf("scripts/release.ts publish")
+    expect(publish).toBeGreaterThan(0)
+    for (const check of checks) {
+      const position = source.indexOf(check)
+      expect(position).toBeGreaterThan(0)
+      expect(position).toBeLessThan(publish)
+    }
+  })
+
   it("requires an exact version and trusted main checkout for promotion", () => {
     const { source, workflow } = readWorkflow("promote.yml")
     expect(workflow.on.workflow_dispatch.inputs.version.required).toBe(true)
@@ -53,6 +65,7 @@ describe("release workflows", () => {
     expect(job.steps[1].with).toMatchObject({ ref: "main", "fetch-depth": 0 })
     expect(source).toContain("scripts/release.ts promote")
     expect(source).toContain("--prerelease=false")
+    expect(source).not.toMatch(/npm publish|bun run build|bun run verify:pack/u)
   })
 
   it("verifies and publishes the exact packed tarball", () => {
