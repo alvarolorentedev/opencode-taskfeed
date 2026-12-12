@@ -363,9 +363,6 @@ function publishCandidate(tarball: string, sourceSha: string, integrity: string)
   if (latestBefore.state === "error") fail(`npm latest lookup failed for ${PACKAGE_NAME}; check connectivity and the registry.`)
   const next = npmLookup(["view", PACKAGE_NAME, "dist-tags.next"])
   if (next.state === "error") fail(`npm next lookup failed for ${PACKAGE_NAME}; check connectivity and the registry.`)
-  if (next.value && compareVersions(version, next.value) < 0) {
-    fail(`${PACKAGE_NAME}@${version} is lower than the current next tag ${next.value}; refusing to move next backwards.`)
-  }
   const versionLookup = registryState(npm(["view", `${PACKAGE_NAME}@${version}`, "version"]))
   const publishedGitHead =
     versionLookup === "found" ? npmLookup(["view", `${PACKAGE_NAME}@${version}`, "gitHead"]).value : ""
@@ -382,8 +379,13 @@ function publishCandidate(tarball: string, sourceSha: string, integrity: string)
     fail(`${PACKAGE_NAME}@${version} already exists with a different source or tarball; refusing to overwrite or republish it.`)
   }
   if (decision === "skip") {
+    // An already published version only repairs tag/release metadata, so it may
+    // sit below next; a new publication must still move next forward.
     console.log(`${PACKAGE_NAME}@${version} is already published from ${sourceSha}; skipping publication.`)
   } else {
+    if (next.value && compareVersions(version, next.value) < 0) {
+      fail(`${PACKAGE_NAME}@${version} is lower than the current next tag ${next.value}; refusing to move next backwards.`)
+    }
     if (next.value) {
       const nextGitHead = npmLookup(["view", `${PACKAGE_NAME}@${next.value}`, "gitHead"])
       if (nextGitHead.state !== "found" || !nextGitHead.value) {
