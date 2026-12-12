@@ -27,6 +27,8 @@ Counts use the same physical-line method over tracked files under `src`. The bas
 
 `bun run check` passed with 168 tests passed and 12 skipped. The focused GitHub dependency, merge, scheduler, provider and worktree publication regressions passed (62 tests). `bun run build` passed. `bun run verify:pack` installed and verified the package; its OpenCode plugin-load smoke was skipped because `OPENCODE_BIN` was unset. The real OpenCode mock-model suites passed for native execution (8 tests) and Flowgraph execution (3 tests), including temporary worktree use.
 
+After the final corrections, `RUN_REAL_GITHUB=1` against `alvarolorentedev/taskfeed-playground` passed (1 test). It exercised authorized intake, exact-SHA publication, PR reuse and refusal of unauthorized or mismatched-SHA merges. The test cleaned up its temporary issue, label, branches, PR and ruleset.
+
 ## GitHub observation
 
 In the v4 transport test, 12 warm polls over one repository made the following requests. These are deterministic fixture measurements, excluding one-time repository identification and targeted boundary verification.
@@ -42,4 +44,4 @@ One repository-wide command scan remains available with completed history. An ac
 
 ## Verification and limitations
 
-The live GitHub playground validation recorded earlier in this report covered intake, exact publication, PR reuse, review data, and refusal to merge without the required review or at a different SHA. No live GitHub validation was rerun for these corrections. A positive protected merge and the external supervisor's production cutover require an independent review identity and remain unverified. The corrected GUI bundle was built and its package installed in the pack check, but OpenCode plugin loading was skipped because `OPENCODE_BIN` was unset. Desktop rendering and physical Mobile were outside the corrected run. SQLite coordination is local to one state directory. See [development](development.md) for reproduction.
+The final live GitHub playground run covered intake, exact publication, PR reuse and refusal to merge without valid authorization or at a different SHA. No independent review token was configured, so a positive protected merge and the external supervisor's production cutover remain unverified. The corrected GUI bundle was built and its package installed in the pack check, but OpenCode plugin loading was skipped because `OPENCODE_BIN` was unset. Desktop rendering and physical Mobile were outside the corrected run. SQLite coordination is local to one state directory. See [development](development.md) for reproduction.
