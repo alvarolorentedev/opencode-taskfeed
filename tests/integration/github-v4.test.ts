@@ -14,6 +14,7 @@ type ReviewRow = { id: string; state: string; body: string; submittedAt: string;
 
 function fixture() {
   const calls: string[] = []
+  const graphqlQueries: string[] = []
   let headSHA = sha
   let reviewRows: ReviewRow[] = [{ id: "native-review", state: "CHANGES_REQUESTED", body: "Improve the test",
     submittedAt: "2025-01-01T00:00:00Z", commit: { oid: sha }, author: { login: "reviewer" } }]
@@ -56,7 +57,10 @@ function fixture() {
         }
         if (request.endpoint === "/graphql") {
           const { query, variables } = request.body as { query: string; variables: { after?: string | null } }
-          if (query.includes("latestOpinionatedReviews")) {
+          graphqlQueries.push(query)
+          if (query.includes("node(id:$id)")) {
+            body = { data: { node: { comments: { nodes: [{ path: "src/core/task.ts", body: "Preserve the public interface." }] } } } }
+          } else if (query.includes("latestOpinionatedReviews")) {
             const nodes = pageTwo && !variables.after ? [] : reviewRows
             body = { data: { repository: { pullRequest: { latestOpinionatedReviews: { nodes,
               pageInfo: { hasNextPage: pageTwo && !variables.after, endCursor: pageTwo && !variables.after ? "cursor-2" : null } } } } } }
@@ -77,7 +81,7 @@ function fixture() {
     repository, enqueueUsers: ["owner"] }, client, source,
   () => { throw new Error("Publication is exercised separately") })
   return {
-    adapter, source, calls,
+    adapter, source, calls, graphqlQueries,
     review(patch: { head?: string; commit?: string; state?: string; author?: string; body?: string; prState?: string; paginate?: boolean }) {
       headSHA = patch.head ?? headSHA
       reviewRows = reviewRows.map((row) => ({ ...row, ...(patch.commit ? { commit: { oid: patch.commit } } : {}),
@@ -196,6 +200,30 @@ describe("GitHub observation and review feedback", () => {
     expect(comment.user.login).toBe("reviewer")
   })
 
+  it("passes comment rework directly to the task prompt without native review lookup", async () => {
+    const f = fixture()
+    f.reviews([])
+    f.comment(42, `/taskfeed rework\n\nReviewed commit: \`${sha}\`\n\nFix the regression without changing the interface.`)
+    const active = job(1, "review")
+    await f.adapter.observe([active], true)
+    const feedback = await f.adapter.feedback(active)
+    const lookups = f.graphqlQueries.filter((query) => query.includes("node(id:$id)")).length
+    const prompt = await f.adapter.requirements({ ...active, feedback })
+    expect(prompt).toContain("Fix the regression without changing the interface.")
+    expect(f.graphqlQueries.filter((query) => query.includes("node(id:$id)")).length).toBe(lookups)
+  })
+
+  it("retains inline review comments in native changes-requested feedback", async () => {
+    const f = fixture()
+    const active = job(1, "review")
+    await f.adapter.observe([active], true)
+    const feedback = await f.adapter.feedback(active)
+    const prompt = await f.adapter.requirements({ ...active, feedback })
+    expect(prompt).toContain("Improve the test")
+    expect(prompt).toContain("src/core/task.ts: Preserve the public interface.")
+    expect(f.graphqlQueries.some((query) => query.includes("node(id:$id)"))).toBe(true)
+  })
+
   it("ignores ordinary, quoted, fenced, unauthorized, and stale PR comments", async () => {
     const f = fixture()
     f.reviews([])
@@ -220,6 +248,24 @@ describe("GitHub observation and review feedback", () => {
     expect(observation.rejections).toContainEqual(expect.objectContaining({
       jobID: active.id, id: "pr-comment:56", message: expect.stringContaining("exact first line"),
     }))
+  })
+
+  it("ignores consumed rework and completion comments after the PR advances", async () => {
+    const f = fixture()
+    f.reviews([])
+    f.comment(91, `/taskfeed rework\n\nReviewed commit: \`${sha}\`\n\nFix the regression.`)
+    f.comment(92, `/taskfeed complete\n\nReviewed commit: \`${sha}\``)
+    const active = job(1, "review")
+    await f.adapter.observe([active], true)
+    const completion = await f.adapter.completion(active)
+    expect(completion?.id).toBe("pr-comment:92")
+    f.review({ head: oldSHA })
+    const advanced = { ...active, artifact: { ...active.artifact!, sha: oldSHA }, reviews: ["pr-comment:91"],
+      completionReceipts: [completion!] }
+    const observation = await f.adapter.observe([advanced], true)
+    expect(observation.rejections?.some((item) => item.id === "pr-comment:91" || item.id === "pr-comment:92")).toBe(false)
+    expect(await f.adapter.feedback(advanced)).toBeUndefined()
+    expect(await f.adapter.completion(advanced)).toBeUndefined()
   })
 
   it("binds completion to the reviewed SHA and uses GitHub's conditional synchronous merge request", async () => {

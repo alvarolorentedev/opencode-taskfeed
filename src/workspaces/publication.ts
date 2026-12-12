@@ -176,7 +176,7 @@ export class GitHubPublisher {
   private body(job: Job): string {
     const summary = redact(job.summary ?? "").slice(0, 8000).trim()
     return [
-      `Refs #${job.issue.number} (${job.issue.url})`, "", `Commit: \`${job.candidate}\``, "",
+      `Closes #${job.issue.number} (${job.issue.url})`, "", `Commit: \`${job.candidate}\``, "",
       ...summary.split(/\r?\n/u).filter(Boolean).map((line) => `    ${line}`), "",
       `<!-- taskfeed:publication:${job.id} -->`,
     ].join("\n")

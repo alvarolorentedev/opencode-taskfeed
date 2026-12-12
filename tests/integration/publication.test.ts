@@ -116,6 +116,24 @@ describe("GitHub publication", () => {
     expect(verified).toBe(2)
     expect(f.client.creates).toHaveLength(1)
     expect(f.client.creates[0]).not.toHaveProperty("draft")
+    expect(f.client.creates[0]?.body).toContain("Closes #1")
+    expect(f.client.creates[0]?.body).not.toContain("Refs #1")
+  })
+
+  it("reuses the existing PR when a pushed rework candidate was not yet saved as the artifact", async () => {
+    const f = await fixture()
+    const artifact = await f.publisher.publish(f.job, async () => {})
+    await writeFile(path.join(f.tree, "follow-up.txt"), "rework candidate\n")
+    await git(f.tree, "add", "follow-up.txt")
+    await git(f.tree, "commit", "-qm", "rework")
+    const candidate = await git(f.tree, "rev-parse", "HEAD")
+    await git(f.tree, "push", "-q", "origin", `${candidate}:refs/heads/${f.workspace.branch}`)
+    f.client.pulls[0]!.head.sha = candidate
+    const interrupted = JobRecord.parse({ ...f.job, revision: 2, updated: 2, artifact, candidate })
+    const recovered = await f.publisher.publish(interrupted, async () => {})
+    expect(recovered).toEqual({ ...artifact, sha: candidate })
+    expect(f.client.creates).toHaveLength(1)
+    expect(f.pushes).toHaveLength(1)
   })
 
   it("retries after push success and PR creation failure without another push", async () => {

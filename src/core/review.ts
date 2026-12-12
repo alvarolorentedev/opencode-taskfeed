@@ -9,7 +9,7 @@ export type PullObservation =
 
 export interface ReviewPolicy {
   enabled: boolean
-  attempts: number
+  publication: boolean
   conflictAgent?: string
 }
 
@@ -18,13 +18,13 @@ export function conflictPrompt(job: Job): string {
   const target = job.conflict?.targetSHA
   if (!workspace || !job.artifact || !target) throw new ActionError("Conflict resolution target commit is not recorded")
   return [
-    "Integrate the latest target branch into the assigned Taskfeed worktree.",
-    "Resolve merge conflicts while preserving both the existing implementation and relevant incoming changes.",
-    "Only make changes necessary to integrate the target branch and resolve conflicts.",
-    "Do not redesign, refactor or implement additional functionality.",
+    `Work in the assigned worktree on the implementation branch and integrate the recorded target commit with a normal Git merge: git merge ${target}.`,
+    "Resume a matching unfinished merge if one is in progress. If a resolution was already committed, validate that commit rather than repeating the merge.",
+    "Preserve the existing implementation and relevant incoming changes. Resolve only the conflicts needed to integrate the target commit.",
     "Run relevant validation for the affected files.",
     "Commit the merge resolution.",
-    "Do not push the branch or merge the pull request. Taskfeed handles publication.",
+    "Do not rebase, reset, discard unrelated work, force-push, push, or directly merge the GitHub pull request.",
+    "Do not make unrelated functional changes or refactor. Taskfeed handles publication and delivery.",
     "",
     `Issue: #${job.issue.number} — ${job.issue.title}`,
     `Pull request: #${job.artifact.number} (${job.artifact.url})`,
@@ -47,6 +47,7 @@ export async function reviewJob(job: Job, pull: PullObservation | undefined, opt
   save: (job: Job, patch: Partial<Job>) => Job | undefined
   wait: (job: Job, kind: "waiting" | "blocked" | "unknown", code: string, message: string) => void
   assertCurrent: (job: Job) => void
+  failure: (job: Job, error: ActionError, status: "ready" | "uncertain") => void
 }): Promise<void> {
   const { delivery } = options
   if (!options.policy().enabled) return
@@ -116,6 +117,7 @@ async function deliver(job: Job, pull: PullObservation | undefined, options: {
   save: (job: Job, patch: Partial<Job>) => Job | undefined
   wait: (job: Job, kind: "waiting" | "blocked" | "unknown", code: string, message: string) => void
   assertCurrent: (job: Job) => void
+  failure: (job: Job, error: ActionError, status: "ready" | "uncertain") => void
 }): Promise<void> {
   const pending = job.pendingDelivery
   if (!pending) return
@@ -145,10 +147,10 @@ async function deliver(job: Job, pull: PullObservation | undefined, options: {
   catch (error) {
     const retryable = error instanceof ActionError && error.retryable
     if (uncertain) {
-      mergeFailure(job, new ActionError(`The earlier merge request is still unresolved, and authorization could not be rechecked: ${options.report(error)}`, retryable,
-        error instanceof ActionError ? error.retryAt : undefined), "uncertain", options)
+      options.failure(job, new ActionError(`The earlier merge request is still unresolved, and authorization could not be rechecked: ${options.report(error)}`, retryable,
+        error instanceof ActionError ? error.retryAt : undefined), "uncertain")
     } else if (retryable) {
-      mergeFailure(job, error, "ready", options)
+      options.failure(job, error, "ready")
     } else {
       options.save(job, { pendingDelivery: undefined, completionAfter: options.clock(), retry: undefined,
         health: { kind: "waiting", code: "completion_rejected", message: options.report(error) } })
@@ -164,6 +166,10 @@ async function deliver(job: Job, pull: PullObservation | undefined, options: {
     }
     return
   }
+
+  // Keep the authorization receipt pending until both policies allow dispatch.
+  const policy = options.policy()
+  if (!policy.enabled || !policy.publication) return
 
   // Persist uncertainty before crossing the provider boundary. A restart or lost
   // response must observe the PR before deciding whether another request is safe.
@@ -184,25 +190,9 @@ async function deliver(job: Job, pull: PullObservation | undefined, options: {
     const message = uncertain
       ? `${result.message} An earlier merge request may have succeeded, so Taskfeed is preserving its outcome and will keep observing this PR.`
       : result.message
-    mergeFailure(job, new ActionError(message, uncertain || result.kind !== "rejected", result.kind === "deferred" || result.kind === "uncertain" ? result.retryAt : undefined),
-      keepUncertain ? "uncertain" : "ready", options)
+    options.failure(job, new ActionError(message, uncertain || result.kind !== "rejected", result.kind === "deferred" || result.kind === "uncertain" ? result.retryAt : undefined),
+      keepUncertain ? "uncertain" : "ready")
   }
-}
-
-function mergeFailure(job: Job, error: ActionError, status: "ready" | "uncertain", options: {
-  policy: () => ReviewPolicy
-  clock: () => number
-  save: (job: Job, patch: Partial<Job>) => Job | undefined
-}) {
-  const failures = (job.retry?.failures ?? 0) + 1
-  const retry = error.retryable && failures < options.policy().attempts
-  const message = retry ? error.message
-    : `${error.message} Automatic retries are exhausted. Inspect the PR merge state; if it is still open and unmerged, use /taskfeed retry to resume the authorized operation.`
-  options.save(job, {
-    pendingDelivery: job.pendingDelivery ? { ...job.pendingDelivery, status } : undefined,
-    health: { kind: retry ? "backoff" : "blocked", code: status === "uncertain" ? "merge_uncertain" : "merge_deferred", message },
-    retry: retry ? { failures, due: Math.max(error.retryAt ?? 0, options.clock() + Math.min(300_000, 5_000 * 2 ** Math.min(failures - 1, 6))) } : undefined,
-  })
 }
 
 function save(options: { save: (job: Job, patch: Partial<Job>) => Job | undefined }, job: Job, patch: Partial<Job>) {

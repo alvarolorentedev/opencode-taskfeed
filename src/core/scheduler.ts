@@ -90,13 +90,17 @@ export class Scheduler {
     return Math.max(until, this.options.clock() + Math.min(300_000, 5_000 * 2 ** Math.min(failures - 1, 6)))
   }
 
-  private failure(job: Job, error: unknown, patch: Partial<Job> = {}) {
+  private failure(job: Job, error: unknown, patch: Partial<Job> = {}, deliveryStatus?: "ready" | "uncertain") {
     const policy = this.options.policy()
     const failures = (job.retry?.failures ?? 0) + 1
     const retry = error instanceof ActionError && error.retryable && failures < policy.attempts
+    const message = this.options.report(error)
+    const healthMessage = !retry && deliveryStatus ? `${message} Automatic retries are exhausted. Inspect the PR merge state; if it is still open and unmerged, use /taskfeed retry to resume the authorized operation.` : message
+    const code = deliveryStatus ? `merge_${deliveryStatus === "ready" ? "deferred" : deliveryStatus}` : retry ? "retry_scheduled" : "action_failed"
     this.save(job, {
       ...patch,
-      health: { kind: retry ? "backoff" : "blocked", code: retry ? "retry_scheduled" : "action_failed", message: this.options.report(error) },
+      ...(deliveryStatus === undefined ? {} : { pendingDelivery: job.pendingDelivery ? { ...job.pendingDelivery, status: deliveryStatus } : undefined }),
+      health: { kind: retry ? "backoff" : "blocked", code, message: healthMessage },
       retry: retry ? { failures, due: this.backoff(failures, error.retryAt) } : undefined,
     })
   }
@@ -214,7 +218,8 @@ export class Scheduler {
       this.wait(job, "blocked", "pull_request_changed", "The associated pull request no longer matches its recorded branch and base")
       return
     }
-    if (job.artifact && pull?.kind === "open" && pull.sha && pull.sha !== job.artifact.sha) {
+    if (job.artifact && pull?.kind === "open" && pull.sha && pull.sha !== job.artifact.sha &&
+        !(job.phase === "publishing" && pull.sha === job.candidate)) {
       this.save(job, { pendingDelivery: undefined, completionAfter: this.options.clock(),
         health: { kind: "blocked", code: "pull_head_changed", message: `The associated PR now points to ${pull.sha}, while Taskfeed last published ${job.artifact.sha}. Review and publish the current revision, then post a fresh /taskfeed complete command.` }, retry: undefined })
       return
@@ -235,6 +240,7 @@ export class Scheduler {
           clock: this.options.clock, report: this.options.report, due: (current) => this.due(current),
           save: (current, patch) => this.save(current, patch), wait: (current, kind, code, message) => this.wait(current, kind, code, message),
           assertCurrent: (current) => store.assertCurrent(current),
+          failure: (current, error, status) => this.failure(current, error, {}, status),
         })
         return
       }
@@ -473,12 +479,6 @@ export class Scheduler {
     if (action === "retry" && job.phase === "review" && job.feedback && job.health?.code === "execution_failed" && !job.cancellation) {
       return Boolean(this.save(job, { phase: "queued", request: undefined, handle: undefined,
         health: undefined, retry: undefined, controls }))
-    }
-    if (action === "retry" && job.phase === "review" && job.pendingDelivery && job.health?.kind === "blocked" && !job.cancellation) {
-      return Boolean(this.save(job, { controls, health: undefined, retry: undefined }))
-    }
-    if (action === "retry" && job.phase === "review" && job.conflict && job.health?.kind === "blocked" && !job.cancellation) {
-      return Boolean(this.save(job, { controls, health: undefined, retry: undefined }))
     }
     if (action === "retry" && job.phase === "review" && !job.pendingDelivery &&
         ["merge_rejected", "completion_stale", "pull_head_changed", "completion_rejected"].includes(job.health?.code ?? "")) {

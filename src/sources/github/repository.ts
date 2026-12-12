@@ -225,7 +225,7 @@ export class GitHubRepository implements TaskSource, Delivery {
     if (job.issue.repository !== this.repository) throw new ActionError("Issue repository changed")
     try {
       const context = await this.source.loadContext({ ...job.issue, updatedAt: "", labels: [] })
-      const feedback = job.feedback && await this.reviewText(job.feedback)
+      const feedback = job.feedback && (job.feedback.source === "comment" ? job.feedback.text : await this.reviewText(job.feedback))
       return taskPrompt({ ...context, enqueuedBy: job.authorization.actor, enqueuedAt: job.authorization.at }, { feedback })
     } catch (error) { throw githubFailure(error) }
   }
@@ -243,8 +243,6 @@ export class GitHubRepository implements TaskSource, Delivery {
   }
 
   private async controls(tracked: ReadonlyMap<number, Job>): Promise<Observation["controls"]> {
-    this.prFeedback.clear()
-    this.prCompletions.clear()
     this.prRejections = []
     for (const [id, comment] of this.prComments) {
       if (Date.parse(comment.created_at) < Date.now() - CommandAge) this.prComments.delete(id)
@@ -269,7 +267,7 @@ export class GitHubRepository implements TaskSource, Delivery {
       const job = isPR ? prJob : isIssue ? issueJob : undefined
       const receipt = `comment:${row.id}`
       const prReceipt = `pr-comment:${row.id}`
-      const parsedRow = action ? parsePRCommand(row.body) : {}
+      const parsedRow = action === "retry" || action === "cancel" ? parsePRCommand(row.body) : {}
       const legacyControl = Boolean(issueCommand && isIssue && !issueJob!.controls.includes(receipt) && row.user && enqueueUsers.has(row.user.login.toLowerCase()))
       const prControlIntent = Boolean(action && isPR && (action === "retry" || action === "cancel") &&
         !job?.controls.includes(receipt) && row.user && reviewers.has(row.user.login.toLowerCase()))
@@ -328,10 +326,12 @@ export class GitHubRepository implements TaskSource, Delivery {
     for (const comment of this.prComments.values()) {
       const number = Number(comment.issue_url.split("/").at(-1))
       const job = byNumber.get(number)
-      if (!job || !job.artifact || !comment.user || !reviewers.has(comment.user.login.toLowerCase()) ||
+      if (!job) continue
+      const id = `pr-comment:${comment.id}`
+      if (job.reviews.includes(id) || job.completionReceipts?.some((receipt) => receipt.id === id)) continue
+      if (!job.artifact || !comment.user || !reviewers.has(comment.user.login.toLowerCase()) ||
           comment.issue_url.toLowerCase() !== `https://api.github.com/repos/${this.repository}/issues/${number}`.toLowerCase()) continue
       const parsed = parsePRCommand(comment.body)
-      const id = `pr-comment:${comment.id}`
       if (parsed.error) {
         this.reject(job, id, parsed.error)
         continue
@@ -347,16 +347,14 @@ export class GitHubRepository implements TaskSource, Delivery {
       if (command.action === "rework") {
         const value: Feedback = { id, source: "comment", sha: command.sha, text: command.text,
           actor: comment.user.login, at: Date.parse(comment.created_at) }
-        if (!job.reviews.includes(id)) this.prFeedback.set(job.id, [...(this.prFeedback.get(job.id) ?? []), value])
+        this.prFeedback.set(job.id, [...(this.prFeedback.get(job.id) ?? []), value])
       } else {
         if (comment.created_at && job.completionAfter !== undefined && Date.parse(comment.created_at) <= job.completionAfter) {
           this.reject(job, id, "This completion command was posted while rework was underway or before the latest reviewed revision returned to Review. Post a fresh `/taskfeed complete` command now.")
           continue
         }
         const value = CompletionReceipt.parse({ id, sha: command.sha, actor: comment.user.login, at: Date.parse(comment.created_at) })
-        if (!job.completionReceipts?.some((receipt) => receipt.id === id)) {
-          this.prCompletions.set(job.id, [...(this.prCompletions.get(job.id) ?? []), value])
-        }
+        this.prCompletions.set(job.id, [...(this.prCompletions.get(job.id) ?? []), value])
       }
     }
   }

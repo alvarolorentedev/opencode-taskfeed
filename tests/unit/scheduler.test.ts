@@ -5,6 +5,7 @@ import { tmpdir } from "node:os"
 import path from "node:path"
 import { change, createJob, type Artifact, type CompletionReceipt, type Job } from "../../src/core/job.js"
 import { Scheduler, ActionError, type ExecutionStatus, type Observation, type SchedulePolicy } from "../../src/core/scheduler.js"
+import { conflictPrompt } from "../../src/core/review.js"
 import { ProjectDatabase } from "../../src/storage/database.js"
 
 const sha = "a".repeat(40)
@@ -94,7 +95,8 @@ function fixture(database?: ProjectDatabase) {
         publishCount++
         await verify()
         if (publishFails > 0) { publishFails--; throw new ActionError("GitHub PR creation failed", publishRetryable) }
-        return { ...artifact, sha: job.candidate ?? sha }
+        return { ...artifact, ...(job.artifact ? { number: job.artifact.number, url: job.artifact.url,
+          branch: job.artifact.branch, base: job.artifact.base } : {}), sha: job.candidate ?? sha }
       },
       feedback: async (job) => {
         feedbackCount++
@@ -233,6 +235,44 @@ describe("portable scheduling", () => {
       health: { kind: "waiting", code: "uncommitted_work" } })
     expect(f.job().summary).toContain("it was not included in the committed candidate")
     expect(f.admitted()).toBe(1)
+  })
+
+  it("reconciles an interrupted rework publication when the PR head is the recorded candidate", async () => {
+    const f = fixture()
+    const publishing = f.seedPublishing("remote-head-recovery", 2)
+    const recovered = () => f.db.get("remote-head-recovery")!
+    const previousArtifact = { ...artifact, branch: "task/2" }
+    const interrupted = change(publishing, f.now() + 1, {
+      artifact: previousArtifact, candidate: nextSha,
+      completionReceipts: [{ id: "old-completion", sha, actor: "reviewer", at: 1 }],
+    })
+    expect(f.db.save(publishing, interrupted)).toBe(true)
+    f.candidate({ sha: nextSha, unchanged: false, dirty: false })
+    f.pull({ kind: "open", sha: nextSha })
+    await f.tick()
+    expect(recovered()).toMatchObject({ phase: "review", candidate: nextSha, artifact: { sha: nextSha, branch: "task/2" } })
+    expect(f.published()).toBe(1)
+    expect(f.admitted()).toBe(0)
+    expect(f.merges()).toBe(0)
+    f.complete("fresh-completion", nextSha)
+    await f.tick()
+    expect(recovered().completionReceipts?.map((receipt) => receipt.id)).toEqual(["old-completion", "fresh-completion"])
+    expect(f.merges()).toBe(1)
+  })
+
+  it("keeps an unexpected publishing PR head distinguishable from the recorded candidate", async () => {
+    const f = fixture()
+    const publishing = f.seedPublishing("unexpected-remote-head", 2)
+    const interrupted = change(publishing, f.now() + 1, {
+      artifact: { ...artifact, branch: "task/2" }, candidate: nextSha,
+    })
+    expect(f.db.save(publishing, interrupted)).toBe(true)
+    f.pull({ kind: "open", sha: "d".repeat(40) })
+    await f.tick()
+    expect(f.db.get("unexpected-remote-head")).toMatchObject({
+      phase: "publishing", health: { kind: "blocked", code: "pull_head_changed" },
+    })
+    expect(f.published()).toBe(0)
   })
 
   it("keeps completed uncommitted work in publishing until Git has a committed candidate", async () => {
@@ -441,6 +481,36 @@ describe("portable scheduling", () => {
     expect(f.merges()).toBe(0)
   })
 
+  it("keeps a completion receipt pending while publication is disabled", async () => {
+    const f = fixture()
+    await f.tick()
+    f.status({ kind: "success" })
+    await f.tick()
+    f.complete()
+    f.policy.publication = false
+    await f.tick()
+    expect(f.merges()).toBe(0)
+    expect(f.job()).toMatchObject({ pendingDelivery: { status: "ready" }, completionReceipts: [{ id: "pr-comment:complete-1" }] })
+    f.policy.publication = true
+    await f.tick()
+    expect(f.merges()).toBe(1)
+  })
+
+  it("keeps completion authorization available while scheduling is disabled", async () => {
+    const f = fixture()
+    await f.tick()
+    f.status({ kind: "success" })
+    await f.tick()
+    f.complete()
+    f.policy.enabled = false
+    await f.tick()
+    expect(f.merges()).toBe(0)
+    expect(f.job().pendingDelivery).toBeUndefined()
+    f.policy.enabled = true
+    await f.tick()
+    expect(f.merges()).toBe(1)
+  })
+
   it("allows explicit retry of a consumed feedback receipt after exhaustion", async () => {
     const f = fixture()
     await f.tick()
@@ -496,6 +566,29 @@ describe("portable scheduling", () => {
     expect(f.job().completionReceipts).toHaveLength(1)
     expect(f.admitted()).toBe(1)
     expect(f.job().health?.message).toContain("use /taskfeed retry")
+    expect(f.scheduler().control(f.job(), "retry")).toBe(true)
+    f.mergeResult({ kind: "merged" })
+    await f.tick()
+    expect(f.merges()).toBe(3)
+    expect(f.job()).toMatchObject({ pendingDelivery: { status: "accepted" } })
+  })
+
+  it("keeps the existing retry budget, backoff and GitHub cooldown for delivery failures", async () => {
+    const f = fixture()
+    f.policy.attempts = 3
+    await f.tick()
+    f.status({ kind: "success" })
+    await f.tick()
+    f.complete()
+    f.mergeResult({ kind: "deferred", message: "GitHub rate limit", retryAt: 90_000 })
+    await f.tick()
+    expect(f.job()).toMatchObject({ pendingDelivery: { status: "ready" }, retry: { failures: 1, due: 90_000 } })
+    f.mergeResult({ kind: "merged" })
+    await f.tick()
+    expect(f.merges()).toBe(1)
+    for (let attempt = 0; attempt < 5; attempt++) await f.tick()
+    expect(f.merges()).toBe(2)
+    expect(f.job()).toMatchObject({ pendingDelivery: { status: "accepted" } })
   })
 
   it("surfaces reviewer command rejections without clearing an existing blocker", async () => {
@@ -539,6 +632,8 @@ describe("portable scheduling", () => {
     f.complete()
     f.mergeResult({ kind: "uncertain", message: "Merge response was lost" })
     await f.tick()
+    f.policy.enabled = false
+    f.policy.publication = false
     f.pull({ kind: "merged", sha: nextSha })
     await f.tick()
     expect(f.job()).toMatchObject({ phase: "done", outcome: "merged", mergeCommit: nextSha })
@@ -572,6 +667,28 @@ describe("portable scheduling", () => {
     expect(f.merges()).toBe(before)
   })
 
+  it("tells the conflict agent to merge the pinned target and preserve the assigned work", () => {
+    const f = fixture()
+    const publishing = f.seedPublishing("conflict-prompt", 1)
+    const completion: CompletionReceipt = { id: "completion", sha, actor: "reviewer", at: 1 }
+    const promptJob = change(publishing, f.now() + 1, {
+      artifact: { ...artifact, number: 1, url: "https://example.test/review/1" },
+      completionReceipts: [completion],
+      conflict: { completionID: completion.id, agent: "build", targetSHA: nextSha },
+    })
+    const prompt = conflictPrompt(promptJob)
+    expect(prompt).toContain("assigned worktree on the implementation branch")
+    expect(prompt).toContain(`normal Git merge: git merge ${nextSha}`)
+    expect(prompt).toContain("Resume a matching unfinished merge")
+    expect(prompt).toContain("If a resolution was already committed")
+    expect(prompt).toContain("Preserve the existing implementation and relevant incoming changes")
+    expect(prompt).toContain("Run relevant validation")
+    expect(prompt).toContain("Commit the merge resolution")
+    expect(prompt).toContain("Do not rebase, reset, discard unrelated work, force-push, push")
+    expect(prompt).toContain("directly merge the GitHub pull request")
+    expect(prompt).toContain("Do not make unrelated functional changes or refactor")
+  })
+
   it("allows ordinary rework after exhausted conflict work only when the worktree is safe", async () => {
     const f = fixture()
     await f.tick()
@@ -592,6 +709,30 @@ describe("portable scheduling", () => {
     await f.tick()
     expect(f.job()).toMatchObject({ phase: "queued", feedback: { id: "ordinary-after-conflict" } })
     expect(f.job().conflict).toBeUndefined()
+  })
+
+  it("retries the existing conflict intent through the general review retry path", async () => {
+    const f = fixture()
+    await f.tick()
+    f.status({ kind: "success" })
+    await f.tick()
+    f.complete()
+    f.mergeResult({ kind: "conflict", message: "Target branch conflicts" })
+    await f.tick()
+    await f.tick()
+    await f.tick()
+    f.status({ kind: "failure", message: "Conflict resolution failed", retryable: true })
+    await f.tick()
+    await f.tick()
+    f.status({ kind: "failure", message: "Conflict resolution failed again", retryable: true })
+    await f.tick()
+    expect(f.job()).toMatchObject({ phase: "review", health: { code: "conflict_failed" }, conflict: { agent: "build" } })
+    expect(f.scheduler().control(f.job(), "retry")).toBe(true)
+    expect(f.job()).toMatchObject({ phase: "review", conflict: { agent: "build" } })
+    expect(f.job().health).toBeUndefined()
+    await f.tick()
+    await f.tick()
+    expect(f.job()).toMatchObject({ phase: "executing", conflict: { agent: "build", targetSHA: "d".repeat(40) } })
   })
 
   it("allows authorized rework when the original issue is closed and its PR is open", async () => {
