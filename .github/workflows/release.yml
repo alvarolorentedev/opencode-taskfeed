@@ -1,23 +1,50 @@
-name: Release
+name: Release candidate
 
 on:
   push:
-    tags:
-      - "v*"
+    branches: [main]
+    paths:
+      - "src/**"
+      - "scripts/**"
+      - "package.json"
+      - "bun.lock"
+      - "tsconfig.json"
+      - "vite.gui.config.ts"
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: SemVer bump for the candidate
+        type: choice
+        options: [patch, minor, major]
+        default: patch
+      version:
+        description: Exact version for recovery (must be known or newer than every published version)
+        required: false
+        type: string
 
 permissions:
   contents: write
   id-token: write
 
 concurrency:
-  group: release-${{ github.ref }}
+  group: npm-release
   cancel-in-progress: false
 
 jobs:
-  publish:
+  release:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - name: Use the newest main commit
+        run: |
+          set -euo pipefail
+          git fetch --tags origin main
+          git checkout --detach origin/main
+          echo "SOURCE_SHA=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
+          echo "Release source: $(git rev-parse HEAD) $(git log -1 --format=%s)"
 
       - uses: oven-sh/setup-bun@v2
         with:
@@ -29,53 +56,144 @@ jobs:
           registry-url: https://registry.npmjs.org
           package-manager-cache: false
 
-      - name: Ensure npm supports trusted publishing
+      - name: Ensure npm supports trusted publishing and OIDC dist-tags
         run: |
           npm install -g npm@latest
           node --version
           npm --version
 
+      # A queued run releases the newest main commit, so a later merge is never
+      # lost when an earlier run is replaced in the concurrency queue.
+      - name: Decide whether the newest main commit has unreleased package changes
+        id: gate
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "release=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          last="$(git describe --tags --abbrev=0 --match 'v*' HEAD 2>/dev/null || true)"
+          if [ -n "$last" ]; then
+            paths="$(git diff --name-only "$last"..HEAD)"
+          else
+            paths="$(git ls-files)"
+          fi
+          printf '%s\n' "$paths" | bun run scripts/release.ts changed >> "$GITHUB_OUTPUT"
+
       - name: Install
+        if: steps.gate.outputs.release == 'true'
         run: bun install --frozen-lockfile
 
-      - name: Validate tag, package version and runtime version
-        id: release
-        run: bun run scripts/release.ts info "$GITHUB_REF_NAME" >> "$GITHUB_OUTPUT"
+      - name: Allocate the next candidate version
+        id: candidate
+        if: steps.gate.outputs.release == 'true'
+        env:
+          BUMP: ${{ inputs.bump || 'patch' }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          args=(candidate --bump "$BUMP")
+          if [ -n "$VERSION" ]; then args+=(--version "$VERSION"); fi
+          bun run scripts/release.ts "${args[@]}" | tee -a "$GITHUB_OUTPUT"
+
+      - name: Verify the lockfile still matches after version allocation
+        if: steps.gate.outputs.release == 'true'
+        run: bun install --frozen-lockfile
 
       - name: Typecheck
+        if: steps.gate.outputs.release == 'true'
         run: bun run typecheck
 
       - name: Tests
+        if: steps.gate.outputs.release == 'true'
         run: bun run test
 
       - name: Build package
+        if: steps.gate.outputs.release == 'true'
         run: bun run build
 
-      - name: Verify packed install
+      - name: Pack the verified artifact once
+        id: pack
+        if: steps.gate.outputs.release == 'true'
+        run: |
+          set -euo pipefail
+          npm pack --json --ignore-scripts > pack.json
+          node -e '
+            const [pack] = JSON.parse(require("fs").readFileSync("pack.json", "utf8"));
+            console.log(`tarball=${pack.filename}`);
+            console.log(`integrity=${pack.integrity}`);
+          ' >> "$GITHUB_OUTPUT"
+          rm pack.json
+
+      - name: Verify the exact packed install
+        if: steps.gate.outputs.release == 'true'
+        env:
+          TASKFEED_PACK_TARBALL: ${{ steps.pack.outputs.tarball }}
         run: bun run verify:pack
 
       # No NODE_AUTH_TOKEN. npm exchanges the GitHub OIDC token for a
       # short-lived publish credential using the package's trusted publisher.
-      # Prereleases use the next dist-tag and never move latest.
-      - name: Publish to npm with trusted publishing
-        run: bun run release:publish
-
-      - name: Create GitHub release
+      # Candidates always use the next dist-tag and never move latest.
+      - name: Publish the verified tarball to next
+        id: publish
+        if: steps.gate.outputs.release == 'true'
         run: |
           set -euo pipefail
-          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
-            echo "GitHub release $GITHUB_REF_NAME already exists."
-            exit 0
-          fi
-          NOTES="docs/releases/${GITHUB_REF_NAME}.md"
-          ARGS=(--verify-tag)
-          if [ "${{ steps.release.outputs.prerelease }}" = "true" ]; then
-            ARGS+=(--prerelease)
-          fi
-          if [ -f "$NOTES" ]; then
-            gh release create "$GITHUB_REF_NAME" --notes-file "$NOTES" "${ARGS[@]}"
+          bun run scripts/release.ts publish "${{ steps.pack.outputs.tarball }}" \
+            --integrity "${{ steps.pack.outputs.integrity }}" \
+            --sha "$SOURCE_SHA" | tee -a "$GITHUB_OUTPUT"
+
+      - name: Record the immutable release tag
+        if: steps.gate.outputs.release == 'true'
+        run: |
+          set -euo pipefail
+          tag="v${{ steps.candidate.outputs.version }}"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if git rev-parse -q --verify "refs/tags/$tag" >/dev/null; then
+            existing="$(git rev-list -n1 "$tag")"
+            if [ "$existing" != "$SOURCE_SHA" ]; then
+              echo "Tag $tag points at $existing, not $SOURCE_SHA. Refusing to move it."
+              exit 1
+            fi
+            echo "Tag $tag already records $SOURCE_SHA."
           else
-            gh release create "$GITHUB_REF_NAME" --generate-notes "${ARGS[@]}"
+            git tag -a "$tag" \
+              -m "Release ${{ steps.candidate.outputs.version }}" \
+              -m "source: $SOURCE_SHA" \
+              -m "integrity: ${{ steps.publish.outputs.integrity }}" \
+              "$SOURCE_SHA"
           fi
+          # A retry may find the local tag but not the remote one. Never force.
+          git push origin "refs/tags/$tag"
+
+      - name: Create the GitHub prerelease and release manifest
+        if: steps.gate.outputs.release == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.candidate.outputs.version }}
+          INTEGRITY: ${{ steps.publish.outputs.integrity }}
+        run: |
+          set -euo pipefail
+          tag="v$VERSION"
+          dir="$(mktemp -d)"
+          printf '{"version":"%s","sha":"%s","integrity":"%s"}\n' "$VERSION" "$SOURCE_SHA" "$INTEGRITY" \
+            > "$dir/release-manifest.json"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "GitHub release $tag already exists; preserving its notes and assets."
+            mkdir -p "$dir/existing"
+            if gh release download "$tag" --pattern release-manifest.json --dir "$dir/existing" 2>/dev/null; then
+              bun run scripts/release.ts verify-manifest "$dir/existing/release-manifest.json" \
+                --version "$VERSION" --sha "$SOURCE_SHA" --integrity "$INTEGRITY"
+            else
+              gh release upload "$tag" "$dir/release-manifest.json"
+            fi
+          else
+            notes="docs/releases/$tag.md"
+            if [ -f "$notes" ]; then
+              gh release create "$tag" --verify-tag --prerelease --title "$tag" --notes-file "$notes"
+            else
+              gh release create "$tag" --verify-tag --prerelease --title "$tag" --generate-notes
+            fi
+            gh release upload "$tag" "$dir/release-manifest.json"
+          fi

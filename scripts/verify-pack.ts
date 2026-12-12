@@ -184,14 +184,21 @@ try {
   const packDir = path.join(staging, "pack")
   mkdirSync(packDir, { recursive: true })
   const npm = commandExists("npm") ? "npm" : undefined
-  if (npm) {
-    run(npm, ["pack", "--pack-destination", packDir, "--ignore-scripts"], root)
+  const provided = process.env.TASKFEED_PACK_TARBALL
+  let tarball: string
+  if (provided) {
+    tarball = path.resolve(process.cwd(), provided)
+    assert.ok(existsSync(tarball), `TASKFEED_PACK_TARBALL does not exist: ${tarball}`)
   } else {
-    run(bun, ["pm", "pack", "--destination", packDir, "--ignore-scripts", "--quiet"], root)
+    if (npm) {
+      run(npm, ["pack", "--pack-destination", packDir, "--ignore-scripts"], root)
+    } else {
+      run(bun, ["pm", "pack", "--destination", packDir, "--ignore-scripts", "--quiet"], root)
+    }
+    const tarballs = readdirSync(packDir).filter((name) => name.endsWith(".tgz") && !name.startsWith("._"))
+    assert.equal(tarballs.length, 1, "expected exactly one packed tarball")
+    tarball = path.join(packDir, tarballs[0]!)
   }
-  const tarballs = readdirSync(packDir).filter((name) => name.endsWith(".tgz") && !name.startsWith("._"))
-  assert.equal(tarballs.length, 1, "expected exactly one packed tarball")
-  const tarball = path.join(packDir, tarballs[0]!)
 
   const entries = run("tar", ["-tzf", tarball], staging).split("\n").filter(Boolean)
   const forbidden = [
