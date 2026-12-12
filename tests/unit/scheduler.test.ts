@@ -28,9 +28,13 @@ function fixture(database?: ProjectDatabase) {
   let status: ExecutionStatus = { kind: "active" }
   let publishFails = 0
   let publishCount = 0
+  let publishRetryable = false
   let candidateResult = { sha, unchanged: false, dirty: false }
   let candidateError: Error | undefined
+  let candidateCount = 0
+  let candidateCapacity: number | undefined
   let dependencyWait: string | undefined
+  let issueState: "open" | "closed" = "open"
   let observedPull: Observation["pulls"] extends ReadonlyMap<string, infer Pull> ? Pull : never = { kind: "open" }
   let authorized = true
   const feedback: string[] = []
@@ -39,7 +43,7 @@ function fixture(database?: ProjectDatabase) {
   const createScheduler = () => new Scheduler({
     store: db, project: "p", id: () => "job", clock: () => now, policy: () => policy, report: (error) => String(error),
     source: {
-      observe: async (jobs) => ({ ready: jobs.length ? [] : [intake], issues: new Map([[intake.issue.key, "open"]]),
+      observe: async (jobs) => ({ ready: jobs.length ? [] : [intake], issues: new Map([[intake.issue.key, issueState]]),
         pulls: new Map(jobs.filter((job) => job.artifact).map((job) => [job.id, observedPull])),
         waiting: new Map(dependencyWait ? [[intake.issue.key, dependencyWait]] : []), controls: [] }),
       authorize: async (candidate) => ({ ...candidate, authorization: { ...candidate.authorization, actor: "authorized-maintainer" } }),
@@ -48,7 +52,12 @@ function fixture(database?: ProjectDatabase) {
     workspace: {
       prepare: async () => ({ directory: "/isolated", branch: artifact.branch, baseBranch: artifact.base,
         baseSHA: "b".repeat(40), strategy: "test", createdAt: 0 }),
-      candidate: async () => { if (candidateError) throw candidateError; return candidateResult },
+      candidate: async () => {
+        candidateCount++
+        candidateCapacity = db.capacity().used
+        if (candidateError) throw candidateError
+        return candidateResult
+      },
     },
     execution: () => ({
       requestID: (job) => `start-${job.attempt}`,
@@ -65,7 +74,7 @@ function fixture(database?: ProjectDatabase) {
       publish: async (job, verify) => {
         publishCount++
         await verify()
-        if (publishFails > 0) { publishFails--; throw new ActionError("GitHub PR creation failed") }
+        if (publishFails > 0) { publishFails--; throw new ActionError("GitHub PR creation failed", publishRetryable) }
         return { ...artifact, sha: job.candidate ?? sha }
       },
       feedback: async (job) => {
@@ -83,15 +92,19 @@ function fixture(database?: ProjectDatabase) {
     status: (value: ExecutionStatus) => { status = value },
     feedback: (id: string) => { feedback.push(id) },
     authorize: (value: boolean) => { authorized = value },
-    failPublication: (times = 1) => { publishFails = times },
+    failPublication: (times = 1, retryable = false) => { publishFails = times; publishRetryable = retryable },
     candidate: (value: typeof candidateResult) => { candidateResult = value; candidateError = undefined },
     candidateFails: (error: Error) => { candidateError = error },
+    publication: (value: boolean) => { policy.publication = value },
+    issue: (value: "open" | "closed") => { issueState = value },
     pull: (value: typeof observedPull) => { observedPull = value },
     waitForDependency: (message: string) => { dependencyWait = message },
     admissionFails: (error: Error) => { admissionError = error },
     admitted: () => admitCount,
     authorizedCount: () => authorizeCount,
     published: () => publishCount,
+    candidateInspections: () => candidateCount,
+    capacityAtCandidate: () => candidateCapacity,
     scheduler: () => scheduler,
     now: () => now,
   }
@@ -115,6 +128,40 @@ describe("portable scheduling", () => {
     expect(f.published()).toBe(1)
   })
 
+  it("releases execution capacity before inspecting the publication candidate", async () => {
+    const f = fixture()
+    await f.tick()
+    f.status({ kind: "success", summary: "Done" })
+    await f.tick()
+    expect(f.capacityAtCandidate()).toBe(0)
+    expect(f.job()).toMatchObject({ phase: "review", reserved: false })
+  })
+
+  it("retries candidate inspection without restarting completed execution", async () => {
+    const f = fixture()
+    await f.tick()
+    f.status({ kind: "success" })
+    f.candidateFails(new Error("Git inspection failed"))
+    await f.tick()
+    expect(f.job()).toMatchObject({ phase: "publishing", reserved: false, health: { code: "action_failed" } })
+    expect(f.admitted()).toBe(1)
+    expect(f.scheduler().control(f.job(), "retry")).toBe(true)
+    f.candidate({ sha, unchanged: false, dirty: false })
+    await f.tick()
+    expect(f.job()).toMatchObject({ phase: "review", artifact: { sha } })
+    expect(f.admitted()).toBe(1)
+  })
+
+  it("completes publication-disabled work locally without inspecting Git", async () => {
+    const f = fixture()
+    f.publication(false)
+    await f.tick()
+    f.status({ kind: "success", summary: "Local implementation" })
+    await f.tick()
+    expect(f.job()).toMatchObject({ phase: "done", outcome: "local", reserved: false })
+    expect(f.candidateInspections()).toBe(0)
+  })
+
   it("completes successful execution with no committed changes", async () => {
     const f = fixture()
     await f.tick()
@@ -134,7 +181,7 @@ describe("portable scheduling", () => {
     await f.tick()
     expect(f.job()).toMatchObject({ phase: "review", candidate: sha, artifact: { sha },
       health: { kind: "waiting", code: "uncommitted_work" } })
-    expect(f.job().summary).toContain("only committed changes are published")
+    expect(f.job().summary).toContain("it was not included in the committed candidate")
     expect(f.admitted()).toBe(1)
   })
 
@@ -147,6 +194,24 @@ describe("portable scheduling", () => {
     expect(f.job()).toMatchObject({ phase: "publishing", health: { kind: "waiting", code: "uncommitted_work" } })
     expect(f.published()).toBe(0)
     expect(f.admitted()).toBe(1)
+  })
+
+  it("returns clean unchanged rework directly to Review without republishing", async () => {
+    const f = fixture()
+    await f.tick()
+    f.status({ kind: "success" })
+    await f.tick()
+    expect(f.published()).toBe(1)
+    f.feedback("review-1")
+    await f.tick()
+    await f.tick()
+    expect(f.job().phase).toBe("executing")
+    f.status({ kind: "success", summary: "No additional changes" })
+    f.candidate({ sha: "b".repeat(40), unchanged: true, dirty: false })
+    await f.tick()
+    expect(f.job()).toMatchObject({ phase: "review", artifact, summary: "No additional changes" })
+    expect(f.published()).toBe(1)
+    expect(f.admitted()).toBe(2)
   })
 
   it("retries publication without repeating successful execution, including after restart", async () => {
@@ -162,6 +227,23 @@ describe("portable scheduling", () => {
     expect(f.job()).toMatchObject({ phase: "review", candidate: sha, artifact: { sha } })
     expect(f.admitted()).toBe(1)
     expect(f.published()).toBe(2)
+  })
+
+  it("exhausts transient publication retries without another execution or duplicate notes", async () => {
+    const f = fixture()
+    await f.tick()
+    f.status({ kind: "success", summary: "Done" })
+    f.candidate({ sha, unchanged: false, dirty: true })
+    f.failPublication(2, true)
+    await f.tick()
+    expect(f.job()).toMatchObject({ phase: "publishing", candidate: sha, health: { kind: "backoff" } })
+    await f.tick()
+    expect(f.job()).toMatchObject({ phase: "publishing", candidate: sha, health: { kind: "blocked", code: "action_failed" } })
+    await f.tick()
+    expect(f.published()).toBe(2)
+    expect(f.admitted()).toBe(1)
+    expect(f.job().summary?.split("Execution completed with uncommitted work")).toHaveLength(2)
+    expect(f.job().candidate).toBe(sha)
   })
 
   it("migrates a blocked publication in place and resumes its existing commit without execution", async () => {
@@ -182,6 +264,37 @@ describe("portable scheduling", () => {
       health: { kind: "blocked", code: "action_failed", message: "Legacy scanner blocked this committed candidate" },
       retry: { failures: 2, due: 99_999 } })
     expect(old.save(executing, blocked)).toBe(true)
+
+    const legacy = [
+      { id: "legacy-feedback", phase: "review" as const, code: "feedback_limit", number: 2 },
+      { id: "legacy-merge", phase: "review" as const, code: "merge_unconfirmed", number: 3 },
+      { id: "legacy-candidate", phase: "review" as const, code: "candidate_changed", number: 4 },
+      { id: "legacy-queued", phase: "queued" as const, code: "action_failed", number: 5 },
+      { id: "cancelled-publishing", phase: "publishing" as const, code: "action_failed", number: 6, cancellation: true },
+    ]
+    for (const item of legacy) {
+      const base = createJob({ ...intake, issue: { ...intake.issue, key: `external:issue-${item.number}`, number: item.number } },
+        { id: item.id, project: "p", now: 1, selection: { type: "agent", name: "build" }, publication: true })
+      expect(old.insert(base)).toBe(true)
+      const health = { kind: "blocked" as const, code: item.code, message: "Legacy blocker" }
+      const retry = { failures: 2, due: 99_999 }
+      let record: Job
+      if (item.phase === "review") {
+        record = change(base, 2, { phase: "review", artifact: { ...artifact, number: item.number }, health, retry })
+      } else if (item.phase === "queued") {
+        record = change(base, 2, { health, retry })
+      } else {
+        const running = change(base, 2, { phase: "executing", attempt: 1, started: 2,
+          workspace: { directory: `/legacy/${item.number}`, branch: `task/${item.number}`, baseBranch: "main",
+            baseSHA: "b".repeat(40), strategy: "git", createdAt: 1 },
+          request: { id: `request-${item.number}`, prompt: "preserve", dispatched: true }, handle: { sessionID: `session-${item.number}` } })
+        record = change(running, 3, { phase: "publishing", candidate: sha, cancellation: item.cancellation, health, retry })
+        expect(old.save(base, running, 1)).toBe(true)
+        expect(old.save(running, record)).toBe(true)
+        continue
+      }
+      expect(old.save(base, record)).toBe(true)
+    }
     old.close(true)
 
     const raw = new DatabaseSync(filename)
@@ -201,11 +314,63 @@ describe("portable scheduling", () => {
     expect(migrated).toMatchObject({ phase: "publishing", attempt: 1, candidate: sha, workspace: { branch: artifact.branch } })
     expect(migrated.health).toBeUndefined()
     expect(migrated.retry).toBeUndefined()
+    for (const item of legacy) {
+      const record = current.get(item.id)!
+      expect(record.id).toBe(item.id)
+      expect(record.phase).toBe(item.phase)
+      if (item.cancellation) {
+        expect(record).toMatchObject({ cancellation: true, health: { code: "action_failed" }, retry: { failures: 2 } })
+      } else {
+        expect(record.health).toBeUndefined()
+        expect(record.retry).toBeUndefined()
+      }
+      if (item.phase === "review") expect(record.artifact?.number).toBe(item.number)
+      if (item.phase === "publishing") expect(record).toMatchObject({ candidate: sha, workspace: { branch: `task/${item.number}` },
+        request: { id: `request-${item.number}` }, handle: { sessionID: `session-${item.number}` } })
+    }
     const f = fixture(current)
     await f.tick()
     expect(f.job()).toMatchObject({ phase: "review", candidate: sha, artifact: { sha } })
     expect(f.admitted()).toBe(0)
     expect(f.published()).toBe(1)
+  })
+
+  it("accepts a distinct authorized review after rework retries are exhausted", async () => {
+    const f = fixture()
+    await f.tick()
+    f.status({ kind: "success" })
+    await f.tick()
+    f.feedback("review-1")
+    await f.tick()
+    await f.tick()
+    f.status({ kind: "failure", message: "first retry", retryable: true })
+    await f.tick()
+    await f.tick()
+    f.status({ kind: "failure", message: "second retry", retryable: true })
+    await f.tick()
+    expect(f.job()).toMatchObject({ phase: "review", health: { kind: "blocked", code: "execution_failed" } })
+    f.feedback("review-2")
+    await f.tick()
+    expect(f.job()).toMatchObject({ phase: "queued", feedback: { id: "review-2" } })
+    expect(f.job().health).toBeUndefined()
+    expect(f.job().retry).toBeUndefined()
+    await f.tick()
+    expect(f.job()).toMatchObject({ phase: "executing", feedback: { id: "review-2" } })
+    expect(f.admitted()).toBe(4)
+  })
+
+  it("allows authorized rework when the original issue is closed and its PR is open", async () => {
+    const f = fixture()
+    await f.tick()
+    f.status({ kind: "success" })
+    await f.tick()
+    f.issue("closed")
+    f.feedback("review-closed-issue")
+    await f.tick()
+    expect(f.job()).toMatchObject({ phase: "queued", feedback: { id: "review-closed-issue" } })
+    await f.tick()
+    expect(f.job()).toMatchObject({ phase: "executing", feedback: { id: "review-closed-issue" } })
+    expect(f.admitted()).toBe(2)
   })
 
   it("routes an authorized changes-requested review to execution once at the admission boundary", async () => {

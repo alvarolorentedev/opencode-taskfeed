@@ -1,5 +1,5 @@
 import { realpath } from "node:fs/promises"
-import { type Job, JobId, change } from "../core/job.js"
+import { type Job, JobId, Sha, change } from "../core/job.js"
 import { ActionError, Scheduler, type SchedulePolicy } from "../core/scheduler.js"
 import { TaskfeedSnapshotSchema, type MaintenanceReport, type TaskfeedOperation, type TaskfeedSnapshot } from "../ui/contracts.js"
 import { loadConfig, type ConfigState } from "../config/load.js"
@@ -239,6 +239,22 @@ export class TaskfeedService {
     const job = this.db.get(JobId.parse(id))
     if (!job) throw new Error("Taskfeed job was not found")
     return job
+  }
+
+  async adoptCandidate(input: { jobID: string; expectedHeadSHA: string; candidateSHA: string }) {
+    await this.requireCommandOwner()
+    const job = this.requireJob(input.jobID)
+    const expected = Sha.parse(input.expectedHeadSHA)
+    const candidate = Sha.parse(input.candidateSHA)
+    if (!this.backend || !job.workspace || job.phase !== "publishing" || expected !== job.candidate ||
+        (await this.backend.workspace.candidate(job)).sha !== candidate) {
+      throw new Error("The replacement candidate does not match the recorded worktree")
+    }
+    if (!this.db.save(job, change(job, Date.now(), { candidate, health: undefined, retry: undefined }))) {
+      throw new Error("The job changed before recording the candidate")
+    }
+    await this.tick()
+    return await this.snapshot()
   }
 
   async deleteJob(id: string) {

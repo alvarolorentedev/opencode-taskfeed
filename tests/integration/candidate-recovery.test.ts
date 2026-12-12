@@ -99,7 +99,8 @@ describe("candidate recovery in a real worktree", () => {
     status = { kind: "success", summary: "Implementation complete" }
     await scheduler.tick()
     expect(db.get("candidate-job")).toMatchObject({ phase: "publishing", reserved: false,
-      health: { kind: "waiting", code: "uncommitted_work" }, candidate: baseSHA })
+      health: { kind: "waiting", code: "uncommitted_work" } })
+    expect(db.get("candidate-job")?.candidate).toBeUndefined()
     expect(db.capacity().used).toBe(0)
 
     await git(tree, "add", "feature.txt")

@@ -82,9 +82,9 @@ export class FlowgraphLocation {
     let dispatched = false
     let result: WorkerResult
     try {
-      const job = this.db.verifyWorker(call)
       const rpc = FlowgraphRpc.methods[call.method]
       const input = rpc.input.parse(call.input)
+      const job = this.db.verifyWorker(call)
       if (mutations.has(call.method)) {
         if (!job) throw new Error("Flowgraph action has no execution claim")
         const command = input as { requestID?: string; runID?: string; workflowID?: string; objective?: string }
@@ -93,7 +93,6 @@ export class FlowgraphLocation {
               command.objective !== job.request?.prompt) throw new Error("Flowgraph start does not match the recorded intent")
         } else if (command.runID !== job.handle?.runID) throw new Error("Flowgraph cancellation does not match the recorded run")
       }
-      this.db.verifyWorker(call)
       dispatched = true
       result = { output: rpc.output.parse(await this.local[call.method](input)) }
     } catch (error) {

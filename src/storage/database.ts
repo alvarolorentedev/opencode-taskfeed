@@ -73,18 +73,15 @@ export class ProjectDatabase implements SchedulerStore {
         for (const key of ["iterations", "autonomous", "reviewers", "policy", "publicationIntent", "mergeIntent"]) {
           if (key in body) { delete body[key]; changed = true }
         }
-        if (body.phase === "publishing") {
+        const health = body.health as { code?: unknown } | undefined
+        const obsolete = ["feedback_limit", "merge_unconfirmed", "candidate_changed"].includes(String(health?.code)) ||
+          (body.phase === "queued" && health?.code === "action_failed")
+        if ((body.phase === "publishing" && !body.cancellation) || obsolete) {
           if ("health" in body) { delete body.health; changed = true }
           if ("retry" in body) { delete body.retry; changed = true }
-        } else {
-          const health = body.health as { code?: unknown } | undefined
-          if (health?.code === "feedback_limit" || health?.code === "merge_unconfirmed") {
-            delete body.health
-            delete body.retry
-            changed = true
-          }
         }
-        if (changed) this.db.prepare("UPDATE jobs SET body=? WHERE id=?").run(JSON.stringify(body), String(row.id))
+        const migrated = JobRecord.parse(body)
+        if (changed) this.db.prepare("UPDATE jobs SET body=? WHERE id=?").run(JSON.stringify(migrated), String(row.id))
       }
       this.db.prepare("INSERT INTO schema_migrations(version, applied_at) VALUES (5, ?)").run(Date.now())
     })

@@ -44,6 +44,7 @@ export default Plugin.define({
       refresh: async () => await current.refresh(),
       cancel: async (input) => await current.requestControl({ action: "cancel", jobID: input.jobID }),
       retry: async (input) => await current.requestControl({ action: "retry", jobID: input.jobID }),
+      adoptCandidate: async (input) => await current.adoptCandidate(input),
       deleteJob: async (input) => await current.deleteJob(input.jobID),
       maintenance: async () => await current.maintenance(),
       reEnqueue: async (input) => await current.reEnqueue(input.issueNumber),

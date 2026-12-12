@@ -128,7 +128,6 @@ export class GitHubSource {
 
   async loadContext(summary: IssueSummary): Promise<IssueContext> {
     const issue = await this.issue(summary.repository, summary.number, summary.url)
-    if (issue.state !== "open") throw new GitHubError("The issue closed before execution", "forbidden")
     const comments = z.array(Comment).parse(await this.client.api(
       `${issuePath(this.repository, summary.number)}/comments?per_page=20&sort=created&direction=desc`))
     const body = issue.body ?? ""

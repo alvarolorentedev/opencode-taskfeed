@@ -12,6 +12,7 @@ const commands = {
   "taskfeed-pause": "Pause Taskfeed scheduling",
   "taskfeed-resume": "Resume Taskfeed scheduling",
   "taskfeed-refresh": "Refresh the Taskfeed queue",
+  "taskfeed-adopt-candidate": "Adopt an exact replacement commit for a blocked publication job",
   "taskfeed-retry": "Retry a Taskfeed job by GitHub issue number",
   "taskfeed-cancel": "Cancel a Taskfeed job by GitHub issue number",
   "taskfeed-enqueue": "Enqueue an authorized GitHub issue by number",
@@ -79,8 +80,12 @@ function projectStatus(snapshot: TaskfeedSnapshot): string {
 
 async function execute(service: TaskfeedService, name: Name, text: string): Promise<string> {
   const argument = text.trim()
-  const needsIssue = name === "taskfeed-enqueue" || Object.hasOwn(jobActions, name)
-  const issueNumber = argument
+  const adoption = name === "taskfeed-adopt-candidate" ? /^([1-9]\d*) ([0-9a-f]{40}) ([0-9a-f]{40})$/u.exec(argument) : undefined
+  if (name === "taskfeed-adopt-candidate" && !adoption) {
+    return "Usage /taskfeed-adopt-candidate <issue-number> <saved-sha> <replacement-sha>"
+  }
+  const needsIssue = name === "taskfeed-enqueue" || Boolean(adoption) || Object.hasOwn(jobActions, name)
+  const issueNumber = adoption?.[1] ?? argument
   const issue = /^[1-9]\d*$/u.test(issueNumber) ? Number(issueNumber) : undefined
   if (needsIssue || (name === SERVER_STATUS_COMMAND && argument)) {
     if (!issue || !Number.isSafeInteger(issue)) return `Usage /${name} <issue-number>`
@@ -99,6 +104,11 @@ async function execute(service: TaskfeedService, name: Name, text: string): Prom
     if (!job) return `Taskfeed has no job for #${issue} in ${snapshot.config.repository}`
     if (name === SERVER_STATUS_COMMAND) return jobStatus(job)
     await service.requireCommandOwner()
+    if (adoption) {
+      const updated = await service.adoptCandidate({ jobID: job.jobID, expectedHeadSHA: adoption[2]!, candidateSHA: adoption[3]! })
+      const after = updated.jobs.find((item) => item.jobID === job.jobID)
+      return after ? jobStatus(after) : "Replacement commit recorded"
+    }
     const action = jobActions[name as keyof typeof jobActions]
     const operation = await service.requestControl({
       action, jobID: job.jobID,

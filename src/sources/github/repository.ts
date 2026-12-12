@@ -299,7 +299,11 @@ export class GitHubRepository implements TaskSource, Delivery {
     if (!job.artifact) return undefined
     const pull = this.pulls.get(job.artifact.number)
     if (!pull || !this.matches(job, pull) || pull.state !== "OPEN") return undefined
-    try { return this.changes(job, pull, await this.reviewRecords(job.artifact.number))[0] }
+    const reviewers = new Set(this.state.config.delivery.reviewers.map((login) => login.toLowerCase()))
+    try {
+      return this.changes(job, pull, await this.reviewRecords(job.artifact.number))
+        .filter((review) => reviewers.has(review.actor.toLowerCase()) && !job.reviews.includes(review.id))[0]
+    }
     catch (error) { throw githubFailure(error) }
   }
 
@@ -311,6 +315,7 @@ export class GitHubRepository implements TaskSource, Delivery {
         .find((item) => item.id === job.feedback!.id)
       const reviewers = this.state.config.delivery.reviewers.map((login) => login.toLowerCase())
       return Boolean(current && current.actor.toLowerCase() === job.feedback.actor.toLowerCase() &&
+        current.sha === job.feedback.sha && current.text === job.feedback.text &&
         reviewers.includes(current.actor.toLowerCase()))
     } catch (error) { throw githubFailure(error) }
   }

@@ -6,7 +6,7 @@ Use the canonical project board or an OpenCode server command to pause schedulin
 
 - **Refresh** requests immediate provider and GitHub observation. If inactivity remains ambiguous, keep the linked session, run, worktree and reservation available for inspection.
 - **Retry** resumes the saved phase. An execution retry can only start after proven inactivity. Use a fresh authorized PR review for new rework.
-- A publication retry or restart resumes from the job's recorded committed candidate. If the worktree has uncommitted changes, commit them through the configured execution workflow before retrying publication; Taskfeed does not adopt or rewrite candidate commits.
+- A publication retry or restart resumes from the job's recorded committed candidate. If the worktree has uncommitted changes, commit them through the configured execution workflow before retrying publication. Use `/taskfeed-adopt-candidate <issue-number> <saved-sha> <replacement-sha>` only when intentionally replacing a recorded candidate with the exact current worktree commit.
 - **Archive** hides settled jobs while retaining their intake and action receipts. **Clean worktree** only removes a verified, clean Taskfeed worktree with preserved history.
 - Cancellation stops Taskfeed processing. GitHub retains a published PR for operator disposition. Unknown outcomes of already-dispatched writes remain visible for reconciliation.
 
