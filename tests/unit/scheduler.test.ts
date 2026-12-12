@@ -37,12 +37,15 @@ function fixture() {
   let dependencyWait: string | undefined
   let observedPull: Observation["pulls"] extends ReadonlyMap<string, infer Pull> ? Pull : never = { kind: "open" }
   let observationFails = false
+  let observationGate: Promise<void> | undefined
+  let releaseObservation: (() => void) | undefined
   const policy: SchedulePolicy = { enabled: true, concurrency: 1, publication: true, autonomous: true,
     selection: { type: "fixture-engine", name: "work" }, attempts: 2, iterations: 3, pollMs: 1 }
-  const scheduler = new Scheduler({
+  const createScheduler = () => new Scheduler({
     store: db, project: "p", id: () => "job", clock: () => now, policy: () => policy, report: (error) => String(error),
     source: {
       observe: async (jobs) => {
+        if (observationGate) await observationGate
         if (observationFails) throw new Error("GitHub observation is unavailable")
         return { ready: jobs.length ? [] : [intake], issues: new Map([[intake.issue.key, "open"]]),
           pulls: new Map(jobs.filter((job) => job.artifact).map((job) => [job.id, observedPull])),
@@ -88,9 +91,13 @@ function fixture() {
       },
     },
   })
+  let scheduler = createScheduler()
   return {
     db, scheduler, policy, job: () => db.get("job")!,
     tick: async () => { now += 10_000; await scheduler.tick() },
+    restart: () => { scheduler = createScheduler() },
+    holdObservation: () => { observationGate = new Promise((resolve) => { releaseObservation = resolve }) },
+    releaseObservation: () => { observationFails = false; releaseObservation?.(); releaseObservation = undefined; observationGate = undefined },
     status: (value: ExecutionStatus) => { status = value },
     loseAdmission: () => { admissionError = new Error("response lost"); status = { kind: "unknown" } },
     feedback: () => { feedback = true },
@@ -175,6 +182,48 @@ describe("portable scheduling with independent fixture adapters", () => {
     await f.tick()
     expect(f.job()).toMatchObject({ phase: "executing", reserved: true, artifact })
     expect(f.admitted()).toBe(4)
+  })
+
+  it("keeps exhausted rework in review when GitHub observation is still pending after restart", async () => {
+    const f = fixture()
+    await f.tick()
+    f.status({ kind: "success" })
+    await f.tick()
+    f.feedback()
+    await f.tick()
+    await f.tick()
+    expect(f.job()).toMatchObject({ phase: "executing", artifact, feedback: { id: "feedback" } })
+
+    f.restart()
+    f.status({ kind: "failure", retryable: false })
+    f.holdObservation()
+    const pending = f.tick()
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    expect(f.job()).toMatchObject({ phase: "review", health: { kind: "blocked", code: "execution_failed" }, artifact,
+      feedback: { id: "feedback" }, reserved: false })
+    expect(f.db.capacity().used).toBe(0)
+    f.releaseObservation()
+    await pending
+  })
+
+  it("records a confirmed PR merge after stopping active rework", async () => {
+    const f = fixture()
+    await f.tick()
+    f.status({ kind: "success" })
+    await f.tick()
+    f.feedback()
+    await f.tick()
+    await f.tick()
+    expect(f.job()).toMatchObject({ phase: "executing", artifact })
+
+    f.pull({ kind: "merged", sha })
+    f.status({ kind: "active" })
+    await f.tick()
+    f.status({ kind: "cancelled" })
+    await f.tick()
+
+    expect(f.job()).toMatchObject({ phase: "done", outcome: "merged", mergeCommit: sha, artifact, reserved: false })
+    expect(f.db.capacity().used).toBe(0)
   })
 
   it("requires autonomous merge at admission and in the current policy", async () => {

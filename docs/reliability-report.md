@@ -4,9 +4,9 @@ The baseline is `cb276a9` (0.10.2). Counts use physical lines under `src` and in
 
 | Measurement | 0.10.2 | 2.0 |
 |---|---:|---:|
-| Production lines | 19,514 | 10,648 (45.4% fewer) |
-| Orchestration driver | 4,443 in the runtime engine | 445 in the scheduler |
-| Portable core | 1,664 | 831 |
+| Production lines | 19,514 | 10,652 (45.4% fewer) |
+| Orchestration driver | 4,443 in the runtime engine | 449 in the scheduler |
+| Portable core | 1,664 | 835 |
 | Lifecycle | 10 statuses, 45 edges | 5 phases, 11 edges |
 | Configuration | v3, 30 field paths | v4, 22 field paths |
 | Authoritative job state | Native KV jobs, separate capacity files, control queues and reconciliation checkpoints | One SQLite job row, transactional reservation, durable action receipts |
@@ -21,11 +21,11 @@ Counts use the same physical-line method over tracked files under `src`. The bas
 
 | Measurement | Reviewed head | Corrected tree |
 |---|---:|---:|
-| Production lines | 10,895 | 10,648 (247 fewer; 2.3%) |
-| Scheduler | 445 | 445 |
-| Portable core | 851 | 831 |
+| Production lines | 10,895 | 10,652 (243 fewer; 2.2%) |
+| Scheduler | 445 | 449 |
+| Portable core | 851 | 835 |
 
-`bun run check` passed with 168 tests passed and 12 skipped. The focused GitHub dependency, merge, scheduler, provider and worktree publication regressions passed (62 tests). `bun run build` passed. `bun run verify:pack` installed and verified the package; its OpenCode plugin-load smoke was skipped because `OPENCODE_BIN` was unset. The real OpenCode mock-model suites passed for native execution (8 tests) and Flowgraph execution (3 tests), including temporary worktree use.
+`bun run check` passed with 170 tests passed and 12 skipped. The scheduler suite passed with 15 tests, including regressions for a restart racing with GitHub observation during failed rework and a confirmed PR merge while rework is active. `bun run build` passed. `bun run verify:pack` installed and verified the package; its OpenCode plugin-load smoke was skipped because `OPENCODE_BIN` was unset. The real OpenCode mock-model suites passed for native execution (8 tests) and Flowgraph execution (3 tests), including temporary worktree use.
 
 After the final corrections, `RUN_REAL_GITHUB=1` against `alvarolorentedev/taskfeed-playground` passed (1 test). It exercised authorized intake, exact-SHA publication, PR reuse and refusal of unauthorized or mismatched-SHA merges. The test cleaned up its temporary issue, label, branches, PR and ruleset.
 

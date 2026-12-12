@@ -377,7 +377,11 @@ export class Scheduler {
         return
       }
       if (job.cancellation || status.kind === "cancelled") {
-        this.save(job, { phase: "done", outcome: "cancelled", health: undefined, retry: undefined })
+        const merged = this.observation?.pulls.get(job.id)
+        const confirmedMerge = merged?.kind === "merged" && job.artifact?.sha === job.candidate ? merged : undefined
+        this.save(job, { phase: "done", outcome: confirmedMerge ? "merged" : "cancelled",
+          ...(confirmedMerge?.kind === "merged" && confirmedMerge.sha ? { mergeCommit: confirmedMerge.sha } : {}),
+          mergeIntent: undefined, health: undefined, retry: undefined })
       } else if (status.kind === "not_admitted" || status.kind === "failure") {
         this.executionFailed(job, new ActionError(status.kind === "failure" ? status.message ?? "Execution failed" : "Execution was not admitted", status.kind === "not_admitted" || status.retryable))
       } else if (status.kind === "success") {
@@ -405,7 +409,7 @@ export class Scheduler {
   private executionFailed(job: Job, error: ActionError) {
     const failures = (job.retry?.failures ?? 0) + 1
     const exhausted = !error.retryable || failures >= this.options.policy().attempts
-    if (exhausted && job.artifact && this.observation?.pulls.get(job.id)?.kind === "open") {
+    if (exhausted && job.artifact) {
       this.save(job, { phase: "review", request: undefined, handle: undefined,
         health: { kind: "blocked", code: "execution_failed", message: error.message }, retry: undefined })
     } else if (exhausted && !job.artifact) {
