@@ -35,6 +35,8 @@ export type RegistryState = "found" | "missing" | "error"
 export type PublicationDecision = "publish" | "skip" | "bootstrap" | "error"
 export type CandidateDecision = "publish" | "skip" | "error"
 export type PromotionDecision = "promote" | "current" | "downgrade" | "invalid"
+export type SourceDecision = "current" | "forward" | "stale" | "unverified"
+export type PromotionIdentityDecision = "match" | "invalid" | "mismatch" | "unverified"
 
 export function readPackageVersion(directory = root): string {
   const source = JSON.parse(readFileSync(path.join(directory, "package.json"), "utf8")) as { version?: unknown }
@@ -181,11 +183,41 @@ export function candidatePublicationDecision(input: {
   versionLookup: RegistryState
   sourceSha?: string
   publishedGitHead?: string
+  integrity?: string
+  publishedIntegrity?: string
 }): CandidateDecision {
   if (input.versionLookup === "error") return "error"
   if (input.versionLookup === "missing") return "publish"
-  if (!input.sourceSha || !input.publishedGitHead) return "error"
-  return input.publishedGitHead === input.sourceSha ? "skip" : "error"
+  if (!input.sourceSha || !input.publishedGitHead || !input.integrity || !input.publishedIntegrity) return "error"
+  if (input.publishedGitHead !== input.sourceSha) return "error"
+  return input.publishedIntegrity === input.integrity ? "skip" : "error"
+}
+
+// A candidate may only move next forward. Metadata-only recovery of an
+// already published version is handled before this check and writes no npm data.
+export function sourceRollbackDecision(input: {
+  publishedSource?: string
+  candidateSource?: string
+  containsPublished?: boolean
+}): SourceDecision {
+  if (!input.publishedSource) return "current"
+  if (!input.candidateSource) return "unverified"
+  if (input.candidateSource === input.publishedSource) return "current"
+  if (input.containsPublished === undefined) return "unverified"
+  return input.containsPublished ? "forward" : "stale"
+}
+
+export function promotionIdentityDecision(input: {
+  releaseSource?: string
+  releaseIntegrity?: string
+  tagSource?: string
+  registryGitHead?: string
+  registryIntegrity?: string
+}): PromotionIdentityDecision {
+  if (!input.releaseSource || !input.releaseIntegrity) return "invalid"
+  if (!input.tagSource || !input.registryGitHead || !input.registryIntegrity) return "unverified"
+  if (input.tagSource !== input.releaseSource || input.registryGitHead !== input.releaseSource) return "mismatch"
+  return input.registryIntegrity === input.releaseIntegrity ? "match" : "mismatch"
 }
 
 export function promotionDecision(input: { version: string; latest?: string }): PromotionDecision {
@@ -279,7 +311,15 @@ function planCandidate(bump: Bump, requested?: string): void {
     if (!SEMVER.test(requested)) fail(`Invalid semantic version: ${requested}`)
     version = requested
   } else {
-    version = nextCandidateVersion(base, known, bump)
+    const next = npmLookup(["view", PACKAGE_NAME, "dist-tags.next"])
+    const nextGitHead =
+      next.state === "found" && next.value ? npmLookup(["view", `${PACKAGE_NAME}@${next.value}`, "gitHead"]) : undefined
+    // A queued or rerun workflow can find its own source already published to
+    // next; reuse that version so it only completes metadata, not a new release.
+    version =
+      source && next.state === "found" && nextGitHead?.state === "found" && nextGitHead.value === source
+        ? next.value
+        : nextCandidateVersion(base, known, bump)
   }
   const highest = known.reduce<string | undefined>(
     (current, value) => (!current || compareVersions(value, current) > 0 ? value : current),
@@ -308,7 +348,8 @@ function publishCandidate(tarball: string, sourceSha: string, integrity: string)
   }
   versionInfo(version)
   if (!sourceSha) fail("A source commit SHA is required to publish a candidate.")
-  if (tarball && !existsSync(tarball)) fail(`Tarball does not exist: ${tarball}`)
+  if (!tarball || !existsSync(tarball)) fail(`A verified candidate tarball is required: ${tarball || "<missing>"}`)
+  if (!integrity) fail("The verified tarball integrity is required before publishing.")
   const packageLookup = registryState(npm(["view", PACKAGE_NAME, "version"]))
   if (packageLookup === "missing") {
     fail(
@@ -328,18 +369,40 @@ function publishCandidate(tarball: string, sourceSha: string, integrity: string)
   const versionLookup = registryState(npm(["view", `${PACKAGE_NAME}@${version}`, "version"]))
   const publishedGitHead =
     versionLookup === "found" ? npmLookup(["view", `${PACKAGE_NAME}@${version}`, "gitHead"]).value : ""
-  const decision = candidatePublicationDecision({ versionLookup, sourceSha, publishedGitHead })
+  const publishedIntegrity =
+    versionLookup === "found" ? npmLookup(["view", `${PACKAGE_NAME}@${version}`, "dist.integrity"]).value : ""
+  const decision = candidatePublicationDecision({
+    versionLookup,
+    sourceSha,
+    publishedGitHead,
+    integrity,
+    publishedIntegrity,
+  })
   if (decision === "error") {
-    fail(`${PACKAGE_NAME}@${version} already exists from a different source; refusing to overwrite or republish it.`)
+    fail(`${PACKAGE_NAME}@${version} already exists with a different source or tarball; refusing to overwrite or republish it.`)
   }
   if (decision === "skip") {
     console.log(`${PACKAGE_NAME}@${version} is already published from ${sourceSha}; skipping publication.`)
   } else {
+    if (next.value) {
+      const nextGitHead = npmLookup(["view", `${PACKAGE_NAME}@${next.value}`, "gitHead"])
+      if (nextGitHead.state !== "found" || !nextGitHead.value) {
+        fail(`Cannot verify the source of the current next tag ${next.value}; refusing to publish.`)
+      }
+      const sourceDecision = sourceRollbackDecision({
+        publishedSource: nextGitHead.value,
+        candidateSource: sourceSha,
+        containsPublished:
+          nextGitHead.value === sourceSha
+            ? undefined
+            : run("git", ["merge-base", "--is-ancestor", nextGitHead.value, sourceSha]).code === 0,
+      })
+      if (sourceDecision === "unverified" || sourceDecision === "stale") {
+        fail(`${sourceSha} is not a descendant of the source already on next (${nextGitHead.value}); refusing to move next backwards.`)
+      }
+    }
     console.log(`Publishing ${PACKAGE_NAME}@${version} to next.`)
-    const args = ["publish"]
-    if (tarball) args.push(tarball)
-    args.push("--tag", "next", "--provenance", "--access", "public")
-    const result = npm(args, { inherit: true })
+    const result = npm(["publish", tarball, "--tag", "next", "--provenance", "--access", "public"], { inherit: true })
     if (result.code !== 0) fail(`npm publish failed for ${PACKAGE_NAME}@${version}.`)
   }
   const published = npmLookup(["view", `${PACKAGE_NAME}@${version}`, "version"])
@@ -348,11 +411,9 @@ function publishCandidate(tarball: string, sourceSha: string, integrity: string)
   if (gitHead.state !== "found" || gitHead.value !== sourceSha) {
     fail(`${PACKAGE_NAME}@${version} was published from ${gitHead.value || "an unknown source"}, not ${sourceSha}.`)
   }
-  if (decision === "publish" && integrity) {
-    const registryIntegrity = npmLookup(["view", `${PACKAGE_NAME}@${version}`, "dist.integrity"])
-    if (registryIntegrity.state !== "found" || registryIntegrity.value !== integrity) {
-      fail(`Registry integrity for ${PACKAGE_NAME}@${version} does not match the verified tarball.`)
-    }
+  const registryIntegrity = npmLookup(["view", `${PACKAGE_NAME}@${version}`, "dist.integrity"])
+  if (registryIntegrity.state !== "found" || registryIntegrity.value !== integrity) {
+    fail(`Registry integrity for ${PACKAGE_NAME}@${version} does not match the verified tarball.`)
   }
   const latestAfter = npmLookup(["view", PACKAGE_NAME, "dist-tags.latest"])
   if (latestAfter.state === "error") fail(`npm latest lookup failed for ${PACKAGE_NAME}; check connectivity and the registry.`)
@@ -384,13 +445,20 @@ function promoteCheck(version: string): void {
   const versionLookup = registryState(npm(["view", `${PACKAGE_NAME}@${version}`, "version"]))
   if (versionLookup === "missing") fail(`${PACKAGE_NAME}@${version} is not published.`)
   if (versionLookup === "error") fail(`npm version lookup failed for ${PACKAGE_NAME}@${version}.`)
+  const tag = run("git", ["rev-list", "-n", "1", `refs/tags/v${version}`])
+  if (tag.code !== 0) fail(`The release tag v${version} is missing; refusing to promote.`)
   const gitHead = npmLookup(["view", `${PACKAGE_NAME}@${version}`, "gitHead"])
-  if (gitHead.state !== "found" || gitHead.value !== metadata.source) {
-    fail(`${PACKAGE_NAME}@${version} source ${gitHead.value || "<unknown>"} does not match the release source.`)
-  }
   const integrity = npmLookup(["view", `${PACKAGE_NAME}@${version}`, "dist.integrity"])
-  if (integrity.state !== "found" || integrity.value !== metadata.integrity) {
-    fail(`${PACKAGE_NAME}@${version} registry integrity does not match the recorded tarball.`)
+  const identity = promotionIdentityDecision({
+    releaseSource: metadata.source,
+    releaseIntegrity: metadata.integrity,
+    tagSource: tag.stdout.trim(),
+    registryGitHead: gitHead.state === "found" ? gitHead.value : undefined,
+    registryIntegrity: integrity.state === "found" ? integrity.value : undefined,
+  })
+  if (identity === "unverified") fail(`Cannot verify the tag and registry identity for ${PACKAGE_NAME}@${version}.`)
+  if (identity !== "match") {
+    fail(`Release tag v${version}, source and tarball identity do not match the recorded candidate.`)
   }
   const next = npmLookup(["view", PACKAGE_NAME, "dist-tags.next"])
   if (next.state === "error") fail(`npm next lookup failed for ${PACKAGE_NAME}; check connectivity and the registry.`)
@@ -441,10 +509,6 @@ function main(): void {
     publishCandidate(process.argv[3] ?? "", process.argv[4] ?? "", process.argv[5] ?? "")
     return
   }
-  if (command === "publish") {
-    publishCandidate("", process.env.GITHUB_SHA ?? "", "")
-    return
-  }
   if (command === "promote-check") {
     promoteCheck(process.argv[3] ?? process.env.VERSION ?? "")
     return
@@ -455,7 +519,7 @@ function main(): void {
   }
   fail(
     "usage: release.ts check-version | info <tag> | plan-candidate <bump> [version] | apply-version <version> | " +
-      "publish-candidate <tarball> <source-sha> [integrity] | publish | promote-check <version> | verify-promotion <version> <next>",
+      "publish-candidate <tarball> <source-sha> <integrity> | promote-check <version> | verify-promotion <version> <next>",
   )
 }
 

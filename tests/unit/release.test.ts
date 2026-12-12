@@ -13,10 +13,12 @@ import {
   npmSupportsDistTags,
   parseReleaseNotes,
   promotionDecision,
+  promotionIdentityDecision,
   readPackageVersion,
   readRuntimeVersion,
   registryState,
   releaseInfo,
+  sourceRollbackDecision,
   versionInfo,
 } from "../../scripts/release.js"
 
@@ -123,12 +125,30 @@ describe("release publication decisions", () => {
     expect(decidePublication({ packageLookup: "found", versionLookup: "error" })).toBe("error")
   })
 
-  it("verifies identity before skipping an already published candidate", () => {
+  it("verifies source and tarball identity before skipping an already published candidate", () => {
+    const published = {
+      versionLookup: "found" as const,
+      sourceSha: "abc",
+      publishedGitHead: "abc",
+      integrity: "sha512-abc",
+      publishedIntegrity: "sha512-abc",
+    }
     expect(candidatePublicationDecision({ versionLookup: "missing", sourceSha: "abc" })).toBe("publish")
     expect(candidatePublicationDecision({ versionLookup: "error", sourceSha: "abc" })).toBe("error")
-    expect(candidatePublicationDecision({ versionLookup: "found", sourceSha: "abc", publishedGitHead: "abc" })).toBe("skip")
-    expect(candidatePublicationDecision({ versionLookup: "found", sourceSha: "abc", publishedGitHead: "def" })).toBe("error")
-    expect(candidatePublicationDecision({ versionLookup: "found", sourceSha: "abc" })).toBe("error")
+    expect(candidatePublicationDecision(published)).toBe("skip")
+    expect(candidatePublicationDecision({ ...published, publishedGitHead: "def" })).toBe("error")
+    expect(candidatePublicationDecision({ ...published, publishedIntegrity: "sha512-def" })).toBe("error")
+    expect(candidatePublicationDecision({ ...published, integrity: "" })).toBe("error")
+    expect(candidatePublicationDecision({ ...published, publishedIntegrity: undefined })).toBe("error")
+  })
+
+  it("refuses a historical source unless the candidate is already published", () => {
+    expect(sourceRollbackDecision({})).toBe("current")
+    expect(sourceRollbackDecision({ publishedSource: "abc", candidateSource: "abc" })).toBe("current")
+    expect(sourceRollbackDecision({ publishedSource: "abc", candidateSource: "def", containsPublished: true })).toBe("forward")
+    expect(sourceRollbackDecision({ publishedSource: "abc", candidateSource: "def", containsPublished: false })).toBe("stale")
+    expect(sourceRollbackDecision({ publishedSource: "abc", candidateSource: "def" })).toBe("unverified")
+    expect(sourceRollbackDecision({ publishedSource: "abc" })).toBe("unverified")
   })
 })
 
@@ -143,6 +163,23 @@ describe("stable promotion decisions", () => {
   it("refuses prerelease and malformed promotion targets", () => {
     expect(promotionDecision({ version: "2.2.0-beta.1", latest: "2.2.0" })).toBe("invalid")
     expect(promotionDecision({ version: "v2.2.1", latest: "2.2.0" })).toBe("invalid")
+  })
+
+  it("requires the tag, release metadata and registry identity to agree", () => {
+    const recorded = {
+      releaseSource: "abc123",
+      releaseIntegrity: "sha512-abc",
+      tagSource: "abc123",
+      registryGitHead: "abc123",
+      registryIntegrity: "sha512-abc",
+    }
+    expect(promotionIdentityDecision(recorded)).toBe("match")
+    expect(promotionIdentityDecision({ ...recorded, tagSource: "def456" })).toBe("mismatch")
+    expect(promotionIdentityDecision({ ...recorded, registryGitHead: "def456" })).toBe("mismatch")
+    expect(promotionIdentityDecision({ ...recorded, registryIntegrity: "sha512-def" })).toBe("mismatch")
+    expect(promotionIdentityDecision({ ...recorded, tagSource: undefined })).toBe("unverified")
+    expect(promotionIdentityDecision({ ...recorded, registryIntegrity: undefined })).toBe("unverified")
+    expect(promotionIdentityDecision({ ...recorded, releaseIntegrity: undefined })).toBe("invalid")
   })
 })
 

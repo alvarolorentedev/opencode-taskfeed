@@ -37,10 +37,12 @@ permissions:
 concurrency:
   group: npm-release
   cancel-in-progress: false
+  queue: max
 
 jobs:
   publish:
     runs-on: ubuntu-latest
+    if: github.ref == 'refs/heads/main'
     environment: npm
     env:
       PACKAGE: "@alvarolorentedev/opencode-taskfeed"
@@ -50,21 +52,23 @@ jobs:
           ref: ${{ github.event_name == 'workflow_dispatch' && 'main' || github.sha }}
           fetch-depth: 0
 
+      # The shared lock is held here. Automatic runs publish the newest main
+      # commit, so a queued merge is never silently left behind.
       - name: Select source commit
         env:
           SOURCE_SHA: ${{ inputs.source_sha }}
-          EVENT_SHA: ${{ github.sha }}
-          EVENT_NAME: ${{ github.event_name }}
         run: |
           set -euo pipefail
           git fetch origin main --tags
-          target="$SOURCE_SHA"
-          if [ -z "$target" ]; then
-            if [ "$EVENT_NAME" = "workflow_dispatch" ]; then target="origin/main"; else target="$EVENT_SHA"; fi
-          fi
+          target="${SOURCE_SHA:-origin/main}"
           git merge-base --is-ancestor "$target" origin/main
           git checkout --detach "$target"
           echo "SOURCE_SHA=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
+
+      - name: Configure tagger identity
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
       - uses: oven-sh/setup-bun@v2
         with:
@@ -95,6 +99,17 @@ jobs:
           PLAN="$(bun run scripts/release.ts plan-candidate "$BUMP" "$VERSION")"
           echo "$PLAN"
           echo "$PLAN" >> "$GITHUB_OUTPUT"
+
+      - name: Verify candidate identity
+        env:
+          VERSION: ${{ steps.plan.outputs.version }}
+        run: |
+          set -euo pipefail
+          TAG="v$VERSION"
+          if git rev-parse -q --verify "refs/tags/$TAG" >/dev/null; then
+            test "$(git rev-list -n 1 "$TAG")" = "$SOURCE_SHA" || {
+              echo "Tag $TAG points to $(git rev-list -n 1 "$TAG"), not $SOURCE_SHA."; exit 1; }
+          fi
 
       - name: Apply candidate version
         run: bun run scripts/release.ts apply-version "${{ steps.plan.outputs.version }}"
@@ -134,12 +149,15 @@ jobs:
       - name: Tag and record the candidate
         env:
           VERSION: ${{ steps.plan.outputs.version }}
+          PACKED_INTEGRITY: ${{ steps.pack.outputs.integrity }}
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           TAG="v$VERSION"
           INTEGRITY="$(npm view "$PACKAGE@$VERSION" dist.integrity --json | jq -r '.')"
           test -n "$INTEGRITY" && test "$INTEGRITY" != "null"
+          test "$INTEGRITY" = "$PACKED_INTEGRITY" || {
+            echo "Registry integrity for $VERSION does not match the packed candidate."; exit 1; }
           if git rev-parse -q --verify "refs/tags/$TAG" >/dev/null; then
             test "$(git rev-list -n 1 "$TAG")" = "$SOURCE_SHA" || {
               echo "Tag $TAG points to $(git rev-list -n 1 "$TAG"), not $SOURCE_SHA."; exit 1; }
@@ -155,7 +173,8 @@ jobs:
             echo "Registry integrity: $INTEGRITY"
           } > "$BODY"
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release edit "$TAG" --prerelease
+            # Complete metadata without changing an already promoted release.
+            gh release edit "$TAG" --notes-file "$BODY"
           else
             gh release create "$TAG" --verify-tag --prerelease --title "$TAG" --notes-file "$BODY"
           fi

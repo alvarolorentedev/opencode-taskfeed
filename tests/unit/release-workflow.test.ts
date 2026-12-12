@@ -38,10 +38,32 @@ describe("release candidate workflow", () => {
   it("shares one serialized release lock and least-privilege OIDC permissions", () => {
     const release = workflow("release.yml")
     const promote = workflow("promote.yml")
-    expect(release.concurrency).toEqual({ group: "npm-release", "cancel-in-progress": false })
-    expect(promote.concurrency).toEqual({ group: "npm-release", "cancel-in-progress": false })
+    expect(release.concurrency).toEqual({ group: "npm-release", "cancel-in-progress": false, queue: "max" })
+    expect(promote.concurrency).toEqual({ group: "npm-release", "cancel-in-progress": false, queue: "max" })
     expect(release.permissions).toEqual({ contents: "write", "id-token": "write" })
     expect(promote.permissions).toEqual({ contents: "write", "id-token": "write" })
+  })
+
+  it("publishes the newest main source and verifies tag identity before any npm write", () => {
+    const release = workflow("release.yml")
+    expect(release.jobs.publish.if).toBe("github.ref == 'refs/heads/main'")
+    const names = steps("release.yml").map((step: any) => step.name)
+    const select = names.indexOf("Select source commit")
+    const identity = names.indexOf("Verify candidate identity")
+    const publish = names.indexOf("Publish candidate to npm @next")
+    expect(select).toBeGreaterThanOrEqual(0)
+    expect(identity).toBeGreaterThan(select)
+    expect(publish).toBeGreaterThan(identity)
+    const text = runs("release.yml")
+    expect(text).toContain('target="${SOURCE_SHA:-origin/main}"')
+    expect(text).toContain('git config user.name "github-actions[bot]"')
+    expect(text).toContain('test "$(git rev-list -n 1 "$TAG")" = "$SOURCE_SHA"')
+  })
+
+  it("recovers metadata without downgrading an existing release", () => {
+    const text = runs("release.yml")
+    expect(text).not.toContain('gh release edit "$TAG" --prerelease')
+    expect(text).toContain('gh release edit "$TAG" --notes-file "$BODY"')
   })
 })
 

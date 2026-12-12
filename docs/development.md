@@ -26,9 +26,9 @@ The live suite uses temporary refs, issue and PR artifacts, and branch protectio
 
 Releases are owned by GitHub Actions. Taskfeed only delivers the merge; it has no release logic.
 
-- `.github/workflows/release.yml` runs on package-affecting pushes to `main`. It validates, packs once, verifies that exact tarball, publishes it to npm with `--tag next --provenance --access public`, then creates an immutable `v<version>` tag and a GitHub prerelease. `latest` is checked before and after and must not move.
-- `.github/workflows/promote.yml` is dispatched from trusted `main` with an exact version. It verifies the published tarball, the tag source on `main`, and the integrity recorded in the tag, then runs `npm dist-tag add @alvarolorentedev/opencode-taskfeed@VERSION latest` without rebuilding. It leaves `next` unchanged and marks the matching GitHub release stable.
-- Both workflows share the `npm-release` concurrency group and never move tags, force-push, or write to a branch.
+- `.github/workflows/release.yml` runs on package-affecting pushes to `main`. Under the shared lock it selects the newest `main` commit, validates, packs once, verifies that exact tarball, publishes it to npm with `--tag next --provenance --access public`, then creates an immutable `v<version>` tag and a GitHub prerelease. A source that does not descend from the source already on `next` is refused before any npm write, while an already-published version can still complete metadata. `latest` is checked before and after and must not move.
+- `.github/workflows/promote.yml` is dispatched from trusted `main` with an exact version. It verifies the published tarball, the tag source on `main`, that the tag resolves to the source in the release body, and the integrity recorded in the tag, then runs `npm dist-tag add @alvarolorentedev/opencode-taskfeed@VERSION latest` without rebuilding. It leaves `next` unchanged and marks the matching GitHub release stable.
+- Both workflows share the `npm-release` concurrency group with `queue: max`, so a pending candidate is not replaced by a later run. They never move tags, force-push, or write to a branch.
 
 Ordinary SemVer candidates are published to `next`; there is no local `latest` publication path. `publishConfig.tag` is `next`, so an accidental `npm publish` still cannot move `latest`. Dogfood candidate builds and normal SemVer ranges can resolve them:
 
@@ -42,7 +42,7 @@ For reproducible installs, pin the exact tested version. Promotion never rolls b
 
 The candidate workflow takes the highest tagged or published version, plus `package.json`, and increments it. The default is a patch bump. Dispatching with `bump: minor` or `bump: major` selects that component, and a committed `package.json`/`src/version.ts` bump is preserved. An exact `version` input allows safe recovery; it must be unpublished or already published from the same SHA. A `source_sha` input publishes an existing `main` commit instead of the newest one.
 
-Reruns are idempotent: an already-published version from the same commit is reused, its tag and release metadata are completed, and a version from another commit fails closed. Retaining the newest main commit means queued merges publish the latest validated source, not an older one.
+Reruns are idempotent: a source already published to `next` reuses that version, its tag and release metadata are completed without a new registry write, and a version from another source or a mismatched tarball fails closed. Candidate recovery preserves an already promoted release's stable status. Because automatic runs select the newest `main` commit after acquiring the lock, queued merges publish the latest validated source rather than an older one, and a conflicting existing tag is rejected before publication.
 
 ### External setup
 
