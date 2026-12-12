@@ -702,6 +702,14 @@ async function publish(): Promise<void> {
     fail(`tarball integrity ${actualIntegrity} does not match --integrity ${expectedIntegrity}.`)
   }
   const info = assertConsistentVersions()
+  const tag = `v${info.version}`
+  const existing = git(["show-ref", "--verify", "--quiet", `refs/tags/${tag}`])
+  if (existing.code === 0 && tagSource(info.version) !== sha) {
+    fail(`Tag ${tag} does not point at ${sha}; refusing to publish.`)
+  }
+  if (existing.code !== 0 && existing.code !== 1) {
+    fail(`Could not check tag ${tag}; refusing to publish.`)
+  }
   const decision = requirePackage(info.version)
   const printIdentity = (): void => {
     console.log(`version=${info.version}`)

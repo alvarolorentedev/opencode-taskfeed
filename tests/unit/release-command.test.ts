@@ -256,6 +256,25 @@ describe("candidate recovery commands", () => {
     expect(git(test.directory, "rev-parse", "HEAD")).toBe(test.head)
   })
 
+  it("rejects a conflicting tag before invoking npm publish", async () => {
+    const test = fixture()
+    git(test.directory, "tag", "-a", "v0.10.1", "-m", "Release 0.10.1", test.base)
+    const tarball = path.join(test.directory, "artifact.tgz")
+    const bytes = Buffer.from("artifact")
+    writeFileSync(tarball, bytes)
+    const log = path.join(test.scratch, "npm.log")
+    writeFileSync(log, "")
+
+    await expect(
+      run(process.execPath, [releaseScript, "publish", tarball, "--integrity", tarballIntegrity(bytes), "--sha", test.head], {
+        cwd: test.directory,
+        env: test.env,
+        timeout: 60_000,
+      }),
+    ).rejects.toThrow(/Tag v0\.10\.1 does not point at .*; refusing to publish/u)
+    expect(readFileSync(log, "utf8")).toBe("")
+  })
+
   it("publishes the exact tarball with provenance pointing at the released source", async () => {
     const test = fixture()
     const pkg = { name: "@alvarolorentedev/opencode-taskfeed", version: "0.10.2" }

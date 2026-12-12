@@ -24,7 +24,7 @@ describe("release workflows", () => {
   it("serializes candidate publication and stable promotion in one group", () => {
     const release = readWorkflow("release.yml").workflow
     const promote = readWorkflow("promote.yml").workflow
-    expect(release.concurrency).toEqual({ group: "npm-release", "cancel-in-progress": false })
+    expect(release.concurrency).toEqual({ group: "npm-release", queue: "max", "cancel-in-progress": false })
     expect(promote.concurrency).toEqual(release.concurrency)
   })
 
