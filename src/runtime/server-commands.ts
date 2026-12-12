@@ -12,7 +12,7 @@ const commands = {
   "taskfeed-pause": "Pause Taskfeed scheduling",
   "taskfeed-resume": "Resume Taskfeed scheduling",
   "taskfeed-refresh": "Refresh the Taskfeed queue",
-  "taskfeed-adopt-candidate": "Adopt an exact replacement commit for a finished Taskfeed job",
+  "taskfeed-adopt-candidate": "Adopt an exact replacement commit for a blocked publication job",
   "taskfeed-retry": "Retry a Taskfeed job by GitHub issue number",
   "taskfeed-cancel": "Cancel a Taskfeed job by GitHub issue number",
   "taskfeed-enqueue": "Enqueue an authorized GitHub issue by number",
@@ -81,8 +81,10 @@ function projectStatus(snapshot: TaskfeedSnapshot): string {
 async function execute(service: TaskfeedService, name: Name, text: string): Promise<string> {
   const argument = text.trim()
   const adoption = name === "taskfeed-adopt-candidate" ? /^([1-9]\d*) ([0-9a-f]{40}) ([0-9a-f]{40})$/u.exec(argument) : undefined
-  if (name === "taskfeed-adopt-candidate" && !adoption) return "Usage /taskfeed-adopt-candidate <issue-number> <saved-sha> <replacement-sha>"
-  const needsIssue = name === "taskfeed-enqueue" || adoption || Object.hasOwn(jobActions, name)
+  if (name === "taskfeed-adopt-candidate" && !adoption) {
+    return "Usage /taskfeed-adopt-candidate <issue-number> <saved-sha> <replacement-sha>"
+  }
+  const needsIssue = name === "taskfeed-enqueue" || Boolean(adoption) || Object.hasOwn(jobActions, name)
   const issueNumber = adoption?.[1] ?? argument
   const issue = /^[1-9]\d*$/u.test(issueNumber) ? Number(issueNumber) : undefined
   if (needsIssue || (name === SERVER_STATUS_COMMAND && argument)) {

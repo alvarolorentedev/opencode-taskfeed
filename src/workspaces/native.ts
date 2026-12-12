@@ -135,13 +135,11 @@ export class NativeWorkspaceProvider implements WorkspaceProvider {
     if (head.exitCode !== 0) throw new CommandFailure(head)
     if (status.truncated || head.truncated) throw new Error("Worktree inspection was incomplete")
     const files = status.stdout.split(/\r?\n/u).filter(Boolean)
-    const tracked = files.filter((line) => !line.startsWith("?? "))
     return {
       exists: true,
       clean: files.length === 0,
       headSHA: head.stdout.trim(),
       dirtyFiles: files.map((line) => line.slice(3).trim()),
-      trackedDirtyFiles: tracked.map((line) => line.slice(3).trim()),
     }
   }
 

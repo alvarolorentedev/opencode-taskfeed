@@ -1,12 +1,13 @@
 import { z } from "zod"
 import type { LoadedConfig } from "../../config/load.js"
 import { Artifact, IntakeSchema, Sha, type Feedback, type Intake, type Job } from "../../core/job.js"
-import { ActionError, type Delivery, type MergeResult, type Observation, type PublicationRecovery, type TaskSource } from "../../core/scheduler.js"
+import { ActionError, type Delivery, type Observation, type TaskSource } from "../../core/scheduler.js"
 import { parseDependencyDeclaration } from "./dependencies.js"
 import { parsePriority } from "./priority.js"
 import { taskPrompt } from "./task-context.js"
 import { stableHash } from "../../util/ids.js"
 import { GitHubClient, GitHubError, repositoryPath } from "./client.js"
+import { CommandFailure } from "../../util/process.js"
 import type { GitHubSource } from "./source.js"
 import type { GitHubPublisher } from "../../workspaces/publication.js"
 
@@ -23,21 +24,18 @@ const Issue = z.object({
 })
 const Review = z.object({
   id: z.string().min(1), state: z.string(), body: z.string().max(100_000), submittedAt: DateTime.nullable(),
-  lastEditedAt: DateTime.nullable(), commit: z.object({ oid: Sha }).nullable(), author: z.object({ login: z.string() }).nullable(),
+  commit: z.object({ oid: Sha }).nullable(), author: z.object({ login: z.string() }).nullable(),
 })
+type Review = z.infer<typeof Review>
 const Pull = z.object({
-  number: NumberId, state: z.enum(["OPEN", "CLOSED", "MERGED"]), url: z.string().url(), isDraft: z.boolean(),
+  number: NumberId, state: z.enum(["OPEN", "CLOSED", "MERGED"]), url: z.string().url(),
   headRefName: z.string(), baseRefName: z.string(), headRefOid: Sha,
   headRepository: z.object({ nameWithOwner: z.string() }).nullable(), baseRepository: z.object({ nameWithOwner: z.string() }),
-  mergeStateStatus: z.string(), reviewDecision: z.string().nullable(),
   mergeCommit: z.object({ oid: Sha }).nullable(),
-  latestOpinionatedReviews: z.object({ nodes: z.array(Review), pageInfo: z.object({ hasNextPage: z.boolean() }) }),
 })
 type Pull = z.infer<typeof Pull>
-const ReviewFields = "id state body submittedAt lastEditedAt commit{oid} author{login}"
-const PullFields = `number state url isDraft headRefName baseRefName headRefOid headRepository{nameWithOwner}
-  baseRepository{nameWithOwner} mergeStateStatus reviewDecision mergeCommit{oid}
-  latestOpinionatedReviews(first:30,writersOnly:true){nodes{${ReviewFields}} pageInfo{hasNextPage}}`
+const PullFields = `number state url headRefName baseRefName headRefOid headRepository{nameWithOwner}
+  baseRepository{nameWithOwner} mergeCommit{oid}`
 const IssueFields = "number title body url state stateReason closedByPullRequestsReferences(first:10,includeClosedPrs:true){nodes{state} pageInfo{hasNextPage}}"
 const Comment = z.object({ id: NumberId, issue_url: z.string(), body: z.string(), created_at: DateTime, updated_at: DateTime,
   user: z.object({ login: z.string() }).nullable() })
@@ -60,7 +58,7 @@ export class GitHubRepository implements TaskSource, Delivery {
   private readyPage = 1
 
   constructor(private readonly state: LoadedConfig, private readonly client: GitHubClient,
-    private readonly source: GitHubSource, private readonly publisher: (verify: () => Promise<boolean>) => GitHubPublisher) {
+    private readonly source: GitHubSource, private readonly publisher: () => GitHubPublisher) {
     this.repository = state.repository
     this.base = repositoryPath(state.repository)
   }
@@ -132,7 +130,7 @@ export class GitHubRepository implements TaskSource, Delivery {
       const artifacts: Observation["pulls"] = new Map(active.flatMap((job) => {
         if (!job.artifact) return []
         const pr = pulls.get(job.artifact.number)
-        const state = !pr || !this.matches(job, pr) ? { kind: "changed" as const, terminal: pr && pr.state !== "OPEN" }
+        const state = !pr || !this.samePull(job, pr) ? { kind: "changed" as const, terminal: pr && pr.state !== "OPEN" }
           : pr.state === "MERGED" ? { kind: "merged" as const, ...(pr.mergeCommit ? { sha: pr.mergeCommit.oid } : {}) }
           : pr.state === "CLOSED" ? { kind: "closed" as const } : { kind: "open" as const }
         return [[job.id, state]]
@@ -277,29 +275,55 @@ export class GitHubRepository implements TaskSource, Delivery {
       pull.baseRepository.nameWithOwner.toLowerCase() === this.repository.toLowerCase()
   }
 
-  private reviews(job: Job, pull: Pull | undefined, state: "APPROVED" | "CHANGES_REQUESTED") {
-    if (!pull || !job.artifact || !this.matches(job, pull) || pull.isDraft || pull.state !== "OPEN" ||
-        pull.latestOpinionatedReviews.pageInfo.hasNextPage) return []
-    const reviewers = this.state.config.delivery.reviewers.map((login) => login.toLowerCase())
-    return pull.latestOpinionatedReviews.nodes.filter((review) => review.state === state &&
-      review.submittedAt && !review.lastEditedAt && review.author && reviewers.includes(review.author.login.toLowerCase()) &&
-      review.commit?.oid === job.artifact!.sha &&
-      (state === "CHANGES_REQUESTED" || job.reviewers.some((login) => login.toLowerCase() === review.author!.login.toLowerCase())))
+  private async reviewRecords(number: number): Promise<Review[]> {
+    const [owner, repo] = this.repository.split("/")
+    const reviews: Review[] = []
+    let after: string | null = null
+    for (;;) {
+      const result = z.object({ data: z.object({ repository: z.object({ pullRequest: z.object({
+        latestOpinionatedReviews: z.object({ nodes: z.array(Review), pageInfo: z.object({ hasNextPage: z.boolean(), endCursor: z.string().nullable() }) }),
+      }).nullable() }) }) }).parse(await this.client.api("graphql", { method: "POST", body: {
+        query: `query($owner:String!,$repo:String!,$number:Int!,$after:String){repository(owner:$owner,name:$repo){pullRequest(number:$number){latestOpinionatedReviews(first:100,after:$after,writersOnly:false){nodes{id state body submittedAt commit{oid} author{login}} pageInfo{hasNextPage endCursor}}}}}`,
+        variables: { owner, repo, number, after },
+      } }))
+      const page = result.data.repository.pullRequest?.latestOpinionatedReviews
+      if (!page) return []
+      reviews.push(...page.nodes)
+      if (!page.pageInfo.hasNextPage) return reviews
+      if (!page.pageInfo.endCursor || page.pageInfo.endCursor === after) throw new ActionError("GitHub review history pagination did not advance", true)
+      after = page.pageInfo.endCursor
+    }
   }
 
   async feedback(job: Job): Promise<Feedback | undefined> {
-    return this.changes(job, this.pulls.get(job.artifact!.number)).find((item) => !job.reviews.includes(item.id))
+    if (!job.artifact) return undefined
+    const pull = this.pulls.get(job.artifact.number)
+    if (!pull || !this.matches(job, pull) || pull.state !== "OPEN") return undefined
+    const reviewers = new Set(this.state.config.delivery.reviewers.map((login) => login.toLowerCase()))
+    try {
+      return this.changes(job, pull, await this.reviewRecords(job.artifact.number))
+        .filter((review) => reviewers.has(review.actor.toLowerCase()) && !job.reviews.includes(review.id))[0]
+    }
+    catch (error) { throw githubFailure(error) }
   }
 
   async authorizeFeedback(job: Job): Promise<boolean> {
+    if (!job.artifact || !job.feedback) return false
     try {
       const pull = (await this.query([], [job.artifact!.number])).pulls.get(job.artifact!.number)
-      return this.changes(job, pull).some((item) => item.id === job.feedback?.id && item.text === job.feedback?.text)
+      const current = this.changes(job, pull, await this.reviewRecords(job.artifact.number))
+        .find((item) => item.id === job.feedback!.id)
+      const reviewers = this.state.config.delivery.reviewers.map((login) => login.toLowerCase())
+      return Boolean(current && current.actor.toLowerCase() === job.feedback.actor.toLowerCase() &&
+        current.sha === job.feedback.sha && current.text === job.feedback.text &&
+        reviewers.includes(current.actor.toLowerCase()))
     } catch (error) { throw githubFailure(error) }
   }
 
-  private changes(job: Job, pull: Pull | undefined): Feedback[] {
-    return this.reviews(job, pull, "CHANGES_REQUESTED").map((review) => ({
+  private changes(job: Job, pull: Pull | undefined, reviews: readonly Review[]): Feedback[] {
+    if (!pull || !job.artifact || !this.matches(job, pull) || pull.state !== "OPEN") return []
+    return reviews.filter((review) => review.state === "CHANGES_REQUESTED" && review.submittedAt && review.author &&
+      review.commit?.oid === job.artifact!.sha).map((review) => ({
       id: review.id, sha: job.artifact!.sha, actor: review.author!.login, at: Date.parse(review.submittedAt!),
       text: review.body.trim().slice(0, 8000) || "Address the changes requested in the linked GitHub pull request review.",
     }))
@@ -312,80 +336,20 @@ export class GitHubRepository implements TaskSource, Delivery {
     return this.discovered(row)
   }
 
-  async recoverPublication(job: Job): Promise<PublicationRecovery> {
-    if (!job.workspace?.baseBranch || !job.candidate || job.issue.repository !== this.repository) return { kind: "absent" }
-    const input = {
-      jobID: job.id, repository: this.repository, branch: job.workspace.branch, baseBranch: job.workspace.baseBranch,
-      headSHA: job.candidate, existingPullRequest: job.artifact && { number: job.artifact.number, url: job.artifact.url, headSHA: job.artifact.sha },
-    }
-    try {
-      const recovery = await this.publisher(async () => false).recover(input)
-      return recovery.kind === "published"
-        ? { kind: "published", artifact: Artifact.parse({ number: recovery.number, url: recovery.url,
-          sha: job.candidate, branch: input.branch, base: input.baseBranch }) }
-        : recovery
-    } catch { return { kind: "unknown" } }
-  }
-
   async publish(job: Job, verify: () => Promise<void>): Promise<Artifact> {
     const workspace = job.workspace!
     if (job.issue.repository !== this.repository || !workspace.baseBranch) throw new ActionError("Publication identity changed")
     const guard = async () => {
-      const live = await this.source.getIssueState({ repository: job.issue.repository, issueNumber: job.issue.number, issueURL: job.issue.url })
-      if (live.state !== "open") throw new ActionError("The issue is no longer open")
       await verify()
-      return true
     }
-    const result = await this.publisher(guard).publish({
-      jobID: job.id, repository: this.repository, issueNumber: job.issue.number, title: job.issue.title, issueURL: job.issue.url,
-      branch: workspace.branch, baseSHA: workspace.baseSHA, baseBranch: workspace.baseBranch, headSHA: job.candidate!,
-      workspace, summary: job.summary ?? "",
-      existingPullRequest: job.artifact && { number: job.artifact.number, url: job.artifact.url, headSHA: job.artifact.sha },
-      refreshOnly: job.candidate === job.artifact?.sha ? true : undefined,
-    })
-    if (result.status !== "published") throw new ActionError(result.error ?? "Publication could not be confirmed", result.retryable, result.retryAt)
-    return Artifact.parse({ number: result.pullRequestNumber, url: result.pullRequestURL, sha: result.headSHA,
-      branch: workspace.branch, base: workspace.baseBranch })
-  }
-
-  async merge(job: Job, verify: () => Promise<void>): Promise<MergeResult> {
-    try {
-      const { number, base, sha } = job.artifact!
-      const snapshot = this.pulls.get(number)
-      if (!snapshot || snapshot.reviewDecision !== "APPROVED" || snapshot.mergeStateStatus !== "CLEAN" ||
-          !this.reviews(job, snapshot, "APPROVED").length) return false
-      const Rule = z.object({ type: z.string(), ruleset_id: NumberId.optional(), parameters: z.object({
-        required_approving_review_count: z.number().optional(), dismiss_stale_reviews_on_push: z.boolean().optional(),
-      }).optional() })
-      const rules = z.array(Rule).parse(await this.client.api(`${this.base}/rules/branches/${encodeURIComponent(base)}`))
-      if (rules.some((rule) => rule.type === "merge_queue")) return false
-      if (!rules.some((rule) => rule.type === "pull_request" && (rule.parameters?.required_approving_review_count ?? 0) > 0 &&
-          rule.parameters?.dismiss_stale_reviews_on_push)) return false
-      const ids = [...new Set(rules.map((rule) => rule.ruleset_id))]
-      if (ids.includes(undefined)) return false
-      for (const id of ids) {
-        const info = z.object({ bypass_actors: z.array(z.unknown()).optional(), enforcement: z.string() })
-          .parse(await this.client.api(`${this.base}/rulesets/${id}`))
-        if (info.enforcement !== "active" || info.bypass_actors?.length !== 0) return false
+    try { return Artifact.parse(await this.publisher().publish(job, guard)) }
+    catch (error) {
+      if (error instanceof GitHubError) throw githubFailure(error)
+      if (error instanceof CommandFailure && /timed out|timeout|connection reset|could not resolve host|temporary failure|remote end hung up|early EOF|HTTP (?:408|429|50[0234])/iu.test(error.message)) {
+        throw new ActionError(error.message, true)
       }
-      const latest = await this.query([job.issue.number], [number])
-      const pull = latest.pulls.get(number)
-      if (pull && this.matches(job, pull) && pull.state === "MERGED" && pull.mergeCommit) {
-        return { sha: pull.mergeCommit.oid }
-      }
-      if (latest.issues.get(job.issue.number)?.state !== "OPEN" || !pull || pull.mergeStateStatus !== "CLEAN" || pull.reviewDecision !== "APPROVED" ||
-          !this.reviews(job, pull, "APPROVED").length) return false
-      await verify()
-      let response: unknown
-      try {
-        response = await this.client.api(`${this.base}/pulls/${number}/merge`, { method: "PUT", body: { sha } })
-      } catch (error) {
-        if (error instanceof GitHubError && !error.retryable) return false
-        throw error
-      }
-      const merged = z.object({ merged: z.boolean(), sha: Sha.optional() }).parse(response)
-      if (!merged.merged) return false
-      return merged.sha ? { sha: merged.sha } : { kind: "unknown" }
-    } catch (error) { throw githubFailure(error) }
+      if (error instanceof CommandFailure) throw new ActionError(error.message)
+      throw githubFailure(error)
+    }
   }
 }

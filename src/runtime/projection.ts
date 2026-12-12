@@ -17,7 +17,7 @@ export function projectJob(job: Job): JobView {
   const message = health ? redact(health.message).slice(0, 1000) : undefined
   return {
     jobID: job.id, status, phase, outcome: job.outcome, summary: job.summary ? redact(job.summary).slice(0, 1000) : undefined, attempts: job.attempt, revision: job.revision, execution,
-    priority: (["high", "normal", "low"] as const)[job.priority]!, feedbackIterations: job.iterations,
+    priority: (["high", "normal", "low"] as const)[job.priority]!,
     task: {
       source: "github", repository: job.issue.repository, issueNumber: job.issue.number, title: job.issue.title, issueURL: job.issue.url,
     },

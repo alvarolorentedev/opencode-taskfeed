@@ -23,10 +23,9 @@ export async function serverBackends(state: LoadedConfig, ctx: OpenCodePluginCon
     worktree: ctx.worktree, runner, logger, projectID: ctx.location.project.id, canonicalDirectory,
     branchPrefix: config.workspace.branch_prefix, remote: config.workspace.remote, localOnly: config.workspace.local_only,
   })
-  const repositoryAdapter = new GitHubRepository(state, client, source, (verify) => new GitHubPublisher({
-    runner, client, logger, repository, canonicalDirectory, enabled: config.publication.enabled, isLeader: verify,
-    remote: config.workspace.remote, branchPrefix: config.workspace.branch_prefix, protectedPaths: config.publication.protected_paths,
-    secretExceptions: config.publication.secret_exceptions,
+  const repositoryAdapter = new GitHubRepository(state, client, source, () => new GitHubPublisher({
+    runner, client, logger, repository, canonicalDirectory,
+    remote: config.workspace.remote, branchPrefix: config.workspace.branch_prefix,
   }))
   const workspace: WorkspacePort = {
     async prepare(job, savePlan) {
@@ -44,9 +43,8 @@ export async function serverBackends(state: LoadedConfig, ctx: OpenCodePluginCon
     async candidate(job) {
       const current = await git.state(job.workspace!)
       if (!current.exists || !current.headSHA) throw new ActionError("The recorded worktree is unavailable")
-      if (!current.clean) throw new ActionError("The provider left uncommitted changes in the assigned worktree")
       const base = job.artifact?.sha ?? job.workspace!.baseSHA
-      return { sha: current.headSHA, unchanged: current.headSHA === base || await git.sameTree(base, current.headSHA) }
+      return { sha: current.headSHA, unchanged: current.headSHA === base || await git.sameTree(base, current.headSHA), dirty: !current.clean }
     },
   }
   return {

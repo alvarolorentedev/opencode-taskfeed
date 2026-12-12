@@ -6,15 +6,6 @@ export const ExecutionModeSchema = z.object({
 })
 export type ExecutionMode = z.infer<typeof ExecutionModeSchema>
 
-const ContextDigest = z.string().regex(/^[0-9a-f]{64}$/u)
-export const ExecutionContextSchema = z.object({
-  configHash: ContextDigest,
-  agents: z.record(z.string(), ContextDigest),
-  plugins: z.record(z.string(), ContextDigest),
-  workflowHash: z.string().min(1).max(256).optional(),
-}).strict()
-export type ExecutionContext = z.infer<typeof ExecutionContextSchema>
-
 const SHA = z.string().regex(/^[0-9a-f]{40}$/u)
 
 export const WorkspaceSchema = z.object({
@@ -53,8 +44,6 @@ export const AdmissionAuthorizationSchema = z.object({
   ),
 })
 export type AdmissionAuthorization = z.infer<typeof AdmissionAuthorizationSchema>
-
-export const PublicationIssueSchema = z.enum(["secret_finding", "scanner_unavailable", "candidate_changed", "artifact_policy"])
 
 export interface IssueComment {
   readonly id: number
@@ -127,24 +116,8 @@ export interface ExecutionObservation {
   readonly runID?: string
   readonly runRevision?: number
   readonly summary?: string
-  readonly noChanges?: boolean
   readonly inactive?: boolean
   readonly error?: { code: string; message: string; action?: string }
   readonly admitted?: boolean
   readonly pendingPermission?: { requestID: string; action: string; resources: readonly string[] }
-}
-
-export interface PublicationResult {
-  readonly reason?: z.infer<typeof PublicationIssueSchema>
-  readonly baseBranch?: string
-  readonly status: "published" | "disabled" | "failed" | "local_only"
-  readonly branch?: string
-  readonly remote?: string
-  readonly pullRequestNumber?: number
-  readonly pullRequestURL?: string
-  readonly headSHA?: string
-  readonly error?: string
-  readonly retryable?: boolean
-  readonly retryAt?: number
-  readonly baseAdvanced?: true
 }

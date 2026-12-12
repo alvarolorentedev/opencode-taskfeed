@@ -10,7 +10,6 @@ import {
   type Executor,
 } from "../../core/ports.js"
 import type {
-  ExecutionContext,
   ExecutionObservation,
   ExecutionMode,
   ExecutionTask,
@@ -18,7 +17,6 @@ import type {
 } from "../../core/types.js"
 import type { Logger } from "../../util/logger.js"
 import { stableHash } from "../../util/ids.js"
-import { authorizeExecutionContext, contextDigests, type TrustedContextProvider, type TrustedContextSnapshot } from "../native/trust.js"
 import { FlowgraphRpc, type FlowgraphRpcDefinition, type FlowgraphRunDetail, type FlowgraphStep } from "./rpc.js"
 
 export type FlowgraphClient = RpcClient<FlowgraphRpcDefinition>
@@ -40,7 +38,6 @@ export class FlowgraphIsolationError extends Error {
 export interface FlowgraphExecutorOptions {
   readonly client: FlowgraphClient
   readonly sessions: Pick<NativeBridge, "getSession" | "ensureLocation">
-  readonly trust: TrustedContextProvider
   readonly logger: Logger
   readonly canonicalDirectory?: string
   readonly verifyCancellation?: (input: ExecutionInspectionInput) => Promise<void>
@@ -86,52 +83,14 @@ export class FlowgraphExecutor implements Executor {
   readonly mode = "workflow" as const
   private readonly client: FlowgraphClient
   private readonly sessions: Pick<NativeBridge, "getSession" | "ensureLocation">
-  private readonly trust: TrustedContextProvider
   private readonly logger: Logger
   private readonly verificationTimeoutMs: number
 
   constructor(private readonly options: FlowgraphExecutorOptions) {
     this.client = options.client
     this.sessions = options.sessions
-    this.trust = options.trust
     this.logger = options.logger
     this.verificationTimeoutMs = options.verificationTimeoutMs ?? 20_000
-  }
-
-  async validate(input: {
-    name: string
-    directory: string
-    expected?: ExecutionContext
-  }): Promise<ExecutionContext | undefined> {
-    try {
-      const current = await this.contextAt(input.name, input.directory, input.expected)
-      const capabilities = await this.client.capabilities(undefined, callOptions(input.directory))
-      if (capabilities.rpc.id !== "flowgraph" || capabilities.rpc.version !== 1) {
-        throw new FlowgraphUnavailableError("Flowgraph RPC contract version is not compatible with Taskfeed")
-      }
-      const canonical = this.options.canonicalDirectory
-      return await authorizeExecutionContext(
-        current,
-        input.expected,
-        canonical && canonical !== input.directory ? () => this.contextAt(input.name, canonical) : undefined,
-      )
-    } catch (error) {
-      if (error instanceof FlowgraphUnavailableError) throw error
-      throw new FlowgraphUnavailableError(`Flowgraph is unavailable: ${errorText(error)}`)
-    }
-  }
-
-  private async contextAt(name: string, directory: string, expected?: ExecutionContext): Promise<ExecutionContext> {
-    const trusted = await this.captureTrusted(directory, expected)
-    const { workflows } = await this.client.listWorkflows(undefined, callOptions(directory))
-    const workflow = workflows.find((item) => item.id === name)
-    if (!workflow) throw new FlowgraphUnavailableError(`Flowgraph workflow "${name}" was not found at ${directory}`)
-    if (!workflow.valid || !workflow.hash) {
-      throw new FlowgraphUnavailableError(
-        `Flowgraph workflow "${name}" is invalid: ${workflow.errors.map((item) => item.message).join("; ")}`,
-      )
-    }
-    return { ...contextDigests(trusted), workflowHash: workflow.hash }
   }
 
   async start(input: {
@@ -142,11 +101,8 @@ export class FlowgraphExecutor implements Executor {
     prompt: string
     attempt: number
     requestID: string
-    context?: ExecutionContext
     verifyAdmission?: () => Promise<void>
   }): Promise<ExecutionHandle> {
-    const context = input.context
-    if (!context?.workflowHash) throw new PreAdmissionError("Flowgraph execution has no authorized workflow identity")
     try {
       await this.sessions.ensureLocation(input.workspace.directory)
       await input.verifyAdmission?.()
@@ -243,7 +199,7 @@ export class FlowgraphExecutor implements Executor {
     const settled = {
       ...ref, inactive: true, summary,
     }
-    if (run.status === "completed") return { ...settled, state: "completed", noChanges: outcome === "no_change" }
+    if (run.status === "completed") return { ...settled, state: "completed" }
     if (run.status === "cancelled") return { ...settled, state: "cancelled" }
     if (routePause && outcome !== "failed" && outcome !== "retryable") {
       return { ...settled, state: "blocked", error: { code: "workflow_blocked", message: summary } }
@@ -343,18 +299,6 @@ export class FlowgraphExecutor implements Executor {
       },
       callOptions(directory),
     )
-  }
-
-  private async captureTrusted(directory: string, expected?: ExecutionContext): Promise<TrustedContextSnapshot> {
-    const deadline = Date.now() + this.verificationTimeoutMs
-    for (;;) {
-      const snapshot = await this.trust.snapshot(directory, expected)
-      if (Object.keys(snapshot.agents).length > 0 && Object.keys(snapshot.plugins).length > 0) return snapshot
-      if (Date.now() >= deadline) {
-        throw new FlowgraphUnavailableError(`The agent/plugin registry at ${directory} is not ready`)
-      }
-      await new Promise((resolve) => setTimeout(resolve, 250))
-    }
   }
 
   private observationLocation(directory: string) {

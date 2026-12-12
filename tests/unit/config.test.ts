@@ -9,7 +9,7 @@ describe("configuration v4", () => {
   it("defaults to disabled scheduling and publication", () => {
     expect(TaskfeedConfigSchema.parse(minimum)).toMatchObject({
       source: { repository: "auto", labels: ["agent-ready"] }, scheduler: { enabled: false, concurrency: 1 },
-      publication: { enabled: false }, delivery: { mode: "manual", reviewers: [] },
+      publication: { enabled: false }, delivery: { reviewers: [] },
     })
   })
 
@@ -19,10 +19,11 @@ describe("configuration v4", () => {
     expect(TaskfeedConfigSchema.safeParse({ ...minimum, approvals: { mode: "human" } }).success).toBe(false)
   })
 
-  it("requires independent configured review authorization for autonomous merge", () => {
-    const delivery = { mode: "autonomous", reviewers: ["supervisor[bot]"] }
-    expect(TaskfeedConfigSchema.safeParse({ ...minimum, delivery }).success).toBe(false)
-    expect(TaskfeedConfigSchema.safeParse({ ...minimum, delivery, publication: { enabled: true } }).success).toBe(true)
-    expect(TaskfeedConfigSchema.safeParse({ ...minimum, publication: { enabled: true }, delivery: { mode: "autonomous" } }).success).toBe(false)
+  it("ignores removed v4 configuration fields during migration", () => {
+    expect(TaskfeedConfigSchema.parse({ ...minimum,
+      limits: { max_attempts: 3, max_feedback_iterations: 8 },
+      publication: { enabled: true, protected_paths: [".env"], secret_exceptions: [{ reason: "old" }] },
+      delivery: { mode: "autonomous", reviewers: ["reviewer"] },
+    })).toMatchObject({ limits: { max_attempts: 3 }, publication: { enabled: true }, delivery: { reviewers: ["reviewer"] } })
   })
 })

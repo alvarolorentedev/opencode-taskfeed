@@ -70,11 +70,6 @@ function executor(lists: { listRuns: unknown[]; getRun?: unknown; startRun?: unk
     client: client as never,
     canonicalDirectory: canonical,
     sessions: { async ensureLocation() {}, async getSession() { return undefined } },
-    trust: {
-      async snapshot() {
-        return { agents: { build: "agent" }, plugins: { flowgraph: "plugin" }, configHash: "config" }
-      },
-    },
     logger: new MemoryLogger(),
     verificationTimeoutMs: 50,
   })
@@ -149,12 +144,6 @@ describe("rework recovery after a pre-admission failure", () => {
       prompt: "feedback",
       attempt,
       requestID: decisionRequestID,
-      context: {
-        configHash: "c".repeat(64),
-        agents: { build: "a".repeat(64) },
-        plugins: {},
-        workflowHash: "workflow-hash",
-      },
     })).rejects.toBeInstanceOf(PreAdmissionError)
   })
 

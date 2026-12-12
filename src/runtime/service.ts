@@ -35,7 +35,7 @@ const unavailable = async (): Promise<never> => { throw new ActionError("Taskfee
 const disabledBackend = {
   source: { observe: unavailable, authorize: unavailable, consume: unavailable, requirements: unavailable },
   workspace: { prepare: unavailable, candidate: unavailable },
-  delivery: { publish: unavailable, recoverPublication: unavailable, feedback: unavailable, authorizeFeedback: unavailable, merge: unavailable },
+  delivery: { publish: unavailable, feedback: unavailable, authorizeFeedback: unavailable },
 }
 
 export class TaskfeedService {
@@ -74,11 +74,9 @@ export class TaskfeedService {
     this.catalog = new ProjectCatalog({ listWorktrees: (input) => ctx.worktree.list(input), runner: this.runner, globalLimit: limit })
     this.bridge = new OpenCodeNativeBridge(ctx, logger)
     this.locations = new FlowgraphLocation(this.db, this.directory, ctx.rpc(FlowgraphRpc) as never, this.bridge)
-    const trust = { snapshot: (dir: string, previous?: Job["policy"]) =>
-      this.bridge.trustedContext(dir, previous && { configHash: previous.configHash, canonicalDirectory: this.canonical }) }
-    this.native = new NativeExecutor(this.bridge, trust, this.canonical)
+    this.native = new NativeExecutor(this.bridge)
     this.flowgraph = new FlowgraphExecutor({
-      client: this.locations.client, sessions: this.bridge, trust, logger, canonicalDirectory: this.canonical,
+      client: this.locations.client, sessions: this.bridge, logger, canonicalDirectory: this.canonical,
     })
   }
 
@@ -111,8 +109,8 @@ export class TaskfeedService {
     return {
       enabled: Boolean(current && (settings.enabled ?? current.scheduler.enabled) && !settings.paused),
       concurrency: current?.scheduler.concurrency ?? 1, publication: current?.publication.enabled ?? false,
-      autonomous: current?.delivery.mode === "autonomous", reviewers: current?.delivery.reviewers, selection: current?.execution ?? { type: "agent", name: "unconfigured" },
-      attempts: current?.limits.max_attempts ?? 2, iterations: current?.limits.max_feedback_iterations ?? 3,
+      selection: current?.execution ?? { type: "agent", name: "unconfigured" },
+      attempts: current?.limits.max_attempts ?? 2,
       pollMs: (current?.scheduler.poll_interval_seconds ?? 60) * 1000,
     }
   }
@@ -128,11 +126,6 @@ export class TaskfeedService {
     this.scheduler = new Scheduler({
       ...(this.backend ?? disabledBackend), store: this.db, project: this.db.project,
       id: uuid, clock: Date.now, policy: () => this.policy(), report: (error) => this.message(error),
-      verifyPolicy: async () => {
-        const fresh = await loadConfig({ canonicalDirectory: this.canonical, runner: this.runner })
-        if (fresh.status !== "valid" || fresh.contentHash !== hash) throw new ActionError("Canonical configuration changed during the action")
-        return this.policy(fresh)
-      },
       execution: ({ type }) => {
         if (type === "agent") return new Provider(this.native, this.native, undefined,
           (this.config?.status === "valid" ? this.config.config.limits.execution_timeout_seconds : 14400) * 1000)
@@ -254,8 +247,12 @@ export class TaskfeedService {
     const expected = Sha.parse(input.expectedHeadSHA)
     const candidate = Sha.parse(input.candidateSHA)
     if (!this.backend || !job.workspace || job.phase !== "publishing" || expected !== job.candidate ||
-        (await this.backend.workspace.candidate(job)).sha !== candidate) throw new Error("The replacement candidate does not match the recorded worktree")
-    if (!this.db.save(job, change(job, Date.now(), { candidate, health: undefined, retry: undefined }))) throw new Error("The job changed before recording the candidate")
+        (await this.backend.workspace.candidate(job)).sha !== candidate) {
+      throw new Error("The replacement candidate does not match the recorded worktree")
+    }
+    if (!this.db.save(job, change(job, Date.now(), { candidate, health: undefined, retry: undefined }))) {
+      throw new Error("The job changed before recording the candidate")
+    }
     await this.tick()
     return await this.snapshot()
   }

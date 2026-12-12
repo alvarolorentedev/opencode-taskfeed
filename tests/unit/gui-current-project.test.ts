@@ -31,7 +31,6 @@ function jobView(jobID: string, issueNumber: number): JobView {
     status: "queued",
     revision: 1,
     attempts: 0,
-    feedbackIterations: 0,
     execution: { type: "agent", name: "default" },
     branch: null,
     commitSHA: null,

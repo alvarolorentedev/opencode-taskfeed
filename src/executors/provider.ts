@@ -13,16 +13,12 @@ export class Provider implements ExecutionProvider {
     return this.native ? `msg_tf-${stableHash(`${job.id}:${job.attempt}`, 32)}` : `tf:${job.id}:${job.attempt}:run`
   }
 
-  validate(job: Job) {
-    return this.executor.validate({ name: job.selection.name, directory: job.workspace!.directory, expected: job.policy })
-  }
-
   async admit(job: Job, verify: () => Promise<void>, saveHandle: (handle: NonNullable<Job["handle"]>) => void) {
     const { issue } = job
     const task = { number: issue.number, title: issue.title }
     const input = {
       jobID: job.id, task, workspace: job.workspace!, execution: { type: this.executor.mode, name: job.selection.name },
-      prompt: job.request!.prompt, attempt: job.attempt, requestID: job.request!.id, context: job.policy, verifyAdmission: verify,
+      prompt: job.request!.prompt, attempt: job.attempt, requestID: job.request!.id, verifyAdmission: verify,
     }
     try {
       if (this.native && job.feedback && job.previous?.sessionID) {
@@ -59,7 +55,7 @@ export class Provider implements ExecutionProvider {
     const { state, error } = observed
     if (observed.admitted === false) return { kind: "unknown", handle, message: "The deterministic prompt has not been confirmed" }
     if (observed.rootSessionID) handle = { ...handle, rootSessionID: observed.rootSessionID }
-    if (state === "completed" && observed.inactive !== false) return { kind: "success", summary: observed.summary, noChange: observed.noChanges, handle }
+    if (state === "completed" && observed.inactive !== false) return { kind: "success", summary: observed.summary, handle }
     if (state === "blocked" && observed.inactive === true) return { kind: "failure", message: error?.message, retryable: false }
     if (state === "failed" && observed.inactive !== false) return { kind: "failure", message: error?.message, retryable: true }
     if (state === "cancelled" && observed.inactive === true) return { kind: "cancelled" }
