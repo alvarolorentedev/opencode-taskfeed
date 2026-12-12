@@ -48,14 +48,14 @@ export const JobRecord = IntakeSchema.extend({
   archived: z.boolean().optional(),
 }).strict().superRefine((job, ctx) => {
   if (job.reserved !== (job.phase === "executing") || (job.phase === "done") !== Boolean(job.outcome) ||
-      (job.phase === "review" && !job.artifact) || (job.phase === "publishing" && !job.candidate)) {
+      (job.phase === "review" && !job.artifact)) {
     ctx.addIssue({ code: "custom", message: "Invalid phase, outcome, artifact or reservation" })
   }
 })
 export type Job = z.infer<typeof JobRecord>
 const transitions: Record<Job["phase"], readonly Job["phase"][]> = {
   queued: ["executing", "review", "done"],
-  executing: ["queued", "publishing", "done"],
+  executing: ["queued", "publishing", "review", "done"],
   publishing: ["review", "done"],
   review: ["queued", "done"],
   done: ["queued"],

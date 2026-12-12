@@ -3,8 +3,9 @@ import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import path from "node:path"
 import { change, createJob, type Artifact, type Job } from "../../src/core/job.js"
-import { Scheduler, ActionError, type ExecutionStatus, type SchedulePolicy } from "../../src/core/scheduler.js"
+import { Scheduler, ActionError, type ExecutionStatus, type Observation, type SchedulePolicy } from "../../src/core/scheduler.js"
 import { ProjectDatabase } from "../../src/storage/database.js"
+import { projectJob } from "../../src/runtime/projection.js"
 
 const sha = "a".repeat(40)
 const artifact: Artifact = { number: 2, sha, url: "https://example.test/review/2", branch: "task/1", base: "main" }
@@ -27,20 +28,33 @@ function fixture() {
   let merge = false
   let approved = false
   let publishFails = false
+  let mergeMode: "merged" | "rejected" | "unknown" = "merged"
+  let mergeRequests = 0
+  let candidateResult = { sha, unchanged: false }
+  let candidateError: Error | undefined
+  let publicationRecovery: { kind: "published"; artifact: Artifact } | { kind: "partial" | "absent" | "unknown" } = { kind: "unknown" }
+  let publishCalls = 0
+  let dependencyWait: string | undefined
+  let observedPull: Observation["pulls"] extends ReadonlyMap<string, infer Pull> ? Pull : never = { kind: "open" }
+  let observationFails = false
   const policy: SchedulePolicy = { enabled: true, concurrency: 1, publication: true, autonomous: true,
     selection: { type: "fixture-engine", name: "work" }, attempts: 2, iterations: 3, pollMs: 1 }
   const scheduler = new Scheduler({
     store: db, project: "p", id: () => "job", clock: () => now, policy: () => policy, report: (error) => String(error),
     source: {
-      observe: async (jobs) => ({ ready: jobs.length ? [] : [intake], issues: new Map([[intake.issue.key, "open"]]),
-        pulls: new Map(), waiting: new Map(), controls: [] }),
+      observe: async (jobs) => {
+        if (observationFails) throw new Error("GitHub observation is unavailable")
+        return { ready: jobs.length ? [] : [intake], issues: new Map([[intake.issue.key, "open"]]),
+          pulls: new Map(jobs.filter((job) => job.artifact).map((job) => [job.id, observedPull])),
+          waiting: new Map(dependencyWait ? [[intake.issue.key, dependencyWait]] : []), controls: [] }
+      },
       authorize: async (candidate) => candidate, consume: async () => {},
       requirements: async () => "Implementation requirements",
     },
     workspace: {
       prepare: async () => ({ directory: "/isolated", branch: artifact.branch, baseBranch: artifact.base,
         baseSHA: "b".repeat(40), strategy: "test", createdAt: 0 }),
-      candidate: async () => ({ sha, unchanged: false }),
+      candidate: async () => { if (candidateError) throw candidateError; return candidateResult },
     },
     execution: () => ({
       validate: async () => undefined, requestID: (job) => `start-${job.attempt}`,
@@ -54,17 +68,21 @@ function fixture() {
       observe: async () => status, cancel: async () => {},
     }),
     delivery: {
-      recoverPublication: async () => undefined,
-      publish: async (_job, verify) => {
+      recoverPublication: async () => publicationRecovery,
+      publish: async (job, verify) => {
+        publishCalls++
         await verify()
         if (publishFails) throw new ActionError("deterministic publication check failed")
-        return artifact
+        return { ...artifact, sha: job.candidate ?? sha }
       },
       feedback: async () => feedback ? { id: "feedback", actor: "reviewer", at: now, sha, text: "Rework" } : undefined,
       authorizeFeedback: async () => feedback,
       merge: async (_job, verify) => {
         if (!approved) return false
         await verify()
+        mergeRequests++
+        if (mergeMode === "unknown") return { kind: "unknown" }
+        if (mergeMode === "rejected") return false
         merge = true
         return { sha }
       },
@@ -78,6 +96,16 @@ function fixture() {
     feedback: () => { feedback = true },
     approved: () => { approved = true },
     failPublication: () => { publishFails = true },
+    recoverAs: (value: typeof publicationRecovery) => { publicationRecovery = value },
+    candidate: (value: typeof candidateResult) => { candidateResult = value; candidateError = undefined },
+    candidateFails: (error: Error) => { candidateError = error },
+    mergeMode: (mode: typeof mergeMode) => { mergeMode = mode },
+    pull: (value: typeof observedPull) => { observedPull = value },
+    failObservation: () => { observationFails = true },
+    resumeObservation: () => { observationFails = false },
+    publishCount: () => publishCalls,
+    mergeRequestCount: () => mergeRequests,
+    waitForDependency: (message: string) => { dependencyWait = message },
     admitted: () => admitCount,
     merged: () => merge,
   }
@@ -97,6 +125,15 @@ describe("portable scheduling with independent fixture adapters", () => {
     f.approved()
     await f.tick()
     expect(f.job()).toMatchObject({ phase: "done", outcome: "merged" })
+  })
+
+  it("keeps a job with an unpublished local prerequisite queued without reserving capacity", async () => {
+    const f = fixture()
+    f.waitForDependency("Waiting for prerequisite #9")
+    await f.tick()
+    expect(f.job()).toMatchObject({ phase: "queued", reserved: false, health: { kind: "waiting", code: "dependency" } })
+    expect(f.db.capacity().used).toBe(0)
+    expect(f.admitted()).toBe(0)
   })
 
   it("does not duplicate ambiguous execution or release capacity on a cancellation request", async () => {
@@ -128,9 +165,16 @@ describe("portable scheduling with independent fixture adapters", () => {
     await f.tick()
     await f.tick()
     await f.tick()
-    expect(f.job()).toMatchObject({ phase: "queued", health: { kind: "blocked" }, artifact, reserved: false })
+    expect(f.job()).toMatchObject({ phase: "review", health: { kind: "blocked", code: "execution_failed" }, artifact, feedback: { id: "feedback" }, reserved: false })
     expect(f.admitted()).toBe(3)
     expect(f.merged()).toBe(false)
+    expect(projectJob(f.job())).toMatchObject({ phase: "review", status: "blocked", pullRequestURL: artifact.url })
+    expect(f.scheduler.control(f.job(), "retry")).toBe(true)
+    expect(f.job()).toMatchObject({ phase: "queued", feedback: { id: "feedback" }, artifact })
+    f.status({ kind: "active" })
+    await f.tick()
+    expect(f.job()).toMatchObject({ phase: "executing", reserved: true, artifact })
+    expect(f.admitted()).toBe(4)
   })
 
   it("requires autonomous merge at admission and in the current policy", async () => {
@@ -156,6 +200,110 @@ describe("portable scheduling with independent fixture adapters", () => {
     expect(f.scheduler.control(f.job(), "retry")).toBe(true)
     await f.tick()
     expect(f.admitted()).toBe(1)
+  })
+
+  it("retains publishing with no candidate and publishes the repaired worktree on retry", async () => {
+    const f = fixture()
+    await f.tick()
+    f.status({ kind: "success" })
+    f.candidateFails(new ActionError("The worktree has uncommitted changes"))
+    await f.tick()
+    expect(f.job()).toMatchObject({ phase: "publishing", reserved: false, health: { kind: "blocked", code: "candidate_unavailable" } })
+    expect(f.job().candidate).toBeUndefined()
+    expect(f.db.capacity().used).toBe(0)
+    f.candidate({ sha: "c".repeat(40), unchanged: false })
+    expect(f.scheduler.control(f.job(), "retry")).toBe(true)
+    await f.tick()
+    expect(f.job()).toMatchObject({ phase: "review", candidate: "c".repeat(40), artifact: { sha: "c".repeat(40) } })
+    expect(f.admitted()).toBe(1)
+  })
+
+  it("completes no-change recovery without publishing or re-admitting execution", async () => {
+    const f = fixture()
+    await f.tick()
+    f.status({ kind: "success" })
+    f.candidateFails(new ActionError("The worktree has uncommitted changes"))
+    await f.tick()
+    f.candidate({ sha: "b".repeat(40), unchanged: true })
+    expect(f.scheduler.control(f.job(), "retry")).toBe(true)
+    await f.tick()
+    expect(f.job()).toMatchObject({ phase: "done", outcome: "no_change", reserved: false })
+    expect(f.publishCount()).toBe(0)
+    expect(f.admitted()).toBe(1)
+  })
+
+  it("cancels after confirmed partial publication without retrying publication or removing artifacts", async () => {
+    const f = fixture()
+    await f.tick()
+    f.status({ kind: "success" })
+    f.failPublication()
+    await f.tick()
+    expect(f.job()).toMatchObject({ phase: "publishing", publicationIntent: expect.any(Number), candidate: sha })
+    expect(f.scheduler.control(f.job(), "cancel")).toBe(true)
+    f.recoverAs({ kind: "partial" })
+    await f.tick()
+    expect(f.job()).toMatchObject({ phase: "done", outcome: "cancelled", candidate: sha, workspace: { branch: artifact.branch } })
+    expect(f.job().artifact).toBeUndefined()
+    expect(f.job().publicationIntent).toBeUndefined()
+    expect(f.publishCount()).toBe(1)
+  })
+
+  it("clears a definitively rejected merge so current review feedback can start rework", async () => {
+    const f = fixture()
+    await f.tick()
+    f.status({ kind: "success" })
+    await f.tick()
+    f.approved()
+    f.mergeMode("rejected")
+    await f.tick()
+    expect(f.job()).toMatchObject({ phase: "review", artifact })
+    expect(f.job().mergeIntent).toBeUndefined()
+    f.feedback()
+    await f.tick()
+    expect(f.job()).toMatchObject({ phase: "queued", feedback: { id: "feedback" } })
+    await f.tick()
+    expect(f.job()).toMatchObject({ phase: "executing", feedback: { id: "feedback" } })
+    expect(f.admitted()).toBe(2)
+  })
+
+  it("reconciles a lost merge response to merged without another request", async () => {
+    const f = fixture()
+    await f.tick()
+    f.status({ kind: "success" })
+    await f.tick()
+    f.approved()
+    f.mergeMode("unknown")
+    await f.tick()
+    expect(f.job()).toMatchObject({ phase: "review", mergeIntent: expect.any(Number) })
+    f.feedback()
+    f.mergeMode("merged")
+    f.pull({ kind: "merged", sha })
+    await f.tick()
+    expect(f.job()).toMatchObject({ phase: "done", outcome: "merged" })
+    expect(f.admitted()).toBe(1)
+    expect(f.mergeRequestCount()).toBe(1)
+  })
+
+  it("holds review feedback while merge outcome is still uncertain", async () => {
+    const f = fixture()
+    await f.tick()
+    f.status({ kind: "success" })
+    await f.tick()
+    f.approved()
+    f.mergeMode("unknown")
+    await f.tick()
+    f.feedback()
+    f.failObservation()
+    await f.tick()
+    expect(f.job()).toMatchObject({ phase: "review", mergeIntent: expect.any(Number), health: { kind: "unknown" } })
+    expect(f.admitted()).toBe(1)
+    await f.tick()
+    expect(f.job()).toMatchObject({ phase: "review", mergeIntent: expect.any(Number) })
+    f.mergeMode("rejected")
+    f.resumeObservation()
+    await f.tick()
+    expect(f.job()).toMatchObject({ phase: "queued", feedback: { id: "feedback" } })
+    expect(f.job().mergeIntent).toBeUndefined()
   })
 })
 

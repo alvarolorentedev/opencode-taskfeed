@@ -22,21 +22,26 @@ function fixture() {
   let githubStatus = "CLEAN"
   let bypass: unknown[] = []
   let merges = false
+  let mergeCommitAvailable = true
+  let mergeResponse: "success" | "rejected" | "lost" = "success"
+  let prerequisiteState: "OPEN" | "CLOSED" = "OPEN"
+  let prerequisitePulls: string[] = []
   const client = new GitHubClient({
     runner: new NodeCommandRunner(), cwd: "/tmp", logger: new MemoryLogger(), repository,
     transport: {
       async request<T>(request: Parameters<GitHubTransport["request"]>[0]) {
         calls.push(request.endpoint.split("?")[0]!)
         const issue = (number: number) => ({
-          number, title: "Test", body: "Test", url: `https://github.com/${repository}/issues/${number}`,
-          state: "OPEN", stateReason: null, closedByPullRequestsReferences: { nodes: [], pageInfo: { hasNextPage: false } },
+          number, title: "Test", body: number === 2 ? "Depends on: #1" : "Test", url: `https://github.com/${repository}/issues/${number}`,
+          state: number === 1 ? prerequisiteState : "OPEN", stateReason: prerequisiteState === "CLOSED" ? "COMPLETED" : null,
+          closedByPullRequestsReferences: { nodes: number === 1 ? prerequisitePulls.map((state) => ({ state })) : [], pageInfo: { hasNextPage: false } },
         })
         const pull = (number: number) => ({
           number, url: `https://github.com/${repository}/pull/${number}`, headRefName: "task/1", baseRefName: "main",
           state: merges ? "MERGED" : "OPEN", isDraft: false, headRefOid: oid, headRepository: { nameWithOwner: repository },
           baseRepository: { nameWithOwner: repository }, mergeStateStatus: githubStatus,
           reviewDecision: reviewState === "APPROVED" ? "APPROVED" : "CHANGES_REQUESTED",
-          mergeCommit: merges ? { oid: oldSHA } : null,
+          mergeCommit: merges && mergeCommitAvailable ? { oid: oldSHA } : null,
           latestOpinionatedReviews: {
             nodes: [{ id: "native-review", state: reviewState, body: "Improve the test", submittedAt: "2025-01-01T00:00:00Z",
               lastEditedAt: edited, commit: { oid: reviewOid }, author: { login } }], pageInfo: { hasNextPage: false },
@@ -54,7 +59,9 @@ function fixture() {
         if (request.endpoint.endsWith("/rulesets/1")) body = { enforcement: "active", bypass_actors: bypass }
         if (request.method === "PUT") {
           mutations.push(request.body)
+          if (mergeResponse === "rejected") throw Object.assign(new Error("GitHub rejected the merge"), { status: 422 })
           merges = true
+          if (mergeResponse === "lost") throw new Error("socket reset after merge")
           body = { merged: true, sha: oldSHA }
         }
         return { data: body as T, headers: {}, status: 200 }
@@ -70,6 +77,12 @@ function fixture() {
   () => { throw new Error("Publication is exercised by the Git integration suite") })
   return {
     adapter, calls, mutations,
+    mergeResponse: (value: typeof mergeResponse) => { mergeResponse = value },
+    mergeCommit: (available: boolean) => { mergeCommitAvailable = available },
+    dependencyEvidence: (state: typeof prerequisiteState, pullStates: string[]) => {
+      prerequisiteState = state
+      prerequisitePulls = pullStates
+    },
     review: (patch: { head?: string; commit?: string; state?: string; author?: string; edited?: string | null; githubStatus?: string; bypass?: unknown[] }) => {
       oid = patch.head ?? oid
       reviewOid = patch.commit ?? reviewOid
@@ -82,13 +95,13 @@ function fixture() {
   }
 }
 
-function job(number: number, phase: Job["phase"]): Job {
+function job(number: number, phase: Job["phase"], completed?: Job["outcome"]): Job {
   const base = createJob({
     issue: { key: `github:700#${number}`, repository, number, title: "Test", url: `https://github.com/${repository}/issues/${number}` },
     authorization: { id: String(number), at: 1, actor: "owner" }, priority: 1,
   }, { id: `job-${number}`, project: "fixture", now: 1, selection: { type: "fixture", name: "work" },
     publication: true, autonomous: true, reviewers: ["reviewer"] })
-  return { ...base, phase, reserved: phase === "executing", outcome: phase === "done" ? "merged" : undefined,
+  return { ...base, phase, reserved: phase === "executing", outcome: phase === "done" ? completed ?? "merged" : undefined,
     artifact: phase === "review" || phase === "done" ? { number, url: `https://github.com/${repository}/pull/${number}`,
       sha, branch: "task/1", base: "main" } : undefined }
 }
@@ -124,6 +137,18 @@ describe("GitHub repository observation and native review", () => {
     expect(await adapter.authorizeFeedback({ ...active, feedback })).toBe(false)
   })
 
+  it("keeps dependents waiting when their prerequisite has only unpublished local work", async () => {
+    const { adapter, dependencyEvidence } = fixture()
+    const dependent = job(2, "queued")
+    const prerequisite = { ...job(1, "done", "local"), artifact: undefined }
+    const observed = await adapter.observe([dependent, prerequisite], true)
+    expect(observed.waiting.get(dependent.issue.key)).toContain("Waiting for prerequisite #1")
+    dependencyEvidence("CLOSED", ["MERGED", "OPEN"])
+    expect((await adapter.observe([dependent, prerequisite], true)).waiting.get(dependent.issue.key)).toContain("Waiting for prerequisite #1")
+    dependencyEvidence("CLOSED", ["MERGED"])
+    expect((await adapter.observe([dependent, prerequisite], true)).waiting.has(dependent.issue.key)).toBe(false)
+  })
+
   it("merges only the verified head once GitHub reports ready and effective protection denies bypass", async () => {
     const { adapter, mutations, review } = fixture()
     const active = job(1, "review")
@@ -141,5 +166,21 @@ describe("GitHub repository observation and native review", () => {
     expect(await adapter.merge({ ...active, reviewers: [] }, async () => {})).toBe(false)
     expect(await adapter.merge(active, async () => {})).toEqual({ sha: oldSHA })
     expect(mutations).toEqual([{ sha }])
+  })
+
+  it("clears definitive merge rejection and reconciles a lost response from GitHub without another request", async () => {
+    const { adapter, mutations, review, mergeResponse, mergeCommit } = fixture()
+    const active = job(1, "review")
+    review({ state: "APPROVED" })
+    await adapter.observe([active], true)
+    mergeResponse("rejected")
+    expect(await adapter.merge(active, async () => {})).toBe(false)
+
+    mergeResponse("lost")
+    await expect(adapter.merge(active, async () => {})).rejects.toThrow(/socket reset/u)
+    const pending = { ...active, mergeIntent: 1 }
+    mergeCommit(false)
+    expect((await adapter.observe([pending], true)).pulls.get(pending.id)).toEqual({ kind: "merged" })
+    expect(mutations).toEqual([{ sha }, { sha }])
   })
 })

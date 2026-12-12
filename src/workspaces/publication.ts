@@ -136,12 +136,23 @@ export class GitHubPublisher {
     }
   }
 
-  async observe(input: PublicationIdentity): Promise<{ number: number; url: string } | undefined> {
+  async recover(input: PublicationIdentity): Promise<
+    | { kind: "published"; number: number; url: string }
+    | { kind: "partial" | "absent" | "unknown" }
+  > {
     if (!input.baseBranch || !SHA.test(input.headSHA) || input.repository !== this.options.repository ||
-        !input.branch.startsWith(this.options.branchPrefix)) return
-    const pull = await this.findPullRequest(input, input.baseBranch)
-    if (!pull || pull.head.sha !== input.headSHA) return
-    return { number: pull.number, url: pull.html_url }
+        !input.branch.startsWith(this.options.branchPrefix)) return { kind: "unknown" }
+    await this.options.client.assertAvailable()
+    await this.assertDestination()
+    const [pull, branchSHA] = await Promise.all([
+      this.findPullRequest(input, input.baseBranch), this.remoteSHA(input.branch),
+    ])
+    if (pull?.head.sha === input.headSHA) return { kind: "published", number: pull.number, url: pull.html_url }
+    if (branchSHA === input.headSHA) return { kind: "partial" }
+    const previousSHA = input.existingPullRequest?.headSHA
+    if (previousSHA && branchSHA === previousSHA && pull?.head.sha === previousSHA) return { kind: "absent" }
+    if (!pull && !branchSHA) return { kind: "absent" }
+    return { kind: "unknown" }
   }
 
   private async requireLeader(): Promise<void> {

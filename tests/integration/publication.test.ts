@@ -33,6 +33,7 @@ const fixtureRunner: CommandRunner = {
 class FakeGitHubClient {
   readonly pulls: Array<{ number: number; html_url: string; state: string; draft: boolean; node_id?: string; user?: { login: string }; head: { ref: string; sha: string }; base: { ref: string }; body?: string }> = []
   readonly creates: Array<Record<string, unknown>> = []
+  failCreate = false
   async assertAvailable() {}
   async api(endpoint: string, options?: { method?: string; body?: Record<string, unknown> }) {
     if (endpoint === "user") return { login: "taskfeed" }
@@ -52,6 +53,7 @@ class FakeGitHubClient {
     if (endpoint.endsWith("/pulls") && options?.method === "POST") {
       const body = options.body as Record<string, unknown>
       this.creates.push(body)
+      if (this.failCreate) throw new Error("PR creation response failed")
       const pull = {
         number: 1,
         html_url: "https://github.com/owner/repo/pull/1",
@@ -134,13 +136,15 @@ describe("GitHub publication", () => {
     await git(repo, "add", "upstream.txt")
     await git(repo, "commit", "-qm", "advance upstream independently")
     await git(repo, "push", "-q", "origin", "main")
-    const outcome = await publisher.publish({
+    const input = {
       jobID: "older-worktree", repository: "owner/repo", issueNumber: 1,
       issueURL: "https://github.com/owner/repo/issues/1", title: "Older worktree",
       branch: workspace.branch, baseSHA: workspace.baseSHA, headSHA, workspace,
       summary: "Ready for review", evidence: [],
-    })
+    }
+    const outcome = await publisher.publish(input)
     expect(outcome).toMatchObject({ status: "published", headSHA })
+    expect(await publisher.recover({ ...input, baseBranch: "main" })).toMatchObject({ kind: "published", number: 1 })
   })
 
   it("uses the recorded workspace base branch instead of origin/HEAD or the GitHub default", async () => {
@@ -164,6 +168,25 @@ describe("GitHub publication", () => {
     })
     expect(result.status).toBe("published")
     expect(client.pulls[0]?.base.ref).toBe("main")
+  })
+
+  it("recovers a pushed branch as partial publication when PR creation fails", async () => {
+    const { workspace, headSHA, publisher, client, repo, remote } = await fixture()
+    const input = {
+      jobID: "job-partial-publication", repository: "owner/repo", issueNumber: 1,
+      issueURL: "https://github.com/owner/repo/issues/1", title: "Partial publication",
+      branch: workspace.branch, baseSHA: workspace.baseSHA, baseBranch: "main", headSHA, workspace,
+      summary: "Recover the pushed branch.", evidence: [],
+    }
+    client.failCreate = true
+    expect(await publisher.recover({ ...input, existingPullRequest: undefined })).toEqual({ kind: "absent" })
+    await git(repo, "push", "-q", "origin", `${workspace.baseSHA}:refs/heads/${workspace.branch}`)
+    expect(await publisher.recover({ ...input, existingPullRequest: undefined })).toEqual({ kind: "unknown" })
+    expect(await publisher.publish(input)).toMatchObject({ status: "failed" })
+    expect(await git(remote, "show-ref", `refs/heads/${workspace.branch}`)).toContain(headSHA)
+    expect(await publisher.recover({ ...input, existingPullRequest: undefined })).toEqual({ kind: "partial" })
+    expect(client.creates).toHaveLength(1)
+    expect(client.pulls).toHaveLength(0)
   })
 
   it("prefers publication.base_branch over the recorded workspace base for the pull request base", async () => {

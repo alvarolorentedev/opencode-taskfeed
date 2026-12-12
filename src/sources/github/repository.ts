@@ -1,7 +1,7 @@
 import { z } from "zod"
 import type { LoadedConfig } from "../../config/load.js"
 import { Artifact, IntakeSchema, Sha, type Feedback, type Intake, type Job } from "../../core/job.js"
-import { ActionError, type Delivery, type Observation, type TaskSource } from "../../core/scheduler.js"
+import { ActionError, type Delivery, type MergeResult, type Observation, type PublicationRecovery, type TaskSource } from "../../core/scheduler.js"
 import { parseDependencyDeclaration } from "./dependencies.js"
 import { parsePriority } from "./priority.js"
 import { taskPrompt } from "./task-context.js"
@@ -96,7 +96,10 @@ export class GitHubRepository implements TaskSource, Delivery {
       const requirements = new Map(active.filter((job) => job.phase === "queued").map((job) =>
         [job.issue.number, parseDependencyDeclaration(issue.get(job.issue.number)?.body ?? "")]))
       const dependencies = [...new Set([...requirements.values()].flatMap((value) => [...value.declared]))]
-        .filter((number) => !issue.has(number) && tracked.get(number)?.phase !== "done")
+        .filter((number) => {
+          const job = tracked.get(number)
+          return !issue.has(number) && !(job?.phase === "done" && (job.outcome === "merged" || job.outcome === "no_change"))
+        })
       for (let offset = 0; offset < dependencies.length; offset += 20) {
         for (const [number, value] of (await this.query(dependencies.slice(offset, offset + 20), [])).issues) issue.set(number, value)
       }
@@ -104,12 +107,12 @@ export class GitHubRepository implements TaskSource, Delivery {
         const pending = declaration.declared.filter((ref) => {
           if (ref === number) return true
           const job = tracked.get(ref)
-          if (job?.phase === "done") return job.outcome !== "merged" && job.outcome !== "no_change" && job.outcome !== "local"
+          if (job?.phase === "done" && (job.outcome === "merged" || job.outcome === "no_change")) return false
           const item = issue.get(ref)
           if (!item || item.state !== "CLOSED" || item.stateReason && item.stateReason !== "COMPLETED") return true
           if (job?.artifact) return pulls.get(job.artifact.number)?.state !== "MERGED"
           const links = item.closedByPullRequestsReferences
-          return links.pageInfo.hasNextPage || (links.nodes.length > 0 && !links.nodes.some((pr) => pr.state === "MERGED"))
+          return links.pageInfo.hasNextPage || links.nodes.some((pr) => pr.state !== "MERGED")
         })
         if (declaration.errors.length || pending.length) waiting.set(this.key(number),
           [...declaration.errors, ...pending.map((n) => `Waiting for prerequisite #${n}`)].join(". "))
@@ -123,7 +126,7 @@ export class GitHubRepository implements TaskSource, Delivery {
         if (!job.artifact) return []
         const pr = pulls.get(job.artifact.number)
         const state = !pr || !this.matches(job, pr) ? { kind: "changed" as const, terminal: pr && pr.state !== "OPEN" }
-          : pr.state === "MERGED" && pr.mergeCommit ? { kind: "merged" as const, sha: pr.mergeCommit.oid }
+          : pr.state === "MERGED" ? { kind: "merged" as const, ...(pr.mergeCommit ? { sha: pr.mergeCommit.oid } : {}) }
           : pr.state === "CLOSED" ? { kind: "closed" as const } : { kind: "open" as const }
         return [[job.id, state]]
       }))
@@ -256,8 +259,13 @@ export class GitHubRepository implements TaskSource, Delivery {
 
   private matches(job: Job, pull: Pull): boolean {
     const art = job.artifact!
+    return this.samePull(job, pull) && pull.headRefOid === art.sha
+  }
+
+  private samePull(job: Job, pull: Pull): boolean {
+    const art = job.artifact!
     return pull.number === art.number && pull.url === art.url && pull.headRefName === art.branch &&
-      pull.baseRefName === art.base && pull.headRefOid === art.sha &&
+      pull.baseRefName === art.base &&
       pull.headRepository?.nameWithOwner.toLowerCase() === this.repository.toLowerCase() &&
       pull.baseRepository.nameWithOwner.toLowerCase() === this.repository.toLowerCase()
   }
@@ -297,15 +305,19 @@ export class GitHubRepository implements TaskSource, Delivery {
     return this.discovered(row)
   }
 
-  async recoverPublication(job: Job): Promise<Artifact | undefined> {
-    if (!job.workspace?.baseBranch || !job.candidate || job.issue.repository !== this.repository) return
+  async recoverPublication(job: Job): Promise<PublicationRecovery> {
+    if (!job.workspace?.baseBranch || !job.candidate || job.issue.repository !== this.repository) return { kind: "absent" }
     const input = {
       jobID: job.id, repository: this.repository, branch: job.workspace.branch, baseBranch: job.workspace.baseBranch,
       headSHA: job.candidate, existingPullRequest: job.artifact && { number: job.artifact.number, url: job.artifact.url, headSHA: job.artifact.sha },
     }
-    const pull = await this.publisher(async () => false).observe(input)
-    if (!pull) return
-    return Artifact.parse({ number: pull.number, url: pull.url, sha: job.candidate, branch: input.branch, base: input.baseBranch })
+    try {
+      const recovery = await this.publisher(async () => false).recover(input)
+      return recovery.kind === "published"
+        ? { kind: "published", artifact: Artifact.parse({ number: recovery.number, url: recovery.url,
+          sha: job.candidate, branch: input.branch, base: input.baseBranch }) }
+        : recovery
+    } catch { return { kind: "unknown" } }
   }
 
   async publish(job: Job, verify: () => Promise<void>): Promise<Artifact> {
@@ -329,7 +341,7 @@ export class GitHubRepository implements TaskSource, Delivery {
       branch: workspace.branch, base: workspace.baseBranch })
   }
 
-  async merge(job: Job, verify: () => Promise<void>): Promise<false | { sha: string }> {
+  async merge(job: Job, verify: () => Promise<void>): Promise<MergeResult> {
     try {
       const { number, base, sha } = job.artifact!
       const snapshot = this.pulls.get(number)
@@ -351,14 +363,22 @@ export class GitHubRepository implements TaskSource, Delivery {
       }
       const latest = await this.query([job.issue.number], [number])
       const pull = latest.pulls.get(number)
-      if (pull && this.matches(job, pull) && pull.state === "MERGED" && pull.mergeCommit) return { sha: pull.mergeCommit.oid }
+      if (pull && this.matches(job, pull) && pull.state === "MERGED" && pull.mergeCommit) {
+        return { sha: pull.mergeCommit.oid }
+      }
       if (latest.issues.get(job.issue.number)?.state !== "OPEN" || !pull || pull.mergeStateStatus !== "CLEAN" || pull.reviewDecision !== "APPROVED" ||
           !this.reviews(job, pull, "APPROVED").length) return false
       await verify()
-      const merged = z.object({ merged: z.literal(true), sha: Sha }).parse(await this.client.api(`${this.base}/pulls/${number}/merge`, {
-        method: "PUT", body: { sha },
-      }))
-      return { sha: merged.sha }
+      let response: unknown
+      try {
+        response = await this.client.api(`${this.base}/pulls/${number}/merge`, { method: "PUT", body: { sha } })
+      } catch (error) {
+        if (error instanceof GitHubError && !error.retryable) return false
+        throw error
+      }
+      const merged = z.object({ merged: z.boolean(), sha: Sha.optional() }).parse(response)
+      if (!merged.merged) return false
+      return merged.sha ? { sha: merged.sha } : { kind: "unknown" }
     } catch (error) { throw githubFailure(error) }
   }
 }

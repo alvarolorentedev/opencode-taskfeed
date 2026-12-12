@@ -10,7 +10,7 @@ export type ExecutionStatus =
   | { kind: "success"; summary?: string; handle?: Job["handle"]; noChange?: boolean }
   | { kind: "failure" | "cancelled"; message?: string; retryable?: boolean }
 
-type Pull = { kind: "open" | "closed" } | { kind: "changed"; terminal?: boolean } | { kind: "merged"; sha: string }
+type Pull = { kind: "open" | "closed" } | { kind: "changed"; terminal?: boolean } | { kind: "merged"; sha?: string }
 export interface Observation {
   ready: readonly Intake[]
   issues: ReadonlyMap<string, "open" | "closed">
@@ -39,12 +39,18 @@ export interface ExecutionProvider {
   cancel(job: Job, verify: () => Promise<void>): Promise<void>
 }
 
+export type PublicationRecovery =
+  | { kind: "published"; artifact: Artifact }
+  | { kind: "partial" | "absent" | "unknown" }
+
+export type MergeResult = false | { sha: string } | { kind: "unknown" }
+
 export interface Delivery {
   publish(job: Job, verify: () => Promise<void>): Promise<Artifact>
-  recoverPublication(job: Job): Promise<Artifact | undefined>
+  recoverPublication(job: Job): Promise<PublicationRecovery>
   feedback(job: Job): Promise<Feedback | undefined>
   authorizeFeedback(job: Job): Promise<boolean>
-  merge(job: Job, verify: () => Promise<void>): Promise<false | { sha: string }>
+  merge(job: Job, verify: () => Promise<void>): Promise<MergeResult>
 }
 
 export interface SchedulerStore {
@@ -204,23 +210,32 @@ export class Scheduler {
       return
     }
     if (pull?.kind === "merged" && (job.phase !== "publishing" || job.artifact?.sha === job.candidate)) {
-      this.save(job, { phase: "done", outcome: "merged", mergeCommit: pull.sha, health: undefined, retry: undefined })
+      this.save(job, { phase: "done", outcome: "merged", mergeCommit: pull.sha, mergeIntent: undefined,
+        publicationIntent: undefined, health: undefined, retry: undefined })
       return
     }
-    if (job.cancellation || closed || pull?.kind === "closed") {
-      if (job.phase === "publishing" && job.publicationIntent) {
-        const artifact = await delivery.recoverPublication(job).catch(() => undefined)
-        if (!artifact && !job.artifact) {
-          this.wait(job, "unknown", "publication_unconfirmed", "The dispatched publication has no confirmed outcome")
-          return
-        }
-        if (artifact) job = this.save(job, { artifact, publicationIntent: undefined }) ?? this.lost()
-      }
-      if (job.mergeIntent && pull?.kind !== "closed" && pull?.kind !== "changed") {
+    let mergeSettled = false
+    if (job.mergeIntent) {
+      if (!fresh || !pull) {
         this.wait(job, "unknown", "merge_unconfirmed", "The dispatched merge has no confirmed outcome")
         return
       }
-      this.save(job, { phase: "done", outcome: job.cancellation ? "cancelled" : "closed", health: undefined, retry: undefined })
+      job = this.save(job, { mergeIntent: undefined, health: undefined, retry: undefined }) ?? this.lost()
+      mergeSettled = true
+    }
+    if (job.cancellation || closed || pull?.kind === "closed") {
+      if (job.phase === "publishing" && job.publicationIntent) {
+        const recovery = await delivery.recoverPublication(job).catch(() => ({ kind: "unknown" as const }))
+        if (recovery.kind === "unknown") {
+          this.wait(job, "unknown", "publication_unconfirmed", "The dispatched publication has no confirmed outcome")
+          return
+        }
+        job = this.save(job, {
+          ...(recovery.kind === "published" ? { artifact: recovery.artifact } : {}), publicationIntent: undefined,
+        }) ?? this.lost()
+      }
+      this.save(job, { phase: "done", outcome: job.cancellation ? "cancelled" : "closed", health: undefined,
+        retry: undefined, publicationIntent: undefined })
       return
     }
     if (pull?.kind === "changed" && pull.terminal) {
@@ -236,6 +251,15 @@ export class Scheduler {
     try {
       if (job.phase === "publishing") {
         if (!policy.publication) throw new ActionError("Publication is disabled in current configuration")
+        if (!job.candidate) {
+          const candidate = await workspace.candidate(job)
+          if (candidate.unchanged && !job.artifact) {
+            this.save(job, { phase: "done", outcome: "no_change", summary: job.summary,
+              publicationIntent: undefined, health: undefined, retry: undefined })
+            return
+          }
+          job = this.save(job, { candidate: candidate.unchanged ? job.artifact!.sha : candidate.sha }) ?? this.lost()
+        }
         let current = job
         const artifact = await delivery.publish(current, async () => {
           if (!(await this.livePolicy()).publication) throw new ActionError("Publication authorization was revoked")
@@ -259,15 +283,18 @@ export class Scheduler {
             phase: "queued", feedback, previous: job.handle, handle: undefined, request: undefined,
             iterations: job.iterations + 1, health: undefined, retry: undefined,
           })
-        } else if (job.autonomous && policy.autonomous && policy.publication) {
+        } else if (!mergeSettled && job.autonomous && policy.autonomous && policy.publication) {
           let pending = job
-          const merged = await delivery.merge(pending, async () => {
+          const result = await delivery.merge(pending, async () => {
             const live = await this.livePolicy()
             if (!live.enabled || !live.publication || !live.autonomous) throw new ActionError("Merge authorization was revoked")
             store.assertCurrent(pending)
             if (!pending.mergeIntent) pending = this.save(pending, { mergeIntent: this.options.clock() }) ?? this.lost()
           })
-          if (merged) this.save(pending, { phase: "done", outcome: "merged", mergeCommit: merged.sha, health: undefined, retry: undefined })
+          if (result && "sha" in result) this.save(pending, { phase: "done", outcome: "merged", mergeCommit: result.sha,
+            mergeIntent: undefined, health: undefined, retry: undefined })
+          else if (result && "kind" in result) this.wait(pending, "unknown", "merge_unconfirmed", "The dispatched merge has no confirmed outcome")
+          else if (pending.mergeIntent) this.save(pending, { mergeIntent: undefined, health: undefined, retry: undefined })
         }
       } else if (job.phase === "queued" && this.observation?.issues.get(job.issue.key) === "open" && policy.enabled) {
         const waiting = this.observation.waiting.get(job.issue.key)
@@ -364,7 +391,7 @@ export class Scheduler {
             else this.save(job, { ...patch, phase: "publishing", candidate: candidate.unchanged ? job.artifact!.sha : candidate.sha })
           } catch (error) {
             // Execution has finished. Repairing the candidate must not re-admit it.
-            this.save(job, { ...patch, phase: "publishing", candidate: job.artifact?.sha ?? job.workspace?.baseSHA,
+            this.save(job, { ...patch, phase: "publishing", candidate: undefined, publicationIntent: undefined,
               health: { kind: "blocked", code: "candidate_unavailable", message: this.options.report(error) } })
           }
         }
@@ -377,7 +404,11 @@ export class Scheduler {
 
   private executionFailed(job: Job, error: ActionError) {
     const failures = (job.retry?.failures ?? 0) + 1
-    if ((!error.retryable || failures >= this.options.policy().attempts) && !job.artifact) {
+    const exhausted = !error.retryable || failures >= this.options.policy().attempts
+    if (exhausted && job.artifact && this.observation?.pulls.get(job.id)?.kind === "open") {
+      this.save(job, { phase: "review", request: undefined, handle: undefined,
+        health: { kind: "blocked", code: "execution_failed", message: error.message }, retry: undefined })
+    } else if (exhausted && !job.artifact) {
       this.save(job, { phase: "done", outcome: "failed", health: { kind: "blocked", code: "execution_failed", message: error.message }, retry: undefined })
     } else {
       this.failure(job, error, { phase: "queued", request: undefined, handle: undefined })
@@ -396,6 +427,10 @@ export class Scheduler {
     if (action === "retry" && job.phase === "done" && (job.outcome === "failed" || job.outcome === "cancelled") && !job.artifact) {
       return Boolean(this.save(job, { phase: "queued", outcome: undefined, cancellation: undefined, request: undefined,
         handle: undefined, health: undefined, retry: undefined, archived: false, controls }))
+    }
+    if (action === "retry" && job.phase === "review" && job.feedback && job.health?.code === "execution_failed" && !job.cancellation) {
+      return Boolean(this.save(job, { phase: "queued", request: undefined, handle: undefined,
+        health: undefined, retry: undefined, controls }))
     }
     if (action === "retry" && job.phase !== "done" && job.phase !== "executing" && !job.cancellation) {
       return Boolean(this.save(job, { controls, health: undefined, retry: undefined }))
