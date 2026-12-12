@@ -15,7 +15,7 @@ import {
 import { TaskfeedDashboardController } from "../../src/client/dashboard.js"
 import type { TaskfeedActionUI } from "../../src/gui/actions.js"
 import { createProjectBoardActions } from "../../src/gui/project-actions.js"
-import { JobViewSchema, type JobView, type TaskfeedSnapshot } from "../../src/core/types.js"
+import { JobViewSchema, type JobView, type TaskfeedSnapshot } from "../../src/ui/contracts.js"
 import { projectOverview } from "../../src/runtime/overview.js"
 
 function jobView(jobID: string, issueNumber: number): JobView {
@@ -27,10 +27,6 @@ function jobView(jobID: string, issueNumber: number): JobView {
       issueNumber,
       issueURL: `https://github.com/owner/repo/issues/${issueNumber}`,
       title: `Issue ${issueNumber}`,
-      bodyHash: "hash",
-      enqueuedBy: "owner",
-      enqueuedAt: 1,
-      updatedAt: "2026-12-10T00:00:00.000Z",
     },
     status: "queued",
     revision: 1,
@@ -46,12 +42,8 @@ function jobView(jobID: string, issueNumber: number): JobView {
     runID: null,
     workspaceDirectory: null,
     capacity: null,
-    gate: null,
-    pendingDecision: null,
     blocker: null,
-    cancellation: null,
     queueReason: null,
-    labels: [],
     createdAt: 1,
     updatedAt: 1,
     startedAt: null,
@@ -88,8 +80,6 @@ function snapshot(input: { id: string; canonical: string; directory?: string; jo
       lastError: null,
     },
     jobs: input.jobs ?? [],
-    controls: [],
-    warnings: [],
   }
 }
 
@@ -448,7 +438,7 @@ function actionHost() {
     events: { on: () => () => {}, subscribe: async function* empty() {} },
     getSnapshot: vi.fn(async (): Promise<TaskfeedSnapshot> => { throw new Error("not scripted") }),
     cancel: vi.fn(async (): Promise<TaskfeedSnapshot> => { throw new Error("not scripted") }),
-    dispatch: vi.fn(async (): Promise<TaskfeedSnapshot> => { throw new Error("not scripted") }),
+    retry: vi.fn(async (): Promise<TaskfeedSnapshot> => { throw new Error("not scripted") }),
   }
   return { client: { rpc: () => rpc } as unknown as OpenCodeClient, rpc }
 }
@@ -527,33 +517,34 @@ describe("origin-bound project actions", () => {
     })
     await controller.load(projectA)
 
-    let resolveDispatch!: (value: TaskfeedSnapshot) => void
-    hostA.rpc.dispatch.mockImplementation(() => new Promise((resolve) => { resolveDispatch = resolve }))
+    let resolveRetry!: (value: TaskfeedSnapshot) => void
+    hostA.rpc.retry.mockImplementation(() => new Promise((resolve) => { resolveRetry = resolve }))
     const actionsA = createProjectBoardActions({
       board: controller,
       ui: testUI(),
       onSnapshot: (next) => applied.push(next),
     })!
-    const pending = actionsA.dispatch(jobView("job-a", 33))
-    expect(hostA.rpc.dispatch).toHaveBeenCalledOnce()
+    const pending = actionsA.retry(jobView("job-a", 33))
+    await Promise.resolve()
+    expect(hostA.rpc.retry).toHaveBeenCalledOnce()
 
     server = { connected: true, client: hostB.client }
     await controller.load(projectA)
     expect(states.at(-1)?.snapshot?.jobs.map((job) => job.jobID)).toEqual(["job-b"])
 
-    resolveDispatch(snapshot({ ...projectA, jobs: [jobView("job-a", 33)] }))
+    resolveRetry(snapshot({ ...projectA, jobs: [jobView("job-a", 33)] }))
     await pending
     expect(states.at(-1)?.snapshot?.jobs.map((job) => job.jobID)).toEqual(["job-b"])
     expect(applied.at(-1)?.jobs.map((job) => job.jobID)).toEqual(["job-b"])
 
-    hostB.rpc.dispatch.mockResolvedValue(snapshot({ ...projectA, jobs: [jobView("job-b", 44), jobView("job-c", 55)] }))
+    hostB.rpc.retry.mockResolvedValue(snapshot({ ...projectA, jobs: [jobView("job-b", 44), jobView("job-c", 55)] }))
     const actionsB = createProjectBoardActions({
       board: controller,
       ui: testUI(),
       onSnapshot: (next) => applied.push(next),
     })!
-    await actionsB.dispatch(jobView("job-b", 44))
-    expect(hostB.rpc.dispatch).toHaveBeenCalledOnce()
+    await actionsB.retry(jobView("job-b", 44))
+    expect(hostB.rpc.retry).toHaveBeenCalledOnce()
     expect(states.at(-1)?.snapshot?.jobs.map((job) => job.jobID)).toEqual(["job-b", "job-c"])
     controller.dispose()
   })

@@ -1,25 +1,3 @@
-# Headless operation
+# Headless OpenCode
 
-Persistent OpenCode service, no TUI required.
-
-```jsonc title="opencode.jsonc"
-{
-  "plugins": ["@alvarolorentedev/opencode-taskfeed@0.1.0-alpha.6"],
-  "experimental": {
-    "location_idle_timeout": false
-  }
-}
-```
-
-```sh
-opencode serve
-```
-
-Activate the repository location once:
-
-```sh
-opencode api POST /api/session \
-  --data '{"location":{"directory":"/absolute/path/to/repo"}}'
-```
-
-A session only activates the location; it does not need a prompt or model call. Taskfeed's scheduler runs in the server without a TUI. If you use Flowgraph, install/configure it globally or commit the plugin config so worktree locations can load it.
+Run OpenCode Server with Taskfeed configured in the canonical checkout. Use the Taskfeed RPC through a connected OpenCode client or the native server commands documented in the [user guide](../../docs/user-guide.md). Authorized GitHub issue comments support cancel and retry, and GitHub pull requests carry reviews.

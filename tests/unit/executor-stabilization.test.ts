@@ -200,12 +200,6 @@ describe("Flowgraph route pauses", () => {
       inactive: true,
       summary,
       error: { code: "workflow_blocked", message: summary },
-      executionOutcome: {
-        status: "paused",
-        node: "implementer",
-        outcome: "blocked",
-        reason: summary,
-      },
     })
   })
 
@@ -223,7 +217,6 @@ describe("Flowgraph route pauses", () => {
       state: "failed",
       summary,
       error: { code: "workflow_retryable", message: summary },
-      executionOutcome: { outcome: "retryable", reason: summary },
     })
   })
 
@@ -243,7 +236,6 @@ describe("Flowgraph route pauses", () => {
     expect(observation).toMatchObject({
       state: "cancelled",
       summary: "Cancelled by the provider",
-      executionOutcome: { status: "cancelled", outcome: "cancelled" },
     })
   })
 

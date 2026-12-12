@@ -1,5 +1,4 @@
-import { JobStatusSchema, type TaskfeedSnapshot } from "../core/types.js"
-import { executionOutcomeText } from "../core/comments.js"
+import { JobStatusSchema, type TaskfeedSnapshot } from "../ui/contracts.js"
 import {
   GlobalCapacitySchema,
   ProjectJobSchema,
@@ -9,7 +8,6 @@ import {
   type ProjectJob,
   type ProjectOverview,
 } from "../project-contract.js"
-import type { CapacitySnapshot } from "../storage/capacity.js"
 
 const TERMINAL = new Set(["completed", "cancelled"])
 
@@ -39,10 +37,8 @@ export function projectOverview(snapshot: TaskfeedSnapshot): ProjectOverview {
         workspaceDirectory: job.workspaceDirectory,
         pullRequestURL: job.pullRequestURL,
         pullRequestNumber: job.pullRequestNumber,
-        integrationStatus: job.integrationStatus ?? null,
         blocker: job.blocker?.message ?? null,
         lastError: job.lastError,
-        executionOutcome: executionOutcomeText(job.executionOutcome) ?? null,
         queueReason: job.queueReason,
         updatedAt: job.updatedAt,
         task: {
@@ -63,7 +59,7 @@ export function projectOverview(snapshot: TaskfeedSnapshot): ProjectOverview {
   })
 }
 
-export function globalCapacity(snapshot: CapacitySnapshot): GlobalCapacity {
+export function globalCapacity(snapshot: GlobalCapacity): GlobalCapacity {
   return GlobalCapacitySchema.parse({
     limit: snapshot.limit,
     used: snapshot.used,

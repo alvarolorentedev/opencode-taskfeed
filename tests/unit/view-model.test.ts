@@ -47,7 +47,7 @@ function overview(id: string, canonical: string, values: Partial<ProjectOverview
       starting: 0,
       running: 0,
       awaiting_approval: 0,
-      integrating: 0,
+      publishing: 0,
       blocked: 0,
       completed: 0,
       failed: 0,
@@ -71,10 +71,9 @@ function job(project: ProjectOverview["project"], jobID: string, overrides: Part
     workspaceDirectory: null,
     pullRequestURL: null,
     pullRequestNumber: null,
-    integrationStatus: null,
+
     blocker: null,
     lastError: null,
-    executionOutcome: null,
     queueReason: null,
     updatedAt: 1,
     task: {
@@ -88,17 +87,17 @@ function job(project: ProjectOverview["project"], jobID: string, overrides: Part
 }
 
 describe("dashboard view model", () => {
-  it("counts every active lane, including integrating and failed jobs", () => {
+  it("counts every active lane, including publishing and failed jobs", () => {
     const first = entry("a", "/repo/a")
     const second = entry("b", "/repo/b")
     const a = overview("a", "/repo/a", {
-      discovered: 1, starting: 1, awaiting_approval: 2, integrating: 1, blocked: 1, failed: 1,
+      discovered: 1, starting: 1, awaiting_approval: 2, publishing: 1, blocked: 1, failed: 1,
     })
     const b = overview("b", "/repo/b", { queued: 2, running: 1 })
     a.jobs.push(
       job(a.project, "blocked", { status: "blocked", blocker: "Session unavailable", updatedAt: 30 }),
       job(a.project, "review", { status: "awaiting_approval", pullRequestNumber: 9, updatedAt: 20 }),
-      job(a.project, "integrating", { status: "integrating", integrationStatus: "running", updatedAt: 10 }),
+      job(a.project, "publishing", { status: "publishing", updatedAt: 10 }),
     )
     b.jobs.push(job(b.project, "queued", { status: "queued", queueReason: "Waiting for capacity" }))
 
@@ -113,11 +112,11 @@ describe("dashboard view model", () => {
     expect(model.queued).toBe(3)
     expect(model.running).toBe(2)
     expect(model.reviews).toBe(2)
-    expect(model.integrating).toBe(1)
+    expect(model.publishing).toBe(1)
     expect(model.interventions).toBe(2)
     expect(model.capacityInconsistent).toBe(false)
     expect(model.jobs.map((item) => item.status)).toEqual([
-      "queued", "awaiting_approval", "integrating", "blocked",
+      "queued", "awaiting_approval", "publishing", "blocked",
     ])
     expect(model.jobs[0]?.summary).toBe("Waiting for capacity")
     expect(model.jobs[3]?.summary).toBe("Session unavailable")
@@ -125,7 +124,7 @@ describe("dashboard view model", () => {
 
   it("summarizes integration, PR and failure state without inventing progress", () => {
     const project = { id: "a", canonical: "/repo/a" }
-    expect(aggregateJobSummary(job(project, "integrating", { status: "integrating" }))).toBe("Integrating")
+    expect(aggregateJobSummary(job(project, "publishing", { status: "publishing" }))).toBe("Publishing")
     expect(aggregateJobSummary(job(project, "review", { status: "awaiting_approval", pullRequestNumber: 3 }))).toBe("PR #3")
     expect(aggregateJobSummary(job(project, "failed", { status: "failed", lastError: "boom" }))).toBe("boom")
     expect(aggregateJobSummary(job(project, "queued", { status: "queued", queueReason: "Waiting for capacity" }))).toBe("Waiting for capacity")
@@ -169,7 +168,7 @@ describe("dashboard view model", () => {
     })
     expect(model.queued).toBeNull()
     expect(model.running).toBeNull()
-    expect(model.integrating).toBeNull()
+    expect(model.publishing).toBeNull()
     expect(model.jobs.map((item) => item.jobID)).toEqual(["queued"])
     expect(model.projects[0]?.counts.queued).toBeNull()
     expect(model.projects[0]?.error).toBe("checkout_unavailable")
@@ -181,17 +180,17 @@ describe("dashboard view model", () => {
     expect(model.queued).toBeNull()
     expect(model.running).toBeNull()
     expect(model.reviews).toBeNull()
-    expect(model.integrating).toBeNull()
+    expect(model.publishing).toBeNull()
     expect(model.interventions).toBeNull()
     expect(model.capacity).toBeNull()
   })
 
   it("distinguishes a loading or failed registry from a successful empty one", () => {
     const unknown = dashboardModel({ entries: [], overviews: new Map(), unknownCounts: true })
-    expect([unknown.queued, unknown.running, unknown.reviews, unknown.integrating, unknown.interventions])
+    expect([unknown.queued, unknown.running, unknown.reviews, unknown.publishing, unknown.interventions])
       .toEqual([null, null, null, null, null])
     const empty = dashboardModel({ entries: [], overviews: new Map(), scope: "all" })
-    expect([empty.queued, empty.running, empty.reviews, empty.integrating, empty.interventions])
+    expect([empty.queued, empty.running, empty.reviews, empty.publishing, empty.interventions])
       .toEqual([0, 0, 0, 0, 0])
   })
 

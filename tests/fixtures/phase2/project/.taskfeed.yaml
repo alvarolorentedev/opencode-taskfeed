@@ -1,7 +1,10 @@
-version: 3
+version: 4
 source:
   repository: owner/disposable-repo
-  labels: [agent-ready]
+  labels:
+    - agent-ready
+  enqueue_users:
+    - fixture-enqueuer
 execution:
   type: workflow
   name: phase2-reference
@@ -11,11 +14,10 @@ scheduler:
   concurrency: 1
 workspace:
   base_branch: main
-approvals:
-  mode: human
-  enqueue_users: [fixture-enqueuer]
-  authorized_users: [fixture-reviewer-login]
-delivery:
-  mode: manual
+limits: {}
 publication:
   enabled: false
+delivery:
+  mode: manual
+  reviewers:
+    - fixture-reviewer-login

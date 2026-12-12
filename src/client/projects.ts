@@ -1,6 +1,6 @@
 import type { OpenCodeClient, Project, ProjectListOutput } from "@opencode/client/promise"
 import type { RpcClient } from "@opencode/client/promise"
-import type { TaskfeedSnapshot } from "../core/types.js"
+import type { TaskfeedSnapshot } from "../ui/contracts.js"
 import { ProjectRefSchema, type ProjectCatalogEntry, type ProjectRef } from "../project-contract.js"
 import { TaskfeedRpc, type TaskfeedRpcDefinition } from "../rpc.js"
 import { withRequestTimeout } from "./request.js"

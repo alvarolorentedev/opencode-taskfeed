@@ -11,7 +11,7 @@ import type {
   JobView,
   TaskfeedOperation,
   TaskfeedSnapshot,
-} from "./core/types.js"
+} from "./ui/contracts.js"
 import { PLUGIN_VERSION } from "./version.js"
 import { TaskfeedActivationController } from "./client/activation.js"
 import { resolveSessionTarget } from "./client/session-target.js"
@@ -32,11 +32,7 @@ function stateColor(theme: ReturnType<typeof usePlugin>["theme"], job: JobView) 
   return theme.text.base
 }
 
-function gateCommand(job: JobView): string | undefined {
-  if (!job.gate || job.gate.status !== "open") return undefined
-  if (!job.gate.pullRequestURL) return "Remote review artifact unavailable"
-  return `/taskfeed approve ${job.gate.id} ${job.gate.revision}`
-}
+
 
 function jobRemovalDetails(job: JobView): string {
   return [
@@ -243,14 +239,6 @@ function TaskfeedPage(props: { data?: Record<string, unknown> }) {
     )
   }
 
-  const dispatch = () => {
-    const job = selected()
-    if (!job) return
-    void action("Dispatch job", () =>
-      rpc().dispatch({ jobID: job.jobID }, { location: { directory: scopeDirectory() } }),
-    )
-  }
-
   const cancel = () => {
     const job = selected()
     if (!job) return
@@ -268,69 +256,37 @@ function TaskfeedPage(props: { data?: Record<string, unknown> }) {
       "Retry job",
       () =>
         rpc().retry(
-          { jobID: job.jobID, authorizeExtraAttempt: true },
+          { jobID: job.jobID },
           { location: { directory: scopeDirectory() } },
         ),
       {
         title: "Retry job",
-        message: `Retry #${job.task.issueNumber}? Attempts are not reset. If the configured limit is exhausted, this authorizes one additional attempt.`,
-      },
-    )
-  }
-
-  const recover = () => {
-    const job = selected()
-    if (!job) return
-    if (job.blocker?.code === "workflow_route") {
-      setOperation({ label: "Recover job", outcome: "refused", message: job.blocker.action ?? "This workflow route has no continuation" })
-      return
-    }
-    void action(
-      "Recover job",
-      () => rpc().recover({ jobID: job.jobID }, { location: { directory: scopeDirectory() } }),
-      {
-        title: "Recover blocked job",
-        message: `Verify that Taskfeed #${job.task.issueNumber} has no active prompt, background work or permission, then release its retained capacity? The worktree is kept.`,
+        message: `Retry #${job.task.issueNumber}? This resumes the saved step or starts a new attempt once inactivity is confirmed.`,
       },
     )
   }
 
   const deleteJob = () => {
     const job = selected()
-    if (!job || busy()) return
-    const label = `Delete #${job.task.issueNumber}`
+    if (!job || job.phase !== "done" || busy()) return
+    const label = `Archive #${job.task.issueNumber}`
     void (async () => {
       setBusy(true)
       setModal(true)
       try {
         const confirmed = await context.ui.dialog.confirm({
-          title: "Delete Taskfeed job",
-          message: `${jobRemovalDetails(job)}\n\nThe job record, issue index, pending decisions and controls, review gate and Taskfeed-owned status labels are removed. Git branches, commits, worktrees, pull requests and native OpenCode sessions are preserved.`,
-          label: { confirm: "Delete job", cancel: "Cancel" },
+          title: "Archive Taskfeed job",
+          message: `${jobRemovalDetails(job)}\n\nArchive the settled job. Its admission history and external artifacts are preserved.`,
+          label: { confirm: "Archive job", cancel: "Cancel" },
         })
         if (!confirmed) {
           setOperation(undefined)
           return
         }
-        const ambiguous = job.status === "blocked" || job.capacity !== null
-        if (ambiguous) {
-          const override = await context.ui.dialog.confirm({
-            title: "Administrative override",
-            message: `Execution inactivity for #${job.task.issueNumber} is ambiguous. Taskfeed will first check the exact job and attempt for a discoverable active execution and will refuse if one may still be running. If it proceeds, you accept responsibility for any execution it cannot discover.`,
-            label: { confirm: "Accept override", cancel: "Cancel" },
-          })
-          if (!override) {
-            setOperation(undefined)
-            return
-          }
-        }
-        const next = await rpc().deleteJob(
-          { jobID: job.jobID, ...(ambiguous ? { authorizeAmbiguous: true } : {}) },
-          { location: { directory: scopeDirectory() } },
-        )
+        const next = await rpc().deleteJob({ jobID: job.jobID }, { location: { directory: scopeDirectory() } })
         applySnapshot(next)
-        setOperation({ label, outcome: "succeeded", message: `Job ${job.jobID} removed; its capacity reservation was released.` })
-        toast("Taskfeed job deleted", "success")
+        setOperation({ label, outcome: "succeeded", message: `Job ${job.jobID} archived.` })
+        toast("Taskfeed job archived", "success")
         await reload()
       } catch (cause) {
         const message = cause instanceof Error ? cause.message : String(cause)
@@ -440,15 +396,9 @@ function TaskfeedPage(props: { data?: Record<string, unknown> }) {
       { id: "taskfeed.open", title: "Open Taskfeed session", bind: "s", run: openSession },
       { id: "taskfeed.automation", title: "Toggle Taskfeed automation", bind: "a", run: toggleAutomation },
       { id: "taskfeed.pause", title: "Pause Taskfeed scheduling", bind: "p", run: togglePaused },
-      { id: "taskfeed.dispatch", title: "Dispatch Taskfeed job", bind: "d", run: dispatch },
       { id: "taskfeed.cancel", title: "Cancel Taskfeed job", bind: "x", run: cancel },
-      { id: "taskfeed.continue", title: "Continue Taskfeed job", run: async () => {
-        const job = selected()
-        if (job) await action("Continue job", () => rpc().continueJob({ jobID: job.jobID }, { location: { directory: scopeDirectory() } }))
-      } },
       { id: "taskfeed.retry", title: "Retry Taskfeed job", bind: "t", run: retry },
-      { id: "taskfeed.recover", title: "Recover blocked Taskfeed job", bind: "g", run: recover },
-      { id: "taskfeed.delete", title: "Delete Taskfeed job record", bind: "z", run: deleteJob },
+      { id: "taskfeed.delete", title: "Archive Taskfeed job record", bind: "z", run: deleteJob },
       { id: "taskfeed.enqueue", title: "Explicitly re-enqueue a ready GitHub issue", bind: "e", run: enqueue },
       { id: "taskfeed.cleanup", title: "Clean Taskfeed worktree", bind: "c", run: cleanup },
       { id: "taskfeed.refresh", title: "Refresh Taskfeed", bind: "r", run: () => void reload() },
@@ -623,20 +573,16 @@ function TaskfeedPage(props: { data?: Record<string, unknown> }) {
                       <text fg={context.theme.text.faint}>{terminalText(item().blocker?.action ?? "")}</text>
                     </Show>
                   </Show>
-                  <Show when={item().cancellation}>
-                    {(cancellation) => (
-                      <text fg={context.theme.text.feedback.warning.base}>
-                        Cancellation: {cancellation().state} (attempt {cancellation().attempt}, {cancellation().cancelAttempts}{" "}
-                        request{cancellation().cancelAttempts === 1 ? "" : "s"})
-                      </text>
-                    )}
+                  <Show when={item().summary}>
+                    <text fg={context.theme.text.muted}>{terminalText(item().summary ?? "")}</text>
+                  </Show>
+                  <Show when={item().waiting}>
+                    <text fg={context.theme.text.feedback.info.base}>{terminalText(item().waiting?.message ?? "")}</text>
                   </Show>
                   <Show when={item().queueReason}>
                     <text fg={context.theme.text.feedback.warning.base}>{terminalText(item().queueReason ?? "")}</text>
                   </Show>
-                  <Show when={gateCommand(item())}>
-                    <text fg={context.theme.text.feedback.info.base}>{terminalText(gateCommand(item()) ?? "")}</text>
-                  </Show>
+
                   <Show when={item().lastError}>
                     <text fg={context.theme.text.feedback.error.base}>{terminalText(item().lastError ?? "")}</text>
                   </Show>
@@ -645,7 +591,7 @@ function TaskfeedPage(props: { data?: Record<string, unknown> }) {
             </Show>
             <text> </text>
             <text fg={context.theme.text.faint}>
-              ←/→ lane · ↑/↓ card · Enter details · Esc back · s session · a automation · p pause · r refresh · d dispatch · x cancel · t retry · g recover · o orphan · z delete · e enqueue · c cleanup · w workflow
+              ←/→ lane · ↑/↓ card · Enter details · Esc back · s session · a automation · p pause · r refresh · x cancel · t retry · o orphan · z delete · e enqueue · c cleanup · w workflow
             </text>
             <Show when={job() && !detailsOpen()}><text fg={context.theme.text.faint}>Selected #{job()?.task.issueNumber}. Press Enter to show card details.</text></Show>
             <Show when={busy()}>

@@ -1,4 +1,4 @@
-import type { JobStatus } from "../core/types.js"
+import type { JobStatus } from "./contracts.js"
 import type { GlobalCapacity, ProjectCatalogEntry, ProjectJob, ProjectOverview, ProjectRef } from "../project-contract.js"
 import { TASKFEED_LANES, laneForStatus, type TaskfeedLaneID } from "./kanban.js"
 
@@ -6,7 +6,7 @@ export interface ProjectCounts {
   readonly queued: number | null
   readonly running: number | null
   readonly review: number | null
-  readonly integrating: number | null
+  readonly publishing: number | null
   readonly intervention: number | null
   readonly completed: number | null
 }
@@ -46,7 +46,7 @@ export interface TaskfeedDashboardModel {
   readonly queued: number | null
   readonly running: number | null
   readonly reviews: number | null
-  readonly integrating: number | null
+  readonly publishing: number | null
   readonly interventions: number | null
 }
 
@@ -54,7 +54,7 @@ const EMPTY_COUNTS: ProjectCounts = {
   queued: null,
   running: null,
   review: null,
-  integrating: null,
+  publishing: null,
   intervention: null,
   completed: null,
 }
@@ -78,7 +78,7 @@ function countsFor(overview: ProjectOverview | null): ProjectCounts {
     queued: overview.counts.discovered + overview.counts.queued,
     running: overview.counts.starting + overview.counts.running,
     review: overview.counts.awaiting_approval,
-    integrating: overview.counts.integrating,
+    publishing: overview.counts.publishing,
     intervention: overview.counts.blocked + overview.counts.failed,
     completed: overview.counts.completed,
   }
@@ -88,11 +88,11 @@ export function aggregateJobSummary(job: ProjectJob): string {
   if (job.status === "awaiting_approval") {
     return job.pullRequestNumber ? `PR #${job.pullRequestNumber}` : "Awaiting approval"
   }
-  if (job.status === "integrating") {
-    return job.pullRequestNumber ? `Integrating PR #${job.pullRequestNumber}` : "Integrating"
+  if (job.status === "publishing") {
+    return job.pullRequestNumber ? `Publishing PR #${job.pullRequestNumber}` : "Publishing"
   }
   if (job.status === "blocked") return job.blocker ?? "Blocked"
-  if (job.status === "failed") return job.lastError ?? job.executionOutcome ?? "Failed"
+  if (job.status === "failed") return job.lastError ?? "Failed"
   if (job.status === "starting" || job.status === "running") return `Attempt ${job.attempts}`
   if (job.queueReason) return job.queueReason
   if (job.status === "discovered" || job.status === "queued") return "Waiting for slot"
@@ -203,7 +203,7 @@ export function dashboardModel(input: {
     queued: unknownTotals ? null : sum((project) => project.counts.queued),
     running: unknownTotals ? null : sum((project) => project.counts.running),
     reviews: unknownTotals ? null : sum((project) => project.counts.review),
-    integrating: unknownTotals ? null : sum((project) => project.counts.integrating),
+    publishing: unknownTotals ? null : sum((project) => project.counts.publishing),
     interventions: unknownTotals ? null : sum((project) => project.counts.intervention),
   }
 }

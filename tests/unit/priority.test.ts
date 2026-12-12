@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest"
-import { compareByPriority, parsePriority, PRIORITY_LABELS, priorityConflictWarning } from "../../src/core/priority.js"
-import type { JobPriority } from "../../src/core/types.js"
+import { compareByPriority, parsePriority, PRIORITY_LABELS, priorityConflictWarning } from "../../src/sources/github/priority.js"
+import type { JobPriority } from "../../src/ui/contracts.js"
 
 function job(priority: JobPriority, createdAt: number, taskKey: string) {
   return { priority, createdAt, taskKey }

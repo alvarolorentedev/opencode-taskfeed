@@ -1,403 +1,284 @@
 import { realpath } from "node:fs/promises"
-import type { MaintenanceReport, ResetReport, TaskfeedOperation, TaskfeedSnapshot } from "../core/types.js"
-import type { Logger } from "../util/logger.js"
-import type { OpenCodePluginContext } from "../executors/native/bridge.js"
-import { OpenCodeNativeBridge } from "../executors/native/bridge.js"
-import { CapacityManager } from "../storage/capacity.js"
-import { ProjectStore, projectKeyFor } from "../storage/jobs.js"
-import { FileLease, FileMutex, projectLockPath } from "../storage/locks.js"
-import { NodeCommandRunner } from "../util/process.js"
-import { TaskfeedEngine } from "./engine.js"
-import { Refusal } from "./job-controls.js"
-import { ServerBackendsProvider } from "./server-backends.js"
-import { PLUGIN_NAME, PLUGIN_VERSION } from "../version.js"
+import { type Job, JobId, Sha, change } from "../core/job.js"
+import { ActionError, Scheduler, type SchedulePolicy } from "../core/scheduler.js"
+import { TaskfeedSnapshotSchema, type MaintenanceReport, type TaskfeedOperation, type TaskfeedSnapshot } from "../ui/contracts.js"
+import { loadConfig, type ConfigState } from "../config/load.js"
+import { FlowgraphExecutor } from "../executors/flowgraph/executor.js"
+import { FlowgraphLocation } from "../executors/flowgraph/location.js"
 import { FlowgraphRpc } from "../executors/flowgraph/rpc.js"
-import { FlowgraphWorker } from "../executors/flowgraph/worker.js"
-import { ProjectCatalog } from "./project-catalog.js"
-import type { ProjectRef, ProjectInspection } from "../project-contract.js"
-import type { GlobalCapacity, ProjectOverview } from "../project-contract.js"
-import { projectOverview, globalCapacity as toGlobalCapacity } from "./overview.js"
+import { OpenCodeNativeBridge, type OpenCodePluginContext } from "../executors/native/bridge.js"
+import { NativeExecutor } from "../executors/native/executor.js"
+import { Provider } from "../executors/provider.js"
+import type { ProjectRef } from "../project-contract.js"
+import { ProjectDatabase } from "../storage/database.js"
+import { uuid } from "../util/ids.js"
+import type { Logger } from "../util/logger.js"
+import { NodeCommandRunner } from "../util/process.js"
+import { redact } from "../util/redact.js"
+import { PLUGIN_ID, PLUGIN_VERSION } from "../version.js"
+import { globalCapacity, projectOverview } from "./overview.js"
+import { ProjectCatalog, projectKeyFor } from "./project-catalog.js"
+import { projectJob } from "./projection.js"
+import { serverBackends } from "./server-backends.js"
 
-export async function isCanonicalDirectory(directory: string, canonicalDirectory: string): Promise<boolean> {
-  const [actual, canonical] = await Promise.all([realpath(directory), realpath(canonicalDirectory)])
-  return actual === canonical
+export async function isCanonicalDirectory(directory: string, canonical: string) {
+  return await realpath(directory) === await realpath(canonical)
 }
 
 export interface TaskfeedServiceOptions {
-  readonly ctx: OpenCodePluginContext
-  readonly logger: Logger
-  readonly onChange?: (snapshot: TaskfeedSnapshot) => void | Promise<void>
+  ctx: OpenCodePluginContext
+  logger: Logger
+  onChange?: (snapshot: TaskfeedSnapshot) => void | Promise<void>
+}
+
+const unavailable = async (): Promise<never> => { throw new ActionError("Taskfeed configuration is unavailable") }
+const disabledBackend = {
+  source: { observe: unavailable, authorize: unavailable, consume: unavailable, requirements: unavailable },
+  workspace: { prepare: unavailable, candidate: unavailable },
+  delivery: { publish: unavailable, recoverPublication: unavailable, feedback: unavailable, authorizeFeedback: unavailable, merge: unavailable },
 }
 
 export class TaskfeedService {
-  readonly engine: TaskfeedEngine
   readonly bridge: OpenCodeNativeBridge
-  private readonly lease: FileLease
-  private readonly store: ProjectStore
+  private readonly db: ProjectDatabase
+  private readonly runner = new NodeCommandRunner()
   private readonly catalog: ProjectCatalog
-  private readonly capacity: CapacityManager
-  private readonly logger: Logger
-  private readonly onChange?: (snapshot: TaskfeedSnapshot) => void | Promise<void>
+  private readonly locations: FlowgraphLocation
+  private readonly native: NativeExecutor
+  private readonly flowgraph: FlowgraphExecutor
+  private readonly canonical: string
+  private readonly directory: string
+  private readonly id: string
+  private config?: ConfigState
+  private configHash?: string
+  private backend?: Awaited<ReturnType<typeof serverBackends>>
+  private scheduler?: Scheduler
   private timer?: ReturnType<typeof setInterval>
-  private initialTimer?: ReturnType<typeof setTimeout>
-  private tickPromise?: Promise<void>
-  private stopPromise?: Promise<void>
-  private started = false
-  private lastHeartbeat = 0
-  private lastAttempt = 0
-  private lastSnapshot = ""
-  private closed = false
-  private readonly canLead: boolean
-  private readonly worker?: FlowgraphWorker
+  private running?: Promise<void>
+  private latest = ""
+  private stopping = false
+  private nextConfig = 0
 
-  static async create(options: TaskfeedServiceOptions): Promise<TaskfeedService> {
-    const projectID = options.ctx.location.project.id
-    const canonical = options.ctx.location.project.canonical
-    const projectKey = projectKeyFor(projectID, canonical)
-    const runner = new NodeCommandRunner()
-    const lock = new FileMutex(await projectLockPath(projectKey, "state"), {
-      staleMs: 30_000,
-      waitMs: 10_000,
-    })
-    const kv = {
-      get: (key: string) => options.ctx.storage.get(key),
-      set: (key: string, value: never) => options.ctx.storage.set(key, value),
-      remove: (key: string) => options.ctx.storage.remove(key),
-      scan: (input: { prefix: string; after?: string; limit?: number }) => options.ctx.storage.scan(input),
-    }
-    const store = new ProjectStore({
-      kv,
-      projectKey,
-      lock,
-    })
-    const catalog = new ProjectCatalog({
-      listWorktrees: (input) => options.ctx.worktree.list(input),
-      kv,
-      runner,
-    })
-    const rawLimit = options.ctx.options.globalConcurrency
-    const limit =
-      typeof rawLimit === "number" && Number.isInteger(rawLimit) && rawLimit >= 1 && rawLimit <= 64 ? rawLimit : 1
-    const capacity = new CapacityManager(limit)
-    const leasePath = await projectLockPath(projectKey, "scheduler")
-    const lease = new FileLease(leasePath, 30_000)
-    const leader = {
-      isLeader: () => lease.isLeader(),
-      heartbeat: () => lease.heartbeat(),
-    }
-    const bridge = new OpenCodeNativeBridge(options.ctx, options.logger)
-    const provider = new ServerBackendsProvider({
-      ctx: options.ctx,
-      bridge,
-      runner,
-      logger: options.logger,
-      projectID,
-      projectKey,
-      canonicalDirectory: canonical,
-      kv,
-      capacity,
-      schedulerGeneration: () => lease.token,
-      schedulerOwnsLocation: () => lease.isLeader(),
-    })
-    const canLead = await isCanonicalDirectory(options.ctx.location.directory, canonical)
-    const engine = new TaskfeedEngine({
-      projectID,
-      canonicalDirectory: canonical,
-      projectKey,
-      store,
-      capacity,
-      leader,
-      provider,
-      logger: options.logger,
-      canLead,
-    })
-    const worker = canLead
-      ? undefined
-      : new FlowgraphWorker({
-          kv,
-          projectKey,
-          directory: options.ctx.location.directory,
-          client: options.ctx.rpc(FlowgraphRpc) as never,
-          trust: () => bridge.trustedContext(options.ctx.location.directory),
-          capacity,
-          logger: options.logger,
-        })
-    return new TaskfeedService({
-      engine,
-      bridge,
-      lease,
-      store,
-      catalog,
-      capacity,
-      logger: options.logger,
-      canLead,
-      ...(worker === undefined ? {} : { worker }),
-      ...(options.onChange === undefined ? {} : { onChange: options.onChange }),
+  static async create(options: TaskfeedServiceOptions) {
+    return new TaskfeedService(options, await isCanonicalDirectory(options.ctx.location.directory, options.ctx.location.project.canonical))
+  }
+
+  private constructor(private readonly options: TaskfeedServiceOptions, private readonly ownerLocation: boolean) {
+    const { ctx, logger } = options
+    this.canonical = ctx.location.project.canonical
+    this.directory = ctx.location.directory
+    this.id = ctx.location.project.id
+    const cap = ctx.options.globalConcurrency
+    const limit = typeof cap === "number" && Number.isInteger(cap) && cap >= 1 && cap <= 64 ? cap : 1
+    this.db = new ProjectDatabase(projectKeyFor(this.id, this.canonical), limit)
+    this.catalog = new ProjectCatalog({ listWorktrees: (input) => ctx.worktree.list(input), runner: this.runner, globalLimit: limit })
+    this.bridge = new OpenCodeNativeBridge(ctx, logger)
+    this.locations = new FlowgraphLocation(this.db, this.directory, ctx.rpc(FlowgraphRpc) as never, this.bridge)
+    const trust = { snapshot: (dir: string, previous?: Job["policy"]) =>
+      this.bridge.trustedContext(dir, previous && { configHash: previous.configHash, canonicalDirectory: this.canonical }) }
+    this.native = new NativeExecutor(this.bridge, trust, this.canonical)
+    this.flowgraph = new FlowgraphExecutor({
+      client: this.locations.client, sessions: this.bridge, trust, logger, canonicalDirectory: this.canonical,
     })
   }
 
-  private constructor(input: {
-    engine: TaskfeedEngine
-    bridge: OpenCodeNativeBridge
-    lease: FileLease
-    store: ProjectStore
-    catalog: ProjectCatalog
-    capacity: CapacityManager
-    logger: Logger
-    canLead: boolean
-    worker?: FlowgraphWorker
-    onChange?: (snapshot: TaskfeedSnapshot) => void | Promise<void>
-  }) {
-    this.engine = input.engine
-    this.bridge = input.bridge
-    this.lease = input.lease
-    this.store = input.store
-    this.catalog = input.catalog
-    this.capacity = input.capacity
-    this.logger = input.logger
-    this.canLead = input.canLead
-    this.worker = input.worker
-    this.onChange = input.onChange
-  }
-
-  async start(): Promise<void> {
-    if (this.closed) throw new Error("Taskfeed service is stopped")
-    if (this.started) return
-    this.started = true
-    if (!this.canLead) {
-      await this.worker?.start()
-      this.logger.info("Taskfeed loaded as a worktree observer; scheduler ownership remains in the canonical checkout")
-      return
-    }
-    await this.attemptLeadership()
-    // Keep the first scheduling pass off the plugin setup path so location
-    // activation and RPC registration are never blocked by GitHub work.
-    this.initialTimer = setTimeout(() => {
-      this.initialTimer = undefined
-      this.backgroundTick()
-    }, 2_000)
-    this.timer = setInterval(() => this.backgroundTick(), 1_000)
+  async start() {
+    if (!this.ownerLocation) { this.locations.start(); return }
+    this.db.lease()
+    this.timer = setInterval(() => {
+      if (!this.stopping && this.db.lease()) void this.tick().catch((error) =>
+        this.options.logger.warn("Taskfeed scheduler update failed", { error: this.message(error) }))
+    }, 1000)
     this.timer.unref?.()
-    this.logger.info("Taskfeed scheduler started", {
-      plugin: PLUGIN_NAME,
-      version: PLUGIN_VERSION,
-      leader: await this.lease.isLeader(),
+  }
+
+  async stop() {
+    if (this.stopping) return
+    this.stopping = true
+    clearInterval(this.timer)
+    await this.running?.catch(() => undefined)
+    await this.locations.stop()
+    this.db.close(this.ownerLocation)
+  }
+
+  private message(error: unknown) {
+    return redact(error instanceof Error ? error.message : String(error)).slice(0, 1000)
+  }
+
+  private policy(config = this.config): SchedulePolicy {
+    const current = config?.status === "valid" ? config.config : undefined
+    const settings = this.db.settings()
+    return {
+      enabled: Boolean(current && (settings.enabled ?? current.scheduler.enabled) && !settings.paused),
+      concurrency: current?.scheduler.concurrency ?? 1, publication: current?.publication.enabled ?? false,
+      autonomous: current?.delivery.mode === "autonomous", reviewers: current?.delivery.reviewers, selection: current?.execution ?? { type: "agent", name: "unconfigured" },
+      attempts: current?.limits.max_attempts ?? 2, iterations: current?.limits.max_feedback_iterations ?? 3,
+      pollMs: (current?.scheduler.poll_interval_seconds ?? 60) * 1000,
+    }
+  }
+
+  private async configure() {
+    if (this.scheduler && Date.now() < this.nextConfig) return
+    this.config = await loadConfig({ canonicalDirectory: this.canonical, runner: this.runner })
+    this.nextConfig = Date.now() + 3000
+    const hash = this.config.status === "valid" ? this.config.contentHash : this.config.status
+    if (this.scheduler && this.configHash === hash) return
+    this.backend = this.config.status === "valid" ? await serverBackends(this.config, this.options.ctx, this.runner, this.options.logger, this.db) : undefined
+    this.configHash = hash
+    this.scheduler = new Scheduler({
+      ...(this.backend ?? disabledBackend), store: this.db, project: this.db.project,
+      id: uuid, clock: Date.now, policy: () => this.policy(), report: (error) => this.message(error),
+      verifyPolicy: async () => {
+        const fresh = await loadConfig({ canonicalDirectory: this.canonical, runner: this.runner })
+        if (fresh.status !== "valid" || fresh.contentHash !== hash) throw new ActionError("Canonical configuration changed during the action")
+        return this.policy(fresh)
+      },
+      execution: ({ type }) => {
+        if (type === "agent") return new Provider(this.native, this.native, undefined,
+          (this.config?.status === "valid" ? this.config.config.limits.execution_timeout_seconds : 14400) * 1000)
+        if (type === "workflow") return new Provider(this.flowgraph, undefined, this.locations)
+        throw new ActionError("The recorded execution provider is unavailable")
+      },
     })
   }
 
-  async stop(): Promise<void> {
-    if (this.stopPromise) return await this.stopPromise
-    this.closed = true
-    if (this.initialTimer) clearTimeout(this.initialTimer)
-    this.initialTimer = undefined
-    if (this.timer) clearInterval(this.timer)
-    this.timer = undefined
-    this.stopPromise = (async () => {
-      await this.tickPromise?.catch(() => undefined)
-      await this.worker?.stop()
-      const generation = this.lease.token
-      await this.lease.release()
-      if (generation) await this.store.clearSchedulerGeneration(generation).catch(() => undefined)
-    })()
-    await this.stopPromise
+  private async tick() {
+    if (this.running) return await this.running
+    this.running = (async () => {
+      await this.configure()
+      await this.scheduler?.tick()
+      if (this.options.onChange) {
+        const snapshot = await this.snapshot()
+        const json = JSON.stringify(snapshot)
+        if (json !== this.latest) {
+          this.latest = json
+          await this.options.onChange(snapshot)
+        }
+      }
+    })().finally(() => { this.running = undefined })
+    return await this.running
   }
 
   async snapshot(): Promise<TaskfeedSnapshot> {
-    return await this.engine.snapshot()
-  }
-
-  async snapshotStrict(): Promise<TaskfeedSnapshot> {
-    return await this.engine.snapshotStrict()
-  }
-
-  async inspectProject(project: ProjectRef): Promise<ProjectInspection> {
-    return await this.catalog.inspect(project)
-  }
-
-  async projectOverview(): Promise<ProjectOverview> {
-    return projectOverview(await this.engine.snapshotStrict())
-  }
-
-  async globalCapacity(): Promise<GlobalCapacity> {
-    return toGlobalCapacity(await this.capacity.snapshot())
-  }
-
-  async setEnabled(enabled: boolean): Promise<TaskfeedSnapshot> {
-    this.requireCanLead("change automation")
-    await this.engine.setEnabled(enabled)
-    await this.tick()
-    return await this.engine.snapshot()
-  }
-
-  async setPaused(paused: boolean): Promise<TaskfeedSnapshot> {
-    this.requireCanLead("pause automation")
-    await this.engine.setPaused(paused)
-    return await this.engine.snapshot()
-  }
-
-  async refresh(): Promise<TaskfeedSnapshot> {
-    this.requireCanLead("refresh automation")
-    await this.engine.refresh()
-    return await this.engine.snapshot()
-  }
-
-  async requireCommandOwner(): Promise<void> {
-    if (!this.canLead) throw new Refusal("Run this command from the canonical checkout.")
-    if (!(await this.lease.isLeader())) throw new Refusal("The canonical scheduler does not currently own the lease.")
-  }
-
-  async refreshNow(): Promise<TaskfeedSnapshot> {
-    await this.requireCommandOwner()
-    await this.engine.refreshNow()
-    await this.emitIfChanged()
-    return await this.engine.snapshotStrict()
-  }
-
-  async requestControl(input: {
-    action:
-      | "dispatch"
-      | "cancel"
-      | "retry"
-      | "recover"
-      | "cleanup_workspace"
-      | "resume_job"
-    requestedBy?: string
-    jobID: string
-    authorizeExtraAttempt?: boolean
-  }): Promise<TaskfeedOperation> {
-    this.requireCanLead(`request ${input.action}`)
-    const request = await this.engine.requestControl({ ...input, requestedBy: input.requestedBy ?? "tui" })
-    await this.tick()
-    // The scheduler is the only writer of the outcome; a still-pending request
-    // means it has not been executed yet, which is reported as such.
-    const { outcome, message } = await this.engine.controlOutcome(request.id)
-    return {
-      outcome,
-      message,
-      controlID: request.id,
-      snapshot: await this.engine.snapshot(),
+    const config = this.config ?? await loadConfig({ canonicalDirectory: this.canonical, runner: this.runner })
+    const settings = this.db.settings()
+    const { concurrency, pollMs } = this.policy(config)
+    const capacity = this.db.capacity()
+    const scheduler = this.scheduler
+    const snapshot: TaskfeedSnapshot = {
+      stateVersion: 2,
+      plugin: { name: PLUGIN_ID, version: PLUGIN_VERSION },
+      project: { id: this.id, canonical: this.canonical, directory: this.directory },
+      config: { status: config.status, path: config.path,
+        repository: config.status === "valid" ? config.repository : null,
+        execution: config.status === "valid" ? config.config.execution : null,
+        error: config.status === "invalid" ? config.error : null },
+      scheduler: { enabled: config.status === "valid" && (settings.enabled ?? config.config.scheduler.enabled),
+        paused: settings.paused, leader: this.ownerLocation && this.db.owns(),
+        ready: config.status === "valid", concurrency, running: capacity.projects,
+        globalUsed: capacity.used, globalLimit: capacity.limit, globalAmbiguous: capacity.ambiguous,
+        capacityAvailable: true, pollIntervalSeconds: pollMs / 1000,
+        lastPollAt: scheduler?.lastPoll ?? null, lastSuccessfulPollAt: scheduler?.lastSuccess ?? null, lastError: scheduler?.error ?? null,
+        remote: await this.backend?.status() },
+      jobs: this.db.jobs().filter((job) => !job.archived).map(projectJob),
     }
+    return TaskfeedSnapshotSchema.parse(JSON.parse(JSON.stringify(snapshot)))
   }
 
-  async adoptCandidate(input: { jobID: string; expectedHeadSHA: string; candidateSHA: string }): Promise<TaskfeedSnapshot> {
-    this.requireCanLead("adopt a candidate")
-    await this.engine.adoptCandidate(input.jobID, input.expectedHeadSHA, input.candidateSHA)
+  snapshotStrict() { return this.snapshot() }
+  inspectProject(ref: ProjectRef) { return this.catalog.inspect(ref) }
+  async projectOverview() {
+    const snapshot = await this.snapshot()
+    return projectOverview({ ...snapshot, scheduler: { ...snapshot.scheduler, leader: this.db.hasLeader() } })
+  }
+  async globalCapacity() { return globalCapacity(this.db.capacity()) }
+
+  async requireCommandOwner() {
+    if (!this.ownerLocation || !this.db.owns()) throw new Error("Run this command from the canonical scheduler")
+  }
+
+  async refreshNow() {
+    await this.requireCommandOwner()
+    await this.running
+    this.nextConfig = 0
+    await this.configure()
+    this.scheduler?.refresh()
     await this.tick()
-    return await this.engine.snapshot()
+    return await this.snapshot()
   }
 
-  async deleteJob(jobID: string, authorizeAmbiguous = false): Promise<TaskfeedSnapshot> {
-    this.requireCanLead("delete a job")
-    await this.engine.deleteJob(jobID, authorizeAmbiguous)
-    return await this.engine.snapshot()
+  refresh() { return this.refreshNow() }
+
+  async setEnabled(enabled: boolean) {
+    await this.requireCommandOwner()
+    await this.configure()
+    if (enabled && this.config?.status !== "valid") throw new Error("Taskfeed configuration is unavailable")
+    this.db.setSettings({ enabled })
+    return await this.refreshNow()
+  }
+
+  async setPaused(paused: boolean) {
+    await this.requireCommandOwner()
+    this.db.setSettings({ paused })
+    return await this.refreshNow()
+  }
+
+  async requestControl(input: { action: "cancel" | "retry" | "cleanup_workspace"; jobID: string }): Promise<TaskfeedOperation> {
+    await this.requireCommandOwner()
+    const job = this.requireJob(input.jobID)
+    await this.configure()
+    let accepted = false
+    if (input.action === "cancel" || input.action === "retry") {
+      accepted = Boolean(this.scheduler?.control(job, input.action))
+    } else if (input.action === "cleanup_workspace") {
+      if (job.phase !== "done" || !job.workspace || !["merged", "no_change", "cancelled"].includes(job.outcome!)) {
+        throw new Error("Cleanup requires settled work and a protected commit")
+      }
+      if (!this.backend) throw new Error("Taskfeed workspace configuration is unavailable")
+      await this.backend.cleanup(job)
+      accepted = this.db.save(job, change(job, Date.now(), { workspace: undefined }))
+    }
+    if (accepted) await this.tick()
+    return { outcome: accepted ? "succeeded" : "refused", message: accepted ? "Request recorded" : "This action is unavailable in the current job state", snapshot: await this.snapshot() }
+  }
+
+  private requireJob(id: string) {
+    const job = this.db.get(JobId.parse(id))
+    if (!job) throw new Error("Taskfeed job was not found")
+    return job
+  }
+
+  async adoptCandidate(input: { jobID: string; expectedHeadSHA: string; candidateSHA: string }) {
+    await this.requireCommandOwner()
+    const job = this.requireJob(input.jobID)
+    const expected = Sha.parse(input.expectedHeadSHA)
+    const candidate = Sha.parse(input.candidateSHA)
+    if (!this.backend || !job.workspace || job.phase !== "publishing" || expected !== job.candidate ||
+        (await this.backend.workspace.candidate(job)).sha !== candidate) throw new Error("The replacement candidate does not match the recorded worktree")
+    if (!this.db.save(job, change(job, Date.now(), { candidate, health: undefined, retry: undefined }))) throw new Error("The job changed before recording the candidate")
+    await this.tick()
+    return await this.snapshot()
+  }
+
+  async deleteJob(id: string) {
+    await this.requireCommandOwner()
+    const job = this.requireJob(id)
+    if (job.phase !== "done" || !this.db.save(job, change(job, Date.now(), { archived: true }))) throw new Error("Only settled jobs can be archived")
+    return await this.snapshot()
   }
 
   async maintenance(): Promise<MaintenanceReport> {
-    this.requireCanLead("inspect Taskfeed state")
-    return await this.engine.maintenance()
+    await this.requireCommandOwner()
+    return { findings: this.db.jobs().filter((job) => job.reserved && job.health?.kind === "unknown").map((job) => ({
+      title: job.issue.title, detail: job.health!.message,
+    })) }
   }
 
-  async maintenanceAction(input: {
-    kind: "capacity" | "index" | "control"
-    id: string
-    authorizeAmbiguous?: boolean
-  }): Promise<TaskfeedSnapshot> {
-    this.requireCanLead("clean up Taskfeed state")
-    await this.engine.maintenanceAction(input)
-    return await this.engine.snapshot()
-  }
-
-  async reset(dryRun: boolean): Promise<ResetReport> {
-    this.requireCanLead("reset Taskfeed state")
-    return await this.engine.reset(dryRun)
-  }
-
-  async reEnqueue(issueNumber: number): Promise<TaskfeedSnapshot> {
-    this.requireCanLead("re-enqueue an issue")
-    await this.engine.reEnqueue(issueNumber)
-    await this.tick()
-    return await this.engine.snapshot()
-  }
-
-  private requireCanLead(action: string): void {
-    if (!this.canLead) {
-      throw new Error(`Taskfeed cannot ${action} from a worktree observer; use the canonical checkout.`)
-    }
-  }
-
-  private async attemptLeadership(): Promise<void> {
-    if (!this.canLead || this.closed) return
-    if (await this.lease.isLeader()) {
-      if (this.lease.token) await this.store.setSchedulerGeneration(this.lease.token).catch(() => undefined)
-      return
-    }
-    const acquired = await this.lease.acquire()
-    if (acquired) {
-      if (this.lease.token) {
-        await this.store.setSchedulerGeneration(this.lease.token).catch((error) => {
-          this.logger.warn("could not publish the scheduler generation for Flowgraph workers", {
-            error: error instanceof Error ? error.message : String(error),
-          })
-        })
-      }
-      this.logger.info("Taskfeed acquired scheduler ownership")
-      this.lastHeartbeat = Date.now()
-    }
-  }
-
-  private backgroundTick(): void {
-    void this.keepLeadership().then(() => this.tick()).catch((error) => {
-      this.logger.warn("Taskfeed scheduler update failed", { error: error instanceof Error ? error.message : String(error) })
-    })
-  }
-
-  private async keepLeadership(): Promise<void> {
-    if (this.closed || !this.canLead || Date.now() - this.lastHeartbeat < 5_000) return
-    this.lastHeartbeat = Date.now()
-    const generation = this.lease.token
-    if (generation && !(await this.lease.heartbeat())) {
-      await this.store.clearSchedulerGeneration(generation).catch(() => undefined)
-      this.logger.warn("Taskfeed scheduler ownership was lost")
-    }
-  }
-
-  private async tick(): Promise<void> {
-    if (this.closed) return
-    if (this.tickPromise) return await this.tickPromise
-    const work = this.canLead ? this.performTick() : undefined
-    if (!work) return
-    this.tickPromise = work.finally(() => {
-      this.tickPromise = undefined
-    })
-    return await this.tickPromise
-  }
-
-  private async performTick(): Promise<void> {
-    if (this.closed || !this.canLead) return
-    const now = Date.now()
-    if (!(await this.lease.isLeader())) {
-      if (now - this.lastAttempt >= 5_000) {
-        this.lastAttempt = now
-        await this.attemptLeadership()
-      }
-      return
-    }
-    await this.engine.tick()
-    await this.emitIfChanged()
-  }
-
-  private async emitIfChanged(): Promise<void> {
-    if (!this.onChange) return
-    try {
-      const snapshot = await this.engine.snapshot()
-      const serialized = JSON.stringify(snapshot)
-      if (serialized === this.lastSnapshot) return
-      this.lastSnapshot = serialized
-      await this.onChange(snapshot)
-    } catch (error) {
-      this.logger.warn("could not emit Taskfeed snapshot", {
-        error: error instanceof Error ? error.message : String(error),
-      })
-    }
+  async reEnqueue(issueNumber: number) {
+    await this.requireCommandOwner()
+    await this.configure()
+    if (!this.backend || !this.scheduler) throw new Error("Taskfeed configuration is unavailable")
+    await this.scheduler.enqueue(await this.backend.source.candidate(issueNumber))
+    return await this.refreshNow()
   }
 }

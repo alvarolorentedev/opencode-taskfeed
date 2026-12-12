@@ -1,52 +1,47 @@
-# Taskfeed reliability and recovery report
+# Taskfeed 2.0 rewrite comparison
 
-Current as of v0.8.1 (2026-12-09). Taskfeed keeps one execution admission path, one delivery state machine and tri-state recovery (`found`, `not_admitted`, `unknown`). Unknown admission blocks and retains capacity.
+The baseline is `cb276a9` (0.10.2). Counts use physical lines under `src` and include the same categories in both versions.
 
-## v0.8.1 corrections
+| Measurement | 0.10.2 | 2.0 |
+|---|---:|---:|
+| Production lines | 19,514 | 10,652 (45.4% fewer) |
+| Orchestration driver | 4,443 in the runtime engine | 449 in the scheduler |
+| Portable core | 1,664 | 835 |
+| Lifecycle | 10 statuses, 45 edges | 5 phases, 11 edges |
+| Configuration | v3, 30 field paths | v4, 22 field paths |
+| Authoritative job state | Native KV jobs, separate capacity files, control queues and reconciliation checkpoints | One SQLite job row, transactional reservation, durable action receipts |
+| Additional delivery runs | Configurable review and integration agent sessions | Provider workflow or external GitHub supervisor owns these actions |
+| Review | Taskfeed gate comments, revision protocol, separate integration states | GitHub native reviews and rules, exact candidate validation, one delivery operation |
 
-| Failure | Root cause | Result |
-|---|---|---|
-| A stale canonical checkout blocked work whose remote base was current | Admission validated agents, workflows and configuration in the local canonical working tree. | New jobs validate at the fetched remote base worktree. OpenCode and Flowgraph resolve the selected agent/workflow there. The canonical checkout is never pulled, reset or merged. |
-| Canonical and worktree registry comparisons produced false mismatches | Whole agent/plugin registries were compared across locations even though OpenCode project policy is not worktree-scoped. | Canonical/worktree whole-registry comparisons were removed. Worktree executable configuration and plugin digests stay pinned. |
-| Existing jobs broke after unrelated configuration changes | Retries and rework re-validated against the latest canonical or main state. | Existing jobs keep their pinned execution context. Retry and rework compare only worktree-scoped policy and the pinned workflow hash. |
-| A newly configured integration agent was not resolvable | The agent was validated against the canonical checkout and then constrained by the worktree snapshot. | The integration agent resolves lazily at the assigned worktree when delivery begins. |
-| Native recovery could adopt the wrong prompt | Recovery searched for any prompt with the same job and attempt. | Recovery requires the exact deterministic request ID. |
-| A root Flowgraph route pause retained capacity | Route pauses were mapped to provider waiting. | A quiescent route pause ends the job; unconfirmed native cleanup still blocks. |
-| Approval and integration runs had no execution timeout | The standalone agent deadline applied only to implementation attempts. | The same deadline covers approval and integration runs. Waiting and permission states are not timed out. |
-| Merged worktrees stayed behind | No cleanup ran after a confirmed merge. | Taskfeed attempts force-disabled cleanup after merge. Dirty, active or unowned worktrees are preserved and cleanup failure does not fail delivery. |
+The total reduction fell short of the 50% target. The runtime engine, custom gate state and authority, special delivery agents, synthetic draft bootstrapping, legacy approval comments, and destructive capacity overrides were removed. The existing GUI and TUI layouts, project discovery and reduced-host client behavior, and Git publication and policy checks account for much of the remaining production code. Changing the source, provider, publication check or visualization client does not require adding a scheduler branch. The architecture and fixture-adapter tests enforce that boundary.
 
-## Admission baseline
+## Final corrections
 
-- A new job fetches the configured remote base branch, records that commit and creates its worktree from it.
-- Agent and workflow validation is delegated to OpenCode and Flowgraph at that worktree.
-- Taskfeed pins the resolved agent/config/plugin digests and Flowgraph workflow hash.
-- Retry and rework keep the pinned context. Worktree configuration or plugin drift fails closed; task-authored changes cannot grant additional execution policy.
-- `workspace.local_only: true` remains the explicit no-fetch policy.
+Counts use the same physical-line method over tracked files under `src`. The baseline is the reviewed PR head `c89bc0754be1212d5cdb17ddb2c21994cbc4968f`.
 
-## Verification matrix
+| Measurement | Reviewed head | Corrected tree |
+|---|---:|---:|
+| Production lines | 10,895 | 10,652 (243 fewer; 2.2%) |
+| Scheduler | 445 | 449 |
+| Portable core | 851 | 835 |
 
-| Scenario | Verification |
-|---|---|
-| Local main behind origin/main | Engine tests require validation at the prepared worktree. A real Flowgraph run completed a workflow that existed only on the fetched remote base and was missing from the canonical checkout. |
-| Integration agent added remotely | Engine tests confirm the integration agent is not resolved at admission and is resolved at delivery in the assigned worktree. |
-| Local main has unrelated uncommitted changes | The real native suite passed with a dirty, stale canonical checkout while the worktree used the fetched remote base. Engine tests reject canonical validation. |
-| Existing worktree predates an agent or workflow update | Retry and rework tests keep the pinned context and verify the expected context reaches validation. Worker tests allow OpenCode-owned agent changes while rejecting worktree policy/plugin changes. |
-| Rework after configuration changes | Review feedback continues with the pinned context; a changed latest configuration does not rewrite the job. |
-| Interrupted native execution | Real OpenCode crash/restart preserved the session, attempt count and model calls without duplicate execution. |
-| Interrupted Flowgraph node | Real Flowgraph recovered the interrupted node in the original run. |
-| Route pause and terminal cleanup | Route pauses end as terminal; unconfirmed native cleanup remains blocked. |
-| Merge cleanup | Confirmed merge attempts force-disabled cleanup and delivery still completes when cleanup is skipped. |
+`bun run check` passed with 170 tests passed and 12 skipped. The scheduler suite passed with 15 tests, including regressions for a restart racing with GitHub observation during failed rework and a confirmed PR merge while rework is active. `bun run build` passed. `bun run verify:pack` installed and verified the package; its OpenCode plugin-load smoke was skipped because `OPENCODE_BIN` was unset. The real OpenCode mock-model suites passed for native execution (8 tests) and Flowgraph execution (3 tests), including temporary worktree use.
 
-## Deterministic and package checks
+After the final corrections, `RUN_REAL_GITHUB=1` against `alvarolorentedev/taskfeed-playground` passed (1 test). It exercised authorized intake, exact-SHA publication, PR reuse and refusal of unauthorized or mismatched-SHA merges. The test cleaned up its temporary issue, label, branches, PR and ruleset.
 
-- `bun run check`: 218 deterministic tests passed; 14 opt-in real tests skipped.
-- `bun run build` passed.
-- `bun run verify:pack` passed with OpenCode 2.4.6 loading the packed plugin with automation disabled and no Flowgraph, and returned the Desktop GUI bundle.
-- Real native OpenCode suite: 4/4 passed against real worktrees and the deterministic mock provider.
-- Real Flowgraph suite: 4/4 passed, including publication and remote-base-only workflow resolution.
+## GitHub observation
 
-## Not verified
+In the v4 transport test, 12 warm polls over one repository made the following requests. These are deterministic fixture measurements, excluding one-time repository identification and targeted boundary verification.
 
-- The real GitHub disposable-repository suite was not run. `RUN_REAL_GITHUB`, `TASKFEED_TEST_REPOSITORY`, `TASKFEED_GITHUB_ALLOWLIST` and an authorized disposable repository were not available.
-- No combined run used a paid model provider, a real remote GitHub repository, atomic merge, or the integration agent writing to a real PR.
-- A project agent definition added only to remote main may still be unavailable to OpenCode when the local canonical project policy does not expose it. Taskfeed validates at the assigned worktree, but OpenCode resolves project agent policy from the canonical project. Install the agent globally or update the canonical project policy in that case.
+| Workload | REST | GraphQL | Total | Recurring issue or PR detail reads |
+|---|---:|---:|---:|---:|
+| Idle | 12 | 0 | 12 | 0 |
+| 20 active runs | 24 | 12 | 36 | 0 |
+| 20 PRs in review | 24 | 12 | 36 | 0 |
+| 100 completed jobs | 24 | 0 | 24 | 0 |
+
+One repository-wide command scan remains available with completed history. An actual command can trigger a targeted verification. At v0.10.2, the existing simulated six-repository workload measured 492 REST requests in one hour. Its historical review test measured 70 requests for two review jobs over one hour, including independent decision polling. The workloads and fixtures differ. The v4 fixture counts requests. GitHub reported a cost of one point for a live batch of 20 issues and one point for a live batch of 20 issues and 16 PRs with review metadata. GitHub's rate-limit headers drive pacing and deferral.
+
+## Verification and limitations
+
+The final live GitHub playground run covered intake, exact publication, PR reuse and refusal to merge without valid authorization or at a different SHA. No independent review token was configured, so a positive protected merge and the external supervisor's production cutover remain unverified. The corrected GUI bundle was built and its package installed in the pack check, but OpenCode plugin loading was skipped because `OPENCODE_BIN` was unset. Desktop rendering and physical Mobile were outside the corrected run. SQLite coordination is local to one state directory. See [development](development.md) for reproduction.

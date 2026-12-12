@@ -11,10 +11,9 @@ import {
 } from "../../core/ports.js"
 import type {
   ExecutionContext,
-  ExecutionEvidence,
   ExecutionObservation,
   ExecutionMode,
-  IssueTask,
+  ExecutionTask,
   Workspace,
 } from "../../core/types.js"
 import type { Logger } from "../../util/logger.js"
@@ -90,7 +89,6 @@ export class FlowgraphExecutor implements Executor {
   private readonly trust: TrustedContextProvider
   private readonly logger: Logger
   private readonly verificationTimeoutMs: number
-  private readonly resumeAttempts = new Map<string, number>()
 
   constructor(private readonly options: FlowgraphExecutorOptions) {
     this.client = options.client
@@ -138,14 +136,13 @@ export class FlowgraphExecutor implements Executor {
 
   async start(input: {
     jobID: string
-    task: IssueTask
+    task: ExecutionTask
     workspace: Workspace
     execution: ExecutionMode
     prompt: string
     attempt: number
     requestID: string
     context?: ExecutionContext
-    readOnly?: boolean
     verifyAdmission?: () => Promise<void>
   }): Promise<ExecutionHandle> {
     const context = input.context
@@ -207,256 +204,51 @@ export class FlowgraphExecutor implements Executor {
     }
   }
 
-  async inspect(input: ExecutionInspectionInput & { promptMessageID?: string }): Promise<ExecutionObservation> {
-    if (!input.runID) {
-      return { state: "blocked", error: { code: "run_missing", message: "Flowgraph run reference is missing" } }
-    }
-    if (!input.workspaceDirectory) {
-      return { state: "blocked", runID: input.runID, error: { code: "workspace_missing", message: "Worktree directory is missing from job state" } }
-    }
+  async inspect(input: ExecutionInspectionInput): Promise<ExecutionObservation> {
+    const { runID, workspaceDirectory } = input
+    const blocked = (code: string, message: string): ExecutionObservation =>
+      ({ state: "blocked", runID, error: { code, message } })
+    if (!runID || !workspaceDirectory) return blocked("run_missing", "The recorded Flowgraph run or worktree is missing")
     let detail: FlowgraphRunDetail
-    try {
-      detail = await this.detail(input.runID, input.workspaceDirectory)
-    } catch (error) {
-      return {
-        state: "blocked",
-        runID: input.runID,
-        error: {
-          code: error instanceof FlowgraphIsolationError ? "workspace_isolation_failed" :
-            error instanceof FlowgraphUnavailableError && error.cause === "not_found" ? "run_missing" :
-            error instanceof FlowgraphUnavailableError && error.cause === "incompatible" ? "flowgraph_incompatible" : "flowgraph_unavailable",
-          message: errorText(error),
-          action: "Check that the canonical checkout exposes the Flowgraph RPC and supports this run record.",
-        },
-      }
+    try { detail = await this.detail(runID, workspaceDirectory) }
+    catch (error) {
+      return blocked(error instanceof FlowgraphUnavailableError && error.cause === "not_found" ? "run_missing" : "flowgraph_unavailable", errorText(error))
     }
-    const verification = await this.verifyRun(detail, input)
-    if (verification === "mismatch") {
-      return {
-        state: "blocked",
-        runID: input.runID,
-        runRevision: detail.run.revision,
-        error: { code: "workspace_isolation_failed", message: "The Flowgraph run does not match the recorded Taskfeed job and worktree" },
-      }
+    const identity = await this.verifyRun(detail, input)
+    if (identity !== "verified") return blocked(identity === "mismatch" ? "workspace_isolation_failed" : "workspace_unverified",
+      "The Flowgraph run and worktree ownership could not be verified")
+    const { run } = detail
+    const ref = { runID, runRevision: run.revision, rootSessionID: run.runSessionID ?? undefined }
+    const terminal = ["completed", "failed", "cancelled"].includes(run.status)
+    if (detail.readOnly && !terminal) return blocked("flowgraph_incompatible", "The Flowgraph run is read-only to this harness")
+    if (detail.pendingPermissions?.length) {
+      return { ...ref, state: "waiting", error: { code: "permission_pending", message: "Resolve the native permission in OpenCode" } }
     }
-    if (verification !== "verified") {
-      return {
-        state: "blocked",
-        runID: input.runID,
-        runRevision: detail.run.revision,
-        error: {
-          code: "workspace_unverified",
-          message: "Taskfeed cannot yet verify the run and its active worktree sessions",
-          action: "Taskfeed will check the run again. Capacity remains reserved while its state is uncertain.",
-        },
-      }
+    if (run.status === "running" || run.status === "pausing") return { ...ref, state: "running" }
+    const routePause = run.status === "paused" && run.pause?.reason === "route"
+    if (!terminal && !routePause) {
+      if (run.status !== "paused" && run.status !== "blocked") return blocked("flowgraph_incompatible", "Unsupported Flowgraph run status")
+      const blocker = detail.blockers?.[0]
+      return { ...ref, state: "waiting", error: { code: blocker?.type ?? "flowgraph_waiting",
+        message: blocker?.message ?? "Flowgraph is waiting for provider-side input" } }
     }
-    const run = detail.run
-    const usage = {
-      input: run.usage?.input,
-      output: run.usage?.output,
-      costUSD: run.usage?.costUSD,
-      source: "flowgraph_provider_reported",
-      enforced: false,
+    if (terminal ? !runInactive(detail) : !runQuiescent(detail)) {
+      return blocked("run_cleanup_unconfirmed", "Flowgraph has not confirmed that native work stopped")
     }
     const last = run.steps.at(-1)
-    const routePause = run.status === "paused" && run.pause?.reason === "route"
-    const needsResult = ["completed", "failed", "cancelled"].includes(run.status) || routePause
-    const lastStep = last && needsResult ? await this.lastStep(run.runID, last, input.workspaceDirectory) : undefined
-    const evidence = this.evidence(lastStep)
-    const summary = lastStep?.result?.summary?.slice(0, 8_000)
-    if (!["running", "pausing", "paused", "blocked", "completed", "failed", "cancelled"].includes(run.status)) {
-      return { state: "blocked", runID: run.runID, runRevision: run.revision, error: { code: "flowgraph_incompatible", message: "Flowgraph returned an unsupported run status" } }
+    const result = last && await this.lastStep(runID, last, workspaceDirectory)
+    const outcome = result?.result?.outcome ?? last?.outcome
+    const summary = (result?.result?.summary ?? result?.result?.feedback ?? run.failure?.message ??
+      `Flowgraph run ${runID} ${run.status}`).slice(0, 8000)
+    const settled = {
+      ...ref, inactive: true, summary,
     }
-    if (detail.readOnly && !["completed", "failed", "cancelled"].includes(run.status)) {
-      return {
-        state: "blocked",
-        runID: run.runID,
-        runRevision: run.revision,
-        error: {
-          code: "flowgraph_incompatible",
-          message: "Flowgraph can read this run but the current harness cannot control it",
-          action: "Use a compatible Flowgraph harness to reconcile the active run. Capacity remains reserved.",
-        },
-      }
+    if (run.status === "completed") return { ...settled, state: "completed", noChanges: outcome === "no_change" }
+    if (run.status === "cancelled") return { ...settled, state: "cancelled" }
+    if (routePause && outcome !== "failed" && outcome !== "retryable") {
+      return { ...settled, state: "blocked", error: { code: "workflow_blocked", message: summary } }
     }
-    if (detail.pendingPermissions?.length) {
-      return {
-        state: "blocked",
-        runID: run.runID,
-        runRevision: run.revision,
-        usage,
-        error: {
-          code: "permission_pending",
-          message: "A Flowgraph step is waiting on a native permission request",
-          action: "Resolve the native permission in OpenCode; Taskfeed will not approve it.",
-        },
-      }
-    }
-    if (run.status === "running" || run.status === "pausing") {
-      return { state: "running", runID: run.runID, runRevision: run.revision, rootSessionID: run.runSessionID ?? undefined, usage }
-    }
-    if (routePause) {
-      if (!runQuiescent(detail)) {
-        return {
-          state: "blocked",
-          runID: run.runID,
-          runRevision: run.revision,
-          usage,
-          error: {
-            code: "run_cleanup_unconfirmed",
-            message: "Flowgraph ended at a route pause while native work may still be active",
-            action: "Inspect the Flowgraph run and native sessions before releasing execution capacity.",
-          },
-        }
-      }
-      const outcome = lastStep?.result?.outcome ?? last?.outcome
-      const reason = summary ?? lastStep?.result?.feedback?.slice(0, 8_000) ?? run.failure?.message ??
-        "Flowgraph ended at a route pause without a recorded reason"
-      const providerOutcome = {
-        status: run.status,
-        ...(last?.nodeID === undefined ? {} : { node: last.nodeID }),
-        ...(outcome === undefined ? {} : { outcome }),
-        reason,
-      }
-      if (outcome === "retryable" || outcome === "failed") {
-        return {
-          state: "failed",
-          runID: run.runID,
-          runRevision: run.revision,
-          rootSessionID: run.runSessionID ?? undefined,
-          summary: reason,
-          evidence,
-          usage,
-          executionOutcome: providerOutcome,
-          error: {
-            code: outcome === "retryable" ? "workflow_retryable" : "flowgraph_failed",
-            message: reason,
-            action: "Taskfeed will retry this execution according to the configured attempt and backoff limits.",
-          },
-        }
-      }
-      return {
-        state: "blocked",
-        runID: run.runID,
-        runRevision: run.revision,
-        rootSessionID: run.runSessionID ?? undefined,
-        summary: reason,
-        evidence,
-        usage,
-        executionOutcome: providerOutcome,
-        inactive: true,
-        error: {
-          code: "workflow_blocked",
-          message: reason,
-          action: "Resolve the provider-reported blocker, then retry the job. The worktree, commits and review feedback were preserved.",
-        },
-      }
-    }
-    if (run.status === "paused" || run.status === "blocked") {
-      const blocker = detail.blockers?.[0] ?? run.blocker
-      if (await this.resumeInterrupted(detail, input)) {
-        return { state: "running", runID: run.runID, runRevision: run.revision, rootSessionID: run.runSessionID ?? undefined, usage }
-      }
-      const message = blocker?.message ?? run.failure?.message ?? "Flowgraph is waiting for provider-side input"
-      return {
-        state: "waiting",
-        runID: run.runID,
-        runRevision: run.revision,
-        rootSessionID: run.runSessionID ?? undefined,
-        usage,
-        error: { code: blocker?.type ?? "flowgraph_waiting", message },
-      }
-    }
-    if (["completed", "failed", "cancelled"].includes(run.status)) {
-      if (!runInactive(detail)) {
-        return {
-          state: "blocked",
-          runID: run.runID,
-          runRevision: run.revision,
-          usage,
-          error: {
-            code: "run_cleanup_unconfirmed",
-            message: "Flowgraph reported a terminal run while native work may still be active",
-            action: "Inspect the Flowgraph run and native sessions before releasing execution capacity.",
-          },
-        }
-      }
-      const text = summary ?? `Flowgraph run ${run.runID} ${run.status}`
-      const outcome = lastStep?.result?.outcome ?? last?.outcome
-      const providerOutcome = {
-        status: run.status,
-        ...(last?.nodeID === undefined ? {} : { node: last.nodeID }),
-        ...(outcome === undefined ? {} : { outcome }),
-        reason: text,
-      }
-      if (run.status === "completed") {
-        const noChanges = lastStep?.result?.outcome === "no_change"
-        return {
-          state: "completed",
-          runID: run.runID,
-          runRevision: run.revision,
-          ...(run.runSessionID ? { rootSessionID: run.runSessionID } : {}),
-          summary: text,
-          evidence,
-          usage,
-          executionOutcome: providerOutcome,
-          ...(noChanges ? { noChanges: true } : {}),
-        }
-      }
-      if (run.status === "cancelled") {
-        return {
-          state: "cancelled",
-          runID: run.runID,
-          runRevision: run.revision,
-          summary: text,
-          evidence,
-          usage,
-          executionOutcome: providerOutcome,
-        }
-      }
-      return {
-        state: "failed",
-        runID: run.runID,
-        runRevision: run.revision,
-        summary: text,
-        evidence,
-        usage,
-        executionOutcome: providerOutcome,
-        inactive: true,
-        error: { code: "flowgraph_failed", message: run.failure?.message ?? "Flowgraph run failed" },
-      }
-    }
-    return {
-      state: "running", runID: run.runID, runRevision: run.revision, usage,
-      ...(run.runSessionID ? { rootSessionID: run.runSessionID } : {}),
-    }
-  }
-
-  async continue(input: {
-    jobID: string
-    task: IssueTask
-    workspace: Workspace
-    execution: ExecutionMode
-    sessionID?: string
-    runID?: string
-    prompt: string
-    requestID: string
-    attempt: number
-    context?: ExecutionContext
-    verifyAdmission?: () => Promise<void>
-  }): Promise<ExecutionHandle> {
-    return await this.start({
-      jobID: input.jobID,
-      task: input.task,
-      workspace: input.workspace,
-      execution: input.execution,
-      prompt: input.prompt,
-      attempt: input.attempt,
-      requestID: input.requestID,
-      ...(input.context === undefined ? {} : { context: input.context }),
-      ...(input.verifyAdmission === undefined ? {} : { verifyAdmission: input.verifyAdmission }),
-    })
+    return { ...settled, state: "failed", error: { code: outcome === "retryable" ? "workflow_retryable" : "flowgraph_failed", message: summary } }
   }
 
   async cancel(input: ExecutionInspectionInput): Promise<{ confirmed: boolean; observation?: ExecutionObservation }> {
@@ -470,7 +262,7 @@ export class FlowgraphExecutor implements Executor {
       if (detail.readOnly) return { confirmed: false }
       if (["completed", "failed", "cancelled"].includes(detail.run.status)) return { confirmed: false }
       await this.options.verifyCancellation?.(input)
-      await this.cancelRun(input.runID, detail.run.revision, input.jobID, this.options.canonicalDirectory ?? input.workspaceDirectory)
+      await this.cancelRun(input.runID, detail.run.revision, input.jobID, input.workspaceDirectory)
       const after = await this.detail(input.runID, input.workspaceDirectory)
       return { confirmed: runInactive(after) && await this.verifyRun(after, input) === "verified" }
     } catch {
@@ -507,18 +299,7 @@ export class FlowgraphExecutor implements Executor {
     const runs = matching.filter((detail) => !detail.run.project || detail.run.project.directory === directory)
     if (runs.length > 1) return { kind: "unknown", message: "Multiple Flowgraph runs match the admitted request" }
     const detail = runs[0]
-    if (!detail) {
-      // A complete inventory proves the provider never admitted this request.
-      // A truncated inventory cannot prove absence, so reconcile through the
-      // idempotent start contract with the original requestID and objective.
-      if (result.runs.length < 200) {
-        return { kind: "not_admitted", evidence: "No Flowgraph run matches the admitted request in a complete inventory" }
-      }
-      if (input.workflowID === undefined || input.objective === undefined) {
-        return { kind: "unknown", message: "No Flowgraph run matches the admitted request; admission cannot be proven" }
-      }
-      return await this.reconcileUncertain(input.workflowID, input.objective, input)
-    }
+    if (!detail) return { kind: "unknown", message: "No Flowgraph run matches the admitted request" }
     const verification = await this.verifyRun(detail, { jobID: input.jobID, attempt: input.attempt, workspaceDirectory: directory })
     if (verification !== "verified") {
       return { kind: "unknown", message: "The matching Flowgraph run has no verified sessions in the assigned worktree" }
@@ -530,83 +311,6 @@ export class FlowgraphExecutor implements Executor {
         runRevision: detail.run.revision,
         ...(detail.run.runSessionID ? { rootSessionID: detail.run.runSessionID } : {}),
       },
-    }
-  }
-
-  private async reconcileUncertain(workflowID: string, objective: string, input: {
-    jobID: string
-    workspace: Workspace
-    attempt: number
-    requestID: string
-  }): Promise<ExecutionRecovery> {
-    // Flowgraph start is idempotent on requestID: the same requestID and
-    // objective returns the admitted run, while a conflicting objective proves
-    // admission without safe adoption. A replay rejection cannot prove that the
-    // original request was absent.
-    const directory = input.workspace.directory
-    let started: { runID: string; status: string; revision: number }
-    try {
-      started = await this.client.startRun(
-        { workflowID, objective, requestID: input.requestID },
-        callOptions(directory),
-      )
-    } catch (error) {
-      // A replay rejected before admission only proves that this replay was
-      // rejected. It cannot prove that an earlier request with the same ID was
-      // never admitted, so the original reservation stays ambiguous.
-      if (error instanceof PreAdmissionError) {
-        return { kind: "unknown", message: `The provider rejected a replay of the uncertain request; earlier admission remains unproven: ${errorText(error)}` }
-      }
-      if (isRpcError(error) && PRE_ADMISSION_START_ERRORS.has(error.type)) {
-        return { kind: "unknown", message: `The provider rejected a replay of the uncertain request; earlier admission remains unproven: ${errorText(error)}` }
-      }
-      if (isRpcError(error) && error.type === "idempotency_conflict") {
-        return { kind: "unknown", message: "The request was admitted with a different objective; it cannot be safely adopted" }
-      }
-      return { kind: "unknown", message: `The uncertain request could not be reconciled: ${errorText(error)}` }
-    }
-    try {
-      const detail = await this.detail(started.runID, directory)
-      const verification = await this.verifyRun(detail, { jobID: input.jobID, attempt: input.attempt, workspaceDirectory: directory })
-      if (verification !== "verified") {
-        return { kind: "unknown", message: "The reconciled Flowgraph run has no verified sessions in the assigned worktree" }
-      }
-      return {
-        kind: "found",
-        handle: {
-          runID: detail.run.runID,
-          runRevision: detail.run.revision,
-          ...(detail.run.runSessionID ? { rootSessionID: detail.run.runSessionID } : {}),
-        },
-      }
-    } catch (error) {
-      return { kind: "unknown", message: `The reconciled request could not be verified: ${errorText(error)}` }
-    }
-  }
-
-  private async resumeInterrupted(detail: FlowgraphRunDetail, input: ExecutionInspectionInput): Promise<boolean> {
-    const run = detail.run
-    if (run.status !== "blocked" || detail.readOnly || detail.resumable !== true || detail.pendingPermissions?.length) return false
-    const blocker = detail.blockers?.find((item) => item.type === "node_interrupted") ??
-      (run.blocker?.type === "node_interrupted" ? run.blocker : undefined)
-    if (!blocker || !input.workspaceDirectory || !input.jobID) return false
-    const current = detail.currentSteps ?? (run.activeStep ? [run.activeStep] : [])
-    if (current.some((step) => (step as { status?: string }).status !== "interrupted")) return false
-    const key = `${run.runID}:${run.revision}`
-    if ((this.resumeAttempts.get(key) ?? 0) > Date.now()) return false
-    this.resumeAttempts.set(key, Date.now() + 5_000)
-    try {
-      await this.client.resumeRun({
-        runID: run.runID,
-        requestID: `tf:${input.jobID}:0:resume:${stableHash(String(run.revision), 24)}`,
-        expectedRevision: run.revision,
-        confirmRetry: true,
-      }, callOptions(input.workspaceDirectory))
-      this.logger.info("resumed a confirmed interrupted Flowgraph node", { runID: run.runID, revision: run.revision })
-      return true
-    } catch (error) {
-      this.logger.warn("Flowgraph interrupted-node resume was refused", { runID: run.runID, revision: run.revision, error: errorText(error) })
-      return false
     }
   }
 
@@ -654,7 +358,7 @@ export class FlowgraphExecutor implements Executor {
   }
 
   private observationLocation(directory: string) {
-    return callOptions(this.options.canonicalDirectory ?? directory)
+    return callOptions(directory)
   }
 
   private async verifyRun(
@@ -685,7 +389,7 @@ export class FlowgraphExecutor implements Executor {
     runID: string,
     step: FlowgraphStep,
     directory: string,
-  ): Promise<{ result?: { outcome?: string; summary?: string; feedback?: string; evidence?: readonly { kind: string; value: string }[] } } | undefined> {
+  ): Promise<{ result?: { outcome?: string; summary?: string; feedback?: string } } | undefined> {
     try {
       return await this.client.getRunStep({ runID, stepID: step.stepID }, this.observationLocation(directory))
     } catch (error) {
@@ -698,12 +402,4 @@ export class FlowgraphExecutor implements Executor {
     }
   }
 
-  private evidence(
-    step: { result?: { evidence?: readonly { kind: string; value: string }[] } } | undefined,
-  ): ExecutionEvidence[] {
-    return (step?.result?.evidence ?? []).slice(0, 20).map((item) => ({
-      kind: (["file", "command", "url", "note"].includes(item.kind) ? item.kind : "note") as ExecutionEvidence["kind"],
-      value: item.value.slice(0, 1_000),
-    }))
-  }
 }

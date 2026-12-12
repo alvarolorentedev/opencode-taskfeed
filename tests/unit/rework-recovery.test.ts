@@ -90,7 +90,7 @@ const recoverInput = (requestID: string, extra: { workflowID?: string; objective
 })
 
 describe("rework recovery after a pre-admission failure", () => {
-  it("proves non-admission when a complete inventory has no matching run", async () => {
+  it("retains ambiguity when an inventory has no matching run", async () => {
     // Mirrors alvarolorentedev/opencode-mobile#147: the primary run is present
     // but the failed rework request was never admitted.
     const { instance, calls } = executor({
@@ -98,8 +98,8 @@ describe("rework recovery after a pre-admission failure", () => {
     })
     const recovery = await instance.recover(recoverInput(decisionRequestID))
     expect(recovery).toEqual({
-      kind: "not_admitted",
-      evidence: "No Flowgraph run matches the admitted request in a complete inventory",
+      kind: "unknown",
+      message: "No Flowgraph run matches the admitted request",
     })
     expect(calls).toEqual(["listRuns"])
   })
@@ -136,33 +136,6 @@ describe("rework recovery after a pre-admission failure", () => {
     expect(calls).toEqual(["listRuns"])
   })
 
-  it("reconciles a truncated inventory through the idempotent start contract", async () => {
-    const { instance, calls } = executor({
-      listRuns: Array.from({ length: 200 }, (_, index) => runSummary(`run_${index}`, `tf:other:${index}:primary`)),
-      startRun: { runID: "run_reconciled", status: "running", revision: 1 },
-      getRun: runDetail("run_reconciled", decisionRequestID),
-    })
-    const recovery = await instance.recover(
-      recoverInput(decisionRequestID, { workflowID: "development", objective: "review feedback" }),
-    )
-    expect(recovery).toEqual({
-      kind: "found",
-      handle: { runID: "run_reconciled", runRevision: 15, rootSessionID: "ses_root" },
-    })
-    expect(calls).toEqual(["listRuns", "startRun", "getRun"])
-  })
-
-  it("keeps a rejection of a later replay ambiguous instead of proving non-admission", async () => {
-    const { instance } = executor({
-      listRuns: Array.from({ length: 200 }, (_, index) => runSummary(`run_${index}`, `tf:other:${index}:primary`)),
-      startRun: new PreAdmissionError("Flowgraph rejected the run before admission: invalid workflow"),
-    })
-    const recovery = await instance.recover(
-      recoverInput(decisionRequestID, { workflowID: "development", objective: "review feedback" }),
-    )
-    expect(recovery.kind).toBe("unknown")
-  })
-
   it("preserves a worker pre-admission rejection across the executor boundary", async () => {
     const { instance } = executor({
       listRuns: [],
@@ -185,14 +158,5 @@ describe("rework recovery after a pre-admission failure", () => {
     })).rejects.toBeInstanceOf(PreAdmissionError)
   })
 
-  it("treats a conflicting objective during reconciliation as unknown", async () => {
-    const { instance } = executor({
-      listRuns: Array.from({ length: 200 }, (_, index) => runSummary(`run_${index}`, `tf:other:${index}:primary`)),
-      startRun: { _tag: "RpcError", type: "idempotency_conflict", message: "requestID was already used" },
-    })
-    const recovery = await instance.recover(
-      recoverInput(decisionRequestID, { workflowID: "development", objective: "different objective" }),
-    )
-    expect(recovery.kind).toBe("unknown")
-  })
+
 })

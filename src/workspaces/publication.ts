@@ -1,9 +1,10 @@
+import path from "node:path"
 import { parseGitHubRemote } from "../config/repository.js"
 import type { CommandOptions, CommandRunner, CommandResult } from "../util/process.js"
 import { CommandFailure } from "../util/process.js"
 import type { Logger } from "../util/logger.js"
 import type { PublicationResult } from "../core/types.js"
-import type { PublicationIdentity, PublicationInput, Publisher } from "../core/ports.js"
+import type { PublicationIdentity, PublicationInput } from "../core/ports.js"
 import { GitHubClient, GitHubError, repositoryPath } from "../sources/github/client.js"
 import { redact } from "../util/redact.js"
 import { scanSecrets, unapprovedFinding, type SecretException } from "./secrets.js"
@@ -18,7 +19,7 @@ export interface GitHubPublisherOptions {
   readonly remote: string
   readonly branchPrefix: string
   /** Internal credential scan. Disable to delegate to external pre-push tooling or GitHub push protection. */
-  readonly secretScanning: boolean
+  readonly protectedPaths?: readonly string[]
   readonly secretExceptions?: readonly SecretException[]
   readonly enabled: boolean
   readonly isLeader?: () => Promise<boolean>
@@ -40,13 +41,14 @@ interface PullRequest {
 interface ChangedFile {
   readonly path: string
   readonly mode: string
+  readonly previousMode: string
   readonly sha: string
 }
 
 const GITHUB_MAX_FILE_BYTES = 100 * 1024 * 1024
 const SHA = /^[0-9a-f]{40}$/u
 
-export class GitHubPublisher implements Publisher {
+export class GitHubPublisher {
   readonly enabled: boolean
   private readonly options: GitHubPublisherOptions
 
@@ -64,7 +66,7 @@ export class GitHubPublisher implements Publisher {
     }
     try {
       await this.options.client.assertAvailable()
-      const baseBranch = await this.resolveBaseBranch(input.baseBranch, Boolean(input.existingPullRequest || input.initialize))
+      const baseBranch = await this.resolveBaseBranch(input.baseBranch, Boolean(input.existingPullRequest))
       if (input.repository !== this.options.repository ||
           !input.branch.startsWith(this.options.branchPrefix) || input.branch === baseBranch ||
           input.workspace.branch !== input.branch) {
@@ -92,7 +94,6 @@ export class GitHubPublisher implements Publisher {
       if (guard) return { status: "local_only", branch: input.branch, ...guard }
 
       const existing = await this.existingPullRequest(input, candidate, baseBranch)
-      await this.requireLeader()
       await this.options.client.assertAvailable()
       if (remoteHead !== candidate) await this.push(input, candidate)
       const remoteSHA = await this.remoteSHA(input.branch)
@@ -135,41 +136,27 @@ export class GitHubPublisher implements Publisher {
     }
   }
 
-  async setPullRequestOpen(input: PublicationIdentity, open: boolean): Promise<PublicationResult | undefined> {
-    if (input.repository !== this.options.repository ||
-        !input.branch.startsWith(this.options.branchPrefix) || !SHA.test(input.headSHA)) {
-      throw new Error("Cannot change the state of an unverified Taskfeed pull request")
-    }
-    const baseBranch = await this.resolveBaseBranch(input.baseBranch, true)
-    if (input.branch === baseBranch) throw new Error("The assigned branch is the base branch")
-    let pull = await this.findPullRequest(input, baseBranch)
-    if (!pull || pull.merged === true) {
-      if (open) throw new Error("The original Taskfeed pull request is missing or merged")
-      return
-    }
-    if (!SHA.test(pull.head.sha) || (pull.head.sha !== input.headSHA && (open || !input.existingPullRequest))) {
-      throw new Error(`The head of Taskfeed pull request #${pull.number} changed. Verify its state on GitHub.`)
-    }
-    const state = open ? "open" : "closed"
-    if (pull.state !== state) {
-      await this.requireLeader()
-      const { number, head } = pull
-      pull = await this.options.client.api<PullRequest>(`${repositoryPath(input.repository)}/pulls/${number}`, {
-        method: "PATCH", body: { state },
-      })
-      this.assertPullIdentity(input, pull, baseBranch)
-      if (pull.number !== number || pull.state !== state || pull.head.sha !== head.sha || pull.merged === true) {
-        throw new Error(`Could not confirm pull request #${pull.number} is ${state} at the expected commit`)
-      }
-    }
-    return {
-      status: "published", branch: input.branch, remote: this.options.remote, baseBranch,
-      pullRequestNumber: pull.number, pullRequestURL: pull.html_url, headSHA: input.headSHA,
-    }
+  async recover(input: PublicationIdentity): Promise<
+    | { kind: "published"; number: number; url: string }
+    | { kind: "partial" | "absent" | "unknown" }
+  > {
+    if (!input.baseBranch || !SHA.test(input.headSHA) || input.repository !== this.options.repository ||
+        !input.branch.startsWith(this.options.branchPrefix)) return { kind: "unknown" }
+    await this.options.client.assertAvailable()
+    await this.assertDestination()
+    const [pull, branchSHA] = await Promise.all([
+      this.findPullRequest(input, input.baseBranch), this.remoteSHA(input.branch),
+    ])
+    if (pull?.head.sha === input.headSHA) return { kind: "published", number: pull.number, url: pull.html_url }
+    if (branchSHA === input.headSHA) return { kind: "partial" }
+    const previousSHA = input.existingPullRequest?.headSHA
+    if (previousSHA && branchSHA === previousSHA && pull?.head.sha === previousSHA) return { kind: "absent" }
+    if (!pull && !branchSHA) return { kind: "absent" }
+    return { kind: "unknown" }
   }
 
   private async requireLeader(): Promise<void> {
-    if (this.options.isLeader && !(await this.options.isLeader())) throw new Error("The Taskfeed publication lease expired")
+    if (this.options.isLeader && !await this.options.isLeader()) throw new Error("Publication claim is stale")
   }
 
   private async run(
@@ -269,8 +256,6 @@ export class GitHubPublisher implements Publisher {
       if (size > GITHUB_MAX_FILE_BYTES) return { reason: "artifact_policy", error: `Outgoing Git object ${sha} exceeds GitHub's 100 MiB file limit` }
     }
 
-    if (!this.options.secretScanning) return undefined
-
     const covered = new Set<string>()
     const scanned = new Set<string>()
     for (const commit of commitIDs) {
@@ -278,15 +263,28 @@ export class GitHubPublisher implements Publisher {
       if (message.exitCode !== 0) throw new Error("Commit metadata could not be read")
       const metadata = (await scanSecrets("[commit metadata]", message.stdout))[0]
       if (metadata) return this.secret("[commit metadata]", commit, metadata)
-      for (const { path: file, mode, sha } of await this.changedFiles(commit)) {
+      for (const { path: file, mode, previousMode, sha } of await this.changedFiles(commit)) {
         const name = (await scanSecrets("[Git path]", file))[0]
         if (name) return this.secret("[redacted path]", commit, name)
+        if (this.options.protectedPaths?.some((prefix) => file === prefix || file.startsWith(`${prefix}/`)) ||
+            mode === "160000" || previousMode === "160000" || file === ".gitmodules") {
+          return { reason: "artifact_policy", error: `Publication blocked by protected path or submodule policy: ${redact(file)}` }
+        }
         if (mode === "000000") continue
-        if (mode === "160000") continue
         if (mode === "120000") {
           covered.add(sha)
           const link = await this.run(cwd, ["cat-file", "blob", sha], { maxBytes: 4_096 })
           if (link.exitCode !== 0) throw new Error("Symbolic link could not be read")
+          const target = link.stdout
+          const resolved = path.posix.normalize(path.posix.join(path.posix.dirname(file), target))
+          const sensitive = (value: string) => /(?:^|\/)(?:\.git|\.ssh|\.env(?:\..*)?|\.npmrc|\.netrc|id_rsa)(?:\/|$)/iu.test(value)
+          const entry = await this.run(cwd, ["--literal-pathspecs", "ls-tree", "-z", commit, "--", resolved], { maxBytes: 8192 })
+          if (!target || path.posix.isAbsolute(target) || /[\\:\x00-\x1f]/u.test(target) || resolved === ".." ||
+              resolved.startsWith("../") || sensitive(file) || sensitive(resolved) ||
+              this.options.protectedPaths?.some((prefix) => resolved === prefix || resolved.startsWith(`${prefix}/`)) ||
+              entry.exitCode !== 0 || !/^100(?:644|755) blob [0-9a-f]{40}\t[^\0]+\0$/u.test(entry.stdout)) {
+            return { reason: "artifact_policy", error: `Publication blocked by unsafe symbolic link: ${redact(file)}` }
+          }
           const finding = (await scanSecrets(file, link.stdout))[0]
           if (finding) return this.secret(file, commit, finding)
           continue
@@ -339,12 +337,12 @@ export class GitHubPublisher implements Publisher {
     if (entries.pop() !== "" || entries.length % 2 !== 0) throw new Error("Invalid changed path records")
     const files: ChangedFile[] = []
     for (let index = 0; index < entries.length; index += 2) {
-      const meta = /^:[0-7]{6} (000000|100644|100755|120000|160000) [0-9a-f]{40} ([0-9a-f]{40}) [ADMT]$/u.exec(entries[index]!)
+      const meta = /^:([0-7]{6}) (000000|100644|100755|120000|160000) [0-9a-f]{40} ([0-9a-f]{40}) [ADMT]$/u.exec(entries[index]!)
       const file = entries[index + 1]!
       if (!meta || /[\\\x00-\x1f]/u.test(file) || file.split("/").some((part) => !part || part === ".." || part.toLowerCase() === ".git")) {
         throw new Error("An outgoing Git path or mode could not be safely read")
       }
-      files.push({ path: file, mode: meta[1]!, sha: meta[2]! })
+      files.push({ path: file, previousMode: meta[1]!, mode: meta[2]!, sha: meta[3]! })
     }
     return files
   }
@@ -362,17 +360,9 @@ export class GitHubPublisher implements Publisher {
     const found = await this.findPullRequest(input, baseBranch)
     if (!found) return
     this.assertOpen(found)
-    if (input.initialize && (!found.draft || found.head.sha !== candidate)) {
-      throw new Error("The draft pull request no longer points at the verified initialization commit")
-    }
-    if (input.existingPullRequest) {
-      if (
-        !SHA.test(input.existingPullRequest.headSHA) ||
-        (found.head.sha !== input.existingPullRequest.headSHA &&
-          !(await this.isAncestor(input.existingPullRequest.headSHA, found.head.sha)))
-      ) {
-        throw new Error("Existing pull request no longer matches the previously reviewed Taskfeed artifact")
-      }
+    if (found.draft) throw new Error("The associated pull request is a draft")
+    if (found.head.sha !== candidate && found.head.sha !== input.existingPullRequest?.headSHA) {
+      throw new Error("Existing pull request head differs from the recorded candidate")
     }
     if (found.head.sha !== candidate && !(await this.isAncestor(found.head.sha, candidate))) {
       throw new Error("Existing pull request head is not a fast-forward ancestor of the validated commit")
@@ -389,7 +379,7 @@ export class GitHubPublisher implements Publisher {
   private assertPullIdentity(input: PublicationIdentity, pull: PullRequest, baseBranch: string): void {
     if (!Number.isSafeInteger(pull.number) || pull.number < 1 ||
         (input.existingPullRequest && (pull.number !== input.existingPullRequest.number || pull.html_url !== input.existingPullRequest.url)) ||
-        pull.html_url !== `https://github.com/${this.options.repository}/pull/${pull.number}` ||
+        pull.html_url.toLowerCase() !== `https://github.com/${this.options.repository}/pull/${pull.number}`.toLowerCase() ||
         pull.head.ref !== input.branch || pull.base.ref !== baseBranch ||
         (pull.head.repo !== undefined && pull.head.repo?.full_name.toLowerCase() !== this.options.repository.toLowerCase())) {
       throw new Error(`Existing pull request #${pull.number} does not target the expected Taskfeed branch and base`)
@@ -477,7 +467,7 @@ export class GitHubPublisher implements Publisher {
     existing: PullRequest | undefined,
   ): Promise<PullRequest> {
     let pull = existing && existing.head.sha !== headSHA ? await this.pullRequestDetail(input, existing.number) : existing
-    const created = pull === undefined
+    await this.requireLeader()
     pull ??= await this.options.client.api<PullRequest>(`${repositoryPath(this.options.repository)}/pulls`, {
       method: "POST",
       body: {
@@ -485,7 +475,7 @@ export class GitHubPublisher implements Publisher {
         head: input.branch,
         base: baseBranch,
         body: this.body(input),
-        draft: true,
+        draft: false,
       },
     })
     this.assertPullIdentity(input, pull, baseBranch)
@@ -493,78 +483,24 @@ export class GitHubPublisher implements Publisher {
     if (pull.head.sha !== headSHA) {
       throw new GitHubError("GitHub pull request head has not reached the validated commit", "network", true)
     }
-    if (input.initialize) {
-      if (!pull.draft) throw new Error("GitHub did not confirm the initial draft")
-      return pull
-    }
-    const body = this.body(input, pull.body ?? "")
-    if (!created && pull.body !== body) {
-      await this.requireLeader()
-      await this.options.client.api(`${repositoryPath(input.repository)}/pulls/${pull.number}`, { method: "PATCH", body: { body } })
-    }
-    if (pull.draft && (created || input.promoteDraft || !input.existingPullRequest)) {
-      await this.markReady(pull)
-    }
+    if (pull.draft) throw new Error("The associated pull request is a draft")
     return pull
-  }
-
-  private async markReady(pull: PullRequest): Promise<void> {
-    if (typeof pull.node_id !== "string" || !pull.node_id) throw new Error("GitHub did not return the draft pull request node ID")
-    await this.requireLeader()
-    const result = await this.options.client.api<{
-      data?: { markPullRequestReadyForReview?: { pullRequest?: { id: string; isDraft: boolean; headRefOid: string } } }
-    }>("graphql", {
-      method: "POST",
-      body: {
-        query: `mutation($id: ID!) {
-          markPullRequestReadyForReview(input: {pullRequestId: $id}) { pullRequest { id isDraft headRefOid } }
-        }`,
-        variables: { id: pull.node_id },
-      },
-    })
-    const ready = result.data?.markPullRequestReadyForReview?.pullRequest
-    if (ready?.id !== pull.node_id || ready.isDraft !== false || ready.headRefOid !== pull.head.sha) {
-      throw new GitHubError(`GitHub did not confirm pull request #${pull.number} is ready at the validated commit`, "unknown", true)
-    }
   }
 
   private title(input: PublicationInput): string {
     return redact(`[Taskfeed] #${input.issueNumber} ${input.title}`).slice(0, 240)
   }
 
-  private body(input: PublicationInput, previous = ""): string {
-    const opening = `<!-- taskfeed:publication-start:${input.jobID} -->`
-    const closing = `<!-- taskfeed:publication:${input.jobID} -->`
-    const heading = `Taskfeed review for #${input.issueNumber}`
-    const evidence = input.evidence
-      .map((item) => `- **${item.kind}**: ${item.value}`)
-      .join("\n")
-    const managedText = (value: string) => redact(value).replaceAll("<!--", "&lt;!--")
-    const section = input.initialize ? [
-      opening, `Refs #${input.issueNumber} (${input.issueURL})`, "", managedText(input.title), closing,
-    ].join("\n") : [
-      opening,
-      heading,
-      "",
+  private body(input: PublicationInput): string {
+    const summary = redact(input.summary).slice(0, 8000).trim()
+    return [
       `Refs #${input.issueNumber} (${input.issueURL})`,
-      `- Branch: \`${input.branch}\``,
-      `- Commit: \`${input.headSHA}\``,
       "",
-      "## Summary",
+      `Scanned commit: \`${input.headSHA}\``,
       "",
-      managedText(input.summary.trim() || "The execution completed without a textual summary."),
+      ...summary.split(/\r?\n/u).filter(Boolean).map((line) => `    ${line}`),
       "",
-      "## Evidence",
-      "",
-      managedText(evidence || "- No evidence supplied."),
-      "",
-      closing,
+      `<!-- taskfeed:publication:${input.jobID} -->`,
     ].join("\n")
-    const start = previous.startsWith(`${heading}\n`) ? 0 : previous.indexOf(opening)
-    const end = previous.indexOf(closing, start)
-    if (start >= 0 && end > start) {
-      return previous.slice(0, start) + section + previous.slice(end + closing.length)
-    }
-    return [previous.trimEnd(), section].filter(Boolean).join("\n\n")
   }
 }

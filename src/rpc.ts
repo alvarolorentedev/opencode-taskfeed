@@ -2,10 +2,9 @@ import { Rpc } from "@opencode/plugin/rpc"
 import { z } from "zod"
 import {
   MaintenanceReportSchema,
-  ResetReportSchema,
   TaskfeedOperationSchema,
   TaskfeedSnapshotSchema,
-} from "./core/types.js"
+} from "./ui/contracts.js"
 import {
   ProjectInspectionSchema,
   ProjectOverviewSchema,
@@ -60,27 +59,12 @@ export const TaskfeedRpc = Rpc.define({
       output: TaskfeedSnapshotSchema,
       errors: { unavailable: DeclaredError },
     },
-    dispatch: {
-      input: z.object({ jobID: z.string().min(1) }).strict(),
-      output: TaskfeedOperationSchema,
-      errors: { not_found: DeclaredError, unavailable: DeclaredError },
-    },
     cancel: {
       input: z.object({ jobID: z.string().min(1) }).strict(),
       output: TaskfeedOperationSchema,
       errors: { not_found: DeclaredError, unavailable: DeclaredError },
     },
     retry: {
-      input: z
-        .object({
-          jobID: z.string().min(1),
-          authorizeExtraAttempt: z.boolean().optional(),
-        })
-        .strict(),
-      output: TaskfeedOperationSchema,
-      errors: { not_found: DeclaredError, unavailable: DeclaredError },
-    },
-    continueJob: {
       input: z.object({ jobID: z.string().min(1) }).strict(),
       output: TaskfeedOperationSchema,
       errors: { not_found: DeclaredError, unavailable: DeclaredError },
@@ -91,35 +75,14 @@ export const TaskfeedRpc = Rpc.define({
       output: TaskfeedSnapshotSchema,
       errors: { unavailable: DeclaredError },
     },
-    recover: {
-      input: z.object({ jobID: z.string().min(1) }).strict(),
-      output: TaskfeedOperationSchema,
-      errors: { not_found: DeclaredError, unavailable: DeclaredError },
-    },
     deleteJob: {
-      input: z.object({ jobID: z.string().min(1), authorizeAmbiguous: z.boolean().optional() }).strict(),
+      input: z.object({ jobID: z.string().min(1) }).strict(),
       output: TaskfeedSnapshotSchema,
       errors: { not_found: DeclaredError, unavailable: DeclaredError },
     },
     maintenance: {
       input: Empty,
       output: MaintenanceReportSchema,
-      errors: { unavailable: DeclaredError },
-    },
-    maintenanceAction: {
-      input: z
-        .object({
-          kind: z.enum(["capacity", "index", "control"]),
-          id: z.string().min(1),
-          authorizeAmbiguous: z.boolean().optional(),
-        })
-        .strict(),
-      output: TaskfeedSnapshotSchema,
-      errors: { not_found: DeclaredError, unavailable: DeclaredError },
-    },
-    reset: {
-      input: z.object({ dryRun: z.boolean() }).strict(),
-      output: ResetReportSchema,
       errors: { unavailable: DeclaredError },
     },
     reEnqueue: {

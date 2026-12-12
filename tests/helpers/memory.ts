@@ -1,8 +1,7 @@
 import type { Schema } from "effect"
 import type { Logger, LogLevel } from "../../src/util/logger.js"
-import type { KVPort } from "../../src/storage/jobs.js"
 
-export class MemoryKV implements KVPort {
+export class MemoryKV {
   private readonly values = new Map<string, Schema.Json>()
 
   async get(key: string): Promise<Schema.Json | undefined> {

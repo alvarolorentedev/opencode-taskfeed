@@ -1,9 +1,6 @@
-import { randomInt, randomUUID } from "node:crypto"
-import { lstat, mkdir, readFile, rename, writeFile } from "node:fs/promises"
-import path from "node:path"
+import { randomInt } from "node:crypto"
 import { z } from "zod"
-import { FileMutex, projectLockPath } from "./locks.js"
-import { stableHash } from "../util/ids.js"
+import type { ProjectDatabase } from "./database.js"
 
 const ResourceSchema = z.object({
   limit: z.number().int().nonnegative().optional(),
@@ -73,12 +70,6 @@ export interface GitHubApiDiagnostics {
   readonly recentFailures: State["recentFailures"]
 }
 
-export async function githubRateLimitPath(host: string): Promise<string> {
-  const normalized = host.trim().toLowerCase()
-  if (!/^[a-z0-9.-]{1,253}$/u.test(normalized)) throw new Error("invalid GitHub host")
-  return await projectLockPath(stableHash(normalized, 40), "github-api")
-}
-
 function emptyState(): State {
   return StateSchema.parse({ version: 1 })
 }
@@ -92,40 +83,18 @@ function resourceName(value: string | undefined, fallback: string): string {
 }
 
 export class GitHubRateLimitStore {
-  private readonly stateFile: string
-  private readonly mutex: FileMutex
-
   constructor(
     readonly host: string,
-    lockPath: string,
+    private readonly database: ProjectDatabase,
     private readonly now: () => number = Date.now,
     private readonly minimumSpacingMs = 100,
-  ) {
-    this.stateFile = `${lockPath}.json`
-    this.mutex = new FileMutex(`${lockPath}.mutex`, { staleMs: 30_000, waitMs: 10_000 })
-  }
+  ) {}
 
   private async withState<T>(update: (state: State) => { state: State; result: T }): Promise<T> {
-    const lock = await this.mutex.acquire()
-    if (!lock) throw new Error("Shared GitHub rate-limit state is locked")
-    try {
-      await mkdir(path.dirname(this.stateFile), { recursive: true, mode: 0o700 })
-      const parent = await lstat(path.dirname(this.stateFile))
-      if (parent.isSymbolicLink() || !parent.isDirectory()) throw new Error("Unsafe GitHub rate-limit state directory")
-      let state = emptyState()
-      try {
-        state = parseState(await readFile(this.stateFile, "utf8"))
-      } catch (error) {
-        if (!(error && typeof error === "object" && "code" in error && error.code === "ENOENT")) throw error
-      }
-      const changed = update(state)
-      const temporary = `${this.stateFile}.${process.pid}.${randomUUID()}.tmp`
-      await writeFile(temporary, JSON.stringify(changed.state), { mode: 0o600 })
-      await rename(temporary, this.stateFile)
-      return changed.result
-    } finally {
-      await lock.release()
-    }
+    return this.database.remoteState(this.host, (raw) => {
+      const changed = update(raw === undefined ? emptyState() : parseState(raw))
+      return { body: JSON.stringify(changed.state), result: changed.result }
+    })
   }
 
   async reserve(
@@ -246,70 +215,26 @@ export class GitHubRateLimitStore {
     })
   }
 
+  private state(): State {
+    const raw = this.database.readRemoteState(this.host)
+    return raw === undefined ? emptyState() : parseState(raw)
+  }
+
   async cooldown(resource?: string): Promise<number | undefined> {
     const now = this.now()
-    const lock = await this.mutex.acquire()
-    if (!lock) throw new Error("Shared GitHub rate-limit state is locked")
-    try {
-      let state = emptyState()
-      try {
-        state = parseState(await readFile(this.stateFile, "utf8"))
-      } catch (error) {
-        if (!(error && typeof error === "object" && "code" in error && error.code === "ENOENT")) throw error
-      }
-      const entries = Object.entries(state.resources)
-        .filter(([name]) => resource === undefined || name === resource)
-        .map(([, item]) => item.cooldownUntil ?? 0)
-      const active = Math.max(0, ...entries.filter((until) => until > now))
-      return active || undefined
-    } finally {
-      await lock.release()
-    }
+    const active = Object.entries(this.state().resources).filter(([name]) => !resource || name === resource)
+      .reduce((latest, [, item]) => Math.max(latest, item.cooldownUntil ?? 0), 0)
+    return active > now ? active : undefined
   }
 
   async diagnostics(): Promise<GitHubApiDiagnostics> {
-    const lock = await this.mutex.acquire()
-    if (!lock) throw new Error("Shared GitHub rate-limit state is locked")
-    try {
-      let state = emptyState()
-      try {
-        state = parseState(await readFile(this.stateFile, "utf8"))
-      } catch (error) {
-        if (!(error && typeof error === "object" && "code" in error && error.code === "ENOENT")) throw error
-      }
-      const repositories: Record<string, Record<string, z.infer<typeof GroupSchema>>> = {}
-      for (const [repository, operations] of Object.entries(state.repositories)) {
-        repositories[repository] = Object.fromEntries(Object.entries(operations).map(([operation, counts]) => [operation, counts]))
-      }
-      const cliInvocations = Object.values(state.repositories).flatMap(Object.values).reduce((sum, item) => sum + item.cliInvocations, 0)
-      const knownApiRequests = Object.values(state.repositories).flatMap(Object.values).reduce((sum, item) => sum + item.knownRequests, 0)
-      const estimatedApiRequests = Object.values(state.repositories).flatMap(Object.values).reduce((sum, item) => sum + item.estimatedRequests, 0)
-      const unmeasuredApiInvocations = Object.values(state.repositories).flatMap(Object.values).reduce((sum, item) => sum + item.unmeasuredApiInvocations, 0)
-      const resources: Record<string, GitHubApiDiagnostics["resources"][string]> = {}
-      for (const [name, value] of Object.entries(state.resources)) {
-        resources[name] = {
-          ...(value.limit === undefined ? {} : { limit: value.limit }),
-          ...(value.remaining === undefined ? {} : { remaining: value.remaining }),
-          ...(value.used === undefined ? {} : { used: value.used }),
-          ...(value.resetAt === undefined ? {} : { resetAt: value.resetAt }),
-          ...(value.cooldownUntil === undefined ? {} : { cooldownUntil: value.cooldownUntil }),
-          ...(value.cooldownReason === undefined ? {} : { cooldownReason: value.cooldownReason }),
-          knownRequests: value.knownRequests,
-          deferredOperations: value.deferredOperations,
-        }
-      }
-      return {
-        host: this.host,
-        cliInvocations,
-        knownApiRequests,
-        estimatedApiRequests,
-        unmeasuredApiInvocations,
-        resources,
-        repositories,
-        recentFailures: state.recentFailures,
-      }
-    } finally {
-      await lock.release()
+    const { resources, repositories, recentFailures } = this.state()
+    const operations = Object.values(repositories).flatMap(Object.values)
+    const sum = (field: keyof z.infer<typeof GroupSchema>) => operations.reduce((total, item) => total + item[field], 0)
+    return {
+      host: this.host, resources: Object.fromEntries(Object.entries(resources).map(([name, { failures, ...snapshot }]) => [name, snapshot])),
+      repositories, recentFailures, cliInvocations: sum("cliInvocations"), knownApiRequests: sum("knownRequests"),
+      estimatedApiRequests: sum("estimatedRequests"), unmeasuredApiInvocations: sum("unmeasuredApiInvocations"),
     }
   }
 }

@@ -103,7 +103,7 @@ export async function loadConfig(input: {
       contentHash: stableHash(source, 64),
       repository,
       config,
-      enqueueUsers: (config.approvals.enqueue_users ?? config.approvals.authorized_users).map((value) =>
+      enqueueUsers: config.source.enqueue_users.map((value) =>
         value.toLowerCase(),
       ),
     }

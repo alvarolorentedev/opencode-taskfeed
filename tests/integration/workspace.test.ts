@@ -130,17 +130,6 @@ async function advanceRemote(repo: string, remoteName: string, file: string): Pr
   return tip
 }
 
-it("reuses the verified empty initialization commit across workspace recovery", async () => {
-  const { provider, prepare } = await fixture()
-  const workspace = await prepare({ jobID: "initialization", issueNumber: 23, title: "Verify initialization" })
-  const head = await provider.initialize(workspace, 23, "initialization")
-  expect(head).toBe(await git(workspace.directory, "rev-parse", "HEAD"))
-  expect(await git(workspace.directory, "rev-parse", "HEAD^")).toBe(workspace.baseSHA)
-  expect(await git(workspace.directory, "diff", workspace.baseSHA, "HEAD")).toBe("")
-  expect(await provider.initialize(workspace, 23, "initialization")).toBe(head)
-  expect(await provider.initialize(workspace, 23, "different-job")).toBeUndefined()
-})
-
 function planFor(workspace: { branch: string; directory: string; baseBranch?: string; baseSHA: string }): WorkspacePlan {
   return {
     branch: workspace.branch,
@@ -167,45 +156,6 @@ afterEach(async () => {
 })
 
 describe("native worktree isolation", () => {
-
-  it("verifies a clean base merge and rejects extra commits as unverifiable", async () => {
-    const { prepare, provider, repo } = await fixture()
-    const workspace = await prepare({ jobID: "merge-check", issueNumber: 8, title: "Merge check" })
-    await writeFile(path.join(workspace.directory, "candidate.txt"), "candidate\n")
-    await git(workspace.directory, "add", "candidate.txt")
-    await git(workspace.directory, "commit", "-qm", "candidate")
-    const candidate = await git(workspace.directory, "rev-parse", "HEAD")
-
-    await writeFile(path.join(repo, "base.txt"), "base\n")
-    await git(repo, "add", "base.txt")
-    await git(repo, "commit", "-qm", "base advance")
-    await git(repo, "push", "-q", "origin", "main")
-    const baseSHA = await git(repo, "rev-parse", "HEAD")
-
-    await git(workspace.directory, "fetch", "-q", "origin", "main")
-    await git(workspace.directory, "merge", "--no-edit", baseSHA)
-    const merged = await git(workspace.directory, "rev-parse", "HEAD")
-    expect(await provider.verifyCleanBaseMerge(workspace, candidate, "main")).toEqual({ baseSHA, candidateSHA: merged })
-
-    await writeFile(path.join(workspace.directory, "extra.txt"), "unverified\n")
-    await git(workspace.directory, "add", "extra.txt")
-    await git(workspace.directory, "commit", "-qm", "extra change")
-    expect(await provider.verifyCleanBaseMerge(workspace, candidate, "main")).toBeUndefined()
-  })
-
-  it.each(["canonical path", "canonical symlink alias"])("rejects OpenCode returning the %s without removing it", async (kind) => {
-    const { prepare } = await fixture({
-      createdDirectory: async (canonical) => {
-        if (kind === "canonical path") return canonical
-        const alias = `${canonical}-alias`
-        await symlink(canonical, alias, "dir")
-        return alias
-      },
-    })
-
-    await expect(prepare({ jobID: "job-canonical", issueNumber: 9, title: "Protect checkout" }))
-      .rejects.toMatchObject({ code: "worktree_invalid" })
-  })
 
   it("leaves a different existing linked worktree untouched when OpenCode returns it", async () => {
     const { repo, trees, prepare } = await fixture({

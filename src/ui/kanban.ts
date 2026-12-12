@@ -1,9 +1,9 @@
-import type { JobView, JobStatus } from "../core/types.js"
+import type { JobView, JobStatus } from "./contracts.js"
 
 export const TASKFEED_LANES = [
   { id: "queued", label: "Queued", statuses: ["discovered", "queued"] },
   { id: "running", label: "Running", statuses: ["starting", "running"] },
-  { id: "review", label: "Review", statuses: ["awaiting_approval", "integrating"] },
+  { id: "review", label: "Review", statuses: ["awaiting_approval", "publishing"] },
   { id: "attention", label: "Needs attention", statuses: ["blocked", "failed"] },
   { id: "done", label: "Done", statuses: ["completed", "cancelled"] },
 ] as const satisfies readonly {
@@ -66,13 +66,15 @@ export function resolveKanbanSelection(
 
 export function jobCardSummary(job: JobView): string {
   if (job.status === "cancelled") return "Cancelled"
-  if (job.status === "completed") return "Completed"
+  if (job.status === "completed") {
+    return job.outcome === "merged" ? "Merged" : job.outcome === "no_change" ? "No changes" : "Completed"
+  }
   if (job.status === "awaiting_approval") {
     return job.pullRequestNumber ? `PR #${job.pullRequestNumber}` : "Awaiting approval"
   }
   if (job.blocker) return job.blocker.message
-  if (job.status === "failed") return job.lastError ?? job.executionOutcome?.reason ?? "Failed"
-  if (job.pendingDecision) return "Decision waiting for capacity"
+  if (job.status === "failed") return job.lastError ?? "Failed"
+  if (job.waiting) return job.waiting.message
   if (job.queueReason) return job.queueReason
   if (job.status === "starting" || job.status === "running") {
     return `Attempt ${job.attempts}`

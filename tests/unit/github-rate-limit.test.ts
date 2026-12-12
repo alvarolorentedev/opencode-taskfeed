@@ -1,3 +1,4 @@
+import { ProjectDatabase } from "../../src/storage/database.js"
 import { mkdtemp, readFile, rm } from "node:fs/promises"
 import os from "node:os"
 import path from "node:path"
@@ -7,6 +8,16 @@ import { GitHubClient, GitHubError, type GitHubTransport } from "../../src/sourc
 import type { CommandResult, CommandRunner } from "../../src/util/process.js"
 
 const roots: string[] = []
+
+const databases: ProjectDatabase[] = []
+function database(file: string) {
+  const db = new ProjectDatabase("rate-limit-test", 1, file)
+  databases.push(db)
+  return db
+}
+afterEach(() => {
+  for (const db of databases.splice(0)) db.close()
+})
 
 async function statePath(): Promise<string> {
   const root = await mkdtemp(path.join(os.tmpdir(), "taskfeed-github-limit-"))
@@ -62,13 +73,13 @@ describe("shared GitHub rate-limit coordination", () => {
   it("shares cooldown state across store instances and keeps REST and GraphQL budgets distinct", async () => {
     let now = 1_800_000_000_000
     const file = await statePath()
-    const first = new GitHubRateLimitStore("github.com", file, () => now, 0)
+    const first = new GitHubRateLimitStore("github.com", database(file), () => now, 0)
     const resetAt = now + 60_000
 
     await first.reserve("one/repo", "GET issues", "core", true, false, false)
     await first.recordResponse("core", { limit: 5_000, remaining: 0, used: 5_000, resetAt, resource: "core" })
 
-    const restarted = new GitHubRateLimitStore("github.com", file, () => now, 0)
+    const restarted = new GitHubRateLimitStore("github.com", database(file), () => now, 0)
     await expect(restarted.reserve("two/repo", "GET issues", "core", true, false, false)).resolves.toMatchObject({ retryAt: resetAt })
     await expect(restarted.reserve("two/repo", "graphql", "graphql", true, false, false)).resolves.toEqual({})
     await expect(restarted.reserve("two/repo", "raw command", "unknown", false, false, false)).resolves.toMatchObject({ retryAt: resetAt })
@@ -86,7 +97,7 @@ describe("shared GitHub rate-limit coordination", () => {
   it("captures response headers and defers requests when a primary REST budget is exhausted", async () => {
     let now = Date.now()
     const file = await statePath()
-    const store = new GitHubRateLimitStore("github.com", file, () => now, 0)
+    const store = new GitHubRateLimitStore("github.com", database(file), () => now, 0)
     const resetSeconds = Math.ceil((now + 10_000) / 1_000)
     const transport = new ResponseTransport([
       { data: [], headers: { "x-ratelimit-limit": "5000", "x-ratelimit-remaining": "0", "x-ratelimit-used": "5000", "x-ratelimit-reset": String(resetSeconds), "x-ratelimit-resource": "core" } },
@@ -110,7 +121,7 @@ describe("shared GitHub rate-limit coordination", () => {
   it("tracks GraphQL usage in its own resource budget", async () => {
     const now = 1_800_000_000_000
     const file = await statePath()
-    const store = new GitHubRateLimitStore("github.com", file, () => now, 0)
+    const store = new GitHubRateLimitStore("github.com", database(file), () => now, 0)
     const transport = new ResponseTransport([{
       data: { data: { viewer: { login: "taskfeed" } } },
       headers: { "x-ratelimit-limit": "5000", "x-ratelimit-remaining": "4999", "x-ratelimit-used": "1", "x-ratelimit-reset": "1800003600", "x-ratelimit-resource": "graphql" },
@@ -127,7 +138,7 @@ describe("shared GitHub rate-limit coordination", () => {
   it("respects Retry-After for secondary limits and shares it with other processes", async () => {
     const now = 1_800_000_000_000
     const file = await statePath()
-    const store = new GitHubRateLimitStore("github.com", file, () => now, 0)
+    const store = new GitHubRateLimitStore("github.com", database(file), () => now, 0)
     const transport = new ResponseTransport([{
       error: httpError(429, { "retry-after": "8", "x-ratelimit-resource": "core" }, "You have exceeded a secondary rate limit"),
     }])
@@ -142,16 +153,16 @@ describe("shared GitHub rate-limit coordination", () => {
     expect(failure).toBeInstanceOf(GitHubError)
     expect(failure).toMatchObject({ code: "rate_limit", retryAt: now + 8_000 })
 
-    const otherProcess = new GitHubRateLimitStore("github.com", file, () => now, 0)
+    const otherProcess = new GitHubRateLimitStore("github.com", database(file), () => now, 0)
     await expect(otherProcess.reserve("other/repo", "GET issues", "core", true, false, false))
       .resolves.toMatchObject({ retryAt: now + 8_000 })
-    expect((await readFile(`${file}.json`, "utf8"))).not.toMatch(/token|credential|secret/iu)
+    expect((await readFile(file, "utf8"))).not.toMatch(/token|credential|secret/iu)
   })
 
   it("does not classify ordinary permission 403 responses as rate limits", async () => {
     const now = Date.now()
     const file = await statePath()
-    const store = new GitHubRateLimitStore("github.com", file, () => now, 0)
+    const store = new GitHubRateLimitStore("github.com", database(file), () => now, 0)
     const transport = new ResponseTransport([{
       error: httpError(403, { "x-ratelimit-remaining": "0", "x-ratelimit-resource": "core" }, "Resource not accessible by integration"),
     }])
@@ -165,7 +176,7 @@ describe("shared GitHub rate-limit coordination", () => {
   it("coordinates transient server failures across REST and GraphQL, then recovers", async () => {
     let now = 1_800_000_000_000
     const file = await statePath()
-    const store = new GitHubRateLimitStore("github.com", file, () => now, 0)
+    const store = new GitHubRateLimitStore("github.com", database(file), () => now, 0)
     const transport = new ResponseTransport([{ error: httpError(502, {}, "temporary outage") }])
     const client = clientFor(store, transport)
     let failure: unknown
@@ -176,7 +187,7 @@ describe("shared GitHub rate-limit coordination", () => {
     }
     expect(failure).toMatchObject({ code: "network", retryable: true })
     const retryAt = (failure as GitHubError).retryAt!
-    const restarted = new GitHubRateLimitStore("github.com", file, () => now, 0)
+    const restarted = new GitHubRateLimitStore("github.com", database(file), () => now, 0)
     await expect(restarted.reserve("other/repo", "graphql", "graphql", true, false, false))
       .resolves.toMatchObject({ retryAt })
 

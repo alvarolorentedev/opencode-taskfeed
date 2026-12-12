@@ -1,5 +1,5 @@
 import type { OpenCodeClient } from "@opencode/client/promise"
-import type { TaskfeedSnapshot } from "../core/types.js"
+import type { TaskfeedSnapshot } from "../ui/contracts.js"
 import type { ProjectRef } from "../project-contract.js"
 import { waitForTaskfeed } from "./activation.js"
 import { nativeProjectCapabilities, resolveCurrentProject, taskfeedRpc } from "./projects.js"

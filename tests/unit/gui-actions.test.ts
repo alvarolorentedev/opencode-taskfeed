@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest"
 import { TaskfeedDesktopActions } from "../../src/gui/actions.js"
 import type { TaskfeedRpcClient } from "../../src/client/projects.js"
-import type { JobView, TaskfeedSnapshot } from "../../src/core/types.js"
+import type { JobView, TaskfeedSnapshot } from "../../src/ui/contracts.js"
 
 const snapshot = { jobs: [] } as unknown as TaskfeedSnapshot
 const job = {
@@ -19,8 +19,8 @@ const job = {
 describe("Taskfeed Desktop actions", () => {
   const calls: Array<{ name: string; input: unknown; options: unknown }> = []
   const rpc = {
-    dispatch: vi.fn(async (input, options) => {
-      calls.push({ name: "dispatch", input, options })
+    retry: vi.fn(async (input, options) => {
+      calls.push({ name: "retry", input, options })
       return snapshot
     }),
     reEnqueue: vi.fn(async (input, options) => {
@@ -73,10 +73,10 @@ describe("Taskfeed Desktop actions", () => {
     })
   })
 
-  it("routes project mutations through the exact canonical location", async () => {
-    await actions.dispatch(job)
+  it("routes retries through the exact canonical location", async () => {
+    await actions.retry(job)
     expect(calls).toEqual([{
-      name: "dispatch",
+      name: "retry",
       input: { jobID: "job-1" },
       options: { location: { directory: "/repos/project-a" } },
     }])
@@ -118,36 +118,6 @@ describe("Taskfeed Desktop actions", () => {
     expect(rpc.cancel).not.toHaveBeenCalled()
   })
 
-  it("requires a separate override confirmation before deleting ambiguous execution", async () => {
-    confirm.mockResolvedValueOnce(true).mockResolvedValueOnce(false)
-    await actions.deleteJob(job)
-    expect(confirm).toHaveBeenCalledTimes(2)
-    expect(rpc.deleteJob).not.toHaveBeenCalled()
-  })
 
-  it("keeps reset at dry run when confirmation is declined", async () => {
-    confirm.mockResolvedValue(false)
-    await actions.reset()
-    expect(rpc.reset).toHaveBeenCalledTimes(1)
-    expect(rpc.reset).toHaveBeenCalledWith({ dryRun: true }, { location: { directory: "/repos/project-a" } })
-  })
 
-  it("reports a successful reset when the follow-up snapshot read fails", async () => {
-    vi.mocked(rpc.reset).mockResolvedValueOnce({
-      projectKey: "project-a", dryRun: true, executed: false, automationEnabled: false,
-      blocked: [], jobs: [], indexes: [], controls: [], tombstones: [], capacity: [], settings: false, warnings: [],
-    }).mockResolvedValueOnce({
-      projectKey: "project-a", dryRun: false, executed: true, automationEnabled: false,
-      blocked: [], jobs: [], indexes: [], controls: [], tombstones: [], capacity: [], settings: false, warnings: [],
-    })
-    vi.mocked(rpc.getSnapshot).mockRejectedValueOnce(new Error("location unavailable"))
-
-    await actions.reset()
-
-    expect(rpc.reset).toHaveBeenCalledTimes(2)
-    expect(toast).toHaveBeenCalledWith(expect.objectContaining({
-      title: "Taskfeed reset succeeded",
-      description: expect.stringContaining("location unavailable"),
-    }))
-  })
 })
