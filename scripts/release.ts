@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process"
-import { readFileSync, writeFileSync } from "node:fs"
+import { existsSync, readFileSync, writeFileSync } from "node:fs"
 import path from "node:path"
 import { fileURLToPath } from "node:url"
 
@@ -94,12 +94,14 @@ export function bumpVersion(version: string, bump: Bump): string {
   return `${parsed.major}.${parsed.minor}.${parsed.patch + 1}`
 }
 
-export function nextCandidateVersion(baseVersion: string, publishedVersions: string[], bump: Bump = "patch"): string {
-  parseVersion(baseVersion)
-  let highest = baseVersion
-  for (const candidate of publishedVersions) {
-    if (SEMVER.test(candidate) && compareVersions(candidate, highest) > 0) highest = candidate
+export function nextCandidateVersion(baseVersion: string, knownVersions: string[], bump: Bump = "patch"): string {
+  let highest: string | undefined
+  for (const candidate of knownVersions) {
+    if (SEMVER.test(candidate) && (!highest || compareVersions(candidate, highest) > 0)) highest = candidate
   }
+  // A committed package.json bump is the candidate; otherwise move past every
+  // tagged and published version so next can never move backwards.
+  if (!highest || compareVersions(baseVersion, highest) > 0) return baseVersion
   return bumpVersion(highest, bump)
 }
 
@@ -195,15 +197,21 @@ export function isBookkeepingCommit(message: string): boolean {
   return message.includes("[skip release]")
 }
 
+export function npmSupportsDistTags(version: string): boolean {
+  const [major, minor] = version.trim().split(".").map(Number)
+  if (major === undefined || minor === undefined) return false
+  return (major === 11 && minor >= 21) || (major === 12 && minor >= 2) || major > 12
+}
+
 export function parseReleaseNotes(body: string): { source: string; integrity: string } | undefined {
   const source = /^Source commit: ([0-9a-f]{7,40})$/mu.exec(body)?.[1]
   const integrity = /^Registry integrity: (sha512-[A-Za-z0-9+/=]+)$/mu.exec(body)?.[1]
   return source && integrity ? { source, integrity } : undefined
 }
 
-function npm(args: string[], options: { inherit?: boolean } = {}): RegistryResult {
+function run(command: string, args: string[], options: { inherit?: boolean } = {}): RegistryResult {
   try {
-    const stdout = execFileSync("npm", args, {
+    const stdout = execFileSync(command, args, {
       cwd: root,
       encoding: "utf8",
       timeout: 120_000,
@@ -215,9 +223,13 @@ function npm(args: string[], options: { inherit?: boolean } = {}): RegistryResul
     return {
       code: failure.status ?? 1,
       stdout: failure.stdout ?? "",
-      stderr: failure.stderr ?? failure.message ?? "npm failed",
+      stderr: failure.stderr ?? failure.message ?? `${command} failed`,
     }
   }
+}
+
+function npm(args: string[], options: { inherit?: boolean } = {}): RegistryResult {
+  return run("npm", args, options)
 }
 
 function npmLookup(args: string[]): { state: RegistryState; value: string } {
@@ -245,25 +257,41 @@ function publishedVersions(): string[] {
   return values.filter((value): value is string => typeof value === "string" && SEMVER.test(value))
 }
 
+function taggedVersions(): string[] {
+  const result = run("git", ["tag", "--list", "v*"])
+  if (result.code !== 0) fail(`git tag lookup failed: ${result.stderr.trim()}`)
+  return result.stdout
+    .split("\n")
+    .map((line) => line.trim().replace(/^v/u, ""))
+    .filter((value) => value.length > 0 && SEMVER.test(value))
+}
+
 function planCandidate(bump: Bump, requested?: string): void {
   const source = process.env.SOURCE_SHA ?? ""
-  const versions = publishedVersions()
+  const published = publishedVersions()
+  const known = [...taggedVersions(), ...published]
+  const base = readPackageVersion()
   let version: string
   if (requested) {
     if (!SEMVER.test(requested)) fail(`Invalid semantic version: ${requested}`)
     version = requested
   } else {
-    version = nextCandidateVersion(readPackageVersion(), versions, bump)
+    version = nextCandidateVersion(base, known, bump)
   }
-  if (versions.includes(version)) {
+  const highest = known.reduce<string | undefined>(
+    (current, value) => (!current || compareVersions(value, current) > 0 ? value : current),
+    undefined,
+  )
+  if (published.includes(version)) {
     const gitHead = npmLookup(["view", `${PACKAGE_NAME}@${version}`, "gitHead"])
     if (!source || gitHead.state !== "found" || gitHead.value !== source) {
       fail(
-        `${PACKAGE_NAME}@${version} already exists from ${gitHead.value || "an unknown source"}, not ${source || "<unset source>"}. ` +
-          "Choose a new version instead of moving an existing one.",
+        `${PACKAGE_NAME}@${version} already exists from ${gitHead.value || "an unknown source"}, not ${source || "<unset source>"}.`,
       )
     }
     console.log("published=true")
+  } else if (highest && compareVersions(version, highest) <= 0) {
+    fail(`Candidate ${version} is not newer than ${highest}; refusing to move next backwards.`)
   } else {
     console.log("published=false")
   }
@@ -277,11 +305,12 @@ function publishCandidate(tarball: string, sourceSha: string, integrity: string)
   }
   versionInfo(version)
   if (!sourceSha) fail("A source commit SHA is required to publish a candidate.")
+  if (tarball && !existsSync(tarball)) fail(`Tarball does not exist: ${tarball}`)
   const packageLookup = registryState(npm(["view", PACKAGE_NAME, "version"]))
   if (packageLookup === "missing") {
     fail(
       `${PACKAGE_NAME} is not on npm yet. Bootstrap the first version once with:\n` +
-        `  npm publish --access public --tag next\n` +
+        "  npm publish --access public --tag next\n" +
         "Then configure the trusted publisher documented in docs/development.md.",
     )
   }
@@ -291,10 +320,7 @@ function publishCandidate(tarball: string, sourceSha: string, integrity: string)
   const next = npmLookup(["view", PACKAGE_NAME, "dist-tags.next"])
   if (next.state === "error") fail(`npm next lookup failed for ${PACKAGE_NAME}; check connectivity and the registry.`)
   if (next.value && compareVersions(version, next.value) < 0) {
-    fail(
-      `${PACKAGE_NAME}@${version} is lower than the current next tag ${next.value}; ` +
-        "refusing to move next backwards.",
-    )
+    fail(`${PACKAGE_NAME}@${version} is lower than the current next tag ${next.value}; refusing to move next backwards.`)
   }
   const versionLookup = registryState(npm(["view", `${PACKAGE_NAME}@${version}`, "version"]))
   const publishedGitHead =
@@ -337,6 +363,10 @@ function publishCandidate(tarball: string, sourceSha: string, integrity: string)
 function promoteCheck(version: string): void {
   const info = versionInfo(version, "stable")
   if (info.prerelease) fail("Promotion requires a stable version without a prerelease suffix.")
+  const npmVersion = npm(["--version"])
+  if (npmVersion.code !== 0 || !npmSupportsDistTags(npmVersion.stdout)) {
+    fail(`npm ${npmVersion.stdout.trim() || "<unknown>"} cannot perform OIDC dist-tag operations; use npm 11.21+ or 12.2+.`)
+  }
   const metadata = parseReleaseNotes(process.env.RELEASE_BODY ?? "")
   if (!metadata) fail("The GitHub release does not record a source commit and registry integrity.")
   const packageLookup = registryState(npm(["view", PACKAGE_NAME, "version"]))
@@ -395,7 +425,7 @@ function main(): void {
     return
   }
   if (command === "plan-candidate") {
-    planCandidate(parseBump(process.argv[3] ?? "patch"), process.argv[4])
+    planCandidate(parseBump(process.argv[3] ?? "patch"), process.argv[4]?.trim() || undefined)
     return
   }
   if (command === "apply-version") {

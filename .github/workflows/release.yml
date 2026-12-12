@@ -1,23 +1,70 @@
-name: Release
+name: Release candidate
 
 on:
   push:
-    tags:
-      - "v*"
+    branches: [main]
+    paths:
+      - "src/**"
+      - "examples/**"
+      - "scripts/**"
+      - "package.json"
+      - "bun.lock"
+      - "tsconfig.json"
+      - "vite.gui.config.ts"
+      - "LICENSE"
+      - ".github/workflows/release.yml"
+      - "!**/*.md"
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: SemVer component to increment
+        type: choice
+        options: [patch, minor, major]
+        default: patch
+      version:
+        description: Exact unpublished version for recovery (overrides bump)
+        type: string
+        required: false
+      source_sha:
+        description: Existing main commit to publish (defaults to the newest main)
+        type: string
+        required: false
 
 permissions:
   contents: write
   id-token: write
 
 concurrency:
-  group: release-${{ github.ref }}
+  group: npm-release
   cancel-in-progress: false
 
 jobs:
   publish:
     runs-on: ubuntu-latest
+    environment: npm
+    env:
+      PACKAGE: "@alvarolorentedev/opencode-taskfeed"
     steps:
       - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && 'main' || github.sha }}
+          fetch-depth: 0
+
+      - name: Select source commit
+        env:
+          SOURCE_SHA: ${{ inputs.source_sha }}
+          EVENT_SHA: ${{ github.sha }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          git fetch origin main --tags
+          target="$SOURCE_SHA"
+          if [ -z "$target" ]; then
+            if [ "$EVENT_NAME" = "workflow_dispatch" ]; then target="origin/main"; else target="$EVENT_SHA"; fi
+          fi
+          git merge-base --is-ancestor "$target" origin/main
+          git checkout --detach "$target"
+          echo "SOURCE_SHA=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
 
       - uses: oven-sh/setup-bun@v2
         with:
@@ -38,9 +85,19 @@ jobs:
       - name: Install
         run: bun install --frozen-lockfile
 
-      - name: Validate tag, package version and runtime version
-        id: release
-        run: bun run scripts/release.ts info "$GITHUB_REF_NAME" >> "$GITHUB_OUTPUT"
+      - name: Allocate candidate version
+        id: plan
+        env:
+          BUMP: ${{ inputs.bump || 'patch' }}
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          PLAN="$(bun run scripts/release.ts plan-candidate "$BUMP" "$VERSION")"
+          echo "$PLAN"
+          echo "$PLAN" >> "$GITHUB_OUTPUT"
+
+      - name: Apply candidate version
+        run: bun run scripts/release.ts apply-version "${{ steps.plan.outputs.version }}"
 
       - name: Typecheck
         run: bun run typecheck
@@ -51,31 +108,65 @@ jobs:
       - name: Build package
         run: bun run build
 
+      - name: Pack candidate tarball
+        id: pack
+        run: |
+          set -euo pipefail
+          mkdir -p dist/release
+          PACK="$(npm pack --pack-destination dist/release --ignore-scripts --json)"
+          TARBALL="$(printf '%s' "$PACK" | jq -r '.[0].filename')"
+          INTEGRITY="$(printf '%s' "$PACK" | jq -r '.[0].integrity')"
+          test -n "$TARBALL" && test "$TARBALL" != "null"
+          test -n "$INTEGRITY" && test "$INTEGRITY" != "null"
+          echo "tarball=dist/release/$TARBALL" >> "$GITHUB_OUTPUT"
+          echo "integrity=$INTEGRITY" >> "$GITHUB_OUTPUT"
+
       - name: Verify packed install
+        env:
+          TASKFEED_PACK_TARBALL: ${{ steps.pack.outputs.tarball }}
         run: bun run verify:pack
 
       # No NODE_AUTH_TOKEN. npm exchanges the GitHub OIDC token for a
       # short-lived publish credential using the package's trusted publisher.
-      # Prereleases use the next dist-tag and never move latest.
-      - name: Publish to npm with trusted publishing
-        run: bun run release:publish
+      - name: Publish candidate to npm @next
+        run: bun run scripts/release.ts publish-candidate "${{ steps.pack.outputs.tarball }}" "$SOURCE_SHA" "${{ steps.pack.outputs.integrity }}"
 
-      - name: Create GitHub release
+      - name: Tag and record the candidate
+        env:
+          VERSION: ${{ steps.plan.outputs.version }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
-            echo "GitHub release $GITHUB_REF_NAME already exists."
-            exit 0
-          fi
-          NOTES="docs/releases/${GITHUB_REF_NAME}.md"
-          ARGS=(--verify-tag)
-          if [ "${{ steps.release.outputs.prerelease }}" = "true" ]; then
-            ARGS+=(--prerelease)
-          fi
-          if [ -f "$NOTES" ]; then
-            gh release create "$GITHUB_REF_NAME" --notes-file "$NOTES" "${ARGS[@]}"
+          TAG="v$VERSION"
+          INTEGRITY="$(npm view "$PACKAGE@$VERSION" dist.integrity --json | jq -r '.')"
+          test -n "$INTEGRITY" && test "$INTEGRITY" != "null"
+          if git rev-parse -q --verify "refs/tags/$TAG" >/dev/null; then
+            test "$(git rev-list -n 1 "$TAG")" = "$SOURCE_SHA" || {
+              echo "Tag $TAG points to $(git rev-list -n 1 "$TAG"), not $SOURCE_SHA."; exit 1; }
           else
-            gh release create "$GITHUB_REF_NAME" --generate-notes "${ARGS[@]}"
+            git tag -a "$TAG" -m "Source commit: $SOURCE_SHA" -m "Registry integrity: $INTEGRITY" "$SOURCE_SHA"
+            git push origin "refs/tags/$TAG"
           fi
-        env:
-          GH_TOKEN: ${{ github.token }}
+          NOTES="docs/releases/$TAG.md"
+          BODY="$RUNNER_TEMP/release-notes.md"
+          {
+            if [ -f "$NOTES" ]; then cat "$NOTES"; echo; fi
+            echo "Source commit: $SOURCE_SHA"
+            echo "Registry integrity: $INTEGRITY"
+          } > "$BODY"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release edit "$TAG" --prerelease
+          else
+            gh release create "$TAG" --verify-tag --prerelease --title "$TAG" --notes-file "$BODY"
+          fi
+
+      - name: Release summary
+        run: |
+          set -euo pipefail
+          {
+            echo "### npm @next candidate"
+            echo "- Version: \`${{ steps.plan.outputs.version }}\`"
+            echo "- Source: \`$SOURCE_SHA\`"
+            echo "- Packed integrity: \`${{ steps.pack.outputs.integrity }}\`"
+            echo "- latest was not modified"
+          } >> "$GITHUB_STEP_SUMMARY"

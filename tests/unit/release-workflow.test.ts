@@ -1,0 +1,66 @@
+import { readFileSync } from "node:fs"
+import path from "node:path"
+import { fileURLToPath } from "node:url"
+import { describe, expect, it } from "vitest"
+import { parse as parseYaml } from "yaml"
+
+const workflows = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../.github/workflows")
+const workflow = (name: string) => parseYaml(readFileSync(path.join(workflows, name), "utf8")) as any
+const steps = (name: string) => workflow(name).jobs.publish?.steps ?? workflow(name).jobs.promote?.steps
+const runs = (name: string) => steps(name).map((step: any) => step.run ?? "").join("\n")
+
+describe("release candidate workflow", () => {
+  it("runs only for package-affecting main pushes and explicit recovery", () => {
+    const release = workflow("release.yml")
+    expect(release.on.push.branches).toEqual(["main"])
+    expect(release.on.push.tags).toBeUndefined()
+    expect(release.on.push.paths).toContain("src/**")
+    expect(release.on.push.paths).toContain("package.json")
+    expect(release.on.push.paths).toContain("!**/*.md")
+    expect(release.on.push.paths.some((entry: string) => entry.startsWith("docs/"))).toBe(false)
+    expect(release.on.workflow_dispatch.inputs.bump.default).toBe("patch")
+    expect(release.on.workflow_dispatch.inputs.version.required).toBe(false)
+    expect(release.on.workflow_dispatch.inputs.source_sha.required).toBe(false)
+  })
+
+  it("validates, packs once, publishes that tarball and records the candidate", () => {
+    const text = runs("release.yml")
+    expect(text).toContain("plan-candidate")
+    expect(text).toContain("apply-version")
+    expect(text).toContain("npm pack")
+    expect(text).toContain("verify:pack")
+    expect(text).toContain("publish-candidate")
+    expect(text).toContain("git push origin")
+    expect(text).toContain("gh release create")
+    expect(text).toContain("--prerelease")
+  })
+
+  it("shares one serialized release lock and least-privilege OIDC permissions", () => {
+    const release = workflow("release.yml")
+    const promote = workflow("promote.yml")
+    expect(release.concurrency).toEqual({ group: "npm-release", "cancel-in-progress": false })
+    expect(promote.concurrency).toEqual({ group: "npm-release", "cancel-in-progress": false })
+    expect(release.permissions).toEqual({ contents: "write", "id-token": "write" })
+    expect(promote.permissions).toEqual({ contents: "write", "id-token": "write" })
+  })
+})
+
+describe("promotion workflow", () => {
+  it("requires an exact version and trusted main", () => {
+    const promote = workflow("promote.yml")
+    expect(promote.on.workflow_dispatch.inputs.version.required).toBe(true)
+    expect(promote.on.push).toBeUndefined()
+    expect(promote.jobs.promote.if).toBe("github.ref == 'refs/heads/main'")
+  })
+
+  it("validates the published candidate, moves only latest and verifies registry tags", () => {
+    const text = runs("promote.yml")
+    expect(text).toContain("merge-base --is-ancestor")
+    expect(text).toContain("promote-check")
+    expect(text).toContain("npm dist-tag add")
+    expect(text).toContain("--prerelease=false")
+    expect(text).toContain("verify-promotion")
+    expect(text).not.toContain("npm publish")
+    expect(text).not.toContain("git push")
+  })
+})

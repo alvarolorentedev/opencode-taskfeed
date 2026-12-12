@@ -6,6 +6,7 @@ import {
   decidePublication,
   isBookkeepingCommit,
   nextCandidateVersion,
+  npmSupportsDistTags,
   parseReleaseNotes,
   promotionDecision,
   registryState,
@@ -51,17 +52,27 @@ describe("candidate version allocation", () => {
     expect(bumpVersion("2.3.0-beta.1", "patch")).toBe("2.3.0")
   })
 
-  it("allocates the next patch above every published version so merges cannot move next backwards", () => {
-    expect(nextCandidateVersion("2.2.0", [])).toBe("2.2.1")
+  it("preserves a committed version bump and otherwise moves above every tagged or published version", () => {
+    expect(nextCandidateVersion("2.2.1", ["2.2.0"])).toBe("2.2.1")
+    expect(nextCandidateVersion("3.0.0", ["2.2.2"])).toBe("3.0.0")
+    expect(nextCandidateVersion("2.2.0", ["2.2.0"])).toBe("2.2.1")
     expect(nextCandidateVersion("2.2.0", ["2.2.1", "2.2.2"])).toBe("2.2.3")
     expect(nextCandidateVersion("2.2.0", ["2.2.1", "3.0.0"])).toBe("3.0.1")
     expect(nextCandidateVersion("2.2.0", ["2.2.1", "2.2.2"], "minor")).toBe("2.3.0")
-    expect(nextCandidateVersion("2.2.0-beta.1", [])).toBe("2.2.0")
   })
 
   it("treats marked bookkeeping commits as non-publishing", () => {
     expect(isBookkeepingCommit("chore(release): v2.2.1 [skip release]")).toBe(true)
     expect(isBookkeepingCommit("docs: update the release guide")).toBe(false)
+  })
+
+  it("requires an npm version that can perform OIDC dist-tag operations", () => {
+    expect(npmSupportsDistTags("11.20.0")).toBe(false)
+    expect(npmSupportsDistTags("11.21.0")).toBe(true)
+    expect(npmSupportsDistTags("12.1.0")).toBe(false)
+    expect(npmSupportsDistTags("12.2.0")).toBe(true)
+    expect(npmSupportsDistTags("13.0.0")).toBe(true)
+    expect(npmSupportsDistTags("not-a-version")).toBe(false)
   })
 })
 

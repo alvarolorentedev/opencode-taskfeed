@@ -21,3 +21,36 @@ RUN_REAL_GITHUB=1 TASKFEED_TEST_REPOSITORY=owner/disposable-repo \
 ```
 
 The live suite uses temporary refs, issue and PR artifacts, and branch protection scoped to the temporary base. Set `TASKFEED_GITHUB_REVIEW_TOKEN` to enable the positive protected-merge scenario with a separately authenticated reviewer that has write access to the playground. Keep release tags and deployment out of development runs.
+
+## Release candidates and promotion
+
+Releases are owned by GitHub Actions. Taskfeed only delivers the merge; it has no release logic.
+
+- `.github/workflows/release.yml` runs on package-affecting pushes to `main`. It validates, packs once, verifies that exact tarball, publishes it to npm with `--tag next --provenance --access public`, then creates an immutable `v<version>` tag and a GitHub prerelease. `latest` is checked before and after and must not move.
+- `.github/workflows/promote.yml` is dispatched from trusted `main` with an exact version. It verifies the published tarball, the tag source on `main`, and the integrity recorded in the tag, then runs `npm dist-tag add @alvarolorentedev/opencode-taskfeed@VERSION latest` without rebuilding. It leaves `next` unchanged and marks the matching GitHub release stable.
+- Both workflows share the `npm-release` concurrency group and never move tags, force-push, or write to a branch.
+
+Ordinary SemVer candidates are published to `next`; there is no local `latest` publication path. `publishConfig.tag` is `next`, so an accidental `npm publish` still cannot move `latest`. Dogfood candidate builds and normal SemVer ranges can resolve them:
+
+```sh
+npm install @alvarolorentedev/opencode-taskfeed@next
+```
+
+For reproducible installs, pin the exact tested version. Promotion never rolls back; a downgrade needs separate explicit authorization.
+
+### Version allocation and recovery
+
+The candidate workflow takes the highest tagged or published version, plus `package.json`, and increments it. The default is a patch bump. Dispatching with `bump: minor` or `bump: major` selects that component, and a committed `package.json`/`src/version.ts` bump is preserved. An exact `version` input allows safe recovery; it must be unpublished or already published from the same SHA. A `source_sha` input publishes an existing `main` commit instead of the newest one.
+
+Reruns are idempotent: an already-published version from the same commit is reused, its tag and release metadata are completed, and a version from another commit fails closed. Retaining the newest main commit means queued merges publish the latest validated source, not an older one.
+
+### External setup
+
+The repository uses npm trusted publishing, never long-lived tokens. Configure two trusted publishers for the package:
+
+1. `release.yml` with environment `npm`, for the normal publish and provenance.
+2. `promote.yml` with environment `npm` and **Allow npm dist-tag** enabled, for promotion only.
+
+The `npm` environment can require maintainer approval in repository settings. Publishing runners are GitHub-hosted, with `contents: write` and `id-token: write` only. Use Node 24 with npm 11.21+ (11.x) or 12.2+ (12.x), which support OIDC dist-tag operations; the workflows install the latest npm before publishing.
+
+See https://docs.npmjs.com/trusted-publishers/ for the current trusted-publisher fields.

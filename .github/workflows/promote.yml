@@ -1,0 +1,103 @@
+name: Promote candidate
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Exact tested version to move to npm @latest
+        type: string
+        required: true
+
+permissions:
+  contents: write
+  id-token: write
+
+concurrency:
+  group: npm-release
+  cancel-in-progress: false
+
+jobs:
+  promote:
+    runs-on: ubuntu-latest
+    if: github.ref == 'refs/heads/main'
+    environment: npm
+    env:
+      PACKAGE: "@alvarolorentedev/opencode-taskfeed"
+      VERSION: ${{ inputs.version }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.4
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+          package-manager-cache: false
+
+      - name: Ensure npm supports OIDC dist-tag operations
+        run: |
+          npm install -g npm@latest
+          node --version
+          npm --version
+
+      - name: Require the release tag on main
+        run: |
+          set -euo pipefail
+          git fetch origin main --tags
+          TAG="v$VERSION"
+          git rev-parse -q --verify "refs/tags/$TAG"
+          git merge-base --is-ancestor "$(git rev-list -n 1 "$TAG")" origin/main
+
+      # No NODE_AUTH_TOKEN. npm exchanges the GitHub OIDC token using the
+      # package's separate trusted publisher with "Allow npm dist-tag" enabled.
+      - name: Validate the exact tested candidate
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TAG="v$VERSION"
+          BODY="$(gh release view "$TAG" --json body --jq .body)"
+          OUTPUT="$(RELEASE_BODY="$BODY" bun run scripts/release.ts promote-check "$VERSION")"
+          echo "$OUTPUT"
+          echo "decision=$(printf '%s' "$OUTPUT" | sed -n 's/^decision=//p')" >> "$GITHUB_OUTPUT"
+          echo "next=$(printf '%s' "$OUTPUT" | sed -n 's/^next=//p')" >> "$GITHUB_OUTPUT"
+
+      - name: Move latest
+        if: steps.check.outputs.decision == 'promote'
+        run: npm dist-tag add "$PACKAGE@$VERSION" latest
+
+      - name: Mark the GitHub release stable
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TAG="v$VERSION"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release edit "$TAG" --prerelease=false
+          else
+            NOTES="docs/releases/$TAG.md"
+            if [ -f "$NOTES" ]; then
+              gh release create "$TAG" --verify-tag --title "$TAG" --notes-file "$NOTES"
+            else
+              gh release create "$TAG" --verify-tag --title "$TAG" --generate-notes
+            fi
+          fi
+
+      - name: Verify registry tags
+        run: bun run scripts/release.ts verify-promotion "$VERSION" "${{ steps.check.outputs.next }}"
+
+      - name: Promotion summary
+        run: |
+          set -euo pipefail
+          {
+            echo "### npm @latest promotion"
+            echo "- Version: \`$VERSION\`"
+            echo "- next was left unchanged"
+          } >> "$GITHUB_STEP_SUMMARY"
