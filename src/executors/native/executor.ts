@@ -33,6 +33,7 @@ export class NativeExecutor implements Executor {
     prompt: string
     attempt: number
     requestID: string
+    kind?: "primary" | "conflict"
     saveHandle?: (handle: ExecutionHandle) => void
     verifyAdmission?: () => Promise<void>
   }): Promise<ExecutionHandle> {
@@ -65,7 +66,7 @@ export class NativeExecutor implements Executor {
         text: input.prompt,
         jobID: input.jobID,
         attempt: input.attempt,
-        kind: "primary",
+        kind: input.kind ?? "primary",
         requestID: input.requestID,
       })
       return { ...handle, promptMessageID: admitted.messageID }
@@ -267,7 +268,9 @@ export class NativeExecutor implements Executor {
     if (!admitted || metadata === null || typeof metadata !== "object" ||
         (metadata as Record<string, unknown>).jobID !== input.jobID ||
         (metadata as Record<string, unknown>).attempt !== input.attempt ||
-        !["primary", "rework"].includes(String((metadata as Record<string, unknown>).kind))) {
+        (input.objective === "conflict"
+          ? (metadata as Record<string, unknown>).kind !== "conflict"
+          : !["primary", "rework"].includes(String((metadata as Record<string, unknown>).kind)))) {
       return { kind: "unknown", message: "The exact admitted request was not found in the matching native session" }
     }
     return { kind: "found", handle: { sessionID: session.id, promptMessageID: admitted.id } }

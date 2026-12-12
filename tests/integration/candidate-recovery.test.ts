@@ -89,6 +89,8 @@ describe("candidate recovery in a real worktree", () => {
           return { number: 1, url: "https://example.test/pull/1", sha, branch, base: "main" }
         },
         feedback: async () => undefined, authorizeFeedback: async () => false,
+        completion: async () => undefined, authorizeCompletion: async () => false,
+        merge: async () => ({ kind: "rejected", message: "not used" }),
       },
     })
 

@@ -25,9 +25,9 @@ publication:
 
 Choose an existing primary OpenCode agent. Set `execution.type: workflow` and name an existing Flowgraph workflow to use that provider. Configure GitHub credentials in the OpenCode server environment or its Git credential helper. Apply `agent-ready` from an authorized account to enqueue an open issue.
 
-Set `publication.enabled: true` to push committed changes and open a PR after execution. List authorized reviewers under `delivery.reviewers`; an authorized **Request changes** review on the current PR head starts another execution. GitHub and external reviewers own approval, checks, and merging. OpenCode owns execution permissions. Worktrees isolate Git checkouts, not the operating system.
+Set `publication.enabled: true` to push committed changes and open a PR after execution. List authorized reviewers under `delivery.reviewers`. They can request rework with a `CHANGES_REQUESTED` review or a `/taskfeed rework` PR comment bound to the reviewed SHA. They authorize delivery with `/taskfeed complete` and the reviewed SHA; Taskfeed asks GitHub to merge that exact head, and GitHub enforces repository rules. A confirmed merge conflict uses a dedicated OpenCode agent and returns the PR to Review for fresh authorization. OpenCode owns execution permissions. Worktrees isolate Git checkouts, not the operating system.
 
-Open Taskfeed from the OpenCode command palette or use `/taskfeed` in the TUI. A session opens its current project. **All projects** opens the aggregate dashboard where the host supports discovery. Issue comments support `/taskfeed cancel` and `/taskfeed retry` for authorized enqueue accounts.
+Open Taskfeed from the OpenCode command palette or use `/taskfeed` in the TUI. A session opens its current project. **All projects** opens the aggregate dashboard where the host supports discovery. Issue commands remain available to authorized enqueue accounts; associated PR commands use `delivery.reviewers`.
 
 - [Configuration](docs/configuration.md)
 - [User guide](docs/user-guide.md)

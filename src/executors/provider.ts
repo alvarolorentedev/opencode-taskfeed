@@ -1,5 +1,5 @@
 import { AdmissionRejected, type ExecutionProvider, type ExecutionStatus } from "../core/scheduler.js"
-import type { Job } from "../core/job.js"
+import { executionSelection, type Job } from "../core/job.js"
 import { ExecutionAdmissionError, PreAdmissionError, type Executor } from "../core/ports.js"
 import { stableHash } from "../util/ids.js"
 import type { NativeExecutor } from "./native/executor.js"
@@ -17,16 +17,16 @@ export class Provider implements ExecutionProvider {
     const { issue } = job
     const task = { number: issue.number, title: issue.title }
     const input = {
-      jobID: job.id, task, workspace: job.workspace!, execution: { type: this.executor.mode, name: job.selection.name },
+      jobID: job.id, task, workspace: job.workspace!, execution: { type: this.executor.mode, name: executionSelection(job).name },
       prompt: job.request!.prompt, attempt: job.attempt, requestID: job.request!.id, verifyAdmission: verify,
     }
     try {
-      if (this.native && job.feedback && job.previous?.sessionID) {
+      if (this.native && !job.conflict && job.feedback && job.previous?.operation !== "conflict" && job.previous?.sessionID) {
         const sessionID = job.previous.sessionID
         saveHandle({ sessionID, promptMessageID: input.requestID })
         return await this.native.continue({ ...input, sessionID })
       }
-      if (this.native) return await this.native.start({ ...input, saveHandle })
+      if (this.native) return await this.native.start({ ...input, kind: job.conflict ? "conflict" : "primary", saveHandle })
       return await this.location!.run(job, () => this.executor.start(input))
     } catch (error) {
       if (error instanceof PreAdmissionError) throw new AdmissionRejected(error.message, error.transient)
@@ -36,8 +36,9 @@ export class Provider implements ExecutionProvider {
   }
 
   private inspection(job: Job) {
+    const { operation: _operation, ...handle } = job.handle ?? {}
     return { jobID: job.id, workspaceDirectory: job.workspace?.directory,
-      attempt: job.attempt, ...job.handle }
+      attempt: job.attempt, ...handle }
   }
 
   async observe(job: Job): Promise<ExecutionStatus> {
@@ -45,6 +46,7 @@ export class Provider implements ExecutionProvider {
     if (!handle?.sessionID && !handle?.runID) {
       const recovered = await this.executor.recover({
         jobID: job.id, requestID: job.request!.id, attempt: job.attempt, workspace: job.workspace!,
+        objective: job.conflict ? "conflict" : undefined,
       })
       if (recovered.kind === "not_admitted") return recovered
       if (recovered.kind === "unknown") return { kind: "unknown", message: recovered.message }

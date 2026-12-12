@@ -8,13 +8,15 @@ export class GitHubError extends Error {
   readonly retryable: boolean
   readonly code: "auth" | "rate_limit" | "not_found" | "forbidden" | "network" | "unknown"
   readonly retryAt?: number
+  readonly status?: number
 
-  constructor(message: string, code: GitHubError["code"], retryable = false, retryAt?: number) {
+  constructor(message: string, code: GitHubError["code"], retryable = false, retryAt?: number, status?: number) {
     super(redact(message))
     this.name = "GitHubError"
     this.code = code
     this.retryable = retryable
     this.retryAt = retryAt
+    this.status = status
   }
 }
 
@@ -238,7 +240,7 @@ export class GitHubClient {
       retryAt,
     })
     if (error.retryAt === retryAt) return error
-    return new GitHubError(error.message, error.code, error.retryable, Math.max(retryAt, error.retryAt ?? 0))
+    return new GitHubError(error.message, error.code, error.retryable, Math.max(retryAt, error.retryAt ?? 0), error.status)
   }
 }
 
@@ -269,20 +271,20 @@ function classify(error: unknown, headers: RateLimitHeaders = {}, status?: numbe
     (headers.retryAfterMs !== undefined && !permissionFailure) ||
     (headers.remaining === 0 && !permissionFailure)
   ) {
-    return new GitHubError(`GitHub request was rate limited: ${message}`, "rate_limit", true)
+    return new GitHubError(`GitHub request was rate limited: ${message}`, "rate_limit", true, undefined, status)
   }
   if (status === 401 || /auth|login|credential|token/iu.test(detail)) {
-    return new GitHubError(`GitHub authentication failed: ${message}`, "auth", false)
+    return new GitHubError(`GitHub authentication failed: ${message}`, "auth", false, undefined, status)
   }
   if (status === 403 || /forbidden|403/iu.test(detail)) {
-    return new GitHubError(message, "forbidden", false)
+    return new GitHubError(message, "forbidden", false, undefined, status)
   }
-  if (status === 404 || /not found|404/iu.test(detail)) return new GitHubError(message, "not_found", false)
+  if (status === 404 || /not found|404/iu.test(detail)) return new GitHubError(message, "not_found", false, undefined, status)
   if (status === 408 || (status !== undefined && status >= 500 && status <= 504) ||
       /timed out|network|socket|ECONN|ENOTFOUND|abort/iu.test(detail)) {
-    return new GitHubError(message, "network", true)
+    return new GitHubError(message, "network", true, undefined, status)
   }
-  return new GitHubError(message, "unknown", status === undefined)
+  return new GitHubError(message, "unknown", status === undefined, undefined, status)
 }
 
 function parseRateLimitHeaders(headers: Record<string, string>): RateLimitHeaders {

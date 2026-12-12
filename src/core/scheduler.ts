@@ -1,23 +1,21 @@
-import { change, createJob, type Artifact, type Feedback, type Intake, type Job } from "./job.js"
-import { PreAdmissionError } from "./ports.js"
-
-export class ActionError extends Error {
-  constructor(message: string, readonly retryable = false, readonly retryAt?: number) { super(message) }
-}
-
+import { change, createJob, executionSelection, type Artifact, type Intake, type Job } from "./job.js"
+import { ActionError, PreAdmissionError } from "./ports.js"
+import type { Delivery, MergeResult } from "./ports.js"
+import { conflictPrompt, reviewJob, type PullObservation } from "./review.js"
+export { ActionError } from "./ports.js"
+export type { Delivery, MergeResult }
 export type ExecutionStatus =
   | { kind: "unknown" | "active" | "waiting"; message?: string; handle?: Job["handle"]; deadlinePassed?: boolean }
   | { kind: "not_admitted" }
   | { kind: "success"; summary?: string; handle?: Job["handle"] }
   | { kind: "failure" | "cancelled"; message?: string; retryable?: boolean }
-
-type Pull = { kind: "open" | "closed" } | { kind: "changed"; terminal?: boolean } | { kind: "merged"; sha?: string }
 export interface Observation {
   ready: readonly Intake[]
   issues: ReadonlyMap<string, "open" | "closed">
-  pulls: ReadonlyMap<string, Pull>
+  pulls: ReadonlyMap<string, PullObservation>
   waiting: ReadonlyMap<string, string>
   controls: readonly { jobID: string; action: "cancel" | "retry"; id: string }[]
+  rejections?: readonly { jobID: string; id: string; message: string }[]
 }
 
 export interface TaskSource {
@@ -29,6 +27,9 @@ export interface TaskSource {
 
 export interface WorkspacePort {
   prepare(job: Job, savePlan: (plan: NonNullable<Job["plan"]>) => void): Promise<NonNullable<Job["workspace"]>>
+  prepareConflict?(job: Job, saveTarget: (targetSHA: string) => void): Promise<void>
+  validateConflict?(job: Job, candidate: string): Promise<void>
+  canReplaceConflict?(job: Job): Promise<boolean>
   candidate(job: Job): Promise<{ sha: string; unchanged: boolean; dirty: boolean }>
 }
 
@@ -37,12 +38,6 @@ export interface ExecutionProvider {
   admit(job: Job, verify: () => Promise<void>, saveHandle: (handle: NonNullable<Job["handle"]>) => void): Promise<NonNullable<Job["handle"]>>
   observe(job: Job): Promise<ExecutionStatus>
   cancel(job: Job, verify: () => Promise<void>): Promise<void>
-}
-
-export interface Delivery {
-  publish(job: Job, verify: () => Promise<void>): Promise<Artifact>
-  feedback(job: Job): Promise<Feedback | undefined>
-  authorizeFeedback(job: Job): Promise<boolean>
 }
 
 export interface SchedulerStore {
@@ -60,6 +55,7 @@ export interface SchedulePolicy {
   concurrency: number
   publication: boolean
   selection: Job["selection"]
+  conflictAgent?: string
   attempts: number
   pollMs: number
 }
@@ -116,6 +112,14 @@ export class Scheduler {
     try {
       const observed = await source.observe(jobs, policy.enabled)
       this.observation = observed
+      for (const rejection of observed.rejections ?? []) {
+        const job = store.get(rejection.jobID)
+        if (job?.phase !== "review") continue
+        const health = job.health?.kind === "blocked"
+          ? { ...job.health, message: `${job.health.message.split("\nRejected command: ")[0]}\nRejected command: ${rejection.message}` }
+          : { kind: "waiting" as const, code: "command_rejected", message: rejection.message }
+        if (job.health?.message !== health.message) this.save(job, { health })
+      }
       for (const control of observed.controls) {
         const job = store.get(control.jobID)
         if (job && !job.controls.includes(control.id)) this.control(job, control.action, control.id)
@@ -210,20 +214,28 @@ export class Scheduler {
       this.wait(job, "blocked", "pull_request_changed", "The associated pull request no longer matches its recorded branch and base")
       return
     }
+    if (job.artifact && pull?.kind === "open" && pull.sha && pull.sha !== job.artifact.sha) {
+      this.save(job, { pendingDelivery: undefined, completionAfter: this.options.clock(),
+        health: { kind: "blocked", code: "pull_head_changed", message: `The associated PR now points to ${pull.sha}, while Taskfeed last published ${job.artifact.sha}. Review and publish the current revision, then post a fresh /taskfeed complete command.` }, retry: undefined })
+      return
+    }
+    if (job.cancellation && job.pendingDelivery && job.pendingDelivery.status !== "ready" && pull?.kind === "open") {
+      this.wait(job, "waiting", "delivery_cancel_observing", "Cancellation stopped further merge requests. Taskfeed is observing the PR because an earlier merge request may already have succeeded.")
+      return
+    }
     if (job.cancellation || (!job.artifact && closed) || (job.artifact && pull?.kind === "closed")) {
       this.save(job, { phase: "done", outcome: job.cancellation ? "cancelled" : "closed", health: undefined, retry: undefined })
       return
     }
     try {
       if (job.phase === "review") {
-        if (!this.options.policy().enabled || !fresh) return
-        const feedback = await delivery.feedback(job)
-        if (feedback && !job.reviews.includes(feedback.id)) {
-          this.save(job, {
-            phase: "queued", feedback, previous: job.handle, handle: undefined, request: undefined,
-            candidate: undefined, health: undefined, retry: undefined,
-          })
-        }
+        if (!fresh) return
+        await reviewJob(job, pull, {
+          delivery, workspace, policy: this.options.policy,
+          clock: this.options.clock, report: this.options.report, due: (current) => this.due(current),
+          save: (current, patch) => this.save(current, patch), wait: (current, kind, code, message) => this.wait(current, kind, code, message),
+          assertCurrent: (current) => store.assertCurrent(current),
+        })
         return
       }
       if (!this.due(job)) return
@@ -249,12 +261,23 @@ export class Scheduler {
           this.wait(job, "waiting", "uncommitted_work", "Execution completed, but the assigned worktree has uncommitted changes and no committed candidate to publish.")
           return
         }
+        if (job.conflict) {
+          if (!workspace.validateConflict) throw new ActionError("Conflict resolution validation is unavailable for this workspace")
+          try { await workspace.validateConflict(job, candidate.sha) }
+          catch (error) {
+            this.save(job, { phase: "review", candidate: undefined, request: undefined,
+              health: { kind: "blocked", code: "conflict_failed",
+                message: `Conflict resolution was not safe to publish: ${this.options.report(error)} Preserve the worktree and retry or inspect it before replacing the conflict operation.` }, retry: undefined })
+            return
+          }
+        }
         if (candidate.unchanged && !job.artifact) {
           this.save(job, { phase: "done", outcome: "no_change", candidate: undefined, health: undefined, retry: undefined })
           return
         }
-        if (candidate.unchanged && job.artifact) {
-          this.save(job, { phase: "review", candidate: job.artifact.sha, health: undefined, retry: undefined })
+        if (candidate.unchanged && job.artifact && !job.conflict) {
+          this.save(job, { phase: "review", candidate: job.artifact.sha, feedback: undefined,
+            completionAfter: this.options.clock(), health: undefined, retry: undefined })
           return
         }
         job = this.save(job, { candidate: job.candidate ?? candidate.sha, summary: this.summary(job.summary, note),
@@ -264,7 +287,9 @@ export class Scheduler {
           store.assertCurrent(current)
           if (!this.options.policy().publication) throw new ActionError("Publication is disabled in current configuration")
         })
-        this.save(current, { phase: "review", artifact, health: note ? { kind: "waiting", code: "uncommitted_work", message: note } : undefined, retry: undefined })
+        this.save(current, { phase: "review", artifact, feedback: undefined,
+          ...(current.conflict ? { conflict: undefined } : {}),
+          completionAfter: this.options.clock(), health: note ? { kind: "waiting", code: "uncommitted_work", message: note } : undefined, retry: undefined })
       } else if (job.phase === "queued" && (job.artifact || this.observation?.issues.get(job.issue.key) === "open") && this.options.policy().enabled) {
         const waiting = this.observation?.waiting.get(job.issue.key)
         if (waiting) { this.wait(job, "waiting", "dependency", waiting); return }
@@ -275,8 +300,15 @@ export class Scheduler {
           })
           current = this.save(current, { workspace: prepared }) ?? this.lost()
         }
-        const provider = this.options.execution(current.selection)
-        const prompt = await source.requirements(current)
+        const selected = executionSelection(current)
+        if (current.conflict) {
+          if (!workspace.prepareConflict) throw new ActionError("Conflict resolution is unavailable for this workspace")
+          await workspace.prepareConflict(current, (targetSHA) => {
+            current = this.save(current, { conflict: { ...current.conflict!, targetSHA } }) ?? this.lost()
+          })
+        }
+        const provider = this.options.execution(selected)
+        const prompt = current.conflict ? conflictPrompt(current) : await source.requirements(current)
         const attempt = current.attempt + 1
         const requestID = provider.requestID({ ...current, attempt })
         const reserved = this.save(current, {
@@ -303,7 +335,7 @@ export class Scheduler {
     let feedbackRejected = false
     let schedulingPaused = false
     try {
-      const provider = this.options.execution(job.selection)
+      const provider = this.options.execution(executionSelection(job))
       if (!job.request?.dispatched) {
         if (job.cancellation) {
           const merged = this.observation?.pulls.get(job.id)
@@ -341,9 +373,9 @@ export class Scheduler {
           store.assertCurrent(job)
         }
         const handle = await provider.admit(job, verifyAdmission, (handle) => {
-          job = this.save(job, { handle }) ?? this.lost()
+          job = this.save(job, { handle: this.executionHandle(handle, job) }) ?? this.lost()
         })
-        this.save(job, { handle })
+        this.save(job, { handle: this.executionHandle(handle, job) })
         return
       }
       if (job.cancellation && (!job.retry || job.retry.due <= this.options.clock())) {
@@ -354,7 +386,7 @@ export class Scheduler {
       if (status.kind === "unknown" || status.kind === "active" || status.kind === "waiting") {
         const kind = status.kind === "unknown" ? "unknown" : "waiting"
         if (status.handle && JSON.stringify(status.handle) !== JSON.stringify(job.handle)) {
-          job = this.save(job, { handle: status.handle }) ?? this.lost()
+          job = this.save(job, { handle: this.executionHandle(status.handle, job) }) ?? this.lost()
         }
         if (status.deadlinePassed && !job.cancellation) {
           this.save(job, { cancellation: true, health: { kind: "waiting", code: "deadline", message: status.message ?? "Execution deadline reached" } })
@@ -375,15 +407,30 @@ export class Scheduler {
       } else if (status.kind === "not_admitted" || status.kind === "failure") {
         this.executionFailed(job, new ActionError(status.kind === "failure" ? status.message ?? "Execution failed" : "Execution was not admitted", status.kind === "not_admitted" || status.retryable))
       } else if (status.kind === "success") {
-        const base = { summary: status.summary, handle: status.handle ?? job.handle, health: undefined, retry: undefined }
+        if (job.conflict) {
+          try {
+            if (!workspace.validateConflict) throw new ActionError("Conflict resolution validation is unavailable for this workspace")
+            const candidate = await workspace.candidate(job)
+            await workspace.validateConflict(job, candidate.sha)
+          } catch (error) {
+            this.executionFailed(job, new ActionError(`Conflict resolution did not produce a publishable merge commit: ${this.options.report(error)}`, true))
+            return
+          }
+        }
+        const base = { summary: status.summary, handle: status.handle ? this.executionHandle(status.handle, job) : job.handle, health: undefined, retry: undefined }
         this.save(job, job.publication
           ? { ...base, phase: "publishing" }
           : { ...base, phase: "done", outcome: "local" })
       }
     } catch (error) {
       if (error instanceof AdmissionRejected && feedbackRejected && job.feedback) {
-        this.save(job, { phase: "review", feedback: undefined, reviews: [...job.reviews, job.feedback.id], request: undefined,
-          handle: undefined, health: undefined, retry: undefined })
+        const commandRejected = job.feedback.source === "comment"
+        this.save(job, { phase: "review", feedback: undefined,
+          reviews: job.reviews.includes(job.feedback.id) ? job.reviews : [...job.reviews, job.feedback.id], request: undefined,
+          handle: undefined,
+          health: commandRejected ? { kind: "waiting", code: "command_rejected",
+            message: "The rework comment changed, was deleted, or no longer authorizes the current PR head. Post a new /taskfeed rework command with the current commit and instructions." } : undefined,
+          retry: undefined })
       } else if (error instanceof AdmissionRejected && schedulingPaused && !job.request?.dispatched) {
         if (job.cancellation) this.save(job, { phase: "done", outcome: "cancelled", request: undefined, handle: undefined })
         else this.save(job, { phase: "queued", request: undefined, handle: undefined, health: undefined, retry: undefined })
@@ -397,12 +444,17 @@ export class Scheduler {
     const exhausted = !error.retryable || failures >= this.options.policy().attempts
     if (exhausted && job.artifact) {
       this.save(job, { phase: "review", request: undefined, handle: undefined,
-        health: { kind: "blocked", code: "execution_failed", message: error.message }, retry: undefined })
+        health: { kind: "blocked", code: job.conflict ? "conflict_failed" : "execution_failed",
+          message: job.conflict ? `${error.message} Conflict work remains in the assigned worktree. Retry conflict resolution or inspect the worktree before replacing it with ordinary rework.` : error.message }, retry: undefined })
     } else if (exhausted && !job.artifact) {
       this.save(job, { phase: "done", outcome: "failed", health: { kind: "blocked", code: "execution_failed", message: error.message }, retry: undefined })
     } else {
       this.failure(job, error, { phase: "queued", request: undefined, handle: undefined })
     }
+  }
+
+  private executionHandle(handle: NonNullable<Job["handle"]>, job: Job): Job["handle"] {
+    return job.conflict ? { ...handle, operation: "conflict" } : handle
   }
 
   private wait(job: Job, kind: "waiting" | "blocked" | "unknown", code: string, message: string) {
@@ -421,6 +473,17 @@ export class Scheduler {
     if (action === "retry" && job.phase === "review" && job.feedback && job.health?.code === "execution_failed" && !job.cancellation) {
       return Boolean(this.save(job, { phase: "queued", request: undefined, handle: undefined,
         health: undefined, retry: undefined, controls }))
+    }
+    if (action === "retry" && job.phase === "review" && job.pendingDelivery && job.health?.kind === "blocked" && !job.cancellation) {
+      return Boolean(this.save(job, { controls, health: undefined, retry: undefined }))
+    }
+    if (action === "retry" && job.phase === "review" && job.conflict && job.health?.kind === "blocked" && !job.cancellation) {
+      return Boolean(this.save(job, { controls, health: undefined, retry: undefined }))
+    }
+    if (action === "retry" && job.phase === "review" && !job.pendingDelivery &&
+        ["merge_rejected", "completion_stale", "pull_head_changed", "completion_rejected"].includes(job.health?.code ?? "")) {
+      if (receipt) this.save(job, { controls })
+      return false
     }
     if (action === "retry" && job.phase !== "done" && job.phase !== "executing" && !job.cancellation) {
       return Boolean(this.save(job, { controls, health: undefined, retry: undefined }))

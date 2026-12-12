@@ -7,10 +7,10 @@ Taskfeed owns issue admission, scheduling, capacity, worktree allocation, public
 | Queued | Admit an authorized issue, wait for dependencies and capacity, prepare its worktree and execution request. |
 | Executing | Observe the exact provider request until success, failure, cancellation, or uncertainty is confirmed. |
 | Publishing | Read the assigned worktree's committed HEAD, push that exact SHA, then find or create its GitHub PR. |
-| Review | Observe the associated PR. An authorized changes-requested review for its current head queues another execution. |
+| Review | Receive authorized rework or completion commands for the associated PR. Coordinate rework, request the authorized exact-SHA merge, and observe GitHub's result. |
 | Done | Retain the completed job and its operational history. |
 
-One SQLite job model, scheduler, reconciler, and bounded automatic retry policy coordinate the five phases. A job keeps its provider, agent or workflow name, worktree, request identity, provider handle, result, candidate SHA, PR reference, and review receipts. It does not store a Taskfeed execution-policy snapshot or merge intent.
+One SQLite job model, scheduler, reconciler, and bounded automatic retry policy coordinate the five phases. A job keeps its original provider selection, worktree, request identity, provider handle, candidate SHA, PR reference, and historical review and completion receipts. Optional pending delivery and conflict intent fields recover those operations in the same Review phase; they do not create another state machine or worker. Existing v4 records load without those optional fields.
 
 ## Execution and worktrees
 
@@ -30,13 +30,17 @@ GitHub push protection, repository policies, security scanning, CI, and external
 
 ## Review and merge
 
-Taskfeed associates review feedback with the recorded PR and exact current head SHA. It deduplicates review IDs and makes one fresh reviewer authorization check at the execution boundary. There is no feedback-iteration cap; explicit review requests are separate from bounded automatic execution retries.
+Taskfeed accepts native `CHANGES_REQUESTED` reviews and `/taskfeed rework` comments as equivalent rework inputs. PR comments must name the exact published head SHA and include nonempty corrections. Only `delivery.reviewers` can request these operations; their identity can also be the PR author. At execution admission Taskfeed rereads the comment by ID and verifies its PR, author, command, SHA, and instructions. Consumed feedback receipts suppress duplicate automatic admission, while `/taskfeed retry` can explicitly retry the same failed operation. New rework commands replace failed feedback and receive a fresh retry budget. An unresolved failed rework blocks delivery authorization.
 
-GitHub or an external engineering supervisor merges the PR. Taskfeed does not evaluate approvals for merging, inspect branch rules, or issue merge requests. It observes when its associated PR is merged or closed.
+An authorized `/taskfeed complete` PR comment names the full reviewed commit SHA. Taskfeed persists that receipt and a pending delivery intent before requesting GitHub's synchronous merge endpoint with that exact SHA. It never substitutes the current PR head. GitHub enforces approvals, checks, permissions, repository rules, and supported merge methods; Taskfeed does not inspect or predict them. Success is completed only after observing the associated PR as merged. Definite rejection remains in Review and requires fresh authorization. Uncertain responses retain the pending intent, poll the ordinary PR observation, and use the existing bounded retry and backoff. Rework and conflict execution do not run while that merge outcome is unresolved.
+
+The synchronous endpoint supports merge, squash, or rebase methods but does not support merge queues or stacked pull requests. Taskfeed requests a merge commit and reports GitHub's actual response; repositories that require a merge queue need an external queue-capable path. A generic 405 is not treated as a conflict. Only a 405 followed by a targeted PR read that reports the same open head and `mergeable: false` starts conflict resolution.
+
+For a confirmed conflict, Taskfeed pins the latest fetched target SHA in the existing job, then schedules a dedicated native OpenCode agent in the same worktree and PR. It does not run the configured development workflow or reuse its feedback prompt. Before publication Taskfeed verifies branch ownership, clean worktree, absence of unmerged files and `MERGE_HEAD`, and ancestry from both the published implementation and pinned target. A successful conflict publication returns to Review and requires a new `/taskfeed complete` command. Failed conflict work remains in the same worktree; ordinary rework can replace it only when the worktree is clean at the published commit with no in-progress merge.
 
 ## Restart and migration
 
-The SQLite database remains at `v4.sqlite`; existing jobs and worktrees are retained. The next open applies an in-place schema migration that strips obsolete policy and merge fields. A job already in `publishing` keeps its candidate, attempt, worktree, and completed execution handle; the migration clears the old publication blocker so the normal publication operation can resume it.
+The SQLite database remains at `v4.sqlite`; existing jobs and worktrees are retained. New optional JSON fields use the existing job record and require no new table or database reset. An uncertain merge response is reconciled by observing the associated PR; an accepted response is never resent until the PR observation establishes the result. A job already in `publishing` keeps its candidate, attempt, worktree, and completed execution handle.
 
 The project configuration schema remains version 4. Removed v4 keys are ignored during parsing and may be deleted from configuration files at any time. No issues, database, or committed work need to be recreated.
 

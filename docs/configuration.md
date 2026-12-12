@@ -12,6 +12,7 @@ source:
 execution:
   type: workflow
   name: development
+  conflict_agent: build
 
 scheduler:
   enabled: true
@@ -38,6 +39,7 @@ Optional settings for repository selection, source labels and cutoff, workspaces
 | `source.enqueue_users` | Required GitHub logins for ready-label and issue-command authorization. |
 | `source.ready_after` | Optional UTC timestamp. Ready events must be newer than this cutoff. |
 | `execution.type`, `execution.name` | Required. Choose `agent` or `workflow` and an existing OpenCode agent or Flowgraph workflow. |
+| `execution.conflict_agent` | Optional native OpenCode agent used only for confirmed PR merge conflicts. Defaults to `build`; it is not a Flowgraph workflow. If it is unavailable, the conflict execution reports a blocker and preserves the worktree for retry or inspection. |
 | `scheduler.enabled` | `false`. OpenCode controls can override this setting. |
 | `scheduler.poll_interval_seconds` | 60. Repository observation interval. |
 | `scheduler.concurrency` | 1. Per-project execution cap. |
@@ -47,12 +49,34 @@ Optional settings for repository selection, source labels and cutoff, workspaces
 | `limits.max_attempts` | 2. Bounded automatic retries for retryable execution or publication failures. Explicit review requests do not count against this limit. |
 | `limits.execution_timeout_seconds` | 14,400 for native runs. Flowgraph deadlines are provider-owned. |
 | `publication.enabled` | `false`. Enables publication for newly admitted work and gates pending publication. |
-| `delivery.reviewers` | Empty. GitHub logins authorized to request rework on the associated PR's current head. |
+| `delivery.reviewers` | Empty. GitHub logins authorized to request PR rework and delivery. A listed reviewer may use the PR conversation commands below, including as the PR author. |
+
+## Pull request commands
+
+PR commands must be posted as unedited comments by a `delivery.reviewers` account. The SHA must be the full current PR head commit.
+
+```text
+/taskfeed rework
+
+Reviewed commit: `FULL_COMMIT_SHA`
+
+## Required corrections
+
+Describe the changes to make.
+```
+
+```text
+/taskfeed complete
+
+Reviewed commit: `FULL_COMMIT_SHA`
+```
+
+`/taskfeed retry` and `/taskfeed cancel` also work on the associated PR. Existing issue-based commands remain available to `source.enqueue_users`. Ordinary comments and quoted or fenced command examples do not execute. A completion comment posted while rework is underway is stale when that work returns to Review; post a fresh completion command after reviewing the resulting commit.
 
 ## Migration from earlier v4 fields
 
-The v4 schema version stays unchanged. `limits.max_feedback_iterations`, `publication.protected_paths`, `publication.secret_exceptions`, and `delivery.mode` are removed. The current reader ignores these keys, so recently migrated v4 files continue to load; remove the keys from YAML when convenient. Automatic delivery remains an ecosystem capability owned by GitHub or the external engineering supervisor.
+The v4 schema version stays unchanged. `limits.max_feedback_iterations`, `publication.protected_paths`, `publication.secret_exceptions`, and `delivery.mode` are removed. The current reader ignores these keys, so recently migrated v4 files continue to load; remove the keys from YAML when convenient. Completion is authorized by the explicit PR comment, not a label.
 
-The existing `v4.sqlite` database migrates in place on startup. Taskfeed strips obsolete job policy, publication-intent, merge-intent, and feedback-iteration fields. A blocked job in `publishing` keeps its job ID, issue authorization, worktree, recorded candidate SHA, execution attempt and provider handle; the old health and retry blocker are cleared so normal publication reconciliation resumes it. Active execution requests and PR references are preserved. Do not delete the database or recreate issues.
+The existing `v4.sqlite` database remains in place. Optional completion receipts, pending delivery intent, and conflict execution intent are stored on the existing job record; older records without those fields continue to load, and no new table or database reset is required. Review receipts remain historical when a pending delivery intent is cleared. Do not delete the database or recreate issues.
 
 Set the server plugin option `globalConcurrency` to a consistent value for all projects that share a Taskfeed state directory. It defaults to 1. Project-local concurrency may be lower.

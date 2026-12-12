@@ -6,6 +6,7 @@ import { promisify } from "node:util"
 import { afterEach, describe, expect, it } from "vitest"
 import { NativeWorkspaceProvider, type NativeWorktreeApi } from "../../src/workspaces/native.js"
 import { WorkspacePreparationError } from "../../src/core/ports.js"
+import type { Job } from "../../src/core/job.js"
 import type { WorkspacePlan } from "../../src/core/types.js"
 import { CommandFailure, NodeCommandRunner, type CommandRunner, type CommandResult } from "../../src/util/process.js"
 import { MemoryLogger } from "../helpers/memory.js"
@@ -216,6 +217,40 @@ describe("native worktree isolation", () => {
     expect(second.baseSHA).not.toBe(first.baseSHA)
     expect(await git(second.directory, "rev-parse", "HEAD")).toBe(next)
     expect(await git(first.directory, "rev-parse", "HEAD")).toBe(latest)
+  })
+
+  it("pins the target commit and validates a publishable conflict resolution in the same worktree", async () => {
+    const { repo, prepare, provider } = await fixture()
+    const workspace = await prepare({ jobID: "job-conflict", issueNumber: 34, title: "Resolve a target conflict" })
+    await writeFile(path.join(workspace.directory, "README.md"), "implementation side\n")
+    await git(workspace.directory, "add", "README.md")
+    await git(workspace.directory, "commit", "-qm", "implementation")
+    const implementation = await git(workspace.directory, "rev-parse", "HEAD")
+
+    await writeFile(path.join(repo, "README.md"), "incoming side\n")
+    await git(repo, "add", "README.md")
+    await git(repo, "commit", "-qm", "target change")
+    await git(repo, "push", "-q", "origin", "main")
+
+    const job = {
+      workspace, artifact: { number: 34, url: "https://github.com/example/repo/pull/34", sha: implementation,
+        branch: workspace.branch, base: "main" },
+      plan: planFor(workspace), conflict: { completionID: "pr-comment:34", agent: "build" },
+    } as Job
+    let targetSHA = ""
+    await provider.prepareConflict(job, (sha) => { targetSHA = sha })
+    expect(targetSHA).toMatch(/^[0-9a-f]{40}$/u)
+    expect(targetSHA).not.toBe(implementation)
+    await expect(provider.canReplaceConflict(job)).resolves.toBe(true)
+    await expect(exec("git", ["merge", "--no-edit", targetSHA], { cwd: workspace.directory })).rejects.toBeDefined()
+    await expect(provider.validateConflict({ ...job, conflict: { ...job.conflict!, targetSHA } }, implementation)).rejects.toThrow(/clean|unmerged|unfinished/u)
+
+    await writeFile(path.join(workspace.directory, "README.md"), "implementation side\nincoming side\n")
+    await git(workspace.directory, "add", "README.md")
+    await git(workspace.directory, "commit", "-qm", "resolve target conflict")
+    const resolved = await git(workspace.directory, "rev-parse", "HEAD")
+    await expect(provider.validateConflict({ ...job, conflict: { ...job.conflict!, targetSHA } }, resolved)).resolves.toBeUndefined()
+    await expect(provider.canReplaceConflict({ ...job, conflict: { ...job.conflict!, targetSHA } })).resolves.toBe(false)
   })
 
   it("starts the next task from the commit that merged the previous task branch", async () => {

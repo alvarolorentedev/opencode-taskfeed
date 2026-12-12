@@ -4,6 +4,7 @@ import type { CommandRunner } from "../util/process.js"
 import { CommandFailure } from "../util/process.js"
 import type { Logger } from "../util/logger.js"
 import type { Workspace, WorkspacePlan } from "../core/types.js"
+import type { Job } from "../core/job.js"
 import type { WorkspaceProvider, WorkspaceState } from "../core/ports.js"
 import { WorkspacePreparationError } from "../core/ports.js"
 import { stableHash, slug } from "../util/ids.js"
@@ -147,6 +148,64 @@ export class NativeWorkspaceProvider implements WorkspaceProvider {
     if (![firstSHA, secondSHA].every((sha) => SHA.test(sha))) throw new Error("Invalid commit for worktree tree comparison")
     return (await this.git(this.options.canonicalDirectory, ["rev-parse", `${firstSHA}^{tree}`])).trim() ===
       (await this.git(this.options.canonicalDirectory, ["rev-parse", `${secondSHA}^{tree}`])).trim()
+  }
+
+  async prepareConflict(job: Job, saveTarget: (targetSHA: string) => void): Promise<void> {
+    const workspace = job.workspace
+    const artifact = job.artifact
+    if (!workspace || !artifact || !job.conflict) throw new Error("Conflict resolution identity is incomplete")
+    await this.assertOwned(workspace.directory, workspace.branch)
+    const state = await this.state(workspace)
+    if (!state.exists || !state.headSHA) throw new Error("Assigned conflict worktree is unavailable")
+    if (job.conflict.targetSHA) {
+      await this.assertCommitPresent(job.conflict.targetSHA, workspace.directory)
+      const mergeHead = await this.optionalRef(workspace.directory, "MERGE_HEAD")
+      if (mergeHead && mergeHead !== job.conflict.targetSHA) {
+        throw new Error("The unfinished merge in the assigned worktree does not match the recorded conflict target; preserve and inspect the worktree before retrying")
+      }
+      if (state.headSHA !== artifact.sha) {
+        await this.assertAncestorIn(workspace.directory, artifact.sha, state.headSHA)
+      }
+      return
+    }
+    if (state.headSHA !== artifact.sha || !state.clean || await this.unmerged(workspace.directory) || await this.optionalRef(workspace.directory, "MERGE_HEAD")) {
+      throw new Error("The assigned worktree is not at the published commit with a clean index; refusing to replace or reset unfinished work")
+    }
+    const baseBranch = assertSafeRef(workspace.baseBranch ?? artifact.base, "pull request target branch")
+    const remote = job.plan?.remote ?? await this.effectiveRemote()
+    if (!remote) throw new Error("Conflict resolution requires the configured remote target branch")
+    await this.fetchBase(remote, baseBranch)
+    const targetSHA = await this.baseSHA(`refs/remotes/${remote}/${baseBranch}`, `Fetched target branch ${remote}/${baseBranch} did not resolve to a commit`)
+    if (targetSHA === artifact.sha) throw new Error("The target branch is unchanged from the published commit; inspect the PR before retrying conflict resolution")
+    saveTarget(targetSHA)
+  }
+
+  async validateConflict(job: Job, candidate: string): Promise<void> {
+    const workspace = job.workspace
+    const artifact = job.artifact
+    const target = job.conflict?.targetSHA
+    if (!workspace || !artifact || !target || !SHA.test(candidate)) throw new Error("Conflict resolution candidate identity is incomplete")
+    await this.assertOwned(workspace.directory, workspace.branch)
+    const state = await this.state(workspace)
+    if (!state.exists || state.headSHA !== candidate || !state.clean) throw new Error("Conflict resolution must leave a clean worktree at the candidate commit")
+    if (await this.unmerged(workspace.directory) || await this.optionalRef(workspace.directory, "MERGE_HEAD")) {
+      throw new Error("Conflict resolution left unmerged files or an unfinished Git merge; resolve and commit the merge before publication")
+    }
+    if (candidate === artifact.sha) throw new Error("Conflict resolution did not create a new candidate commit")
+    await this.assertAncestorIn(workspace.directory, artifact.sha, candidate)
+    await this.assertAncestorIn(workspace.directory, target, candidate)
+  }
+
+  async canReplaceConflict(job: Job): Promise<boolean> {
+    const workspace = job.workspace
+    const artifact = job.artifact
+    if (!workspace || !artifact) return false
+    try {
+      await this.assertOwned(workspace.directory, workspace.branch)
+      const state = await this.state(workspace)
+      return state.exists && state.clean && state.headSHA === artifact.sha &&
+        !(await this.unmerged(workspace.directory)) && !(await this.optionalRef(workspace.directory, "MERGE_HEAD"))
+    } catch { return false }
   }
 
   async cleanup(workspace: Workspace): Promise<void> {
@@ -486,6 +545,30 @@ export class NativeWorkspaceProvider implements WorkspaceProvider {
     const result = await this.options.runner.run("git", args, { cwd, timeoutMs: 20_000 })
     if (result.exitCode !== 0 || result.truncated) throw new CommandFailure(result)
     return result.stdout
+  }
+
+  private async optionalRef(cwd: string, ref: string): Promise<string | undefined> {
+    const result = await this.options.runner.run("git", ["rev-parse", "--quiet", "--verify", ref], { cwd, timeoutMs: 10_000 })
+    if (result.exitCode === 0 && !result.truncated) return result.stdout.trim()
+    if (result.exitCode === 1 && !result.truncated) return undefined
+    throw new CommandFailure(result)
+  }
+
+  private async unmerged(cwd: string): Promise<boolean> {
+    return Boolean((await this.git(cwd, ["ls-files", "--unmerged"])).trim())
+  }
+
+  private async assertCommitPresent(sha: string, cwd: string): Promise<void> {
+    if (!SHA.test(sha)) throw new Error("Recorded conflict target is not a full commit SHA")
+    const result = await this.options.runner.run("git", ["cat-file", "-e", `${sha}^{commit}`], { cwd, timeoutMs: 10_000 })
+    if (result.exitCode !== 0 || result.truncated) throw new Error(`Recorded conflict target ${sha} is unavailable in the assigned worktree`)
+  }
+
+  private async assertAncestorIn(cwd: string, ancestor: string, descendant: string): Promise<void> {
+    const result = await this.options.runner.run("git", ["merge-base", "--is-ancestor", ancestor, descendant], { cwd, timeoutMs: 10_000 })
+    if (result.exitCode === 0 && !result.truncated) return
+    if (result.exitCode === 1 && !result.truncated) throw new Error(`Conflict candidate ${descendant} does not contain required ancestor ${ancestor}`)
+    throw new CommandFailure(result)
   }
 
   private async branchDirectory(branch: string): Promise<string | undefined> {

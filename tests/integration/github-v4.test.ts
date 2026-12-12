@@ -20,6 +20,11 @@ function fixture() {
   let prState = "OPEN"
   let issueState: "open" | "closed" = "open"
   let pageTwo = false
+  let commentRows: { id: number; issue_url: string; body: string; created_at: string; updated_at: string; user: { login: string } }[] = []
+  let mergeRequest: unknown
+  let mergeResponse: { merged?: boolean; sha?: string; message?: string } = { merged: true, sha: oldSHA }
+  let mergeError: { status: number; message: string } | undefined
+  let mergeable: boolean | null = true
   const client = new GitHubClient({
     runner: new NodeCommandRunner(), cwd: "/tmp", logger: new MemoryLogger(), repository,
     transport: {
@@ -36,6 +41,19 @@ function fixture() {
         if (request.endpoint === `/repos/${repository}/issues/1`) body = { number: 1, title: "Closed task", body: "Keep this context",
           html_url: `https://github.com/${repository}/issues/1`, state: issueState, updated_at: "2025-01-01T00:00:00Z", labels: [] }
         if (request.endpoint.startsWith(`/repos/${repository}/issues/1/comments`)) body = []
+        if (request.endpoint.startsWith(`/repos/${repository}/issues/comments?`)) body = commentRows
+        const commentMatch = new RegExp(`^/repos/${repository}/issues/comments/(\\d+)$`, "u").exec(request.endpoint)
+        if (commentMatch) body = commentRows.find((row) => row.id === Number(commentMatch[1]))
+        if (request.endpoint === `/repos/${repository}/pulls/1` && request.method === "GET") {
+          body = { number: 1, html_url: `https://github.com/${repository}/pull/1`, state: prState.toLowerCase(),
+            head: { sha: headSHA, ref: "task/1", repo: { full_name: repository } },
+            base: { ref: "main", repo: { full_name: repository } }, mergeable }
+        }
+        if (request.endpoint === `/repos/${repository}/pulls/1/merge` && request.method === "PUT") {
+          mergeRequest = request.body
+          if (mergeError) throw Object.assign(new Error(mergeError.message), { status: mergeError.status })
+          body = mergeResponse
+        }
         if (request.endpoint === "/graphql") {
           const { query, variables } = request.body as { query: string; variables: { after?: string | null } }
           if (query.includes("latestOpinionatedReviews")) {
@@ -70,6 +88,19 @@ function fixture() {
     },
     reviews(rows: ReviewRow[]) { reviewRows = rows },
     issue(state: "open" | "closed") { issueState = state },
+    comment(id: number, body: string, author = "reviewer") {
+      const created = new Date().toISOString()
+      const row = { id, issue_url: `https://api.github.com/repos/${repository}/issues/1`, body,
+        created_at: created, updated_at: created, user: { login: author } }
+      commentRows = [...commentRows.filter((item) => item.id !== id), row]
+      return row
+    },
+    editComment(id: number, body: string) {
+      commentRows = commentRows.map((row) => row.id === id ? { ...row, body, updated_at: new Date(Date.now() + 10).toISOString() } : row)
+    },
+    mergeRequest: () => mergeRequest,
+    mergeError(status: number, message: string) { mergeError = { status, message } },
+    mergeable(value: boolean | null) { mergeable = value },
   }
 }
 
@@ -150,5 +181,116 @@ describe("GitHub observation and review feedback", () => {
     await f.adapter.observe([active], true)
     f.review({ paginate: true })
     expect((await f.adapter.feedback(active))?.id).toBe("native-review")
+  })
+
+  it("accepts authorized PR rework comments from a PR author without issue admission identity", async () => {
+    const f = fixture()
+    f.reviews([])
+    const comment = f.comment(41, `/taskfeed rework\n\nReviewed commit: \`${sha}\`\n\n## Required corrections\n\nFix the regression.`)
+    const active = job(1, "review")
+    await f.adapter.observe([active], true)
+    const feedback = await f.adapter.feedback(active)
+    expect(feedback).toMatchObject({ id: "pr-comment:41", source: "comment", actor: "reviewer", sha,
+      text: "## Required corrections\n\nFix the regression." })
+    expect(await f.adapter.authorizeFeedback({ ...active, feedback })).toBe(true)
+    expect(comment.user.login).toBe("reviewer")
+  })
+
+  it("ignores ordinary, quoted, fenced, unauthorized, and stale PR comments", async () => {
+    const f = fixture()
+    f.reviews([])
+    const active = job(1, "review")
+    f.comment(51, "Please run /taskfeed rework when ready.")
+    f.comment(52, "> /taskfeed rework\n>\n> Reviewed commit: `" + sha + "`")
+    f.comment(53, "```md\n/taskfeed rework\n\nReviewed commit: `" + sha + "`\n\nFix it.\n```")
+    f.comment(54, `/taskfeed rework\n\nReviewed commit: \`${sha}\`\n\nFix it.`, "outsider")
+    f.comment(55, `/taskfeed rework\n\nReviewed commit: \`${oldSHA}\`\n\nFix it.`)
+    const observation = await f.adapter.observe([active], true)
+    expect(await f.adapter.feedback(active)).toBeUndefined()
+    expect(observation.rejections?.some((item) => item.id === "pr-comment:55")).toBe(true)
+  })
+
+  it("reports actionable errors for recognizable malformed commands from authorized reviewers", async () => {
+    const f = fixture()
+    f.reviews([])
+    f.comment(56, `/taskfeed complete ${sha}`)
+    const active = job(1, "review")
+    const observation = await f.adapter.observe([active], true)
+    expect(await f.adapter.completion(active)).toBeUndefined()
+    expect(observation.rejections).toContainEqual(expect.objectContaining({
+      jobID: active.id, id: "pr-comment:56", message: expect.stringContaining("exact first line"),
+    }))
+  })
+
+  it("binds completion to the reviewed SHA and uses GitHub's conditional synchronous merge request", async () => {
+    const f = fixture()
+    f.reviews([])
+    f.comment(61, `/taskfeed complete\n\nReviewed commit: \`${sha}\``)
+    const active = job(1, "review")
+    await f.adapter.observe([active], true)
+    const receipt = await f.adapter.completion(active)
+    expect(receipt).toMatchObject({ id: "pr-comment:61", sha, actor: "reviewer" })
+    expect(await f.adapter.authorizeCompletion(active, receipt!)).toBe(true)
+    expect(await f.adapter.merge(active, receipt!, async () => {})).toMatchObject({ kind: "merged", sha: oldSHA })
+    expect(f.mergeRequest()).toEqual({ sha, merge_method: "merge" })
+  })
+
+  it("starts conflict resolution only after a 405 and a targeted PR read confirms mergeable false", async () => {
+    const f = fixture()
+    f.reviews([])
+    f.comment(71, `/taskfeed complete\n\nReviewed commit: \`${sha}\``)
+    const active = job(1, "review")
+    await f.adapter.observe([active], true)
+    const receipt = await f.adapter.completion(active)
+    f.mergeError(405, "Pull Request is not mergeable")
+    f.mergeable(false)
+    expect(await f.adapter.merge(active, receipt!, async () => {})).toMatchObject({ kind: "conflict" })
+    expect(f.calls.filter((call) => call === `/repos/${repository}/pulls/1`)).toHaveLength(1)
+  })
+
+  it("does not infer conflicts from a generic 405", async () => {
+    const f = fixture()
+    f.reviews([])
+    f.comment(72, `/taskfeed complete\n\nReviewed commit: \`${sha}\``)
+    const active = job(1, "review")
+    await f.adapter.observe([active], true)
+    const receipt = await f.adapter.completion(active)
+    f.mergeError(405, "Policy rejected merge")
+    f.mergeable(true)
+    expect(await f.adapter.merge(active, receipt!, async () => {})).toMatchObject({ kind: "rejected" })
+  })
+
+  it("treats a 409 as a stale authorized head rather than as a merge conflict", async () => {
+    const f = fixture()
+    f.reviews([])
+    f.comment(73, `/taskfeed complete\n\nReviewed commit: \`${sha}\``)
+    const active = job(1, "review")
+    await f.adapter.observe([active], true)
+    const receipt = await f.adapter.completion(active)
+    f.mergeError(409, "SHA does not match the pull request head")
+    expect(await f.adapter.merge(active, receipt!, async () => {})).toMatchObject({ kind: "rejected", stale: true })
+    expect(f.calls.filter((call) => call === `/repos/${repository}/pulls/1`)).toHaveLength(0)
+  })
+
+  it("rejects an obsolete completion comment changed after discovery", async () => {
+    const f = fixture()
+    f.reviews([])
+    f.comment(81, `/taskfeed complete\n\nReviewed commit: \`${sha}\``)
+    const active = job(1, "review")
+    await f.adapter.observe([active], true)
+    const receipt = await f.adapter.completion(active)
+    f.editComment(81, `/taskfeed complete\n\nReviewed commit: \`${oldSHA}\``)
+    expect(await f.adapter.authorizeCompletion(active, receipt!)).toBe(false)
+  })
+
+  it("rejects an edited rework comment at the execution boundary", async () => {
+    const f = fixture()
+    f.reviews([])
+    f.comment(82, `/taskfeed rework\n\nReviewed commit: \`${sha}\`\n\nFix the regression.`)
+    const active = job(1, "review")
+    await f.adapter.observe([active], true)
+    const feedback = await f.adapter.feedback(active)
+    f.editComment(82, `/taskfeed rework\n\nReviewed commit: \`${sha}\`\n\nDo something different.`)
+    expect(await f.adapter.authorizeFeedback({ ...active, feedback })).toBe(false)
   })
 })

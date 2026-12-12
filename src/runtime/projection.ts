@@ -1,4 +1,4 @@
-import type { Job } from "../core/job.js"
+import { executionSelection, type Job } from "../core/job.js"
 import type { JobView } from "../ui/contracts.js"
 import { redact } from "../util/redact.js"
 
@@ -13,7 +13,8 @@ export function projectJob(job: Job): JobView {
       : phase === "publishing" ? "publishing"
       : phase === "executing" && job.request?.dispatched ? "running"
       : "starting"
-  const execution = { type: job.selection.type === "workflow" ? "workflow" as const : "agent" as const, name: job.selection.name }
+  const selected = executionSelection(job)
+  const execution = { type: selected.type === "workflow" ? "workflow" as const : "agent" as const, name: selected.name }
   const message = health ? redact(health.message).slice(0, 1000) : undefined
   return {
     jobID: job.id, status, phase, outcome: job.outcome, summary: job.summary ? redact(job.summary).slice(0, 1000) : undefined, attempts: job.attempt, revision: job.revision, execution,

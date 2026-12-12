@@ -5,6 +5,27 @@ import type {
   Workspace,
   WorkspacePlan,
 } from "./types.js"
+import type { Artifact, CompletionReceipt, Feedback, Job } from "./job.js"
+
+export class ActionError extends Error {
+  constructor(message: string, readonly retryable = false, readonly retryAt?: number) { super(message) }
+}
+
+export interface Delivery {
+  publish(job: Job, verify: () => Promise<void>): Promise<Artifact>
+  feedback(job: Job): Promise<Feedback | undefined>
+  authorizeFeedback(job: Job): Promise<boolean>
+  completion(job: Job): Promise<CompletionReceipt | undefined>
+  authorizeCompletion(job: Job, receipt: CompletionReceipt): Promise<boolean>
+  merge(job: Job, receipt: CompletionReceipt, verify: () => Promise<void>): Promise<MergeResult>
+}
+
+export type MergeResult =
+  | { kind: "merged"; sha?: string }
+  | { kind: "conflict"; message: string }
+  | { kind: "rejected"; message: string; stale?: boolean }
+  | { kind: "deferred"; message: string; retryAt?: number }
+  | { kind: "uncertain"; message: string; retryAt?: number }
 
 /** A provider failure proven to happen before any execution side effect. */
 export class PreAdmissionError extends Error {

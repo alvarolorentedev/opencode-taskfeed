@@ -34,7 +34,8 @@ const Config = z.object({
     enqueue_users: z.array(Login).min(1).max(100),
     ready_after: z.iso.datetime().optional(),
   }).strict(),
-  execution: z.object({ type: z.enum(["agent", "workflow"]), name: z.string().min(1).max(100) }).strict(),
+  execution: z.object({ type: z.enum(["agent", "workflow"]), name: z.string().min(1).max(100),
+    conflict_agent: z.string().min(1).max(100).optional() }).strict(),
   scheduler: z.object({
     enabled: z.boolean().default(false),
     poll_interval_seconds: z.number().int().min(5).max(3600).default(60),

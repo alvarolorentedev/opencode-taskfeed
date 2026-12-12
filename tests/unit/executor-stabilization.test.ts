@@ -55,6 +55,28 @@ describe("native recovery identity", () => {
       handle: { sessionID: "session_1", promptMessageID: "msg_exact_request" },
     })
   })
+
+  it("keeps conflict execution distinct in native prompt metadata and recovery", async () => {
+    const prompts: string[] = []
+    const bridge = {
+      ...nativeBridge([]),
+      async createSession() { return { id: "session_1", location: { directory: workspace.directory }, time: {} } },
+      async prompt(input: { kind: string; requestID: string }) { prompts.push(input.kind); return { messageID: input.requestID, recovered: false } },
+    } as unknown as NativeBridge
+    const executor = new NativeExecutor(bridge)
+    await executor.start({ jobID, task: { number: 1, title: "Conflict" }, workspace,
+      execution: { type: "agent", name: "build" }, prompt: "Integrate the target branch", attempt: 1,
+      requestID: "conflict-request", kind: "conflict" })
+    expect(prompts).toEqual(["conflict"])
+
+    const recoveredBridge = nativeBridge([{
+      id: "conflict-request", type: "user", metadata: { taskfeed: { jobID, attempt: 1, kind: "conflict" } },
+    }])
+    expect(await new NativeExecutor(recoveredBridge).recover({ jobID, workspace, attempt: 1,
+      requestID: "conflict-request", objective: "conflict" })).toMatchObject({ kind: "found" })
+    expect(await new NativeExecutor(recoveredBridge).recover({ jobID, workspace, attempt: 1,
+      requestID: "conflict-request" })).toMatchObject({ kind: "unknown" })
+  })
 })
 
 function flowgraph(detail: FlowgraphRunDetail, result?: { outcome?: string; summary?: string; feedback?: string }) {

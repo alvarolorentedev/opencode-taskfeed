@@ -13,6 +13,13 @@ describe("configuration v4", () => {
     })
   })
 
+  it("loads optional conflict agent selection without changing existing v4 configuration", () => {
+    expect(TaskfeedConfigSchema.parse(minimum).execution).toEqual({ type: "agent", name: "build" })
+    expect(TaskfeedConfigSchema.parse({ ...minimum,
+      execution: { type: "workflow", name: "development", conflict_agent: "build" },
+    }).execution).toEqual({ type: "workflow", name: "development", conflict_agent: "build" })
+  })
+
   it("rejects older versions, missing enqueue allowlists and approval gates", () => {
     expect(TaskfeedConfigSchema.safeParse({ ...minimum, version: 3 }).success).toBe(false)
     expect(TaskfeedConfigSchema.safeParse({ ...minimum, source: {} }).success).toBe(false)

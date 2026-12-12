@@ -35,7 +35,8 @@ const unavailable = async (): Promise<never> => { throw new ActionError("Taskfee
 const disabledBackend = {
   source: { observe: unavailable, authorize: unavailable, consume: unavailable, requirements: unavailable },
   workspace: { prepare: unavailable, candidate: unavailable },
-  delivery: { publish: unavailable, feedback: unavailable, authorizeFeedback: unavailable },
+  delivery: { publish: unavailable, feedback: unavailable, authorizeFeedback: unavailable,
+    completion: unavailable, authorizeCompletion: unavailable, merge: unavailable },
 }
 
 export class TaskfeedService {
@@ -110,6 +111,7 @@ export class TaskfeedService {
       enabled: Boolean(current && (settings.enabled ?? current.scheduler.enabled) && !settings.paused),
       concurrency: current?.scheduler.concurrency ?? 1, publication: current?.publication.enabled ?? false,
       selection: current?.execution ?? { type: "agent", name: "unconfigured" },
+      conflictAgent: current?.execution.conflict_agent ?? "build",
       attempts: current?.limits.max_attempts ?? 2,
       pollMs: (current?.scheduler.poll_interval_seconds ?? 60) * 1000,
     }
