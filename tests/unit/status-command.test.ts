@@ -14,7 +14,6 @@ const job = JobViewSchema.parse({
   status: "blocked",
   revision: 3,
   attempts: 1,
-  feedbackIterations: 1,
   execution: { type: "workflow", name: "development" },
   branch: "taskfeed/issue-147",
   commitSHA: "a".repeat(40),

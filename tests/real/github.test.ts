@@ -24,7 +24,7 @@ function run(cwd: string, command: string, ...args: string[]) {
 }
 
 describe.skipIf(!enabled)("GitHub playground", () => {
-  it("verifies authorized intake, exact publication, native review data and rejection of a mismatched merge SHA", async () => {
+  it("verifies authorized intake, exact publication, and authorized review feedback", async () => {
     if (!/^[\w.-]+\/[\w.-]+$/u.test(repository) || !allowed.includes(repository) || repository === "alvarolorentedev/opencode-taskfeed") {
       throw new Error("Specify an allowlisted disposable GitHub repository")
     }
@@ -34,7 +34,7 @@ describe.skipIf(!enabled)("GitHub playground", () => {
     const base = `taskfeed-playground/${suffix}`
     const branch = `taskfeed/playground-${suffix}`
     const label = `tf-test-${suffix}`
-    let issue: number | undefined, pr: number | undefined, rule: number | undefined
+    let issue: number | undefined, pr: number | undefined
     let pushed = false
     const gh = (...args: string[]) => run(root, "gh", ...args)
     const git = (...args: string[]) => run(clone, "git", ...args)
@@ -67,12 +67,12 @@ describe.skipIf(!enabled)("GitHub playground", () => {
       const config = TaskfeedConfigSchema.parse({
         version: 4, source: { repository, labels: [label], enqueue_users: [actor] },
         execution: { type: "agent", name: "fixture" }, publication: { enabled: true },
-        delivery: reviewerLogin ? { mode: "autonomous", reviewers: [reviewerLogin] } : undefined,
+        delivery: reviewerLogin ? { reviewers: [reviewerLogin] } : undefined,
       })
       const adapter = new GitHubRepository({
         status: "valid", config, canonicalDirectory: clone, path: "", contentHash: "", repository, enqueueUsers: [actor.toLowerCase()],
-      }, client, source, (verify) => new GitHubPublisher({
-        client, runner, logger, repository, canonicalDirectory: clone, enabled: true, isLeader: verify, remote: "origin", branchPrefix: "taskfeed/",
+      }, client, source, () => new GitHubPublisher({
+        client, runner, logger, repository, canonicalDirectory: clone, remote: "origin", branchPrefix: "taskfeed/",
       }))
       let candidates = await adapter.observe([], true)
       for (let attempt = 0; !candidates.ready.length && attempt < 12; attempt++) {
@@ -90,7 +90,7 @@ describe.skipIf(!enabled)("GitHub playground", () => {
       run(tree, "git", "commit", "-m", "Add disposable Taskfeed verification")
       const sha = run(tree, "git", "rev-parse", "HEAD")
       const initial = createJob(admitted, {
-        id: `test-${suffix}`, project: "playground", now: Date.now(), selection: config.execution, publication: true, autonomous: Boolean(reviewerLogin), reviewers: config.delivery.reviewers,
+        id: `test-${suffix}`, project: "playground", now: Date.now(), selection: config.execution, publication: true,
       })
       const publishing: Job = {
         ...initial, phase: "publishing", candidate: sha, workspace: { directory: tree, baseSHA, baseBranch: base, branch, strategy: "git", createdAt: Date.now() },
@@ -102,20 +102,6 @@ describe.skipIf(!enabled)("GitHub playground", () => {
       const review = change(publishing, Date.now(), { phase: "review", artifact })
       expect((await adapter.observe([review], false)).pulls.get(review.id)).toEqual({ kind: "open" })
       expect(await adapter.feedback(review)).toBeUndefined()
-      const ruleset = await client.api<{ id: number }>(`${repositoryPath(repository)}/rulesets`, {
-        method: "POST", body: { name: `taskfeed-playground-${suffix}`, target: "branch", enforcement: "active", bypass_actors: [],
-          conditions: { ref_name: { include: [`refs/heads/${base}`], exclude: [] } },
-          rules: [{ type: "pull_request", parameters: { required_approving_review_count: 1, dismiss_stale_reviews_on_push: true,
-            require_code_owner_review: false, require_last_push_approval: true, required_review_thread_resolution: false } },
-            ...(reviewer ? [{ type: "required_status_checks", parameters: {
-              strict_required_status_checks_policy: false, required_status_checks: [{ context: "taskfeed-playground" }],
-            } }] : [])],
-        },
-      })
-      rule = ruleset.id
-      expect(await adapter.merge(review, async () => { throw new Error("Unsafe merge authorization") })).toBe(false)
-      await expect(client.api(`${repositoryPath(repository)}/pulls/${pr}/merge`, { method: "PUT", body: { sha } })).rejects.toThrow()
-      await expect(client.api(`${repositoryPath(repository)}/pulls/${pr}/merge`, { method: "PUT", body: { sha: baseSHA } })).rejects.toThrow()
       expect(gh("pr", "view", String(pr), "--repo", repository, "--json", "state", "--jq", ".state")).toBe("OPEN")
       if (reviewer) {
         const reviews = `${repositoryPath(repository)}/pulls/${pr}/reviews`
@@ -127,7 +113,6 @@ describe.skipIf(!enabled)("GitHub playground", () => {
         const feedback = await adapter.feedback(review)
         expect(feedback?.sha).toBe(sha)
         expect(await adapter.authorizeFeedback({ ...review, feedback })).toBe(true)
-        await reviewAs(sha, "APPROVE")
         await writeFile(path.join(tree, `playground-${suffix}.txt`), "Taskfeed rework verification\n")
         run(tree, "git", "add", `playground-${suffix}.txt`)
         run(tree, "git", "commit", "-m", "Revise disposable Taskfeed verification")
@@ -136,23 +121,9 @@ describe.skipIf(!enabled)("GitHub playground", () => {
         expect(revision.number).toBe(pr)
         const revised = { ...review, candidate, artifact: revision }
         await adapter.observe([revised], false)
-        expect(await adapter.merge(revised, async () => {})).toBe(false)
-        await reviewAs(candidate, "APPROVE")
-        await adapter.observe([revised], false)
-        expect(await adapter.merge(revised, async () => {})).toBe(false)
-        await client.api(`${repositoryPath(repository)}/statuses/${candidate}`, {
-          method: "POST", body: { state: "success", context: "taskfeed-playground" },
-        })
-        let merged = false
-        for (let attempt = 0; !merged && attempt < 20; attempt++) {
-          const observed = (await adapter.observe([revised], false)).pulls.get(revised.id)
-          merged = observed?.kind === "merged" || Boolean(await adapter.merge(revised, async () => {}))
-          if (!merged) await new Promise((resolve) => setTimeout(resolve, 1000))
-        }
-        expect(merged).toBe(true)
+        expect((await adapter.observe([revised], false)).pulls.get(revised.id)).toEqual({ kind: "open" })
       }
     } finally {
-      if (rule) gh("api", "--method", "DELETE", `repos/${repository}/rulesets/${rule}`)
       if (pr && gh("pr", "view", String(pr), "--repo", repository, "--json", "state", "--jq", ".state") === "OPEN") {
         gh("pr", "close", String(pr), "--repo", repository)
       }

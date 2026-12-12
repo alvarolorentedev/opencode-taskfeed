@@ -26,11 +26,7 @@ const BranchPrefix = z
   .regex(/^[A-Za-z0-9._/-]+$/u, "invalid branch prefix")
   .refine((value) => !value.startsWith("/") && !value.includes(".."), "invalid branch prefix")
 
-const Paths = z.array(z.string().min(1).max(1024).refine((value) =>
-  !/[\\\x00-\x1f]/u.test(value) && value.split("/").every((part) => part && part !== "." && part !== ".."),
-)).max(100).default([])
-
-export const TaskfeedConfigSchema = z.object({
+const Config = z.object({
   version: z.literal(4),
   source: z.object({
     repository: z.union([z.literal("auto"), Repository]).default("auto"),
@@ -52,30 +48,33 @@ export const TaskfeedConfigSchema = z.object({
   }).strict().prefault({}),
   limits: z.object({
     max_attempts: z.number().int().min(1).max(10).default(2),
-    max_feedback_iterations: z.number().int().min(1).max(20).default(3),
     execution_timeout_seconds: z.number().int().min(60).max(7 * 86400).default(14400),
   }).strict().prefault({}),
   publication: z.object({
     enabled: z.boolean().default(false),
-    protected_paths: Paths,
-    secret_exceptions: z.array(z.object({
-      path: z.string().min(1).max(1024),
-      blob_sha: z.string().regex(/^[0-9a-f]{40}$/u),
-      rule: z.string().regex(/^@secretlint\/secretlint-rule-[a-z0-9-]+$/u),
-      line: z.number().int().positive(),
-      reason: z.string().trim().min(1).max(300),
-    }).strict()).max(100).default([]),
   }).strict().prefault({}),
   delivery: z.object({
-    mode: z.enum(["manual", "autonomous"]).default("manual"),
     reviewers: z.array(Login).max(100).default([]),
   }).strict().prefault({}),
-}).strict().superRefine((config, ctx) => {
-  if (config.workspace.local_only && config.publication.enabled ||
-      config.delivery.mode === "autonomous" && (!config.publication.enabled || !config.delivery.reviewers.length)) {
-    ctx.addIssue({ code: "custom", path: ["delivery"], message: "Autonomous delivery requires publication and explicit reviewers; local-only workspaces cannot publish" })
+}).strict()
+
+export const TaskfeedConfigSchema = z.preprocess((input) => {
+  if (input === null || typeof input !== "object" || Array.isArray(input)) return input
+  const config = input as Record<string, unknown>
+  const strip = (value: unknown, fields: readonly string[]) => {
+    if (value === null || typeof value !== "object" || Array.isArray(value)) return value
+    const result = { ...value as Record<string, unknown> }
+    for (const field of fields) delete result[field]
+    return result
+  }
+  const limits = strip(config.limits, ["max_feedback_iterations"])
+  const publication = strip(config.publication, ["protected_paths", "secret_exceptions"])
+  const delivery = strip(config.delivery, ["mode"])
+  return { ...config, limits, publication, delivery }
+}, Config).superRefine((config, ctx) => {
+  if (config.workspace.local_only && config.publication.enabled) {
+    ctx.addIssue({ code: "custom", path: ["publication"], message: "Local-only workspaces cannot publish" })
   }
 })
 
 export type TaskfeedConfig = z.infer<typeof TaskfeedConfigSchema>
-export type PublicationConfig = TaskfeedConfig["publication"]

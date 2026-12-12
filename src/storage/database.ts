@@ -55,11 +55,39 @@ export class ProjectDatabase implements SchedulerStore {
       CREATE TABLE IF NOT EXISTS leases (project TEXT PRIMARY KEY, owner TEXT NOT NULL, expires INTEGER NOT NULL, global_limit INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS remote_state (host TEXT PRIMARY KEY, body TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS settings (project TEXT PRIMARY KEY, body TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY, applied_at INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS worker_calls (
         id TEXT PRIMARY KEY, project TEXT NOT NULL, directory TEXT NOT NULL, expires INTEGER NOT NULL,
         body TEXT NOT NULL, claimed INTEGER NOT NULL DEFAULT 0, result TEXT
       );
     `)
+    this.migrateJobs()
+  }
+
+  private migrateJobs() {
+    this.tx(() => {
+      if (this.db.prepare("SELECT 1 FROM schema_migrations WHERE version=5").get()) return
+      for (const row of this.db.prepare("SELECT id, body FROM jobs").all()) {
+        const body = JSON.parse(String(row.body)) as Record<string, unknown>
+        let changed = false
+        for (const key of ["iterations", "autonomous", "reviewers", "policy", "publicationIntent", "mergeIntent"]) {
+          if (key in body) { delete body[key]; changed = true }
+        }
+        if (body.phase === "publishing") {
+          if ("health" in body) { delete body.health; changed = true }
+          if ("retry" in body) { delete body.retry; changed = true }
+        } else {
+          const health = body.health as { code?: unknown } | undefined
+          if (health?.code === "feedback_limit" || health?.code === "merge_unconfirmed") {
+            delete body.health
+            delete body.retry
+            changed = true
+          }
+        }
+        if (changed) this.db.prepare("UPDATE jobs SET body=? WHERE id=?").run(JSON.stringify(body), String(row.id))
+      }
+      this.db.prepare("INSERT INTO schema_migrations(version, applied_at) VALUES (5, ?)").run(Date.now())
+    })
   }
 
   private tx<T>(run: () => T): T {

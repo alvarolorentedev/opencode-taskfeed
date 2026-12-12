@@ -1,5 +1,4 @@
 import type {
-  ExecutionContext,
   ExecutionMode,
   ExecutionObservation,
   ExecutionTask,
@@ -54,12 +53,6 @@ export interface ExecutionInspectionInput {
 
 export interface Executor {
   readonly mode: ExecutionMode["type"]
-  /** Authorizes the policy at the assigned location for a new execution or review turn. */
-  validate(input: {
-    name: string
-    directory: string
-    expected?: ExecutionContext
-  }): Promise<ExecutionContext | undefined>
   /** Creates and admits an execution. Returns only after admission. */
   start(input: {
     jobID: string
@@ -69,7 +62,6 @@ export interface Executor {
     prompt: string
     attempt: number
     requestID: string
-    context?: ExecutionContext
     verifyAdmission?: () => Promise<void>
   }): Promise<ExecutionHandle>
   inspect(input: ExecutionInspectionInput & { promptMessageID?: string }): Promise<ExecutionObservation>
@@ -112,7 +104,6 @@ export interface WorkspaceState {
   readonly clean: boolean
   readonly headSHA?: string
   readonly dirtyFiles: readonly string[]
-  readonly trackedDirtyFiles?: readonly string[]
 }
 
 export interface WorkspaceProvider {
@@ -128,22 +119,3 @@ export interface WorkspaceProvider {
   sameTree(firstSHA: string, secondSHA: string): Promise<boolean>
   cleanup(workspace: Workspace): Promise<void>
 }
-
-export interface PublicationInput {
-  readonly jobID: string
-  readonly repository: string
-  readonly issueNumber: number
-  readonly title: string
-  readonly issueURL: string
-  readonly branch: string
-  readonly baseSHA: string
-  readonly baseBranch?: string
-  readonly headSHA: string
-  readonly workspace: Workspace
-  readonly summary: string
-  readonly existingPullRequest?: { number: number; url: string; headSHA: string }
-  readonly refreshOnly?: true
-}
-
-export type PublicationIdentity = Pick<PublicationInput,
-  "jobID" | "repository" | "branch" | "baseBranch" | "headSHA" | "existingPullRequest">

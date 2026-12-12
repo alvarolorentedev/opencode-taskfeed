@@ -165,6 +165,14 @@ if "graphql" in args:
     query = request.get("query", "")
     if "PullRequestReview" in query:
         out({"data":{"node":{"comments":{"nodes":[]}}}})
+    if "latestOpinionatedReviews" in query and "pullRequest(number:" in query:
+        number = request.get("variables", {}).get("number")
+        pulls = json.load(open(os.path.join(root, "pulls.json"))) if os.path.exists(os.path.join(root, "pulls.json")) else []
+        pull = next((p for p in pulls if p["number"] == number), None)
+        reviews_file = os.path.join(root, "reviews.json")
+        reviews = json.load(open(reviews_file)) if os.path.exists(reviews_file) else []
+        out({"data":{"repository":{"pullRequest":None if not pull else {
+            "latestOpinionatedReviews":{"nodes":reviews,"pageInfo":{"hasNextPage":False,"endCursor":None}}}}}})
     values = {}
     for value in re.findall(r"i(\\d+):issue", query):
         number = int(value)
@@ -1523,8 +1531,9 @@ describe.skipIf(!enabled)("real OpenCode runtime", () => {
       const completed = await waitFor(async () => {
         const snapshot = await server.rpc("taskfeed", "getSnapshot", {}, repo.project)
         const job = snapshot.jobs[0]
-        return job?.status === "completed" ? job : undefined
+        return job?.status === "completed" || ["blocked", "failed"].includes(job?.status ?? "") ? job : undefined
       }, 90_000, "user-defined inventory workflow completion")
+      expect(completed.status, JSON.stringify(completed)).toBe("completed")
       expect(completed.execution).toMatchObject({ type: "workflow", name: "inventory" })
       const session = await fetch(`${server.base}/api/session/${completed.sessionID}`, {
         headers: { authorization: `Basic ${Buffer.from(`opencode:${server.password}`).toString("base64")}` },
@@ -1570,7 +1579,7 @@ describe.skipIf(!enabled)("real OpenCode runtime", () => {
       })
       expect(await git(completed.workspaceDirectory, "rev-parse", "HEAD")).toBe(repo.baseSHA)
       expect(await git(completed.workspaceDirectory, "diff", repo.baseSHA, "HEAD")).toBe("")
-      expect({ status: completed.status, blocker: completed.blocker }).toMatchObject({ status: "completed" })
+      expect({ status: completed.status, blocker: completed.blocker }, JSON.stringify(completed)).toMatchObject({ status: "completed" })
       const pulls = JSON.parse(await readFile(path.join(repo.fake.fakeRoot, "pulls.json"), "utf8").catch(() => "[]"))
       expect(pulls).toEqual([])
       const detail = await server.rpc("flowgraph", "getRun", { runID: completed.runID }, completed.workspaceDirectory)
@@ -1599,19 +1608,23 @@ describe.skipIf(!enabled)("real OpenCode runtime", () => {
       await readySnapshot(server, repo.project, 45_000)
       const first = await waitFor(async () => {
         const job = await load()
-        return job?.phase === "review" && job.commitSHA && job.pullRequestNumber ? job : undefined
+        return job?.phase === "review" && job.commitSHA && job.pullRequestNumber ||
+          ["blocked", "failed"].includes(job?.status ?? "") ? job : undefined
       }, 60_000, "first published candidate")
+      expect(first.phase, JSON.stringify(first)).toBe("review")
       await writeFile(path.join(repo.fake.fakeRoot, "reviews.json"), JSON.stringify([{
         id: "PRR_fixture", state: "CHANGES_REQUESTED", body: "Add the follow-up in the fixture.",
         submittedAt: new Date().toISOString(), lastEditedAt: null, commit: { oid: first.commitSHA }, author: { login: "alice" },
       }]))
       const second = await waitFor(async () => {
         const job = await load()
-        return job?.phase === "review" && job.commitSHA && job.commitSHA !== first.commitSHA ? job : undefined
+        return job?.phase === "review" && job.commitSHA && job.commitSHA !== first.commitSHA ||
+          ["blocked", "failed"].includes(job?.status ?? "") ? job : undefined
       }, 90_000, "published rework").catch(async (error) => {
         await reportNativeFailure(server, repo.project, "published rework")
         throw error
       })
+      expect(second.phase, JSON.stringify(second)).toBe("review")
       expect(second.pullRequestNumber).toBe(first.pullRequestNumber)
       expect(second.workspaceDirectory).toBe(first.workspaceDirectory)
       expect(second.attempts).toBe(2)

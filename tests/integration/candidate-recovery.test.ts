@@ -56,8 +56,8 @@ describe("candidate recovery in a real worktree", () => {
     let status: ExecutionStatus = { kind: "active" }
     let admissions = 0
     const published: string[] = []
-    const policy: SchedulePolicy = { enabled: true, concurrency: 1, publication: true, autonomous: false,
-      selection: { type: "fixture", name: "work" }, attempts: 2, iterations: 3, pollMs: 1 }
+    const policy: SchedulePolicy = { enabled: true, concurrency: 1, publication: true,
+      selection: { type: "fixture", name: "work" }, attempts: 2, pollMs: 1 }
     const scheduler = new Scheduler({
       store: db, project: "fixture", id: () => "candidate-job", clock: Date.now, policy: () => policy,
       report: (error) => String(error),
@@ -72,25 +72,23 @@ describe("candidate recovery in a real worktree", () => {
           const workspace = job.workspace!
           const current = await nativeWorkspace.state(workspace)
           if (!current.exists || !current.headSHA) throw new ActionError("The recorded worktree is unavailable")
-          if (!current.clean) throw new ActionError("The provider left uncommitted changes in the assigned worktree")
           const base = job.artifact?.sha ?? workspace.baseSHA
-          return { sha: current.headSHA, unchanged: current.headSHA === base || await nativeWorkspace.sameTree(base, current.headSHA) }
+          return { sha: current.headSHA, unchanged: current.headSHA === base || await nativeWorkspace.sameTree(base, current.headSHA), dirty: !current.clean }
         },
       },
       execution: () => ({
-        validate: async () => undefined, requestID: (job) => `admit-${job.attempt}`,
+        requestID: (job) => `admit-${job.attempt}`,
         admit: async (_job, verify, save) => { await verify(); admissions++; const handle = { runID: "fixture-run" }; save(handle); return handle },
         observe: async () => status, cancel: async () => {},
       }),
       delivery: {
-        recoverPublication: async () => ({ kind: "absent" }),
         publish: async (job, verify) => {
           await verify()
           const sha = job.candidate!
           published.push(sha)
           return { number: 1, url: "https://example.test/pull/1", sha, branch, base: "main" }
         },
-        feedback: async () => undefined, authorizeFeedback: async () => false, merge: async () => false,
+        feedback: async () => undefined, authorizeFeedback: async () => false,
       },
     })
 
@@ -101,14 +99,12 @@ describe("candidate recovery in a real worktree", () => {
     status = { kind: "success", summary: "Implementation complete" }
     await scheduler.tick()
     expect(db.get("candidate-job")).toMatchObject({ phase: "publishing", reserved: false,
-      health: { kind: "blocked", code: "candidate_unavailable" } })
-    expect(db.get("candidate-job")?.candidate).toBeUndefined()
+      health: { kind: "waiting", code: "uncommitted_work" }, candidate: baseSHA })
     expect(db.capacity().used).toBe(0)
 
     await git(tree, "add", "feature.txt")
     await git(tree, "commit", "-qm", "operator repairs candidate")
     const repairedSHA = await git(tree, "rev-parse", "HEAD")
-    expect(scheduler.control(db.get("candidate-job")!, "retry")).toBe(true)
     await scheduler.tick()
     expect(db.get("candidate-job")).toMatchObject({ phase: "review", candidate: repairedSHA, artifact: { sha: repairedSHA } })
     expect(published).toEqual([repairedSHA])

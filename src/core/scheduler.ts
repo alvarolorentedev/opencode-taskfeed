@@ -1,4 +1,5 @@
 import { change, createJob, type Artifact, type Feedback, type Intake, type Job } from "./job.js"
+import { PreAdmissionError } from "./ports.js"
 
 export class ActionError extends Error {
   constructor(message: string, readonly retryable = false, readonly retryAt?: number) { super(message) }
@@ -7,7 +8,7 @@ export class ActionError extends Error {
 export type ExecutionStatus =
   | { kind: "unknown" | "active" | "waiting"; message?: string; handle?: Job["handle"]; deadlinePassed?: boolean }
   | { kind: "not_admitted" }
-  | { kind: "success"; summary?: string; handle?: Job["handle"]; noChange?: boolean }
+  | { kind: "success"; summary?: string; handle?: Job["handle"] }
   | { kind: "failure" | "cancelled"; message?: string; retryable?: boolean }
 
 type Pull = { kind: "open" | "closed" } | { kind: "changed"; terminal?: boolean } | { kind: "merged"; sha?: string }
@@ -28,29 +29,20 @@ export interface TaskSource {
 
 export interface WorkspacePort {
   prepare(job: Job, savePlan: (plan: NonNullable<Job["plan"]>) => void): Promise<NonNullable<Job["workspace"]>>
-  candidate(job: Job): Promise<{ sha: string; unchanged: boolean }>
+  candidate(job: Job): Promise<{ sha: string; unchanged: boolean; dirty: boolean }>
 }
 
 export interface ExecutionProvider {
-  validate(job: Job): Promise<Job["policy"]>
   requestID(job: Job): string
   admit(job: Job, verify: () => Promise<void>, saveHandle: (handle: NonNullable<Job["handle"]>) => void): Promise<NonNullable<Job["handle"]>>
   observe(job: Job): Promise<ExecutionStatus>
   cancel(job: Job, verify: () => Promise<void>): Promise<void>
 }
 
-export type PublicationRecovery =
-  | { kind: "published"; artifact: Artifact }
-  | { kind: "partial" | "absent" | "unknown" }
-
-export type MergeResult = false | { sha: string } | { kind: "unknown" }
-
 export interface Delivery {
   publish(job: Job, verify: () => Promise<void>): Promise<Artifact>
-  recoverPublication(job: Job): Promise<PublicationRecovery>
   feedback(job: Job): Promise<Feedback | undefined>
   authorizeFeedback(job: Job): Promise<boolean>
-  merge(job: Job, verify: () => Promise<void>): Promise<MergeResult>
 }
 
 export interface SchedulerStore {
@@ -67,11 +59,8 @@ export interface SchedulePolicy {
   enabled: boolean
   concurrency: number
   publication: boolean
-  autonomous: boolean
-  reviewers?: readonly string[]
   selection: Job["selection"]
   attempts: number
-  iterations: number
   pollMs: number
 }
 
@@ -87,10 +76,8 @@ export class Scheduler {
   constructor(private readonly options: {
     store: SchedulerStore; project: string; source: TaskSource; workspace: WorkspacePort; delivery: Delivery;
     execution: (selection: Job["selection"]) => ExecutionProvider; id: () => string; clock: () => number;
-    policy: () => SchedulePolicy; verifyPolicy?: () => Promise<SchedulePolicy>; report: (error: unknown) => string
+    policy: () => SchedulePolicy; report: (error: unknown) => string
   }) {}
-
-  private livePolicy() { return this.options.verifyPolicy?.() ?? Promise.resolve(this.options.policy()) }
 
   refresh() { this.nextPoll = 0 }
 
@@ -145,8 +132,9 @@ export class Scheduler {
       return true
     } catch (error) {
       this.error = this.options.report(error)
-      this.nextPoll = error instanceof ActionError && !error.retryable ? Number.POSITIVE_INFINITY
-        : Math.max(this.nextPoll, this.backoff(++this.failures, error instanceof ActionError ? error.retryAt : undefined))
+      this.nextPoll = error instanceof ActionError && error.retryable
+        ? Math.max(this.nextPoll, this.backoff(++this.failures, error.retryAt))
+        : this.lastPoll + policy.pollMs
       return false
     }
   }
@@ -154,11 +142,11 @@ export class Scheduler {
   async enqueue(candidate: Intake) {
     const { source, store } = this.options
     if (store.seen(candidate.issue.key)) return
-    const policy = await this.livePolicy()
+    const policy = this.options.policy()
     const intake = await source.authorize(candidate)
     const job = createJob(intake, {
       id: this.options.id(), project: this.options.project, now: this.options.clock(),
-      selection: policy.selection, publication: policy.publication, autonomous: policy.autonomous, reviewers: policy.reviewers,
+      selection: policy.selection, publication: policy.publication,
     })
     if (!store.insert(job)) return
     store.assertCurrent(job)
@@ -197,112 +185,76 @@ export class Scheduler {
 
   private async reconcile(initial: Job, fresh: boolean) {
     const { store, source, workspace, delivery } = this.options
-    const policy = this.options.policy()
     let job = store.get(initial.id)
     if (!job || job.phase === "done") return
     const pull = this.observation?.pulls.get(job.id)
     const closed = this.observation?.issues.get(job.issue.key) === "closed"
     if (job.phase === "executing") {
-      if ((closed || pull?.kind === "closed" || pull?.kind === "merged" || pull?.kind === "changed") && !job.cancellation) {
+      if ((closed || pull?.kind === "closed" || pull?.kind === "merged") && !job.cancellation) {
         job = this.save(job, { cancellation: true }) ?? job
       }
       await this.execute(job)
       return
     }
-    if (pull?.kind === "merged" && (job.phase !== "publishing" || job.artifact?.sha === job.candidate)) {
-      this.save(job, { phase: "done", outcome: "merged", mergeCommit: pull.sha, mergeIntent: undefined,
-        publicationIntent: undefined, health: undefined, retry: undefined })
-      return
-    }
-    let mergeSettled = false
-    if (job.mergeIntent) {
-      if (!fresh || !pull) {
-        this.wait(job, "unknown", "merge_unconfirmed", "The dispatched merge has no confirmed outcome")
-        return
-      }
-      job = this.save(job, { mergeIntent: undefined, health: undefined, retry: undefined }) ?? this.lost()
-      mergeSettled = true
-    }
-    if (job.cancellation || closed || pull?.kind === "closed") {
-      if (job.phase === "publishing" && job.publicationIntent) {
-        const recovery = await delivery.recoverPublication(job).catch(() => ({ kind: "unknown" as const }))
-        if (recovery.kind === "unknown") {
-          this.wait(job, "unknown", "publication_unconfirmed", "The dispatched publication has no confirmed outcome")
-          return
-        }
-        job = this.save(job, {
-          ...(recovery.kind === "published" ? { artifact: recovery.artifact } : {}), publicationIntent: undefined,
-        }) ?? this.lost()
-      }
-      this.save(job, { phase: "done", outcome: job.cancellation ? "cancelled" : "closed", health: undefined,
-        retry: undefined, publicationIntent: undefined })
+    if (pull?.kind === "merged" && job.artifact) {
+      this.save(job, { phase: "done", outcome: "merged", mergeCommit: pull.sha, health: undefined, retry: undefined })
       return
     }
     if (pull?.kind === "changed" && pull.terminal) {
       this.save(job, { phase: "done", outcome: "external_change",
-        health: { kind: "blocked", code: "external_change", message: "The remote closed or merged a different candidate" } })
+        health: { kind: "blocked", code: "external_change", message: "The associated pull request changed identity" } })
       return
     }
     if (pull?.kind === "changed" && job.phase !== "publishing") {
-      this.wait(job, "blocked", "candidate_changed", "The pull request no longer matches the scanned candidate")
+      this.wait(job, "blocked", "pull_request_changed", "The associated pull request no longer matches its recorded branch and base")
+      return
+    }
+    if (job.cancellation || closed || pull?.kind === "closed") {
+      this.save(job, { phase: "done", outcome: job.cancellation ? "cancelled" : "closed", health: undefined, retry: undefined })
       return
     }
     if (!this.due(job)) return
     try {
       if (job.phase === "publishing") {
-        if (!policy.publication) throw new ActionError("Publication is disabled in current configuration")
-        if (!job.candidate) {
-          const candidate = await workspace.candidate(job)
-          if (candidate.unchanged && !job.artifact) {
-            this.save(job, { phase: "done", outcome: "no_change", summary: job.summary,
-              publicationIntent: undefined, health: undefined, retry: undefined })
-            return
-          }
-          job = this.save(job, { candidate: candidate.unchanged ? job.artifact!.sha : candidate.sha }) ?? this.lost()
-        }
-        let current = job
-        const artifact = await delivery.publish(current, async () => {
-          if (!(await this.livePolicy()).publication) throw new ActionError("Publication authorization was revoked")
-          store.assertCurrent(current)
-          if (!current.publicationIntent) current = this.save(current, { publicationIntent: this.options.clock() }) ?? this.lost()
-        })
-        this.save(current, { phase: "review", artifact, publicationIntent: undefined, health: undefined, retry: undefined })
-      } else if (job.phase === "review") {
-        if (!policy.enabled || !fresh) return
-        const feedback = await delivery.feedback(job)
-        if (feedback && !job.reviews.includes(feedback.id)) {
-          if (job.mergeIntent) {
-            this.wait(job, "unknown", "merge_unconfirmed", "Wait for the dispatched merge to settle before starting rework")
-            return
-          }
-          if (job.iterations >= policy.iterations) {
-            this.wait(job, "blocked", "feedback_limit", "Review iteration limit reached")
-            return
-          }
-          this.save(job, {
-            phase: "queued", feedback, previous: job.handle, handle: undefined, request: undefined,
-            iterations: job.iterations + 1, health: undefined, retry: undefined,
-          })
-        } else if (!mergeSettled && job.autonomous && policy.autonomous && policy.publication) {
-          let pending = job
-          const result = await delivery.merge(pending, async () => {
-            const live = await this.livePolicy()
-            if (!live.enabled || !live.publication || !live.autonomous) throw new ActionError("Merge authorization was revoked")
-            store.assertCurrent(pending)
-            if (!pending.mergeIntent) pending = this.save(pending, { mergeIntent: this.options.clock() }) ?? this.lost()
-          })
-          if (result && "sha" in result) this.save(pending, { phase: "done", outcome: "merged", mergeCommit: result.sha,
-            mergeIntent: undefined, health: undefined, retry: undefined })
-          else if (result && "kind" in result) this.wait(pending, "unknown", "merge_unconfirmed", "The dispatched merge has no confirmed outcome")
-          else if (pending.mergeIntent) this.save(pending, { mergeIntent: undefined, health: undefined, retry: undefined })
-        }
-      } else if (job.phase === "queued" && this.observation?.issues.get(job.issue.key) === "open" && policy.enabled) {
-        const waiting = this.observation.waiting.get(job.issue.key)
-        if (waiting) { this.wait(job, "waiting", "dependency", waiting); return }
-        if (job.feedback && !await delivery.authorizeFeedback(job)) {
-          this.save(job, { phase: "review", feedback: undefined, health: undefined, retry: undefined })
+        if (!job.publication || !this.options.policy().publication) {
+          this.wait(job, "waiting", "publication_disabled", "Publication is disabled in current configuration")
           return
         }
+        const candidate = await workspace.candidate(job)
+        const sha = candidate.unchanged && job.artifact ? job.artifact.sha : candidate.sha
+        const note = candidate.dirty ? "Execution completed with uncommitted work in the assigned worktree; only committed changes are published." : undefined
+        if (candidate.unchanged && !job.artifact && candidate.dirty) {
+          if (job.candidate !== sha || job.summary !== this.summary(job.summary, note) || job.retry) {
+            job = this.save(job, { candidate: sha, summary: this.summary(job.summary, note), retry: undefined }) ?? this.lost()
+          }
+          this.wait(job, "waiting", "uncommitted_work", "Execution completed, but the assigned worktree has uncommitted changes and no committed candidate to publish.")
+          return
+        }
+        if (candidate.unchanged && !job.artifact) {
+          this.save(job, { phase: "done", outcome: "no_change", summary: this.summary(job.summary, note), candidate: sha,
+            health: note ? { kind: "waiting", code: "uncommitted_work", message: note } : undefined, retry: undefined })
+          return
+        }
+        job = this.save(job, { candidate: sha, summary: this.summary(job.summary, note),
+          health: note ? { kind: "waiting", code: "uncommitted_work", message: note } : undefined, retry: undefined }) ?? this.lost()
+        const current = job
+        const artifact = await delivery.publish(current, async () => {
+          store.assertCurrent(current)
+          if (!this.options.policy().publication) throw new ActionError("Publication is disabled in current configuration")
+        })
+        this.save(current, { phase: "review", artifact, health: note ? { kind: "waiting", code: "uncommitted_work", message: note } : undefined, retry: undefined })
+      } else if (job.phase === "review") {
+        if (!this.options.policy().enabled || !fresh) return
+        const feedback = await delivery.feedback(job)
+        if (feedback && !job.reviews.includes(feedback.id)) {
+          this.save(job, {
+            phase: "queued", feedback, previous: job.handle, handle: undefined, request: undefined,
+            health: undefined, retry: undefined,
+          })
+        }
+      } else if (job.phase === "queued" && this.observation?.issues.get(job.issue.key) === "open" && this.options.policy().enabled) {
+        const waiting = this.observation.waiting.get(job.issue.key)
+        if (waiting) { this.wait(job, "waiting", "dependency", waiting); return }
         let current = job
         if (!current.workspace) {
           const prepared = await workspace.prepare(current, (plan) => {
@@ -311,14 +263,13 @@ export class Scheduler {
           current = this.save(current, { workspace: prepared }) ?? this.lost()
         }
         const provider = this.options.execution(current.selection)
-        const pinned = await provider.validate(current)
         const prompt = await source.requirements(current)
         const attempt = current.attempt + 1
         const requestID = provider.requestID({ ...current, attempt })
         const reserved = this.save(current, {
-          phase: "executing", attempt, policy: pinned, started: this.options.clock(),
+          phase: "executing", attempt, started: this.options.clock(),
           request: { id: requestID, prompt, dispatched: false }, health: undefined,
-        }, policy.concurrency)
+        }, this.options.policy().concurrency)
         if (reserved) await this.execute(reserved)
       }
     } catch (error) {
@@ -327,31 +278,54 @@ export class Scheduler {
     }
   }
 
+  private summary(value: string | undefined, note: string | undefined) {
+    return note ? [value, note].filter(Boolean).join("\n") : value
+  }
+
   private async execute(initial: Job) {
     const { store, workspace, delivery } = this.options
     let job = initial
+    let feedbackRejected = false
+    let schedulingPaused = false
     try {
       const provider = this.options.execution(job.selection)
       if (!job.request?.dispatched) {
         if (job.cancellation) {
-          this.save(job, { phase: "done", outcome: "cancelled", health: undefined, retry: undefined })
+          const merged = this.observation?.pulls.get(job.id)
+          this.save(job, { phase: "done", outcome: merged?.kind === "merged" && job.artifact ? "merged" : "cancelled",
+            ...(merged?.kind === "merged" ? { mergeCommit: merged.sha } : {}), health: undefined, retry: undefined })
           return
         }
         if (!job.request) throw new ActionError("Execution intent is missing")
-        if (job.feedback && !await delivery.authorizeFeedback(job)) {
-          this.save(job, { phase: "queued", request: undefined, health: undefined, retry: undefined })
-          return
+        let reviewAllowed = true
+        let policyChecked = false
+        const verifyAdmission = async () => {
+          store.assertCurrent(job)
+          if (!this.options.policy().enabled) {
+            schedulingPaused = true
+            throw new AdmissionRejected("Scheduling is paused")
+          }
+          if (!policyChecked && job.feedback) {
+            policyChecked = true
+            try { reviewAllowed = await delivery.authorizeFeedback(job) }
+            catch (error) {
+              if (error instanceof ActionError) throw new PreAdmissionError(error.message, { transient: error.retryable, cause: error })
+              throw error
+            }
+          }
+          if (!reviewAllowed) {
+            feedbackRejected = true
+            throw new AdmissionRejected("The external review changed before admission")
+          }
+          if (!job.request?.dispatched) {
+            job = this.save(job, {
+              request: { ...job.request!, dispatched: true },
+              reviews: job.feedback && !job.reviews.includes(job.feedback.id) ? [...job.reviews, job.feedback.id] : job.reviews,
+            }) ?? this.lost()
+          }
+          store.assertCurrent(job)
         }
-        job = this.save(job, {
-          request: { ...job.request, dispatched: true },
-          reviews: job.feedback && !job.reviews.includes(job.feedback.id) ? [...job.reviews, job.feedback.id] : job.reviews,
-        }) ?? this.lost()
-        const handle = await provider.admit(job, async () => {
-          store.assertCurrent(job)
-          if (!(await this.livePolicy()).enabled) throw new AdmissionRejected("Scheduling authorization was revoked")
-          if (job.feedback && !await delivery.authorizeFeedback(job)) throw new AdmissionRejected("The external review changed before admission")
-          store.assertCurrent(job)
-        }, (handle) => {
+        const handle = await provider.admit(job, verifyAdmission, (handle) => {
           job = this.save(job, { handle }) ?? this.lost()
         })
         this.save(job, { handle })
@@ -378,30 +352,47 @@ export class Scheduler {
       }
       if (job.cancellation || status.kind === "cancelled") {
         const merged = this.observation?.pulls.get(job.id)
-        const confirmedMerge = merged?.kind === "merged" && job.artifact?.sha === job.candidate ? merged : undefined
+        const confirmedMerge = merged?.kind === "merged" && job.artifact ? merged : undefined
         this.save(job, { phase: "done", outcome: confirmedMerge ? "merged" : "cancelled",
           ...(confirmedMerge?.kind === "merged" && confirmedMerge.sha ? { mergeCommit: confirmedMerge.sha } : {}),
-          mergeIntent: undefined, health: undefined, retry: undefined })
+          health: undefined, retry: undefined })
       } else if (status.kind === "not_admitted" || status.kind === "failure") {
         this.executionFailed(job, new ActionError(status.kind === "failure" ? status.message ?? "Execution failed" : "Execution was not admitted", status.kind === "not_admitted" || status.retryable))
       } else if (status.kind === "success") {
-        const patch = { summary: status.summary, handle: status.handle ?? job.handle, health: undefined, retry: undefined }
-        if (!job.publication) this.save(job, { ...patch, phase: "done", outcome: "local" })
-        else {
-          try {
-            const candidate = await workspace.candidate(job)
-            if (status.noChange && !candidate.unchanged) throw new ActionError("Provider reported no changes but the candidate changed")
-            if (!job.artifact && candidate.unchanged) this.save(job, { ...patch, phase: "done", outcome: "no_change" })
-            else this.save(job, { ...patch, phase: "publishing", candidate: candidate.unchanged ? job.artifact!.sha : candidate.sha })
-          } catch (error) {
-            // Execution has finished. Repairing the candidate must not re-admit it.
-            this.save(job, { ...patch, phase: "publishing", candidate: undefined, publicationIntent: undefined,
-              health: { kind: "blocked", code: "candidate_unavailable", message: this.options.report(error) } })
+        const base = { summary: status.summary, handle: status.handle ?? job.handle, health: undefined, retry: undefined }
+        try {
+          const candidate = await workspace.candidate(job)
+          const note = candidate.dirty ? "Execution completed with uncommitted work in the assigned worktree; it was not included in the committed candidate." : undefined
+          if (!job.publication) {
+            this.save(job, { ...base, phase: "done", outcome: "local", summary: this.summary(status.summary, note),
+              ...(note ? { health: { kind: "waiting" as const, code: "uncommitted_work", message: note } } : {}) })
+          } else if (candidate.unchanged && !job.artifact) {
+            if (candidate.dirty) {
+              this.save(job, { ...base, phase: "publishing", candidate: candidate.sha,
+                summary: this.summary(status.summary, note),
+                health: { kind: "waiting", code: "uncommitted_work", message: "Execution completed, but the assigned worktree has uncommitted changes and no committed candidate to publish." } })
+            } else {
+              this.save(job, { ...base, phase: "done", outcome: "no_change", candidate: candidate.sha,
+                summary: this.summary(status.summary, note) })
+            }
+          } else {
+            this.save(job, { ...base, phase: "publishing", candidate: candidate.unchanged ? job.artifact!.sha : candidate.sha,
+              summary: this.summary(status.summary, note),
+              ...(note ? { health: { kind: "waiting" as const, code: "uncommitted_work", message: note } } : {}) })
           }
+        } catch (error) {
+          // Execution is complete; candidate inspection retries without re-admitting the provider.
+          this.save(job, { ...base, phase: "publishing", health: { kind: "waiting", code: "candidate_unavailable", message: this.options.report(error) } })
         }
       }
     } catch (error) {
-      if (error instanceof AdmissionRejected) this.executionFailed(job, error)
+      if (error instanceof AdmissionRejected && feedbackRejected && job.feedback) {
+        this.save(job, { phase: "review", feedback: undefined, reviews: [...job.reviews, job.feedback.id], request: undefined,
+          handle: undefined, health: undefined, retry: undefined })
+      } else if (error instanceof AdmissionRejected && schedulingPaused && !job.request?.dispatched) {
+        if (job.cancellation) this.save(job, { phase: "done", outcome: "cancelled", request: undefined, handle: undefined })
+        else this.save(job, { phase: "queued", request: undefined, handle: undefined, health: undefined, retry: undefined })
+      } else if (error instanceof AdmissionRejected) this.executionFailed(job, error)
       else this.wait(job, "unknown", "execution_unconfirmed", this.options.report(error))
     }
   }

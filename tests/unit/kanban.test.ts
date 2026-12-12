@@ -22,7 +22,6 @@ function job(status: JobStatus, jobID: string = status): JobView {
     status,
     revision: 1,
     attempts: 1,
-    feedbackIterations: 0,
     execution: { type: "agent", name: "default" },
     branch: null,
     commitSHA: null,

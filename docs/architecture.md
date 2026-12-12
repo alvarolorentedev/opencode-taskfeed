@@ -1,28 +1,43 @@
 # Architecture
 
-The portable core owns job transitions and scheduling. It depends on task source, workspace, execution and delivery contracts. GitHub, OpenCode, Flowgraph and UI code depend on those contracts. One reconciler advances the current obligation from persisted facts. The same reducer works with lightweight fixture adapters.
+Taskfeed owns issue admission, scheduling, capacity, worktree allocation, publication orchestration, execution observation, cancellation, retry, and visualization. OpenCode and Flowgraph execute work and own their policies. Git decides whether a push succeeds. GitHub owns repository policy, review, and merge.
 
 | Phase | Progress |
 |---|---|
-| Queued | Authorize and reserve before execution. Wait for prerequisites or capacity. A withdrawn review returns to review. |
-| Executing | Observe the exact provider request until a proven outcome. Successful candidates advance to publishing. A safe transient retry returns to queued. |
-| Publishing | Scan and publish the pinned SHA, then confirm the linked GitHub PR. Publication retries reuse that candidate. |
-| Review | Use GitHub's effective PR state. Current-head changes requested queue rework. A confirmed merge or closure settles the job. |
-| Done | Retain admission and action receipts. Explicit retry may reopen an eligible failed or cancelled job after proven inactivity. |
+| Queued | Admit an authorized issue, wait for dependencies and capacity, prepare its worktree and execution request. |
+| Executing | Observe the exact provider request until success, failure, cancellation, or uncertainty is confirmed. |
+| Publishing | Read the assigned worktree's committed HEAD, push that exact SHA, then find or create its GitHub PR. |
+| Review | Observe the associated PR. An authorized changes-requested review for its current head queues another execution. |
+| Done | Retain the completed job and its operational history. |
 
-Health is independent of phase. A waiting permission, workflow gate, retry deadline, permanent configuration failure, or uncertain external action records its own condition. When rework exhausts attempts with an open PR, the job is queued and blocked, holds no capacity, preserves the last published candidate, continues observing the PR, and never attempts an autonomous merge. An explicit retry resumes rework if the original review remains effective. A superseding or withdrawn review returns the job to PR review.
+One SQLite job model, scheduler, reconciler, and bounded automatic retry policy coordinate the five phases. A job keeps its provider, agent or workflow name, worktree, request identity, provider handle, result, candidate SHA, PR reference, and review receipts. It does not store a Taskfeed execution-policy snapshot or merge intent.
 
-## Crash and concurrency behavior
+## Execution and worktrees
 
-| Durable mechanism | Failure it addresses |
-|---|---|
-| SQLite job row with unique issue key | Concurrent discovery or a restart cannot create a second job for the same issue. |
-| Transactional reservation in the job row | Two canonical projects cannot independently consume the last global slot. The job transition and reservation commit together. |
-| Expiring canonical lease with a random owner token | A restarted scheduler can take over while writes from its predecessor are fenced. Lease expiry never releases a reservation. |
-| Job revision and dispatched request | A stale action cannot overwrite cancellation or a newer attempt. Recovery observes a possibly dispatched request before any replacement is considered. |
-| Location-scoped Flowgraph request claim | Concurrent or restarted workers cannot both deliver one request. The worker rechecks the lease, job, worktree, revision, request ID, expiry, cancellation and trusted policy before dispatch. |
-| Pinned SHA and publication or merge intent | A lost remote response is reconciled on the same ref and PR. GitHub must confirm the result before settlement. |
+OpenCode owns agent permissions, tools, models, and project configuration. Flowgraph owns workflow execution and internal gates. Taskfeed records the configured provider and execution name and observes the provider's result. It checks request and worktree identity so it does not duplicate or adopt another job's execution.
 
-SQLite is embedded in the OpenCode server, with WAL and short write transactions. The private state directory must be local and shared by that server's project and worktree locations. Provider calls occur outside SQLite transactions. Missing executions, unconfirmed cancellation, and live provider waits retain capacity. No state TTL, administrator override, or fabricated provider outcome releases it.
+A Git worktree isolates a checkout and branch. It is not an operating-system sandbox: code running through OpenCode has the permissions of the OpenCode process. OpenCode loads configuration at the selected location. Where repository-controlled configuration is not trusted to change permissions or add executable plugins, enforce that through OpenCode's managed policies. Taskfeed does not hash or enforce provider configuration.
 
-The OpenCode RPC exposes one shared projection for project and aggregate clients. Display lanes, links, capabilities and partial discovery data stay at the UI boundary.
+## Publication
+
+Publication starts after successful execution. Taskfeed obtains the committed HEAD from the assigned worktree and persists that candidate before publication. It verifies that the directory is the recorded worktree, the checked-out branch is the assigned branch, and the canonical Git remote points to the configured GitHub repository.
+
+Taskfeed pushes the exact candidate SHA with standard Git, including `--recurse-submodules=no`. It does not force-push, bypass hooks, predict remote divergence, or inspect implementation content. Git and GitHub return the actual operation result. Taskfeed then reuses the associated PR or creates one and records the PR reference and commit SHA.
+
+Initial publication, retry, and restart use the same operation. If Git has already received the candidate, the retry skips that push. If PR creation failed after a successful push, the retry reads the remote branch and reuses an existing PR before creating one. Agent execution is not repeated. Draft PRs are not rejected or promoted by Taskfeed.
+
+GitHub push protection, repository policies, security scanning, CI, and external review remain responsible for their own checks. Taskfeed does not replace them.
+
+## Review and merge
+
+Taskfeed associates review feedback with the recorded PR and exact current head SHA. It deduplicates review IDs and makes one fresh reviewer authorization check at the execution boundary. There is no feedback-iteration cap; explicit review requests are separate from bounded automatic execution retries.
+
+GitHub or an external engineering supervisor merges the PR. Taskfeed does not evaluate approvals for merging, inspect branch rules, or issue merge requests. It observes when its associated PR is merged or closed.
+
+## Restart and migration
+
+The SQLite database remains at `v4.sqlite`; existing jobs and worktrees are retained. The next open applies an in-place schema migration that strips obsolete policy and merge fields. A job already in `publishing` keeps its candidate, attempt, worktree, and completed execution handle; the migration clears the old publication blocker so the normal publication operation can resume it.
+
+The project configuration schema remains version 4. Removed v4 keys are ignored during parsing and may be deleted from configuration files at any time. No issues, database, or committed work need to be recreated.
+
+The OpenCode RPC provides one shared projection for Desktop, Mobile, and TUI. Display lanes, links, capabilities, and partial discovery data stay at the UI boundary.

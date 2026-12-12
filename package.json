@@ -48,7 +48,6 @@
     "@octokit/rest": "^22.0.1",
     "@opencode/client": "2.3.2",
     "@opencode/plugin": "2.3.2",
-    "@secretlint/core": "14.1.0",
     "yaml": "^2.8.1",
     "zod": "^4.1.12"
   },

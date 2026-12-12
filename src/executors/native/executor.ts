@@ -7,16 +7,12 @@ import {
   type Executor,
 } from "../../core/ports.js"
 import type {
-  ExecutionContext,
   ExecutionObservation,
   ExecutionMode,
   ExecutionTask,
   Workspace,
 } from "../../core/types.js"
 import type { NativeBridge, NativeMessage, NativeSession } from "./bridge.js"
-import { authorizeExecutionContext, contextDigests, sameExecutionPolicy, type TrustedContextProvider } from "./trust.js"
-
-const AGENT_READY_TIMEOUT_MS = 10_000
 
 function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
@@ -27,28 +23,7 @@ export class NativeExecutor implements Executor {
 
   constructor(
     private readonly bridge: NativeBridge,
-    private readonly trust?: TrustedContextProvider,
-    private readonly canonicalDirectory?: string,
   ) {}
-
-  async validate(input: {
-    name: string
-    directory: string
-    expected?: ExecutionContext
-  }): Promise<ExecutionContext | undefined> {
-    const trust = this.trust
-    // Validate prior policy before agent lookup can activate the worktree.
-    if (input.expected) await trust?.snapshot(input.directory, input.expected)
-    await this.bridge.waitForAgent(input.name, input.directory, AGENT_READY_TIMEOUT_MS)
-    if (!trust) return undefined
-    const canonical = this.canonicalDirectory
-    const previous = input.expected
-    return await authorizeExecutionContext(
-      contextDigests(await trust.snapshot(input.directory, previous)),
-      previous && { agents: previous.agents, plugins: previous.plugins, configHash: previous.configHash },
-      canonical && canonical !== input.directory ? async () => contextDigests(await trust.snapshot(canonical)) : undefined,
-    )
-  }
 
   async start(input: {
     jobID: string
@@ -58,16 +33,14 @@ export class NativeExecutor implements Executor {
     prompt: string
     attempt: number
     requestID: string
-    context?: ExecutionContext
     saveHandle?: (handle: ExecutionHandle) => void
     verifyAdmission?: () => Promise<void>
   }): Promise<ExecutionHandle> {
     if (!input.prompt.trim()) throw new PreAdmissionError("native execution prompt is empty")
     try {
-      await this.verifyPolicy(input.workspace.directory, input.context)
-      await this.bridge.waitForAgent(input.execution.name, input.workspace.directory, AGENT_READY_TIMEOUT_MS)
       await input.verifyAdmission?.()
     } catch (error) {
+      if (error instanceof PreAdmissionError) throw error
       throw new PreAdmissionError(errorText(error), { cause: error })
     }
 
@@ -87,8 +60,6 @@ export class NativeExecutor implements Executor {
     const handle: ExecutionHandle = { sessionID: session.id, promptMessageID: input.requestID }
     input.saveHandle?.(handle)
     try {
-      await this.verifyPolicy(input.workspace.directory, input.context)
-      await input.verifyAdmission?.()
       const admitted = await this.bridge.prompt({
         sessionID: session.id,
         text: input.prompt,
@@ -225,7 +196,6 @@ export class NativeExecutor implements Executor {
     prompt: string
     requestID: string
     attempt: number
-    context?: ExecutionContext
     verifyAdmission?: () => Promise<void>
   }): Promise<ExecutionHandle> {
     if (!input.sessionID) throw new Error("native continuation requires an existing session")
@@ -239,9 +209,9 @@ export class NativeExecutor implements Executor {
       throw new Error("The native session belongs to a different Taskfeed job")
     }
     try {
-      await this.verifyPolicy(input.workspace.directory, input.context)
       await input.verifyAdmission?.()
     } catch (error) {
+      if (error instanceof PreAdmissionError) throw error
       throw new PreAdmissionError(errorText(error), { cause: error })
     }
     try {
@@ -256,12 +226,6 @@ export class NativeExecutor implements Executor {
       return { sessionID: input.sessionID, promptMessageID: admitted.messageID }
     } catch (error) {
       throw new ExecutionAdmissionError(errorText(error), { sessionID: input.sessionID }, { cause: error })
-    }
-  }
-
-  private async verifyPolicy(directory: string, context?: ExecutionContext): Promise<void> {
-    if (context && this.trust && !sameExecutionPolicy(context, await this.trust.snapshot(directory, context))) {
-      throw new PreAdmissionError("Worktree execution policy changed before admission")
     }
   }
 
