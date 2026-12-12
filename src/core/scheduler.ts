@@ -210,23 +210,23 @@ export class Scheduler {
       this.wait(job, "blocked", "pull_request_changed", "The associated pull request no longer matches its recorded branch and base")
       return
     }
-    if (job.cancellation || (!job.artifact && job.phase === "queued" && closed) || (job.artifact && pull?.kind === "closed")) {
+    if (job.cancellation || (!job.artifact && closed) || (job.artifact && pull?.kind === "closed")) {
       this.save(job, { phase: "done", outcome: job.cancellation ? "cancelled" : "closed", health: undefined, retry: undefined })
       return
     }
-    if (job.phase === "review") {
-      if (!this.options.policy().enabled || !fresh) return
-      const feedback = await delivery.feedback(job)
-      if (feedback && !job.reviews.includes(feedback.id)) {
-        this.save(job, {
-          phase: "queued", feedback, previous: job.handle, handle: undefined, request: undefined,
-          candidate: undefined, health: undefined, retry: undefined,
-        })
-      }
-      return
-    }
-    if (!this.due(job)) return
     try {
+      if (job.phase === "review") {
+        if (!this.options.policy().enabled || !fresh) return
+        const feedback = await delivery.feedback(job)
+        if (feedback && !job.reviews.includes(feedback.id)) {
+          this.save(job, {
+            phase: "queued", feedback, previous: job.handle, handle: undefined, request: undefined,
+            candidate: undefined, health: undefined, retry: undefined,
+          })
+        }
+        return
+      }
+      if (!this.due(job)) return
       if (job.phase === "publishing") {
         if (!job.publication) {
           this.save(job, { phase: "done", outcome: "local", health: undefined, retry: undefined })

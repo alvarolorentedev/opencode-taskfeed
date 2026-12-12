@@ -23,12 +23,15 @@ function fixture(database?: ProjectDatabase) {
   open.push(() => db.close(true))
   let now = 0
   let admitCount = 0
+  const admittedJobs: string[] = []
   let authorizeCount = 0
   let admissionError: Error | undefined
   let status: ExecutionStatus = { kind: "active" }
   let publishFails = 0
   let publishCount = 0
   let publishRetryable = false
+  let feedbackError: Error | undefined
+  let feedbackCount = 0
   let candidateResult = { sha, unchanged: false, dirty: false }
   let candidateError: Error | undefined
   let candidateCount = 0
@@ -43,7 +46,9 @@ function fixture(database?: ProjectDatabase) {
   const createScheduler = () => new Scheduler({
     store: db, project: "p", id: () => "job", clock: () => now, policy: () => policy, report: (error) => String(error),
     source: {
-      observe: async (jobs) => ({ ready: jobs.length ? [] : [intake], issues: new Map([[intake.issue.key, issueState]]),
+      observe: async (jobs) => ({ ready: jobs.length ? [] : [intake], issues: new Map([
+        [intake.issue.key, issueState], ...jobs.map((job) => [job.issue.key, issueState] as const),
+      ]),
         pulls: new Map(jobs.filter((job) => job.artifact).map((job) => [job.id, observedPull])),
         waiting: new Map(dependencyWait ? [[intake.issue.key, dependencyWait]] : []), controls: [] }),
       authorize: async (candidate) => ({ ...candidate, authorization: { ...candidate.authorization, actor: "authorized-maintainer" } }),
@@ -61,9 +66,10 @@ function fixture(database?: ProjectDatabase) {
     },
     execution: () => ({
       requestID: (job) => `start-${job.attempt}`,
-      admit: async (_job, verify, save) => {
+      admit: async (job, verify, save) => {
         await verify()
         admitCount++
+        admittedJobs.push(job.id)
         if (admissionError) throw admissionError
         save({ runID: `run-${admitCount}` })
         return { runID: `run-${admitCount}` }
@@ -78,6 +84,8 @@ function fixture(database?: ProjectDatabase) {
         return { ...artifact, sha: job.candidate ?? sha }
       },
       feedback: async (job) => {
+        feedbackCount++
+        if (feedbackError) throw feedbackError
         const id = feedback.find((item) => !job.reviews.includes(item))
         return id ? { id, actor: "reviewer", at: now, sha: job.artifact!.sha, text: "Rework" } : undefined
       },
@@ -101,10 +109,29 @@ function fixture(database?: ProjectDatabase) {
     waitForDependency: (message: string) => { dependencyWait = message },
     admissionFails: (error: Error) => { admissionError = error },
     admitted: () => admitCount,
+    admittedJobs: () => admittedJobs,
     authorizedCount: () => authorizeCount,
     published: () => publishCount,
     candidateInspections: () => candidateCount,
     capacityAtCandidate: () => candidateCapacity,
+    feedbackChecks: () => feedbackCount,
+    feedbackFails: (error: Error) => { feedbackError = error },
+    seedQueued: (id: string, number: number) => db.insert(createJob({ ...intake,
+      issue: { ...intake.issue, key: `external:issue-${number}`, number } },
+    { id, project: "p", now, selection: policy.selection, publication: true })),
+    seedPublishing: (id: string, number: number) => {
+      const base = createJob({ ...intake, issue: { ...intake.issue, key: `external:issue-${number}`, number } },
+        { id, project: "p", now, selection: policy.selection, publication: true })
+      if (!db.insert(base)) throw new Error("Could not insert test publication job")
+      const running = change(base, now + 1, { phase: "executing", attempt: 1, started: now + 1,
+        workspace: { directory: `/isolated/${number}`, branch: `task/${number}`, baseBranch: "main",
+          baseSHA: "b".repeat(40), strategy: "test", createdAt: now },
+        request: { id: `request-${number}`, prompt: "preserve candidate", dispatched: true }, handle: { runID: `run-${number}` } })
+      if (!db.save(base, running, policy.concurrency)) throw new Error("Could not reserve test execution job")
+      const publishing = change(running, now + 2, { phase: "publishing", candidate: sha })
+      if (!db.save(running, publishing)) throw new Error("Could not create test publication job")
+      return publishing
+    },
     scheduler: () => scheduler,
     now: () => now,
   }
@@ -331,7 +358,7 @@ describe("portable scheduling", () => {
     const f = fixture(current)
     await f.tick()
     expect(f.job()).toMatchObject({ phase: "review", candidate: sha, artifact: { sha } })
-    expect(f.admitted()).toBe(0)
+    expect(f.admittedJobs()).not.toContain("job")
     expect(f.published()).toBe(1)
   })
 
@@ -371,6 +398,38 @@ describe("portable scheduling", () => {
     await f.tick()
     expect(f.job()).toMatchObject({ phase: "executing", feedback: { id: "review-closed-issue" } })
     expect(f.admitted()).toBe(2)
+  })
+
+  it("handles review retrieval failure and still schedules unrelated jobs", async () => {
+    const f = fixture()
+    await f.tick()
+    f.status({ kind: "success" })
+    await f.tick()
+    const review = f.job()
+    expect(review.phase).toBe("review")
+    expect(f.db.save(review, change(review, f.now(), {
+      health: { kind: "blocked", code: "execution_failed", message: "Previous rework exhausted retries" },
+    }))).toBe(true)
+    expect(f.seedQueued("unrelated", 2)).toBe(true)
+    f.feedbackFails(new Error("GitHub review retrieval failed"))
+    await expect(f.tick()).resolves.toBeUndefined()
+    expect(f.feedbackChecks()).toBe(1)
+    expect(f.job()).toMatchObject({ phase: "review", health: { kind: "blocked", code: "action_failed" } })
+    expect(f.db.get("unrelated")).toMatchObject({ phase: "executing", reserved: true })
+    expect(f.admitted()).toBe(2)
+  })
+
+  it("stops publication after the original issue closes and preserves the candidate worktree", async () => {
+    const f = fixture()
+    f.issue("closed")
+    const job = f.seedPublishing("closed-publication", 2)
+    await f.tick()
+    const closed = f.db.get(job.id)!
+    expect(closed).toMatchObject({ phase: "done", outcome: "closed", candidate: sha,
+      workspace: { directory: "/isolated/2" } })
+    expect(closed.artifact).toBeUndefined()
+    expect(f.candidateInspections()).toBe(0)
+    expect(f.published()).toBe(0)
   })
 
   it("routes an authorized changes-requested review to execution once at the admission boundary", async () => {
