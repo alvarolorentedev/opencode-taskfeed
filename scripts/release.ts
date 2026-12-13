@@ -210,7 +210,8 @@ function publishCandidate(version: string): void {
   const source = sourceSha()
   const tarball = singleTarball()
   const integrity = tarballIntegrity(tarball)
-  run("bun", ["run", "verify:pack"], { inherit: true, env: { TASKFEED_PACK_TARBALL: tarball } })
+  const verified = run("bun", ["run", "verify:pack"], { inherit: true, env: { TASKFEED_PACK_TARBALL: tarball } })
+  if (verified.code !== 0) fail("the packed artifact failed verify:pack; refusing to publish it.")
 
   const existing = lookup(["view", `${PACKAGE_NAME}@${version}`, "version"])
   const existingGitHead = existing.state === "found" ? lookup(["view", `${PACKAGE_NAME}@${version}`, "gitHead"]).value : ""
