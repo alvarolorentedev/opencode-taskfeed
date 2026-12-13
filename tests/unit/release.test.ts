@@ -12,6 +12,7 @@ import {
   publicationOutcome,
   readPackageVersion,
   readRuntimeVersion,
+  recoveryDecision,
   registryState,
   syncVersion,
   tarballIntegrity,
@@ -115,6 +116,39 @@ describe("registry safety", () => {
     expect(publicationOutcome(input)).toBe("verified")
     expect(publicationOutcome({ ...input, publishedIntegrity: "sha512-def" })).toBe("error")
     expect(publicationOutcome({ ...input, versionLookup: "error" })).toBe("pending")
+  })
+})
+
+describe("interrupted publication", () => {
+  const recorded = {
+    source: "abc123",
+    integrity: "sha512-abc",
+    recordedSource: "abc123",
+    recordedIntegrity: "sha512-abc",
+  }
+
+  it("resumes a tagged candidate whose tarball exists but npm never accepted it", () => {
+    expect(recoveryDecision({ ...recorded, versionLookup: "missing" })).toBe("resume")
+    expect(recoveryDecision({ source: "abc123", integrity: "sha512-abc", versionLookup: "missing" })).toBe("resume")
+  })
+
+  it("never republishes a version npm already accepted", () => {
+    expect(
+      recoveryDecision({ ...recorded, versionLookup: "found", gitHead: "abc123", publishedIntegrity: "sha512-abc" }),
+    ).toBe("published")
+    expect(
+      recoveryDecision({ ...recorded, versionLookup: "found", gitHead: "abc123", publishedIntegrity: "sha512-def" }),
+    ).toBe("invalid")
+    expect(recoveryDecision({ ...recorded, versionLookup: "found", gitHead: "def456", publishedIntegrity: "sha512-abc" })).toBe(
+      "invalid",
+    )
+  })
+
+  it("refuses to recover from a different recorded candidate or tarball", () => {
+    expect(recoveryDecision({ ...recorded, recordedSource: "def456", versionLookup: "missing" })).toBe("invalid")
+    expect(recoveryDecision({ ...recorded, recordedIntegrity: "sha512-def", versionLookup: "missing" })).toBe("invalid")
+    expect(recoveryDecision({ ...recorded, integrity: "", versionLookup: "missing" })).toBe("invalid")
+    expect(recoveryDecision({ ...recorded, versionLookup: "error" })).toBe("invalid")
   })
 })
 

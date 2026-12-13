@@ -27,6 +27,7 @@ export type PromotionDecision = "promote" | "current" | "downgrade" | "invalid"
 export type PromotionIdentityDecision = "match" | "invalid" | "mismatch" | "unverified"
 export type PublicationDecision = "publish" | "existing" | "error"
 export type PublicationOutcome = "verified" | "pending" | "error"
+export type RecoveryDecision = "resume" | "published" | "invalid"
 
 export function readPackageVersion(directory = root): string {
   const source = JSON.parse(readFileSync(path.join(directory, "package.json"), "utf8")) as { version?: unknown }
@@ -107,6 +108,26 @@ export function publicationOutcome(input: {
   }
   if (input.accepted) return "pending"
   return "error"
+}
+
+// semantic-release pushes the tag and creates the draft release with the
+// tested tarball before npm publishes, so an interrupted publish is resumed
+// from those recorded bytes: an accepted version is never republished.
+export function recoveryDecision(input: {
+  versionLookup: RegistryState
+  source?: string
+  integrity?: string
+  recordedSource?: string
+  recordedIntegrity?: string
+  gitHead?: string
+  publishedIntegrity?: string
+}): RecoveryDecision {
+  if (!input.source || !input.integrity) return "invalid"
+  if (input.recordedSource && input.recordedSource !== input.source) return "invalid"
+  if (input.recordedIntegrity && input.recordedIntegrity !== input.integrity) return "invalid"
+  if (input.versionLookup === "missing") return "resume"
+  if (input.versionLookup !== "found") return "invalid"
+  return input.gitHead === input.source && input.publishedIntegrity === input.integrity ? "published" : "invalid"
 }
 
 export function promotionDecision(input: { version: string; latest?: string }): PromotionDecision {
@@ -204,10 +225,9 @@ function writeCandidate(metadata: CandidateMetadata): void {
   writeFileSync(CANDIDATE_FILE, `${JSON.stringify(metadata, null, 2)}\n`)
 }
 
-function publishCandidate(version: string): void {
+function publishCandidate(version: string, source = sourceSha()): void {
   const current = assertConsistentVersions()
   if (current !== version) fail(`package.json version ${current} does not match the release version ${version}`)
-  const source = sourceSha()
   const tarball = singleTarball()
   const integrity = tarballIntegrity(tarball)
   const verified = run("bun", ["run", "verify:pack"], { inherit: true, env: { TASKFEED_PACK_TARBALL: tarball } })
@@ -227,9 +247,12 @@ function publishCandidate(version: string): void {
   if (decision === "error") {
     fail(`${PACKAGE_NAME}@${version} already exists with a different source or tarball; refusing to republish it.`)
   }
+  // Record the tested bytes before publishing: the tag is already pushed, so a
+  // rejected publish must stay recoverable from the draft release and this file.
+  const metadata = { version, source, integrity }
+  writeCandidate(metadata)
   if (decision === "existing") {
     console.log(`${PACKAGE_NAME}@${version} is already published from ${source}; skipping publication.`)
-    writeCandidate({ version, source, integrity })
     return
   }
 
@@ -274,8 +297,52 @@ function publishCandidate(version: string): void {
       fail(`latest moved from ${latestBefore.value || "<unset>"} to ${latestAfter.value || "<unset>"}; a candidate must not move latest.`)
     }
   }
-  writeCandidate({ version, source, integrity })
   console.log(`next=${version}`)
+}
+
+// A new semantic-release run stops at the existing tag, so an interrupted
+// publish is resumed from the tagged source and the draft release's tarball.
+function recoverCandidate(version: string): void {
+  if (!semver.valid(version) || semver.prerelease(version)) fail(`recovery needs an exact semantic version, not "${version}".`)
+  const source = remoteRef(`refs/tags/v${version}`)
+  if (!source) fail(`tag v${version} is missing; refusing to recover.`)
+  const tarball = recordedTarball(version)
+  const integrity = tarballIntegrity(tarball)
+  const recorded = existsSync(CANDIDATE_FILE) ? (JSON.parse(readFileSync(CANDIDATE_FILE, "utf8")) as CandidateMetadata) : undefined
+  const existing = lookup(["view", `${PACKAGE_NAME}@${version}`, "version"])
+  const decision = recoveryDecision({
+    versionLookup: existing.state,
+    source,
+    integrity,
+    recordedSource: recorded?.source,
+    recordedIntegrity: recorded?.integrity,
+    gitHead: existing.state === "found" ? lookup(["view", `${PACKAGE_NAME}@${version}`, "gitHead"]).value : "",
+    publishedIntegrity:
+      existing.state === "found" ? lookup(["view", `${PACKAGE_NAME}@${version}`, "dist.integrity"]).value : "",
+  })
+  if (decision === "invalid") {
+    fail(`${version} does not match tag v${version}, its tested tarball or the recorded candidate; refusing to recover.`)
+  }
+  // record-release needs the same identity to finish the metadata.
+  writeCandidate({ version, source, integrity })
+  if (decision === "published") {
+    console.log(`${PACKAGE_NAME}@${version} is already published from ${source}; nothing to recover.`)
+  } else {
+    syncVersion(version, source)
+    publishCandidate(version, source)
+  }
+  recordRelease()
+}
+
+// Recovery starts from a fresh checkout, so the tested bytes come from the
+// draft release asset that the GitHub plugin uploaded before npm publish.
+function recordedTarball(version: string): string {
+  if (existsSync(RELEASE_DIR) && readdirSync(RELEASE_DIR).some((name) => name.endsWith(".tgz") && !name.startsWith("._"))) {
+    return singleTarball()
+  }
+  const download = github(["release", "download", `v${version}`, "--pattern", "*.tgz", "--dir", RELEASE_DIR])
+  if (download.code !== 0) fail(`cannot download the tested tarball of v${version}: ${download.stderr.trim()}`)
+  return singleTarball()
 }
 
 function remoteRef(ref: string): string {
@@ -378,6 +445,10 @@ function main(): void {
     publishCandidate(process.argv[3] ?? "")
     return
   }
+  if (command === "recover-candidate") {
+    recoverCandidate(process.argv[3] ?? "")
+    return
+  }
   if (command === "record-release") {
     recordRelease()
     return
@@ -390,7 +461,7 @@ function main(): void {
     verifyPromotion(process.argv[3] ?? "", process.argv[4] ?? "")
     return
   }
-  fail("usage: release.ts check-version | sync-version <version> | publish-candidate <version> | record-release | promote-check <version> | verify-promotion <version> <next>")
+  fail("usage: release.ts check-version | sync-version <version> | publish-candidate <version> | recover-candidate <version> | record-release | promote-check <version> | verify-promotion <version> <next>")
 }
 
 const invoked = process.argv[1] !== undefined && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)

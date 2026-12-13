@@ -14,6 +14,11 @@ on:
       - "LICENSE"
       - "!**/*.md"
   workflow_dispatch:
+    inputs:
+      recover:
+        description: Exact tagged version to recover instead of running semantic-release
+        type: string
+        required: false
 
 permissions:
   contents: write
@@ -71,6 +76,15 @@ jobs:
       # publish-candidate publishes that exact tarball and record-release
       # completes the GitHub release metadata.
       - name: Release
+        if: github.event_name != 'workflow_dispatch' || inputs.recover == ''
         env:
           GH_TOKEN: ${{ github.token }}
         run: bun run release
+
+      # A failed publish leaves the tag and the draft release with the exact
+      # tarball behind; semantic-release will not select that version again.
+      - name: Recover a tagged release
+        if: github.event_name == 'workflow_dispatch' && inputs.recover != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bun run scripts/release.ts recover-candidate "${{ inputs.recover }}"

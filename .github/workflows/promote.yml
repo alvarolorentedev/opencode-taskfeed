@@ -83,19 +83,7 @@ jobs:
       - name: Mark the GitHub release stable
         env:
           GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          TAG="v$VERSION"
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release edit "$TAG" --prerelease=false
-          else
-            NOTES="docs/releases/$TAG.md"
-            if [ -f "$NOTES" ]; then
-              gh release create "$TAG" --verify-tag --title "$TAG" --notes-file "$NOTES"
-            else
-              gh release create "$TAG" --verify-tag --title "$TAG" --generate-notes
-            fi
-          fi
+        run: gh release edit "v$VERSION" --draft=false --prerelease=false
 
       - name: Promotion summary
         run: |

@@ -22,7 +22,7 @@ describe("release candidate workflow", () => {
     expect(release.on.push.paths).toContain("!**/*.md")
     expect(release.on.push.paths.some((entry: string) => entry.startsWith("docs/"))).toBe(false)
     expect(release.on).toHaveProperty("workflow_dispatch")
-    expect(release.on.workflow_dispatch).toBeNull()
+    expect(release.on.workflow_dispatch.inputs.recover.type).toBe("string")
   })
 
   it("releases the newest main with semantic-release instead of custom version allocation", () => {
@@ -60,13 +60,9 @@ describe("release configuration", () => {
     const config = releaseConfig()
     expect(config.branches).toEqual([{ name: "main", channel: "next" }])
     const names = config.plugins.map((plugin: any) => (Array.isArray(plugin) ? plugin[0] : plugin))
-    expect(names).toEqual([
-      "@semantic-release/commit-analyzer",
-      "@semantic-release/release-notes-generator",
-      "@semantic-release/exec",
-      "@semantic-release/npm",
-      "@semantic-release/github",
-    ])
+    // The draft release keeps the exact tarball before npm publishes it.
+    expect(names.indexOf("@semantic-release/github")).toBeLessThan(names.indexOf("@semantic-release/exec"))
+    expect(names).toContain("@semantic-release/npm")
     const exec = config.plugins.find((plugin: any) => plugin[0] === "@semantic-release/exec")[1]
     expect(exec.prepareCmd).toContain("sync-version")
     expect(exec.prepareCmd).toContain("bun run check")
@@ -86,6 +82,21 @@ describe("release configuration", () => {
     expect(script).toContain("--latest=false")
     expect(script).toContain("refs/tags/${tag}")
   })
+
+  it("records the tested candidate before publishing so an interrupted publish stays recoverable", () => {
+    const script = readFileSync(path.join(root, "scripts/release.ts"), "utf8")
+    expect(script.indexOf("writeCandidate(metadata)")).toBeGreaterThan(script.indexOf('"verify:pack"'))
+    expect(script.indexOf("writeCandidate(metadata)")).toBeLessThan(script.indexOf("const published = npm(["))
+    expect(script).toContain("recover-candidate")
+  })
+
+  it("recovers exactly one tagged version without rerunning semantic-release", () => {
+    const release = workflow("release.yml")
+    expect(release.on.workflow_dispatch.inputs.recover.required).not.toBe(true)
+    expect(runs("release.yml")).toContain('recover-candidate "${{ inputs.recover }}"')
+    const publish = steps("release.yml").find((step: any) => step.name === "Release")
+    expect(publish.if).toContain("inputs.recover")
+  })
 })
 
 describe("promotion workflow", () => {
@@ -104,10 +115,12 @@ describe("promotion workflow", () => {
     expect(text).toContain("promote-check")
     expect(text).toContain("npm dist-tag add")
     expect(text).toContain("--prerelease=false")
+    expect(text).toContain("--draft=false")
     expect(text).toContain("verify-promotion")
     expect(text).toContain("npm@11.21.3")
     expect(text).not.toContain("npm@latest")
     expect(text.indexOf("verify-promotion")).toBeLessThan(text.indexOf("gh release edit"))
+    expect(text).not.toContain("gh release create")
     expect(text).not.toContain("npm publish")
     expect(text).not.toContain("git push")
   })
