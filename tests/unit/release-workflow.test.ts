@@ -68,6 +68,8 @@ describe("release candidate workflow", () => {
     const text = runs("release.yml")
     expect(text).not.toContain('gh release edit "$TAG" --prerelease')
     expect(text).toContain('gh release edit "$TAG" --notes-file "$BODY"')
+    expect(text).toContain('release-status "$VERSION"')
+    expect(text).toContain('if [ "$STATUS" = "stable=true" ]')
   })
 })
 

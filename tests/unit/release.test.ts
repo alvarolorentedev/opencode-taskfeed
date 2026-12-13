@@ -18,6 +18,7 @@ import {
   readRuntimeVersion,
   registryState,
   releaseInfo,
+  releaseStatusDecision,
   sourceRollbackDecision,
   versionInfo,
 } from "../../scripts/release.js"
@@ -180,6 +181,15 @@ describe("stable promotion decisions", () => {
     expect(promotionIdentityDecision({ ...recorded, tagSource: undefined })).toBe("unverified")
     expect(promotionIdentityDecision({ ...recorded, registryIntegrity: undefined })).toBe("unverified")
     expect(promotionIdentityDecision({ ...recorded, releaseIntegrity: undefined })).toBe("invalid")
+  })
+})
+
+describe("release metadata recovery decisions", () => {
+  it("keeps a version already on latest stable and creates new metadata as prerelease", () => {
+    expect(releaseStatusDecision({ latestState: "found", latest: "2.2.0", version: "2.2.0" })).toBe("stable")
+    expect(releaseStatusDecision({ latestState: "found", latest: "2.1.0", version: "2.2.1" })).toBe("prerelease")
+    expect(releaseStatusDecision({ latestState: "missing", version: "2.2.1" })).toBe("prerelease")
+    expect(releaseStatusDecision({ latestState: "error", version: "2.2.1" })).toBe("error")
   })
 })
 

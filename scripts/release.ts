@@ -37,6 +37,7 @@ export type CandidateDecision = "publish" | "skip" | "error"
 export type PromotionDecision = "promote" | "current" | "downgrade" | "invalid"
 export type SourceDecision = "current" | "forward" | "stale" | "unverified"
 export type PromotionIdentityDecision = "match" | "invalid" | "mismatch" | "unverified"
+export type ReleaseStatusDecision = "stable" | "prerelease" | "error"
 
 export function readPackageVersion(directory = root): string {
   const source = JSON.parse(readFileSync(path.join(directory, "package.json"), "utf8")) as { version?: unknown }
@@ -226,6 +227,17 @@ export function promotionDecision(input: { version: string; latest?: string }): 
   const comparison = compareVersions(input.version, input.latest)
   if (comparison > 0) return "promote"
   return comparison === 0 ? "current" : "downgrade"
+}
+
+// Recreating missing release metadata must not re-mark the version already on
+// latest as a prerelease.
+export function releaseStatusDecision(input: {
+  latestState: RegistryState
+  latest?: string
+  version: string
+}): ReleaseStatusDecision {
+  if (input.latestState === "error") return "error"
+  return input.latestState === "found" && input.latest === input.version ? "stable" : "prerelease"
 }
 
 export function isBookkeepingCommit(message: string): boolean {
@@ -482,6 +494,14 @@ function verifyPromotion(version: string, expectedNext: string): void {
   console.log(`next=${next.value || "<unset>"}`)
 }
 
+function releaseStatus(version: string): void {
+  versionInfo(version)
+  const latest = npmLookup(["view", PACKAGE_NAME, "dist-tags.latest"])
+  const decision = releaseStatusDecision({ latestState: latest.state, latest: latest.value, version })
+  if (decision === "error") fail(`npm latest lookup failed for ${PACKAGE_NAME}; refusing to create release metadata.`)
+  console.log(`stable=${decision === "stable"}`)
+}
+
 function main(): void {
   const command = process.argv[2]
   if (command === "check-version") {
@@ -519,9 +539,14 @@ function main(): void {
     verifyPromotion(process.argv[3] ?? "", process.argv[4] ?? "")
     return
   }
+  if (command === "release-status") {
+    releaseStatus(process.argv[3] ?? "")
+    return
+  }
   fail(
     "usage: release.ts check-version | info <tag> | plan-candidate <bump> [version] | apply-version <version> | " +
-      "publish-candidate <tarball> <source-sha> <integrity> | promote-check <version> | verify-promotion <version> <next>",
+      "publish-candidate <tarball> <source-sha> <integrity> | promote-check <version> | verify-promotion <version> <next> | " +
+      "release-status <version>",
   )
 }
 

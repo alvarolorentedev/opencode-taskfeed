@@ -176,7 +176,14 @@ jobs:
             # Complete metadata without changing an already promoted release.
             gh release edit "$TAG" --notes-file "$BODY"
           else
-            gh release create "$TAG" --verify-tag --prerelease --title "$TAG" --notes-file "$BODY"
+            # A missing release is stable only when npm already serves this
+            # exact version from latest; registry errors fail closed.
+            STATUS="$(bun run scripts/release.ts release-status "$VERSION")"
+            if [ "$STATUS" = "stable=true" ]; then
+              gh release create "$TAG" --verify-tag --title "$TAG" --notes-file "$BODY"
+            else
+              gh release create "$TAG" --verify-tag --prerelease --title "$TAG" --notes-file "$BODY"
+            fi
           fi
 
       - name: Release summary
