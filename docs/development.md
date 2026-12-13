@@ -52,7 +52,7 @@ npm install @alvarolorentedev/opencode-taskfeed@latest  # stable promotion
 npm install @alvarolorentedev/opencode-taskfeed@2.2.3   # exact tested bytes
 ```
 
-An ordinary range follows the `latest` dist-tag; it does not opt into `next`. Use `@next` for candidates and an exact version for reproducible installs. Promotion never rolls back; a downgrade requires separate explicit authorization. Historical release notes remain attached to their original tags under `docs/releases/`.
+A range such as `^2.2.0` can resolve a candidate version even while `latest` is unchanged, because candidates are ordinary SemVer versions rather than prereleases. The `latest` tag names the promoted version; it does not hide other matching versions. Use `@next` deliberately for candidates, and pin an exact version for reproducible installs. Promotion never rolls back; a downgrade requires separate explicit authorization. Historical release notes remain attached to their original tags under `docs/releases/`.
 
 ### Commit enforcement
 
