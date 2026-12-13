@@ -74,6 +74,10 @@ describe("release configuration", () => {
     const github = config.plugins.find((plugin: any) => plugin[0] === "@semantic-release/github")[1]
     expect(github.draftRelease).toBe(true)
     expect(github.assets[0].path).toBe("dist/release/*.tgz")
+    // The token stays contents/id-token only, so the issue/PR comment hooks
+    // (which need issues:write and pull-requests:write) must be disabled.
+    expect(github.successCommentCondition).toBe(false)
+    expect(github.failCommentCondition).toBe(false)
   })
 
   it("publishes the draft release without moving GitHub Latest", () => {

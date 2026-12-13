@@ -82,7 +82,7 @@ The repository uses npm trusted publishing, never long-lived tokens. Configure t
 1. `release.yml` with environment `npm`, for candidate publication and provenance.
 2. `promote.yml` with environment `npm` and **Allow npm dist-tag** enabled, for promotion only.
 
-The `npm` environment can require maintainer approval in repository settings. Publishing runners are GitHub-hosted with `contents: write` and `id-token: write` only. Use Node 24 with the npm CLI pinned to `11.21.3` in both workflows; OIDC dist-tag operations need npm 11.21+ (11.x) or 12.2+ (12.x). See https://docs.npmjs.com/trusted-publishers/ for the current trusted-publisher fields.
+The `npm` environment can require maintainer approval in repository settings. Publishing runners are GitHub-hosted with `contents: write` and `id-token: write` only. `.releaserc.json` therefore disables the GitHub plugin's issue and pull-request comment hooks (`successCommentCondition` and `failCommentCondition`), which would otherwise need `issues: write` and `pull-requests: write`; release notes live on the GitHub release. Use Node 24 with the npm CLI pinned to `11.21.3` in both workflows; OIDC dist-tag operations need npm 11.21+ (11.x) or 12.2+ (12.x). See https://docs.npmjs.com/trusted-publishers/ for the current trusted-publisher fields.
 
 ### Migration baseline
 
