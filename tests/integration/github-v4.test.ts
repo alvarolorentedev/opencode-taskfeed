@@ -15,7 +15,7 @@ const otherSHA = "b".repeat(40)
 type ReviewRow = { id: string; state: string; body: string; submittedAt: string; commit: { oid: string }; author: { login: string } }
 type CommentRow = { id: number; issue_url: string; body: string; created_at: string; updated_at: string; node_id?: string; user: { id: number; login: string } }
 
-function fixture(database?: ProjectDatabase) {
+function fixture(database?: ProjectDatabase, repository = "example/fixture") {
   const calls: string[] = []
   const commentRequests: string[] = []
   const queries: string[] = []
@@ -59,7 +59,7 @@ function fixture(database?: ProjectDatabase) {
       if (comments.length > page * 100) {
         const next = new URL(url)
         next.searchParams.set("page", String(page + 1))
-        link = `<${next}; rel="next"`
+        link = `<${next}>; rel="next"`
       }
     }
     if (endpoint === `/repos/${repository}/issues/1/comments` && method === "GET") data = comments
@@ -174,7 +174,7 @@ function fixture(database?: ProjectDatabase) {
   }
 }
 
-function job(phase: Job["phase"] = "review"): Job {
+function job(phase: Job["phase"] = "review", repository = "example/fixture"): Job {
   const intake = { issue: { key: "github:700#1", repository, number: 1, title: "Task", url: `https://github.com/${repository}/issues/1` },
     authorization: { id: "local", actor: "owner", at: 1 }, priority: 1 }
   const base = createJob(intake, { id: "job-1", project: "fixture", now: 1,
@@ -600,6 +600,78 @@ describe("GitHub command protocol and review context", () => {
     expect(f.mergeRequest()).toEqual({ sha, merge_method: "merge" })
     f.mergeable(null)
     expect(await f.adapter.merge(job(), receipt.sha, async () => {})).toMatchObject({ kind: "rejected" })
+  })
+})
+
+describe("GitHub request budget", () => {
+  const graphql = (calls: readonly string[]) => calls.filter((call) => call === "POST /graphql").length
+
+  it("keeps two idle observations to one comment page and one batched query each", async () => {
+    const f = fixture()
+    await f.adapter.observe([job()], true)
+    await f.adapter.observe([job()], true)
+    expect(f.calls).toEqual([
+      `GET /repos/${repository}`,
+      `GET /repos/${repository}/issues/comments`,
+      "POST /graphql",
+      `GET /repos/${repository}/issues/comments`,
+      "POST /graphql",
+    ])
+    expect(f.queries).toHaveLength(2)
+  })
+
+  it("validates an active rework command once without duplicate scans or mutations", async () => {
+    const f = fixture()
+    const active = await f.openWindow(job())
+    f.comment(20, "/taskfeed rework")
+    await f.adapter.observe([active], true)
+    expect(await f.adapter.feedback(active)).toMatchObject({ id: "pr-comment:20" })
+    expect(f.calls).toEqual([
+      `GET /repos/${repository}/pulls/1`,
+      `GET /repos/${repository}`,
+      `GET /repos/${repository}/issues/comments`,
+      "POST /graphql",
+      `GET /repos/${repository}/issues/comments/20`,
+      "POST /graphql",
+      "POST /graphql",
+      "POST /graphql",
+    ])
+    expect(f.calls.filter((call) => /^(POST|PUT|PATCH|DELETE) /u.test(call) && call !== "POST /graphql")).toEqual([])
+  })
+
+  it("batches multi-project observation per repository without cross-repo fan-out", async () => {
+    const one = fixture(undefined, "example/one")
+    const two = fixture(undefined, "example/two")
+    const second = { ...job("review", "example/one"), id: "job-2",
+      issue: { ...job("review", "example/one").issue, number: 2 },
+      artifact: { number: 2, url: "https://github.com/example/one/pull/2", sha, branch: "task/1", base: "main" } }
+    await one.adapter.observe([job("review", "example/one"), second], true)
+    await two.adapter.observe([job("review", "example/two")], true)
+    expect(one.calls).toEqual([
+      "GET /repos/example/one",
+      "GET /repos/example/one/issues/comments",
+      "POST /graphql",
+    ])
+    expect(two.calls).toEqual([
+      "GET /repos/example/two",
+      "GET /repos/example/two/issues/comments",
+      "POST /graphql",
+    ])
+    expect(one.queries[0]).toContain("i2:")
+    expect(graphql(one.calls) + graphql(two.calls)).toBe(2)
+  })
+
+  it("counts each paginated page of a comment scan exactly once", async () => {
+    const f = fixture()
+    for (let index = 0; index < 150; index++) {
+      f.comment(300 + index, `<!-- taskfeed:review:v1:job-1:window-${index} -->`)
+    }
+    const markers = await f.discoverActionableReviews()
+    expect(markers).toHaveLength(150)
+    expect(f.calls).toEqual([
+      `GET /repos/${repository}/issues/comments`,
+      `GET /repos/${repository}/issues/comments`,
+    ])
   })
 })
 
