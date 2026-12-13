@@ -12,6 +12,9 @@
       }
     ],
     ["@semantic-release/npm", { "npmPublish": false, "tarballDir": "dist/release" }],
-    ["@semantic-release/github", { "assets": [{ "path": "dist/release/*.tgz", "label": "Verified npm tarball" }] }]
+    [
+      "@semantic-release/github",
+      { "draftRelease": true, "assets": [{ "path": "dist/release/*.tgz", "label": "Verified npm tarball" }] }
+    ]
   ]
 }

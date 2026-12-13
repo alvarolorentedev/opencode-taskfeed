@@ -278,9 +278,13 @@ function publishCandidate(version: string): void {
   console.log(`next=${version}`)
 }
 
-// The GitHub plugin creates the release after the publish step. Record the
-// tested source and bytes on it and keep the candidate out of Latest. A run
-// interrupted after the plugin created the tag can recreate a missing release.
+function remoteRef(ref: string): string {
+  const result = run("git", ["ls-remote", "origin", ref])
+  return result.code === 0 ? (result.stdout.trim().split(/\s+/u)[0] ?? "") : ""
+}
+
+// npm publishing follows semantic-release's own tag push, so the release must
+// be created as a draft and published only with the tested source and bytes.
 function recordRelease(): void {
   if (!existsSync(CANDIDATE_FILE)) {
     console.log("release: no candidate metadata in this run; nothing to record")
@@ -290,7 +294,7 @@ function recordRelease(): void {
   const tag = `v${metadata.version}`
   let view = github(["release", "view", tag, "--json", "body", "--jq", ".body"])
   if (view.code !== 0) {
-    const create = github(["release", "create", tag, "--verify-tag", "--prerelease", "--title", tag, "--generate-notes"])
+    const create = github(["release", "create", tag, "--verify-tag", "--draft", "--title", tag, "--generate-notes"])
     if (create.code !== 0) fail(`cannot create GitHub release ${tag}: ${create.stderr.trim()}`)
     view = github(["release", "view", tag, "--json", "body", "--jq", ".body"])
     if (view.code !== 0) fail(`cannot read GitHub release ${tag}: ${view.stderr.trim()}`)
@@ -303,13 +307,21 @@ function recordRelease(): void {
     const edit = github(["release", "edit", tag, "--notes-file", file])
     if (edit.code !== 0) fail(`cannot record metadata on ${tag}: ${edit.stderr.trim()}`)
   }
+  const tagSource = remoteRef(`refs/tags/${tag}`)
+  if (!tagSource) fail(`tag ${tag} is missing; refusing to publish its release.`)
+  if (tagSource !== metadata.source) fail(`tag ${tag} points at ${tagSource}, not the tested source ${metadata.source}; refusing to publish it.`)
   const latest = lookup(["view", PACKAGE_NAME, "dist-tags.latest"])
-  if (latest.state === "found" && latest.value === metadata.version) {
-    console.log(`release: ${tag} is already latest; leaving it stable`)
-    return
-  }
-  const channel = github(["release", "edit", tag, "--prerelease", "--latest=false"])
-  if (channel.code !== 0) fail(`cannot mark ${tag} as a prerelease: ${channel.stderr.trim()}`)
+  const promoted = latest.state === "found" && latest.value === metadata.version
+  const channel = github([
+    "release",
+    "edit",
+    tag,
+    "--draft=false",
+    promoted ? "--prerelease=false" : "--prerelease",
+    "--latest=false",
+  ])
+  if (channel.code !== 0) fail(`cannot publish ${tag}: ${channel.stderr.trim()}`)
+  if (promoted) console.log(`release: ${tag} is already latest; left it stable`)
 }
 
 function promoteCheck(version: string): void {

@@ -73,6 +73,16 @@ describe("release configuration", () => {
     expect(exec.successCmd).toContain("record-release")
     const npm = config.plugins.find((plugin: any) => plugin[0] === "@semantic-release/npm")[1]
     expect(npm).toEqual({ npmPublish: false, tarballDir: "dist/release" })
+    const github = config.plugins.find((plugin: any) => plugin[0] === "@semantic-release/github")[1]
+    expect(github.draftRelease).toBe(true)
+    expect(github.assets[0].path).toBe("dist/release/*.tgz")
+  })
+
+  it("publishes the draft release without moving GitHub Latest", () => {
+    const script = readFileSync(path.join(root, "scripts/release.ts"), "utf8")
+    expect(script).toContain("--draft=false")
+    expect(script).toContain("--latest=false")
+    expect(script).toContain("refs/tags/${tag}")
   })
 })
 
