@@ -45,7 +45,7 @@ export async function discoverRepository(
 ): Promise<string> {
   if (configured !== "auto") return configured
   const remotes = await runner.run("git", ["remote"], { cwd: canonicalDirectory, timeoutMs: 10_000 })
-  if (remotes.exitCode !== 0) {
+  if (remotes.exitCode !== 0 || remotes.truncated) {
     throw new RepositoryResolutionError("could not list Git remotes; set source.repository explicitly")
   }
   const names = remotes.stdout.split(/\r?\n/u).map((value) => value.trim()).filter(Boolean)
@@ -57,6 +57,9 @@ export async function discoverRepository(
   for (const name of preferred) {
     if (signal?.aborted) throw new Error("repository discovery cancelled")
     const result = await runner.run("git", ["remote", "get-url", name], { cwd: canonicalDirectory, timeoutMs: 10_000 })
+    if (result.truncated) {
+      throw new RepositoryResolutionError("Git remote output was incomplete; set source.repository explicitly")
+    }
     if (result.exitCode !== 0) continue
     const repository = parseGitHubRemote(result.stdout)
     if (repository) found.set(name, repository)

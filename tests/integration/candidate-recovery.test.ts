@@ -7,7 +7,7 @@ import { afterEach, describe, expect, it } from "vitest"
 import { ActionError, Scheduler, type ExecutionStatus, type SchedulePolicy } from "../../src/core/scheduler.js"
 import { ProjectDatabase } from "../../src/storage/database.js"
 import { NativeWorkspaceProvider } from "../../src/workspaces/native.js"
-import { NodeCommandRunner } from "../../src/util/process.js"
+import { ExecaCommandRunner } from "../../src/util/process.js"
 import { MemoryLogger } from "../helpers/memory.js"
 
 const exec = promisify(execFile)
@@ -42,7 +42,7 @@ describe("candidate recovery in a real worktree", () => {
     await git(repository, "worktree", "add", "-q", "-b", branch, tree, baseSHA)
     const nativeWorkspace = new NativeWorkspaceProvider({
       worktree: { create: async () => { throw new Error("not used") }, list: async () => [], remove: async () => {} },
-      runner: new NodeCommandRunner(), logger: new MemoryLogger(), projectID: "fixture", canonicalDirectory: repository,
+      runner: new ExecaCommandRunner(), logger: new MemoryLogger(), projectID: "fixture", canonicalDirectory: repository,
       branchPrefix: "taskfeed/", localOnly: true,
     })
 

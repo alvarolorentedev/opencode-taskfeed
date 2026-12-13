@@ -111,6 +111,7 @@ export class GitHubPublisher {
 
   private async remoteSHA(branch: string): Promise<string | undefined> {
     const result = await this.run(this.options.canonicalDirectory, ["ls-remote", this.options.remote, `refs/heads/${branch}`], {
+      timeoutMs: 120_000,
       env: { GIT_TERMINAL_PROMPT: "0" },
     })
     if (result.exitCode !== 0) throw new CommandFailure(result)

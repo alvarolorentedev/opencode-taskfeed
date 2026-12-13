@@ -13,7 +13,7 @@ import type { ProjectRef } from "../project-contract.js"
 import { ProjectDatabase } from "../storage/database.js"
 import { uuid } from "../util/ids.js"
 import type { Logger } from "../util/logger.js"
-import { NodeCommandRunner } from "../util/process.js"
+import { ExecaCommandRunner } from "../util/process.js"
 import { redact } from "../util/redact.js"
 import { PLUGIN_ID, PLUGIN_VERSION } from "../version.js"
 import { globalCapacity, projectOverview } from "./overview.js"
@@ -43,7 +43,7 @@ const disabledBackend = {
 export class TaskfeedService {
   readonly bridge: OpenCodeNativeBridge
   private readonly db: ProjectDatabase
-  private readonly runner = new NodeCommandRunner()
+  private readonly runner = new ExecaCommandRunner()
   private readonly catalog: ProjectCatalog
   private readonly locations: FlowgraphLocation
   private readonly native: NativeExecutor
