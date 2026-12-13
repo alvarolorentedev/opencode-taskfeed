@@ -8,6 +8,8 @@ const workflows = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..
 const workflow = (name: string) => parseYaml(readFileSync(path.join(workflows, name), "utf8")) as any
 const steps = (name: string) => workflow(name).jobs.publish?.steps ?? workflow(name).jobs.promote?.steps
 const runs = (name: string) => steps(name).map((step: any) => step.run ?? "").join("\n")
+const stepRun = (name: string, stepName: string) =>
+  steps(name).find((step: any) => step.name === stepName)?.run ?? ""
 
 describe("release candidate workflow", () => {
   it("runs only for package-affecting main pushes and explicit recovery", () => {
@@ -70,6 +72,22 @@ describe("release candidate workflow", () => {
     expect(text).toContain('gh release edit "$TAG" --notes-file "$BODY"')
     expect(text).toContain('release-status "$VERSION"')
     expect(text).toContain('if [ "$STATUS" = "stable=true" ]')
+  })
+
+  it("recreates a missing release with the registry-derived stability and no npm writes", () => {
+    const recovery = stepRun("release.yml", "Tag and record the candidate")
+    expect(recovery.indexOf('gh release view "$TAG"')).toBeLessThan(
+      recovery.indexOf('release-status "$VERSION"'),
+    )
+    expect(recovery.indexOf('release-status "$VERSION"')).toBeLessThan(
+      recovery.indexOf('gh release create "$TAG"'),
+    )
+    expect(recovery).toContain('gh release create "$TAG" --verify-tag --title "$TAG" --notes-file "$BODY"')
+    expect(recovery).toContain('gh release create "$TAG" --verify-tag --prerelease --title "$TAG" --notes-file "$BODY"')
+    expect(recovery).not.toContain("npm publish")
+    expect(recovery).not.toContain("npm dist-tag")
+    expect(recovery).not.toContain("git tag -f")
+    expect(recovery).not.toContain("--force")
   })
 })
 
