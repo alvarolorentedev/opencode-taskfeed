@@ -24,7 +24,7 @@ function projectState(entry: ProjectCatalogEntry): string {
   if (entry.inspection?.config === "invalid") return "Invalid config"
   if (!entry.inspection || (entry.inspection.config === "missing" && !entry.inspection.automation)) return "Not configured"
   if (!entry.inspection.automation) return "Automation unavailable"
-  return `${entry.inspection.automation.enabled ? "Enabled" : "Disabled"}${entry.inspection.automation.paused ? " · paused" : ""}`
+  return `${entry.inspection.automation.enabled ? "Enabled" : "Disabled in .taskfeed.yaml"}${entry.inspection.automation.paused ? " · paused" : ""}`
 }
 
 function githubSummary(summary: ProjectSummary): string {

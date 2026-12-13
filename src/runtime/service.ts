@@ -109,7 +109,7 @@ export class TaskfeedService {
     const current = config?.status === "valid" ? config.config : undefined
     const settings = this.db.settings()
     return {
-      enabled: Boolean(current && (settings.enabled ?? current.scheduler.enabled) && !settings.paused),
+      enabled: Boolean(current && current.scheduler.enabled && !settings.paused),
       concurrency: current?.scheduler.concurrency ?? 1, publication: current?.publication.enabled ?? false,
       deliveryMode: current?.delivery.mode ?? "manual",
       selection: current?.execution ?? { type: "agent", name: "unconfigured" },
@@ -170,7 +170,7 @@ export class TaskfeedService {
         repository: config.status === "valid" ? config.repository : null,
         execution: config.status === "valid" ? config.config.execution : null,
         error: config.status === "invalid" ? config.error : null },
-      scheduler: { enabled: config.status === "valid" && (settings.enabled ?? config.config.scheduler.enabled),
+      scheduler: { enabled: config.status === "valid" && config.config.scheduler.enabled,
         paused: settings.paused, leader: this.ownerLocation && this.db.owns(),
         ready: config.status === "valid", concurrency, running: capacity.projects,
         globalUsed: capacity.used, globalLimit: capacity.limit, globalAmbiguous: capacity.ambiguous,
@@ -207,11 +207,11 @@ export class TaskfeedService {
   refresh() { return this.refreshNow() }
 
   async setEnabled(enabled: boolean) {
+    // Legacy enable toggle: config remains the only configured enable, so this only resumes or pauses.
     await this.requireCommandOwner()
     await this.configure()
     if (enabled && this.config?.status !== "valid") throw new Error("Taskfeed configuration is unavailable")
-    this.db.setSettings({ enabled })
-    return await this.refreshNow()
+    return await this.setPaused(!enabled)
   }
 
   async setPaused(paused: boolean) {

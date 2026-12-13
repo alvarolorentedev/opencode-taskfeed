@@ -31,7 +31,7 @@ export class ProjectCatalog {
       const db = new ProjectDatabase(projectKeyFor(project.id, project.canonical), this.options.globalLimit)
       try {
         const settings = db.settings()
-        const enabled = config.status === "valid" && (settings.enabled ?? config.config.scheduler.enabled)
+        const enabled = config.status === "valid" && config.config.scheduler.enabled
         return {
           project, config: config.status, repository: config.status === "valid" ? config.repository : null,
           automation: { enabled, paused: settings.paused },

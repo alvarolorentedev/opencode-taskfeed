@@ -1209,7 +1209,7 @@ describe.skipIf(!enabled)("real OpenCode runtime", () => {
       expect(observer.scheduler.leader).toBe(false)
       expect(observer.scheduler.enabled).toBe(true)
 
-      // Disabling A is durable. B remains enabled and receives the shared
+      // Pausing A is durable. B remains enabled and receives the shared
       // execution slot after A's active run is explicitly cancelled.
       const firstJob = snapshots.a.jobs.find((job: any) => job.task.issueNumber === 1)
       expect(firstJob).toBeTruthy()
@@ -1227,7 +1227,8 @@ describe.skipIf(!enabled)("real OpenCode runtime", () => {
           ? { a, b, job }
           : undefined
       }, 120_000, "project B completion after cancelling project A")
-      expect(next.a.scheduler.enabled).toBe(false)
+      expect(next.a.scheduler.enabled).toBe(true)
+      expect(next.a.scheduler.paused).toBe(true)
       expect(next.b.scheduler.enabled).toBe(true)
       expect(next.b.scheduler.globalUsed).toBe(0)
       expect(model.commands()).toHaveLength(2)
@@ -1257,7 +1258,8 @@ describe.skipIf(!enabled)("real OpenCode runtime", () => {
         const job = b?.jobs?.find((item: any) => item.jobID === bJob.jobID)
         return a && job?.status === "completed" ? { a, b, job } : undefined
       }, 90_000, "completed project job recovery after restart")
-      expect(recovered.a.scheduler.enabled).toBe(false)
+      expect(recovered.a.scheduler.enabled).toBe(true)
+      expect(recovered.a.scheduler.paused).toBe(true)
       expect(recovered.job.sessionID).toBe(bJob.sessionID)
       expect(recovered.job.attempts).toBe(1)
       expect(recovered.b.jobs.filter((item: any) => item.jobID === bJob.jobID)).toHaveLength(1)
@@ -1314,7 +1316,7 @@ describe.skipIf(!enabled)("real OpenCode runtime", () => {
         expect(snapshot.jobs).toHaveLength(1)
         expect(snapshot.jobs[0].status).toBe("queued")
       }
-      await server.rpc("taskfeed", "setAutomation", { enabled: true }, first.project)
+      await setSchedulerEnabled(first.project, true)
       const firstJob = await waitFor(async () => {
         const snapshot = await server.rpc("taskfeed", "getSnapshot", {}, first.project)
         const job = snapshot.jobs.find((item: any) => item.task.issueNumber === 1)
@@ -1388,7 +1390,7 @@ describe.skipIf(!enabled)("real OpenCode runtime", () => {
       }
 
       await server.rpc("taskfeed", "cancel", { jobID: firstJob.jobID }, first.project)
-      await server.rpc("taskfeed", "setAutomation", { enabled: true }, second.project)
+      await setSchedulerEnabled(second.project, true)
       modelView = await waitFor(async () => {
         const next = states.at(-1)?.model
         return next &&

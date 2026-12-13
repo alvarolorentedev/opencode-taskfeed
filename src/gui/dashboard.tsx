@@ -86,7 +86,7 @@ function projectLabel(entry: ProjectCatalogEntry): string {
   if (entry.inspection?.config === "invalid") return "Invalid config"
   if (!entry.inspection || (entry.inspection.config === "missing" && !entry.inspection.automation)) return "Not configured"
   if (!entry.inspection.automation) return "Automation unavailable"
-  return `${entry.inspection.automation.enabled ? "Enabled" : "Disabled"}${entry.inspection.automation.paused ? " · paused" : ""}`
+  return `${entry.inspection.automation.enabled ? "Enabled" : "Disabled in .taskfeed.yaml"}${entry.inspection.automation.paused ? " · paused" : ""}`
 }
 
 export function TaskfeedDashboardSurface(props: {
@@ -395,7 +395,7 @@ export function TaskfeedDashboardSurface(props: {
                 <Show when={projectState().stale}><div class="tf-warning">Showing last known state — refresh to validate.</div></Show>
                 <div class="tf-summary">
                   <span>{state().config.repository ?? "Repository not configured"}</span>
-                  <span>Automation {state().scheduler.enabled ? "enabled" : "disabled"}{state().scheduler.paused ? " · paused" : ""}</span>
+                  <span>Automation {state().scheduler.enabled ? "enabled" : "disabled in .taskfeed.yaml"}{state().scheduler.paused ? " · paused" : ""}</span>
                   <span>Scheduler {state().scheduler.leader ? "owner" : "standby"} · {state().scheduler.ready ? "ready" : "preparing"}</span>
                   <span>Project capacity {state().scheduler.running}/{state().scheduler.concurrency}</span>
                   <span>Global {state().scheduler.capacityAvailable ? `${state().scheduler.globalUsed}/${state().scheduler.globalLimit}` : "unavailable"}</span>
@@ -404,7 +404,6 @@ export function TaskfeedDashboardSurface(props: {
                 <Show when={state().config.error}><div class="tf-error">{state().config.error}</div></Show>
                 <Show when={state().scheduler.lastError}><div class="tf-warning">{state().scheduler.lastError}</div></Show>
                 <div class="tf-actions">
-                  <ctx.ui.Button disabled={!canControl()} onClick={() => void actions()?.automation(state())}>{state().scheduler.enabled ? "Disable automation" : "Enable automation"}</ctx.ui.Button>
                   <ctx.ui.Button disabled={!canControl()} onClick={() => void actions()?.refresh()}>Refresh</ctx.ui.Button>
                 </div>
                 <div class="tf-section">

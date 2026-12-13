@@ -39,7 +39,7 @@ Optional settings for repository selection, workspaces, branch naming, and nativ
 | `source.enqueue_users` | Required GitHub logins allowed to authorize `/taskfeed start` and issue-based retry or cancellation. |
 | `execution.type`, `execution.name` | Required. Choose `agent` or `workflow` and an existing OpenCode agent or Flowgraph workflow. |
 | `execution.conflict_agent` | Optional native OpenCode agent used only for confirmed PR merge conflicts. Defaults to `build`; it is not a Flowgraph workflow. If it is unavailable, the conflict execution reports a blocker and preserves the worktree for retry or inspection. |
-| `scheduler.enabled` | `false`. OpenCode controls can override this setting. |
+| `scheduler.enabled` | `false`. The authoritative configured enable state. When explicit `true`, automation starts on initialization or restart unless runtime scheduling is paused; invalid or missing configuration never enables it. |
 | `scheduler.poll_interval_seconds` | 60. Repository observation interval. |
 | `scheduler.concurrency` | 1. Per-project execution cap. |
 | `workspace.remote`, `workspace.base_branch` | `origin` and the remote's default branch. The fetched base is pinned before worktree creation. |
@@ -50,6 +50,8 @@ Optional settings for repository selection, workspaces, branch naming, and nativ
 | `publication.enabled` | `false`. Enables publication for newly admitted work and gates pending publication. |
 | `delivery.mode` | `manual`. `manual` requires `/taskfeed merge`; `automatic` authorizes delivery after each successfully verified Taskfeed publication. Missing values default to `manual`; legacy `autonomous` is normalized to `automatic`. |
 | `delivery.reviewers` | Empty. GitHub logins authorized to request PR rework, manual delivery, retry and cancellation. Reviewers also receive actionable review notifications. A listed reviewer may use PR commands as the PR author. |
+
+`scheduler.enabled` is configuration, not runtime state. Edit `.taskfeed.yaml` and refresh or restart to change it. Pause/resume only suspends scheduling at runtime and is preserved across restarts; resuming a project whose YAML disables scheduling keeps it disabled. Legacy stored enable overrides are ignored on upgrade and are not converted to a pause.
 
 ## Pull request commands
 
