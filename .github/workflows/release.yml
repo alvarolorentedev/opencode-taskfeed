@@ -129,8 +129,9 @@ jobs:
           set -euo pipefail
           mkdir -p dist/release
           PACK="$(npm pack --pack-destination dist/release --ignore-scripts --json)"
-          TARBALL="$(printf '%s' "$PACK" | jq -r '.[0].filename')"
-          INTEGRITY="$(printf '%s' "$PACK" | jq -r '.[0].integrity')"
+          PACK_METADATA="$(printf '%s' "$PACK" | jq -ce --arg package "$PACKAGE" 'if type == "array" then .[0] elif type == "object" and has($package) then .[$package] else error("unsupported npm pack JSON shape") end')"
+          TARBALL="$(printf '%s' "$PACK_METADATA" | jq -er '.filename | strings | select(length > 0)')"
+          INTEGRITY="$(printf '%s' "$PACK_METADATA" | jq -er '.integrity | strings | select(length > 0)')"
           test -n "$TARBALL" && test "$TARBALL" != "null"
           test -n "$INTEGRITY" && test "$INTEGRITY" != "null"
           echo "tarball=dist/release/$TARBALL" >> "$GITHUB_OUTPUT"
