@@ -1,0 +1,16 @@
+{
+  "branches": [{ "name": "main", "channel": "next" }],
+  "plugins": [
+    ["@semantic-release/commit-analyzer", { "preset": "conventionalcommits" }],
+    ["@semantic-release/release-notes-generator", { "preset": "conventionalcommits" }],
+    [
+      "@semantic-release/exec",
+      {
+        "prepareCmd": "bun run scripts/release.ts sync-version ${nextRelease.version}",
+        "publishCmd": "bun run scripts/release.ts publish-candidate ${nextRelease.version}"
+      }
+    ],
+    ["@semantic-release/npm", { "npmPublish": false, "tarballDir": "dist/release" }],
+    ["@semantic-release/github", { "assets": [{ "path": "dist/release/*.tgz", "label": "Verified npm tarball" }] }]
+  ]
+}

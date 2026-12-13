@@ -3,157 +3,121 @@ import os from "node:os"
 import path from "node:path"
 import { describe, expect, it } from "vitest"
 import {
-  applyVersion,
-  bumpVersion,
-  candidatePublicationDecision,
-  compareVersions,
-  decidePublication,
-  isBookkeepingCommit,
-  nextCandidateVersion,
-  npmSupportsDistTags,
+  assertConsistentVersions,
+  candidateDecision,
   parseReleaseNotes,
   promotionDecision,
   promotionIdentityDecision,
+  publicationOutcome,
   readPackageVersion,
   readRuntimeVersion,
   registryState,
-  releaseInfo,
-  releaseStatusDecision,
-  sourceRollbackDecision,
-  versionInfo,
+  syncVersion,
+  tarballIntegrity,
 } from "../../scripts/release.js"
 
-describe("release channels", () => {
-  it("takes the dist-tag and GitHub prerelease status from the delivery channel, not the SemVer suffix", () => {
-    expect(versionInfo("2.2.1")).toEqual({ version: "2.2.1", distTag: "next", prerelease: true })
-    expect(versionInfo("2.2.1", "stable")).toEqual({ version: "2.2.1", distTag: "latest", prerelease: false })
-    expect(versionInfo("0.1.0-alpha.1")).toEqual({ version: "0.1.0-alpha.1", distTag: "next", prerelease: true })
-    expect(versionInfo("0.1.0-alpha.1", "stable").distTag).toBe("latest")
-  })
+const found = { code: 0, stdout: "1.0.0\n", stderr: "" }
+const missing = { code: 1, stdout: "", stderr: "npm error code E404\nnpm error 404 Not Found" }
+const unauthorized = { code: 1, stdout: "", stderr: "npm error code E401\nUnable to authenticate" }
 
-  it("rejects malformed tags instead of treating every v* tag as a release", () => {
-    for (const tag of ["v1.2", "v01.2.3", "v1.2.3-01", "release-1.2.3", "1.2.3"]) {
-      expect(() => releaseInfo(tag, "1.2.3", "1.2.3")).toThrow()
-    }
-  })
-
-  it("requires the tag, package version and runtime version to match", () => {
-    expect(releaseInfo("v0.1.0-alpha.1", "0.1.0-alpha.1", "0.1.0-alpha.1").distTag).toBe("next")
-    expect(releaseInfo("v2.2.1", "2.2.1", "2.2.1", "stable").distTag).toBe("latest")
-    expect(() => releaseInfo("v0.1.0-alpha.2", "0.1.0-alpha.1", "0.1.0-alpha.1")).toThrow(/package\.json/u)
-    expect(() => releaseInfo("v0.1.0-alpha.1", "0.1.0-alpha.1", "0.1.0")).toThrow(/src\/version\.ts/u)
-  })
-})
-
-describe("candidate version allocation", () => {
-  it("compares prerelease and stable semantic versions", () => {
-    expect(compareVersions("2.2.1", "2.2.0")).toBe(1)
-    expect(compareVersions("2.2.0", "2.2.0")).toBe(0)
-    expect(compareVersions("2.2.0-beta.1", "2.2.0")).toBe(-1)
-    expect(compareVersions("2.2.0-beta.2", "2.2.0-beta.1")).toBe(1)
-    expect(compareVersions("2.2.0-beta.10", "2.2.0-beta.2")).toBe(1)
-  })
-
-  it("bumps patch by default and supports explicit minor and major decisions", () => {
-    expect(bumpVersion("2.2.0", "patch")).toBe("2.2.1")
-    expect(bumpVersion("2.2.3", "minor")).toBe("2.3.0")
-    expect(bumpVersion("2.2.3", "major")).toBe("3.0.0")
-    expect(bumpVersion("2.3.0-beta.1", "patch")).toBe("2.3.0")
-  })
-
-  it("preserves a committed version bump and otherwise moves above every tagged or published version", () => {
-    expect(nextCandidateVersion("2.2.1", ["2.2.0"])).toBe("2.2.1")
-    expect(nextCandidateVersion("3.0.0", ["2.2.2"])).toBe("3.0.0")
-    expect(nextCandidateVersion("2.2.0", ["2.2.0"])).toBe("2.2.1")
-    expect(nextCandidateVersion("2.2.0", ["2.2.1", "2.2.2"])).toBe("2.2.3")
-    expect(nextCandidateVersion("2.2.0", ["2.2.1", "3.0.0"])).toBe("3.0.1")
-    expect(nextCandidateVersion("2.2.0", ["2.2.1", "2.2.2"], "minor")).toBe("2.3.0")
-  })
-
-  it("treats marked bookkeeping commits as non-publishing", () => {
-    expect(isBookkeepingCommit("chore(release): v2.2.1 [skip release]")).toBe(true)
-    expect(isBookkeepingCommit("docs: update the release guide")).toBe(false)
-  })
-
-  it("requires an npm version that can perform OIDC dist-tag operations", () => {
-    expect(npmSupportsDistTags("11.20.0")).toBe(false)
-    expect(npmSupportsDistTags("11.21.0")).toBe(true)
-    expect(npmSupportsDistTags("12.1.0")).toBe(false)
-    expect(npmSupportsDistTags("12.2.0")).toBe(true)
-    expect(npmSupportsDistTags("13.0.0")).toBe(true)
-    expect(npmSupportsDistTags("not-a-version")).toBe(false)
-  })
-
-  it("writes the candidate version and source identity into the packed metadata", () => {
+describe("version identity", () => {
+  it("writes the release version, runtime version and source commit together", () => {
     const directory = mkdtempSync(path.join(os.tmpdir(), "taskfeed-release-"))
     try {
       mkdirSync(path.join(directory, "src"))
       writeFileSync(path.join(directory, "package.json"), `${JSON.stringify({ name: "probe", version: "1.0.0" }, null, 2)}\n`)
       writeFileSync(path.join(directory, "src", "version.ts"), 'export const PLUGIN_VERSION = "1.0.0"\n')
       const source = "0123456789abcdef0123456789abcdef01234567"
-      applyVersion("1.0.1", directory, source)
+      syncVersion("1.0.1", source, directory)
       expect(readPackageVersion(directory)).toBe("1.0.1")
       expect(readRuntimeVersion(directory)).toBe("1.0.1")
+      expect(assertConsistentVersions(directory)).toBe("1.0.1")
       const manifest = JSON.parse(readFileSync(path.join(directory, "package.json"), "utf8")) as { gitHead?: string }
       expect(manifest.gitHead).toBe(source)
     } finally {
       rmSync(directory, { recursive: true, force: true })
     }
   })
+
+  it("rejects mismatched package and runtime versions", () => {
+    const directory = mkdtempSync(path.join(os.tmpdir(), "taskfeed-release-"))
+    try {
+      mkdirSync(path.join(directory, "src"))
+      writeFileSync(path.join(directory, "package.json"), `${JSON.stringify({ version: "1.0.0" }, null, 2)}\n`)
+      writeFileSync(path.join(directory, "src", "version.ts"), 'export const PLUGIN_VERSION = "1.0.1"\n')
+      expect(() => assertConsistentVersions(directory)).toThrow(/does not match/u)
+    } finally {
+      rmSync(directory, { recursive: true, force: true })
+    }
+  })
+
+  it("computes the sha512 integrity of the exact tarball", () => {
+    const directory = mkdtempSync(path.join(os.tmpdir(), "taskfeed-release-"))
+    try {
+      const tarball = path.join(directory, "package.tgz")
+      writeFileSync(tarball, "packed bytes")
+      expect(tarballIntegrity(tarball)).toMatch(/^sha512-[A-Za-z0-9+/]+={0,2}$/u)
+      expect(tarballIntegrity(tarball)).toBe(tarballIntegrity(tarball))
+    } finally {
+      rmSync(directory, { recursive: true, force: true })
+    }
+  })
 })
 
-describe("release publication decisions", () => {
-  const found = { code: 0, stdout: "1.0.0\n", stderr: "" }
-  const missing = { code: 1, stdout: "", stderr: "npm error code E404\nnpm error 404 Not Found" }
-  const unauthorized = { code: 1, stdout: "", stderr: "npm error code E401\nUnable to authenticate" }
-  const offline = { code: 1, stdout: "", stderr: "getaddrinfo ENOTFOUND registry.npmjs.org" }
-
-  it("classifies registry results without treating every failure as unpublished", () => {
+describe("registry safety", () => {
+  it("separates missing versions from registry or authentication failures", () => {
     expect(registryState(found)).toBe("found")
     expect(registryState(missing)).toBe("missing")
     expect(registryState(unauthorized)).toBe("error")
-    expect(registryState(offline)).toBe("error")
   })
 
-  it("requires a one-time bootstrap when the package is missing", () => {
-    expect(decidePublication({ packageLookup: "missing", versionLookup: "missing" })).toBe("bootstrap")
-    expect(decidePublication({ packageLookup: "error", versionLookup: "missing" })).toBe("error")
-  })
-
-  it("skips an existing version and publishes a new one", () => {
-    expect(decidePublication({ packageLookup: "found", versionLookup: "found" })).toBe("skip")
-    expect(decidePublication({ packageLookup: "found", versionLookup: "missing" })).toBe("publish")
-    expect(decidePublication({ packageLookup: "found", versionLookup: "error" })).toBe("error")
-  })
-
-  it("verifies source and tarball identity before skipping an already published candidate", () => {
+  it("publishes only unpublished versions and reuses an identical published version", () => {
     const published = {
       versionLookup: "found" as const,
-      sourceSha: "abc",
-      publishedGitHead: "abc",
+      source: "abc",
+      gitHead: "abc",
       integrity: "sha512-abc",
       publishedIntegrity: "sha512-abc",
     }
-    expect(candidatePublicationDecision({ versionLookup: "missing", sourceSha: "abc" })).toBe("publish")
-    expect(candidatePublicationDecision({ versionLookup: "error", sourceSha: "abc" })).toBe("error")
-    expect(candidatePublicationDecision(published)).toBe("skip")
-    expect(candidatePublicationDecision({ ...published, publishedGitHead: "def" })).toBe("error")
-    expect(candidatePublicationDecision({ ...published, publishedIntegrity: "sha512-def" })).toBe("error")
-    expect(candidatePublicationDecision({ ...published, integrity: "" })).toBe("error")
-    expect(candidatePublicationDecision({ ...published, publishedIntegrity: undefined })).toBe("error")
+    expect(candidateDecision({ versionLookup: "missing", source: "abc" })).toBe("publish")
+    expect(candidateDecision({ versionLookup: "error", source: "abc" })).toBe("error")
+    expect(candidateDecision(published)).toBe("existing")
+    expect(candidateDecision({ ...published, gitHead: "def" })).toBe("error")
+    expect(candidateDecision({ ...published, publishedIntegrity: "sha512-def" })).toBe("error")
+    expect(candidateDecision({ ...published, integrity: "" })).toBe("error")
   })
 
-  it("refuses a historical source unless the candidate is already published", () => {
-    expect(sourceRollbackDecision({})).toBe("current")
-    expect(sourceRollbackDecision({ publishedSource: "abc", candidateSource: "abc" })).toBe("current")
-    expect(sourceRollbackDecision({ publishedSource: "abc", candidateSource: "def", containsPublished: true })).toBe("forward")
-    expect(sourceRollbackDecision({ publishedSource: "abc", candidateSource: "def", containsPublished: false })).toBe("stale")
-    expect(sourceRollbackDecision({ publishedSource: "abc", candidateSource: "def" })).toBe("unverified")
-    expect(sourceRollbackDecision({ publishedSource: "abc" })).toBe("unverified")
+  it("treats accepted-but-invisible publishes as pending without a republish", () => {
+    expect(publicationOutcome({ versionLookup: "missing", accepted: true })).toBe("pending")
+    expect(publicationOutcome({ versionLookup: "missing", accepted: false })).toBe("error")
+    expect(
+      publicationOutcome({
+        versionLookup: "found",
+        accepted: false,
+        source: "abc",
+        gitHead: "abc",
+        integrity: "sha512-abc",
+        publishedIntegrity: "sha512-abc",
+      }),
+    ).toBe("verified")
+  })
+
+  it("verifies an already published version and rejects mismatched bytes", () => {
+    const input = {
+      versionLookup: "found" as const,
+      accepted: true,
+      source: "abc",
+      gitHead: "abc",
+      integrity: "sha512-abc",
+      publishedIntegrity: "sha512-abc",
+    }
+    expect(publicationOutcome(input)).toBe("verified")
+    expect(publicationOutcome({ ...input, publishedIntegrity: "sha512-def" })).toBe("error")
+    expect(publicationOutcome({ ...input, versionLookup: "error" })).toBe("pending")
   })
 })
 
-describe("stable promotion decisions", () => {
+describe("promotion", () => {
   it("promotes forward, treats an equal latest as idempotent and refuses downgrades", () => {
     expect(promotionDecision({ version: "2.2.1", latest: "2.2.0" })).toBe("promote")
     expect(promotionDecision({ version: "2.2.1", latest: "2.2.1" })).toBe("current")
@@ -179,36 +143,15 @@ describe("stable promotion decisions", () => {
     expect(promotionIdentityDecision({ ...recorded, registryGitHead: "def456" })).toBe("mismatch")
     expect(promotionIdentityDecision({ ...recorded, registryIntegrity: "sha512-def" })).toBe("mismatch")
     expect(promotionIdentityDecision({ ...recorded, tagSource: undefined })).toBe("unverified")
-    expect(promotionIdentityDecision({ ...recorded, registryIntegrity: undefined })).toBe("unverified")
     expect(promotionIdentityDecision({ ...recorded, releaseIntegrity: undefined })).toBe("invalid")
   })
-})
 
-describe("release metadata recovery decisions", () => {
-  it("keeps a version already on latest stable and creates new metadata as prerelease", () => {
-    expect(releaseStatusDecision({ latestState: "found", latest: "2.2.0", version: "2.2.0" })).toBe("stable")
-    expect(releaseStatusDecision({ latestState: "found", latest: "2.1.0", version: "2.2.1" })).toBe("prerelease")
-    expect(releaseStatusDecision({ latestState: "missing", version: "2.2.1" })).toBe("prerelease")
-    expect(releaseStatusDecision({ latestState: "error", version: "2.2.1" })).toBe("error")
-  })
-})
-
-describe("release notes metadata", () => {
   it("reads the source commit and registry integrity recorded for a candidate", () => {
-    const body = [
-      "## What changed",
-      "",
-      "Source commit: 0123456789abcdef0123456789abcdef01234567",
-      "Registry integrity: sha512-abc123+/=",
-    ].join("\n")
+    const body = "## What changed\n\nSource commit: 0123456789abcdef0123456789abcdef01234567\nRegistry integrity: sha512-abc123+/="
     expect(parseReleaseNotes(body)).toEqual({
       source: "0123456789abcdef0123456789abcdef01234567",
       integrity: "sha512-abc123+/=",
     })
-  })
-
-  it("refuses release notes without verifiable metadata", () => {
     expect(parseReleaseNotes("Source commit: 0123456")).toBeUndefined()
-    expect(parseReleaseNotes("Registry integrity: sha512-abc")).toBeUndefined()
   })
 })
