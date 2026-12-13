@@ -44,6 +44,19 @@ Scopes are optional and describe the affected area, for example `fix(registry):`
 
 `.github/workflows/promote.yml` is dispatched manually from trusted `main` with an exact version. It verifies the release tag is on `main`, the release notes contain a source commit and registry integrity, the tag and npm `gitHead` agree with that source, npm serves that exact version with the recorded integrity, and the version is not a downgrade. It then runs `npm dist-tag add @alvarolorentedev/opencode-taskfeed@VERSION latest` without rebuilding or republishing, verifies `next` is unchanged, and marks the GitHub release stable. Promotion is idempotent: an equal `latest` is a no-op, so a partially completed run can be repeated.
 
+### Interrupted releases
+
+Automatic recovery is intentionally not implemented. semantic-release pushes `v<version>` before the publish steps, and a run can stop after that push but before npm publishes, while the registry is still propagating metadata, or before the draft release is published. A rerun consumes no new commits because the tag already exists, so it cannot recreate that version; the tag also stops semantic-release from choosing it again. Never delete, move or force-push the tag, and never republish a version npm accepted.
+
+To recover, a maintainer verifies the existing facts instead of retrying the workflow:
+
+1. `git rev-parse v<version>` matches the `Source commit:` recorded on the GitHub release (or the source the run tested).
+2. `npm view @alvarolorentedev/opencode-taskfeed@<version> gitHead dist.integrity` matches that source and the recorded `Registry integrity:`.
+3. A missing version right after an accepted publish is pending availability, not a failure; wait for it to appear before drawing conclusions. A confirmed `E404` after that is a failed publication. It is not retried automatically.
+4. If the version is published and verified, complete the release manually: add the `Source commit:` and `Registry integrity:` lines to the release notes, then `gh release edit v<version> --draft=false --prerelease --latest=false` (or `--prerelease=false` only if that exact version is already npm `latest`). Promotion can then run normally, or `promote.yml` with that exact version completes a partial promotion. When the version was never accepted by npm, publish or skip it deliberately; a new conventional commit produces the next release, and the stale tag keeps its original identity.
+
+The `npm next` tag and GitHub release identity are preserved throughout; record the recovery outcome rather than reporting a successful release that did not complete.
+
 ### Channels and pins
 
 ```sh
