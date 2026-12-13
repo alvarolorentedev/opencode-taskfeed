@@ -156,7 +156,7 @@ function TaskfeedPage(props: { data?: Record<string, unknown> }) {
       const next = "snapshot" in result ? result.snapshot : result
       const outcome: ControlOutcome = "outcome" in result ? result.outcome : "succeeded"
       const message = "message" in result ? result.message : null
-      if (board.apply(next)) applySnapshot(next)
+      if (scope.apply(next)) applySnapshot(next)
       setOperation({ label, outcome, message })
       if (outcome === "succeeded") toast(label, "success")
       else toast(`${label}: ${outcome}${message ? ` — ${message}` : ""}`, outcome === "pending" ? "warning" : "error")
@@ -260,7 +260,7 @@ function TaskfeedPage(props: { data?: Record<string, unknown> }) {
           return
         }
         const next = await rpc().deleteJob({ jobID: job.jobID }, { location: { directory: scope.project.canonical } })
-        if (board.apply(next)) applySnapshot(next)
+        if (scope.apply(next)) applySnapshot(next)
         setOperation({ label, outcome: "succeeded", message: `Job ${job.jobID} archived.` })
         toast("Taskfeed job archived", "success")
         await reload()
