@@ -28,61 +28,12 @@ export const WorkspacePlanSchema = z.object({
 })
 export type WorkspacePlan = z.infer<typeof WorkspacePlanSchema>
 
-export const AdmissionAuthorizationSchema = z.object({
-  repository: z.string(),
-  issueNumber: z.number().int().positive(),
-  issueURL: z.string().url(),
-  actor: z.string(),
-  admittedAt: z.number().int().nonnegative(),
-  labels: z.array(
-    z.object({
-      name: z.string(),
-      actor: z.string(),
-      at: z.string(),
-      eventID: z.union([z.string(), z.number()]).optional(),
-    }),
-  ),
-})
-export type AdmissionAuthorization = z.infer<typeof AdmissionAuthorizationSchema>
-
-export interface IssueComment {
-  readonly id: number
-  readonly author: string
-  readonly body: string
-  readonly createdAt: string
-  readonly updatedAt: string
-}
-
-export interface LinkedPullRequest {
-  readonly number: number
-  readonly url: string
-  readonly state: "open" | "closed" | "merged"
-  readonly headSHA?: string
-  readonly headRef?: string
-  readonly draft?: boolean
-}
-
-export interface PullRequestInfo extends LinkedPullRequest {
-  readonly baseRef?: string
-  readonly baseRepository?: string | null
-  readonly headRepository?: string | null
-  readonly headSHA: string
-  readonly headRef?: string
-  readonly draft: boolean
-  readonly labels?: readonly string[]
-}
-
 export interface IssueContext {
   readonly repository: string
   readonly number: number
   readonly title: string
   readonly url: string
   readonly body: string
-  readonly labels: readonly string[]
-  readonly updatedAt: string
-  readonly comments: readonly IssueComment[]
-  readonly linkedPullRequests: readonly LinkedPullRequest[]
-  readonly bodyHash: string
 }
 
 export interface IssueTask extends IssueContext {
@@ -93,20 +44,6 @@ export interface IssueTask extends IssueContext {
 export interface ExecutionTask {
   readonly number: number
   readonly title: string
-}
-
-export interface IssueSummary {
-  readonly repository: string
-  readonly number: number
-  readonly title: string
-  readonly url: string
-  readonly updatedAt: string
-  readonly labels: readonly string[]
-}
-
-export interface IssueState {
-  readonly state: "open" | "closed" | "missing"
-  readonly labels: readonly string[]
 }
 
 export interface ExecutionObservation {

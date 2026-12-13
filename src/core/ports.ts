@@ -5,7 +5,7 @@ import type {
   Workspace,
   WorkspacePlan,
 } from "./types.js"
-import type { Artifact, CompletionReceipt, Feedback, Job } from "./job.js"
+import type { Artifact, CompletionReceipt, Feedback, Intake, Job } from "./job.js"
 
 export class ActionError extends Error {
   constructor(message: string, readonly retryable = false, readonly retryAt?: number) { super(message) }
@@ -17,7 +17,10 @@ export interface Delivery {
   authorizeFeedback(job: Job): Promise<boolean>
   completion(job: Job): Promise<CompletionReceipt | undefined>
   authorizeCompletion(job: Job, receipt: CompletionReceipt): Promise<boolean>
-  merge(job: Job, receipt: CompletionReceipt, verify: () => Promise<void>): Promise<MergeResult>
+  merge(job: Job, sha: string, verify: () => Promise<void>): Promise<MergeResult>
+  openReviewWindow(job: Job): Promise<number>
+  notifyReview(job: Job, marker: string, outcome: string): Promise<number>
+  findReviewNotice(job: Job, marker: string): Promise<number | undefined>
 }
 
 export type MergeResult =

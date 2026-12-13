@@ -61,6 +61,10 @@ export class GitHubClient {
   constructor(private readonly options: GitHubClientOptions) {}
 
   async api<T>(endpoint: string, options: RequestOptions = {}): Promise<T> {
+    return (await this.apiResponse<T>(endpoint, options)).data
+  }
+
+  async apiResponse<T>(endpoint: string, options: RequestOptions = {}): Promise<{ data: T; headers: Record<string, string>; status: number }> {
     const method = options.method ?? "GET"
     const path = endpoint.startsWith("/") ? endpoint : `/${endpoint}`
     const operation = `${method} ${endpoint.split("?")[0]!.replace(/\/\d+(?=\/|$)/gu, "/:number")}`.slice(0, 160)
@@ -69,7 +73,7 @@ export class GitHubClient {
     try {
       const response = await this.request<T>({ method, endpoint: path, ...(options.body === undefined ? {} : { body: options.body }), ...(options.headers === undefined ? {} : { headers: options.headers }) })
       await this.options.rateLimit?.recordResponse(resource, parseRateLimitHeaders(response.headers))
-      return response.data
+      return response
     } catch (error) {
       const rawHeaders = errorHeaders(error)
       const headers = parseRateLimitHeaders(rawHeaders)

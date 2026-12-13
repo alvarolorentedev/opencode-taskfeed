@@ -150,6 +150,43 @@ export class NativeWorkspaceProvider implements WorkspaceProvider {
       (await this.git(this.options.canonicalDirectory, ["rev-parse", `${secondSHA}^{tree}`])).trim()
   }
 
+  async syncRevision(job: Job): Promise<void> {
+    const workspace = job.workspace
+    const artifact = job.artifact
+    if (!workspace || !artifact || artifact.branch !== workspace.branch) {
+      throw new Error("Current pull request revision does not match the assigned Taskfeed worktree")
+    }
+    await this.assertOwned(workspace.directory, workspace.branch)
+    const state = await this.state(workspace)
+    if (!state.exists || !state.headSHA) throw new Error("Assigned worktree is unavailable")
+    if (state.headSHA === artifact.sha) return
+
+    const remote = job.plan?.remote ?? await this.effectiveRemote()
+    if (!remote) throw new Error("Cannot synchronize an external pull request revision without a configured Git remote")
+    const branch = assertSafeRef(artifact.branch, "pull request branch")
+    await this.fetchBase(remote, branch)
+    const fetchedSHA = await this.baseSHA(`refs/remotes/${remote}/${branch}`, `Fetched pull request branch ${remote}/${branch} did not resolve to a commit`)
+    if (fetchedSHA !== artifact.sha) {
+      throw new Error(`The pull request branch ${remote}/${branch} now points to ${fetchedSHA}, while the observed revision is ${artifact.sha}; wait for Taskfeed to observe the current PR head before retrying execution`)
+    }
+
+    const containsRevision = await this.options.runner.run("git", ["merge-base", "--is-ancestor", artifact.sha, state.headSHA], {
+      cwd: workspace.directory,
+      timeoutMs: 10_000,
+    })
+    if (containsRevision.exitCode === 0 && !containsRevision.truncated) return
+    if (containsRevision.exitCode !== 1 || containsRevision.truncated) throw new CommandFailure(containsRevision)
+    if (!state.clean) {
+      throw new Error(`Cannot fast-forward the assigned worktree to pull request revision ${artifact.sha} because it contains uncommitted work: ${state.dirtyFiles.slice(0, 10).join(", ")}`)
+    }
+
+    await this.git(workspace.directory, ["merge", "--ff-only", artifact.sha])
+    const updated = await this.state(workspace)
+    if (!updated.exists || updated.headSHA !== artifact.sha || !updated.clean) {
+      throw new Error(`The assigned worktree did not reach the current pull request revision ${artifact.sha} in a clean state`)
+    }
+  }
+
   async prepareConflict(job: Job, saveTarget: (targetSHA: string) => void): Promise<void> {
     const workspace = job.workspace
     const artifact = job.artifact

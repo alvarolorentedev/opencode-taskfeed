@@ -1,44 +1,57 @@
 # Integrations
 
-## GitHub
+## GitHub commands
 
-Taskfeed reads the current issue and timeline before intake. An authorized label application is recorded before the ready label is consumed. Content from issues, comments, and reviews enters the provider as untrusted task context.
+Taskfeed discovers top-level issue comments through its existing repository-wide incremental comment feed. A command is the exact first line of the comment. The issue or PR containing the comment selects the target, and GitHub's authenticated comment author supplies the actor identity.
 
-After publishing a commit, Taskfeed observes the associated PR and the existing repository comment feed. A native `CHANGES_REQUESTED` review or an authorized `/taskfeed rework` command for the exact published head starts rework in the same worktree. A completion command authorizes Taskfeed to request a merge of exactly the named SHA. GitHub owns all approval, CI, branch-rule, and merge enforcement. PR commands must be unedited, authored by a `delivery.reviewers` account, and posted on the associated open PR; authorized PR authors may issue them on their own PRs.
+| Location | Command | Result |
+|---|---|---|
+| Associated issue | `/taskfeed start` | Authorize initial implementation (`source.enqueue_users`) |
+| Associated PR | `/taskfeed rework` | Authorize corrections (`delivery.reviewers`) |
+| Associated PR | `/taskfeed merge` | Authorize delivery of the currently reviewed revision (`delivery.reviewers`) |
+| Associated issue or PR | `/taskfeed retry` | Retry the same saved operation (`source.enqueue_users` or `delivery.reviewers`) |
+| Associated issue or PR | `/taskfeed cancel` | Stop future local execution or delivery requests (`source.enqueue_users` or `delivery.reviewers`) |
+
+Commands need no arguments. Start and rework comments may contain instructions after the command line. Merge, retry and cancel comments contain only their command. Ordinary discussion, quoted examples, fenced examples, issue and PR descriptions, native review bodies, CI results and labels never trigger Taskfeed operations.
+
+Native approvals, requested changes, inline comments and CI results remain normal GitHub data. They do not execute or merge work. On `/taskfeed rework`, Taskfeed gathers current-cycle native feedback from configured reviewers and combines it with any authorized command instructions. Issue title and description are requirements data; unrelated discussion is not copied into the execution prompt.
+
+## Delivery modes
+
+Manual mode is the default. Reviewers receive a PR comment after a publication and choose `/taskfeed rework` or `/taskfeed merge`. A confirmed merge conflict runs the dedicated native OpenCode conflict agent in the same Taskfeed worktree, publishes to the same PR, and requires a fresh `/taskfeed merge`.
+
+Set `delivery.mode: automatic` to authorize delivery after a successful, verified Taskfeed publication. This includes changed rework and conflict-resolution publications. Taskfeed uses the same native exact-SHA merge request as manual mode. GitHub enforces repository rules and returns the result. A definitive rejection is not retried automatically; reviewers receive an actionable notification and can rework or explicitly merge. Temporary and uncertain outcomes use the existing bounded retry and reconciliation.
+
+Automatic mode never authorizes an external PR head, an unchanged rework result, or a revision from failed work. An external head change is adopted without discarding local work, then reviewers receive a fresh manual decision window. Changing from automatic to manual suppresses unsent automatic intents; an already accepted merge remains under observation. Changing from manual to automatic does not auto-deliver an existing review.
+
+## External reviewer and supervisor discovery
+
+Taskfeed puts this marker in every PR comment that requests a new reviewer decision:
 
 ```text
-/taskfeed rework
-
-Reviewed commit: `FULL_COMMIT_SHA`
-
-## Required corrections
-
-Describe the changes to make.
+<!-- taskfeed:review:v1:<job-id>:<review-window-id> -->
 ```
+
+The marker is keyed to the internal review window, not just the commit SHA. A later unchanged or failed rework can therefore publish a new marker while linking the same SHA. Consumers should deduplicate by the full marker; deduplicating only by SHA would hide a valid later request.
+
+An external supervisor can discover notices without Taskfeed database access by polling the GitHub REST API once per configured repository:
 
 ```text
-/taskfeed complete
-
-Reviewed commit: `FULL_COMMIT_SHA`
+GET /repos/{owner}/{repo}/issues/comments?since={overlapping-UTC-timestamp}&per_page=100&page=1
 ```
 
-`/taskfeed retry` and `/taskfeed cancel` also work on the associated PR for `delivery.reviewers`. Existing issue comments continue to accept `/taskfeed retry` and `/taskfeed cancel` from `source.enqueue_users`. Ordinary comments and quoted or fenced command examples are ignored. Command comments older than seven days are not discovered. Rework has precedence over completion. Failed rework blocks delivery until retried or replaced, and a completion command posted during rework expires when rework returns the PR to Review.
+Continue pages while each page contains 100 comments. Select PR conversation comments containing `<!-- taskfeed:review:v1:` and deduplicate them by the complete marker. Keep an overlapping `since` timestamp between scans and rely on marker deduplication to cover timestamp boundaries and repeated results. Open the PR linked by the comment and post the command it describes. The notification lists only commands that apply to the current outcome and includes the ordinary commit link for traceability; no SHA is needed in a command.
 
-Taskfeed uses GitHub's synchronous merge endpoint with the exact authorized head SHA and merge-commit method. The endpoint does not support merge queues or stacked pull requests. A pending queue or other repository rejection is reported from GitHub's response. Taskfeed does not query rulesets, approvals, or merge readiness. Confirmed conflicts run the dedicated native conflict agent, publish to the existing PR, and require a new completion command.
+The Taskfeed adapter uses GitHub's repository-wide issue-comment endpoint for its own incremental discovery and the integration tests exercise the endpoint and marker convention with a mocked GitHub transport. The actual Engineering Supervisor Dot has not been run against this procedure in this implementation environment, so Dot-level discovery remains unverified. No extra label or passive metadata is added; the PR comment is the discovery record.
 
-### External engineering supervisor
+## Execution providers
 
-Add the supervisor's GitHub login to `delivery.reviewers`. At each review decision, read the current associated PR head SHA and choose one command:
+OpenCode owns agent configuration, models, tools and execution permissions. A merge conflict uses `execution.conflict_agent` (default `build`) instead of the configured development workflow. It receives the target branch, pinned target commit and assigned worktree, resolves conflicts, validates affected files and commits a resolution. Taskfeed handles publication and delivery. A worktree isolates a Git checkout; it does not sandbox processes at the operating-system level.
 
-- For corrections, post `/taskfeed rework`, the exact reviewed SHA, and concrete instructions in the format above. Alternatively, submit a native `CHANGES_REQUESTED` review.
-- To authorize delivery, post `/taskfeed complete` with the exact reviewed SHA. Do this only after the external review decision; Taskfeed will request the conditional GitHub merge and observe its result.
+Flowgraph is used only when `execution.type: workflow` selects a configured workflow for implementation or rework. Conflict resolution remains a dedicated native OpenCode agent. Taskfeed uses Flowgraph's public location-scoped API and does not read its storage or replace its internal gates.
 
-Do not post completion while rework is underway. After a successful rework or conflict resolution, review the newly published commit and post a fresh completion command. Use `/taskfeed retry` to explicitly resume an exhausted authorized operation and `/taskfeed cancel` to stop further local execution. GitHub and your CI decide whether repository requirements permit the merge.
+## Credential trust boundary
 
-## OpenCode agents
+Taskfeed authorization identifies GitHub accounts; it does not establish which human or process controls an authorized account. If an implementation agent can use credentials belonging to a configured Taskfeed operator, malicious issue or review content could persuade that agent to post an authorized command as that account. Running the implementation agent and supervisor with the same platform identity weakens the separation between implementation and approval.
 
-Taskfeed selects your existing agent and uses the public session and worktree APIs. A merge conflict uses the native `execution.conflict_agent` (default `build`) instead of the configured development workflow. This agent receives only the merge objective, assigned worktree, published commit, target branch, and pinned target SHA. If it is unavailable, Taskfeed reports the execution failure and preserves the worktree. OpenCode owns agent configuration, models, tools, and execution permissions. A Git worktree isolates a checkout; it does not sandbox processes at the operating-system level. Where repository-controlled configuration must not change permissions or add executable plugins, enforce that through OpenCode managed policies. When OpenCode asks for a permission, resolve it in the native session. An interrupt acknowledgement is followed by observation until the exact prompt has a durable terminal outcome.
-
-## Flowgraph
-
-Install Flowgraph only for workflow projects. Taskfeed starts and observes runs through the public location-scoped API. For external GitHub rework it starts a new configured workflow in the same Taskfeed worktree. Use Flowgraph's own interface for internal review loops, waits, gates and recovery. No provider storage is shared or accessed.
+Canonical Taskfeed configuration protection, credential isolation and keeping supervisor privileges unavailable to implementation agents must be enforced by the OpenCode and execution environment. Taskfeed does not provide a credential manager, sandbox, prompt-injection detector or provider permission framework. External content can inform implementation but cannot itself authorize a Taskfeed operation or expand provider permissions.

@@ -33,10 +33,11 @@ export interface TaskfeedServiceOptions {
 
 const unavailable = async (): Promise<never> => { throw new ActionError("Taskfeed configuration is unavailable") }
 const disabledBackend = {
-  source: { observe: unavailable, authorize: unavailable, consume: unavailable, requirements: unavailable },
+  source: { observe: unavailable, authorize: unavailable, authorizeStart: unavailable, requirements: unavailable },
   workspace: { prepare: unavailable, candidate: unavailable },
   delivery: { publish: unavailable, feedback: unavailable, authorizeFeedback: unavailable,
-    completion: unavailable, authorizeCompletion: unavailable, merge: unavailable },
+    completion: unavailable, authorizeCompletion: unavailable, merge: unavailable,
+    openReviewWindow: unavailable, notifyReview: unavailable, findReviewNotice: unavailable },
 }
 
 export class TaskfeedService {
@@ -110,6 +111,7 @@ export class TaskfeedService {
     return {
       enabled: Boolean(current && (settings.enabled ?? current.scheduler.enabled) && !settings.paused),
       concurrency: current?.scheduler.concurrency ?? 1, publication: current?.publication.enabled ?? false,
+      deliveryMode: current?.delivery.mode ?? "manual",
       selection: current?.execution ?? { type: "agent", name: "unconfigured" },
       conflictAgent: current?.execution.conflict_agent ?? "build",
       attempts: current?.limits.max_attempts ?? 2,

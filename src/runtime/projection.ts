@@ -9,6 +9,7 @@ export function projectJob(job: Job): JobView {
     phase === "done" ? job.outcome === "failed" || job.outcome === "external_change" ? "failed" : job.outcome === "cancelled" || job.outcome === "closed" ? "cancelled" : "completed"
       : health?.kind === "blocked" || health?.kind === "unknown" ? "blocked"
       : phase === "queued" ? "queued"
+      : phase === "review" && job.pendingDelivery?.origin === "automatic" ? "publishing"
       : phase === "review" ? "awaiting_approval"
       : phase === "publishing" ? "publishing"
       : phase === "executing" && job.request?.dispatched ? "running"
@@ -22,7 +23,8 @@ export function projectJob(job: Job): JobView {
     task: {
       source: "github", repository: job.issue.repository, issueNumber: job.issue.number, title: job.issue.title, issueURL: job.issue.url,
     },
-    branch: job.workspace?.branch ?? null, commitSHA: job.candidate ?? job.artifact?.sha ?? null,
+    branch: job.workspace?.branch ?? null,
+    commitSHA: (phase === "publishing" ? job.candidate ?? job.artifact?.sha : job.artifact?.sha ?? job.candidate) ?? null,
     pullRequestURL: job.artifact?.url ?? null, pullRequestNumber: job.artifact?.number ?? null,
     publication: job.artifact ? { status: "published", mergeCommitSHA: job.mergeCommit }
       : !job.publication ? { status: "disabled" } : null,
@@ -32,7 +34,8 @@ export function projectJob(job: Job): JobView {
       state: health?.kind === "unknown" ? "ambiguous" : "active" } : null,
     queueReason: phase === "queued" ? message ?? "Waiting for execution capacity" : null,
     blocker: status === "blocked" || status === "failed" ? { code: health?.code ?? "external_change", message: message ?? "The remote artifact changed", at: job.updated } : null,
-    waiting: health?.kind === "waiting" ? { scope: phase === "executing" ? "execution" : "delivery", code: health.code, message: message!, since: job.updated } : null,
+    waiting: health?.kind === "waiting" ? { scope: phase === "executing" ? "execution" : "delivery",
+      code: job.pendingDelivery?.origin === "automatic" ? "automatic_delivery" : health.code, message: message!, since: job.updated } : null,
     createdAt: job.created, updatedAt: job.updated, startedAt: job.started ?? null,
     completedAt: phase === "done" ? job.updated : null, lastError: status === "blocked" || status === "failed" ? message ?? null : null,
   }

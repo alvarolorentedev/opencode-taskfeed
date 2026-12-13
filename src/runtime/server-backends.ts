@@ -46,6 +46,13 @@ export async function serverBackends(state: LoadedConfig, ctx: OpenCodePluginCon
       const base = job.artifact?.sha ?? job.workspace!.baseSHA
       return { sha: current.headSHA, unchanged: current.headSHA === base || await git.sameTree(base, current.headSHA), dirty: !current.clean }
     },
+    async syncRevision(job) {
+      try { await git.syncRevision(job) }
+      catch (error) {
+        if (error instanceof WorkspacePreparationError) throw new ActionError(error.message, error.transient)
+        throw error
+      }
+    },
     async prepareConflict(job, saveTarget) {
       try { await git.prepareConflict(job, saveTarget) }
       catch (error) {

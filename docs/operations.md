@@ -1,23 +1,40 @@
-# Operations and v3 migration
+# Operations and command migration
 
 ## Day-to-day operations
 
-Use the canonical project board or an OpenCode server command to pause scheduling, refresh, enqueue an authorized issue, cancel, retry, inspect or archive a job. Disabled scheduling stops new admission. Provider observation continues for active work.
+Use the canonical Taskfeed board or existing OpenCode server controls to inspect jobs, refresh provider/GitHub state, pause scheduling, retry, cancel, archive or clean settled work. The five phases remain Queued, Executing, Publishing, Review and Done.
 
-- **Refresh** requests immediate provider and GitHub observation. If inactivity remains ambiguous, keep the linked session, run, worktree and reservation available for inspection.
-- **Retry** resumes the saved phase. An execution retry can only start after proven inactivity. On an associated PR, `delivery.reviewers` can use `/taskfeed retry` to retry the same consumed rework receipt after automatic attempts are exhausted, or to resume an unresolved exact-SHA merge operation. The command does not create a new authorization. Use a new `/taskfeed rework` comment to replace failed corrections; use a fresh `/taskfeed complete` after any revision change or definite merge rejection.
-- A publication retry or restart resumes from the job's recorded committed candidate. If the worktree has uncommitted changes, commit them through the configured execution workflow before retrying publication. Use `/taskfeed-adopt-candidate <issue-number> <saved-sha> <replacement-sha>` only when intentionally replacing a recorded candidate with the exact current worktree commit.
-- **Archive** hides settled jobs while retaining their intake and action receipts. **Clean worktree** only removes a verified, clean Taskfeed worktree with preserved history.
-- Cancellation stops new local execution and merge requests. If a merge request may already have reached GitHub, Taskfeed retains the pending delivery intent and observes the PR until GitHub reports merged or closed. Unknown outcomes of already-dispatched writes remain visible for reconciliation.
-- A confirmed merge conflict schedules the dedicated native conflict agent in the same worktree and PR. Exhausted conflict work remains preserved. Ordinary rework can replace it only when the worktree is clean at the published commit with no unfinished merge. After conflict resolution is published, a fresh external `/taskfeed complete` command is required.
+- **Retry** resumes the saved operation. It does not authorize another SHA. Execution retries require confirmed provider inactivity; delivery retries reuse their recorded manual or publication-derived SHA.
+- **Cancel** prevents future local execution and unsent merge requests. If a merge request may have reached GitHub, Taskfeed retains its intent and observes the PR before deciding what happened.
+- **Archive and clean worktree** remain local trusted operator controls. Cleanup only removes a verified clean worktree after a settled outcome.
+- Automatic mode never retries a definitive repository or permission rejection. The reviewer can rework or post a new `/taskfeed merge` after addressing the provider response.
+- A failed rework does not discard unpublished changes or remove the existing PR. After provider inactivity and publication settlement, a reviewer may retry that rework, request different corrections, or explicitly `/taskfeed merge` the current published revision.
 
-## Upgrade from Taskfeed 0.x
+### Recovering an externally updated PR worktree
 
-1. Disable new admissions in every v3 project. Stop submitting ready labels and new supervisor commands.
-2. Finish or safely cancel active runs in the old runtime. Verify inactivity for every reservation, including orphaned or ambiguous reservations. Keep the v3 runtime available until this check succeeds.
-3. Back up the old Taskfeed store and configuration. Record the issue, worktree, branch, PR, OpenCode session, and Flowgraph run IDs for unresolved delivery. Preserve all artifacts. Finish existing PR review in GitHub.
-4. Stop the old scheduler on all projects sharing the local capacity boundary. Install the v4 plugin with scheduling and publication disabled while checking the new configuration.
-5. Put the former enqueue allowlist in `source.enqueue_users` and the reviewers in `delivery.reviewers`. Move the base, remote and branch prefix together under `workspace`. Set `source.ready_after` to a UTC cutoff recorded after old admissions stopped. Use [the supervisor cutover](integrations.md#external-engineering-supervisor) before enabling production review.
-6. Re-enable scheduling when all preceding steps are complete. Apply ready labels after the cutoff only to issues that should start new work. Leave issues with legacy active PRs out of new admission.
+Taskfeed adopts an external PR head without resetting or cleaning its assigned worktree. If a later rework cannot fast-forward the worktree because it contains dirty or divergent local work, Taskfeed leaves that work intact and marks the job `workspace_sync` with its worktree path and current published SHA.
 
-Taskfeed 2.0 leaves the v3 store intact and writes a private SQLite database under `$XDG_STATE_HOME/opencode-taskfeed` or `~/.local/state/opencode-taskfeed`. Back up SQLite using the SQLite backup interface or after stopping every Taskfeed plugin location, including the WAL if present. For rollback, first disable and drain v4 and reconcile its PRs and changed labels before restoring the v3 configuration or scheduler.
+To recover:
+
+1. Open the linked Taskfeed worktree from job details. Run `git status` and preserve uncommitted changes by committing them on the Taskfeed branch or saving a patch outside the worktree.
+2. Fetch the associated PR branch using the configured remote, then integrate it into the Taskfeed branch with a normal merge. For example, from the assigned worktree, use `git fetch <remote> <taskfeed-branch>` and `git merge <remote>/<taskfeed-branch>`. Resolve and commit any conflicts. Do not reset, rebase or force-push.
+3. Use the existing **Retry** control in Taskfeed or post `/taskfeed retry` on the associated PR. Taskfeed verifies that the current published SHA is an ancestor of the worktree and resumes the already authorized rework.
+
+If the worktree is missing, its branch identity changed, or the Git state cannot be recovered safely, keep all files and commits in place and use the local Taskfeed worktree/session controls to inspect or repair that same worktree. Retry again after repair. Taskfeed will not delete the worktree, replace the PR, or silently start an unrelated execution.
+
+## Upgrade from Taskfeed 2.1
+
+1. Keep the existing Taskfeed database and worktrees. Let active Executing and Publishing jobs settle or use the existing cancellation/recovery controls; do not abandon unknown provider executions.
+2. Keep `source.enqueue_users` and `delivery.reviewers`. Remove old `source.labels` and `source.ready_after` entries when convenient. Set `delivery.mode: manual` explicitly if reviewer delivery is desired. Configurations without the field already default to manual. A legacy `delivery.mode: autonomous` becomes `automatic`; write `automatic` in updated YAML.
+3. Stop external automation that applies `agent-ready` to start jobs or watches labels for lifecycle transitions. Replace intake with an issue comment whose first line is `/taskfeed start`. Replace old completion commands with `/taskfeed merge`; no command needs an issue, PR or SHA argument.
+4. Do not replay old labels or historical comments as new authorization. Existing admitted jobs, execution handles, candidates, worktrees, PR associations, command receipts and review records are retained by SQLite migration v6. Active review jobs open a fresh review window before accepting new delivery or rework commands.
+5. Update Engineering Supervisor and other automations to discover actionable PR comments through GitHub's repository-wide issue-comment API and deduplicate by the full `taskfeed:review:v1` marker. See [external supervisor discovery](integrations.md#external-reviewer-and-supervisor-discovery).
+6. Enable scheduling and verify a single disposable issue through `/taskfeed start` before switching production automations.
+
+Priority labels such as `priority-high`, `priority-normal` and `priority-low` remain classification metadata. `agent-ready`, `agent-completed` and other previous lifecycle labels never authorize operations after migration.
+
+## State and recovery
+
+Taskfeed stores operational data in one private SQLite job table under `$XDG_STATE_HOME/opencode-taskfeed` or `~/.local/state/opencode-taskfeed`. Migration v6 updates records in place. Back up with SQLite's backup interface or after stopping every Taskfeed plugin location, including the WAL if present. Do not delete the database or recreate issues to migrate.
+
+An automatic publication intent names its successful publication, PR and exact SHA. A manual intent names its command receipt and review window. Restarts reuse those intents; consumed commands are not redispatched. Notification comments can be retried through normal reconciliation without repeating execution or publication. For an uncertain merge, Taskfeed observes the associated PR before retrying. GitHub remains the authority for whether delivery succeeded.

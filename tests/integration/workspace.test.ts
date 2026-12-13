@@ -142,6 +142,28 @@ function planFor(workspace: { branch: string; directory: string; baseBranch?: st
   }
 }
 
+async function pushExternalRevision(input: { root: string; remote: string; workspace: { directory: string; branch: string } }) {
+  const { workspace, root, remote } = input
+  await writeFile(path.join(workspace.directory, "candidate.txt"), "Taskfeed candidate\n")
+  await git(workspace.directory, "add", "candidate.txt")
+  await git(workspace.directory, "commit", "-qm", "Taskfeed candidate")
+  const original = await git(workspace.directory, "rev-parse", "HEAD")
+  await git(workspace.directory, "push", "-q", "origin", `HEAD:refs/heads/${workspace.branch}`)
+
+  const maintainer = path.join(root, "maintainer")
+  await exec("git", ["clone", "--quiet", remote, maintainer], { cwd: root })
+  await git(maintainer, "fetch", "-q", "origin", `${workspace.branch}:refs/remotes/origin/${workspace.branch}`)
+  await git(maintainer, "switch", "-q", "--track", "-c", workspace.branch, `origin/${workspace.branch}`)
+  await git(maintainer, "config", "user.name", "Maintainer")
+  await git(maintainer, "config", "user.email", "maintainer@example.invalid")
+  await writeFile(path.join(maintainer, "maintainer-fix.txt"), "External correction\n")
+  await git(maintainer, "add", "maintainer-fix.txt")
+  await git(maintainer, "commit", "-qm", "Maintainer correction")
+  const updated = await git(maintainer, "rev-parse", "HEAD")
+  await git(maintainer, "push", "-q", "origin", `HEAD:refs/heads/${workspace.branch}`)
+  return { original, updated }
+}
+
 async function rejection(promise: Promise<unknown>): Promise<WorkspacePreparationError> {
   try {
     await promise
@@ -219,6 +241,41 @@ describe("native worktree isolation", () => {
     expect(await git(first.directory, "rev-parse", "HEAD")).toBe(latest)
   })
 
+  it("fast-forwards a clean assigned worktree to an externally updated PR revision", async () => {
+    const f = await fixture()
+    const workspace = await f.prepare({ jobID: "job-external-revision", issueNumber: 45, title: "Accept maintainer changes" })
+    const { original, updated } = await pushExternalRevision({ root: f.root, remote: f.remote, workspace })
+    const job = {
+      workspace, plan: planFor(workspace), artifact: {
+        number: 45, url: "https://github.com/example/repo/pull/45", sha: updated,
+        branch: workspace.branch, base: "main",
+      },
+    } as Job
+
+    expect(await git(workspace.directory, "rev-parse", "HEAD")).toBe(original)
+    await f.provider.syncRevision(job)
+    expect(await git(workspace.directory, "rev-parse", "HEAD")).toBe(updated)
+    expect((await f.provider.state(workspace)).clean).toBe(true)
+    expect(await readFile(path.join(workspace.directory, "maintainer-fix.txt"), "utf8")).toBe("External correction\n")
+  })
+
+  it("preserves local work and explains why an external revision cannot be fast-forwarded", async () => {
+    const f = await fixture()
+    const workspace = await f.prepare({ jobID: "job-dirty-external-revision", issueNumber: 46, title: "Preserve local work" })
+    const { original, updated } = await pushExternalRevision({ root: f.root, remote: f.remote, workspace })
+    await writeFile(path.join(workspace.directory, "local-work.txt"), "Keep this work\n")
+    const job = {
+      workspace, plan: planFor(workspace), artifact: {
+        number: 46, url: "https://github.com/example/repo/pull/46", sha: updated,
+        branch: workspace.branch, base: "main",
+      },
+    } as Job
+
+    await expect(f.provider.syncRevision(job)).rejects.toThrow(/uncommitted work: local-work.txt/u)
+    expect(await git(workspace.directory, "rev-parse", "HEAD")).toBe(original)
+    expect(await readFile(path.join(workspace.directory, "local-work.txt"), "utf8")).toBe("Keep this work\n")
+  })
+
   it("pins the target commit and validates a publishable conflict resolution in the same worktree", async () => {
     const { repo, prepare, provider } = await fixture()
     const workspace = await prepare({ jobID: "job-conflict", issueNumber: 34, title: "Resolve a target conflict" })
@@ -235,7 +292,7 @@ describe("native worktree isolation", () => {
     const job = {
       workspace, artifact: { number: 34, url: "https://github.com/example/repo/pull/34", sha: implementation,
         branch: workspace.branch, base: "main" },
-      plan: planFor(workspace), conflict: { completionID: "pr-comment:34", agent: "build" },
+      plan: planFor(workspace), conflict: { deliveryID: "pr-comment:34", agent: "build", automatic: false },
     } as Job
     let targetSHA = ""
     await provider.prepareConflict(job, (sha) => { targetSHA = sha })

@@ -8,8 +8,8 @@ const minimum = {
 describe("configuration v4", () => {
   it("defaults to disabled scheduling and publication", () => {
     expect(TaskfeedConfigSchema.parse(minimum)).toMatchObject({
-      source: { repository: "auto", labels: ["agent-ready"] }, scheduler: { enabled: false, concurrency: 1 },
-      publication: { enabled: false }, delivery: { reviewers: [] },
+      source: { repository: "auto", enqueue_users: ["maintainer"] }, scheduler: { enabled: false, concurrency: 1 },
+      publication: { enabled: false }, delivery: { mode: "manual", reviewers: [] },
     })
   })
 
@@ -26,11 +26,17 @@ describe("configuration v4", () => {
     expect(TaskfeedConfigSchema.safeParse({ ...minimum, approvals: { mode: "human" } }).success).toBe(false)
   })
 
-  it("ignores removed v4 configuration fields during migration", () => {
+  it("normalizes the legacy delivery mode and ignores removed v4 fields", () => {
     expect(TaskfeedConfigSchema.parse({ ...minimum,
       limits: { max_attempts: 3, max_feedback_iterations: 8 },
       publication: { enabled: true, protected_paths: [".env"], secret_exceptions: [{ reason: "old" }] },
+      source: { ...minimum.source, labels: ["agent-ready"], ready_after: "2020-01-01T00:00:00Z" },
       delivery: { mode: "autonomous", reviewers: ["reviewer"] },
-    })).toMatchObject({ limits: { max_attempts: 3 }, publication: { enabled: true }, delivery: { reviewers: ["reviewer"] } })
+    })).toMatchObject({ limits: { max_attempts: 3 }, publication: { enabled: true },
+      delivery: { mode: "automatic", reviewers: ["reviewer"] } })
+    expect(TaskfeedConfigSchema.parse({ ...minimum, delivery: { mode: "automatic" } }).delivery.mode).toBe("automatic")
+    expect(TaskfeedConfigSchema.safeParse({ ...minimum, delivery: { mode: "invalid" } }).success).toBe(false)
+    expect(TaskfeedConfigSchema.parse({ ...minimum, source: { ...minimum.source, labels: ["agent-ready"] } }).source)
+      .not.toHaveProperty("labels")
   })
 })

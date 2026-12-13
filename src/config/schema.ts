@@ -10,7 +10,6 @@ const Repository = z
   .string()
   .regex(/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/u, "must be owner/repository")
 
-const Label = z.string().min(1).max(100).regex(/^[^\s]+$/u, "label names cannot contain whitespace")
 
 const Ref = z
   .string()
@@ -30,9 +29,7 @@ const Config = z.object({
   version: z.literal(4),
   source: z.object({
     repository: z.union([z.literal("auto"), Repository]).default("auto"),
-    labels: z.array(Label).min(1).max(10).refine((labels) => new Set(labels).size === labels.length, "ready labels must be distinct").default(["agent-ready"]),
     enqueue_users: z.array(Login).min(1).max(100),
-    ready_after: z.iso.datetime().optional(),
   }).strict(),
   execution: z.object({ type: z.enum(["agent", "workflow"]), name: z.string().min(1).max(100),
     conflict_agent: z.string().min(1).max(100).optional() }).strict(),
@@ -55,6 +52,7 @@ const Config = z.object({
     enabled: z.boolean().default(false),
   }).strict().prefault({}),
   delivery: z.object({
+    mode: z.enum(["manual", "automatic"]).default("manual"),
     reviewers: z.array(Login).max(100).default([]),
   }).strict().prefault({}),
 }).strict()
@@ -70,8 +68,13 @@ export const TaskfeedConfigSchema = z.preprocess((input) => {
   }
   const limits = strip(config.limits, ["max_feedback_iterations"])
   const publication = strip(config.publication, ["protected_paths", "secret_exceptions"])
-  const delivery = strip(config.delivery, ["mode"])
-  return { ...config, limits, publication, delivery }
+  const delivery = strip(config.delivery, [])
+  if (delivery && typeof delivery === "object" && !Array.isArray(delivery)) {
+    const value = delivery as Record<string, unknown>
+    if (value.mode === "autonomous") value.mode = "automatic"
+  }
+  const source = strip(config.source, ["labels", "ready_after"])
+  return { ...config, source, limits, publication, delivery }
 }, Config).superRefine((config, ctx) => {
   if (config.workspace.local_only && config.publication.enabled) {
     ctx.addIssue({ code: "custom", path: ["publication"], message: "Local-only workspaces cannot publish" })

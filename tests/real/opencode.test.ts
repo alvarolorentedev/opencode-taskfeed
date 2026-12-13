@@ -77,7 +77,6 @@ function opencodeBin(): string {
 const fakeGh = `#!/usr/bin/env python3
 import json, os, re, sys, subprocess
 from datetime import datetime, timezone
-from urllib.parse import parse_qs, urlsplit
 args = sys.argv[1:]
 project = os.path.realpath(os.getcwd())
 project_fixture = os.path.join(os.path.dirname(project), "fake")
@@ -101,65 +100,42 @@ def label_file(number):
     return os.path.join(root, "labels-%d.json" % number)
 def labels(number):
     stored = label_file(number)
-    return json.load(open(stored)) if os.path.exists(stored) else (["agent-ready"] if number in issue_numbers() else [])
+    return json.load(open(stored)) if os.path.exists(stored) else []
 def issue_summary(number):
     return {"number": number, "title": "Taskfeed fixture" if number == 1 else "Taskfeed fixture %d" % number, "html_url": "https://github.com/owner/repo/issues/%d" % number, "updated_at": now, "labels": [{"name": name} for name in labels(number)]}
 now = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
 stable_time = datetime.fromtimestamp(os.stat(os.path.join(root, "base-sha")).st_mtime, timezone.utc).isoformat().replace("+00:00", "Z")
+def issue_comments():
+    stored = os.path.join(root, "comments.json")
+    values = json.load(open(stored)) if os.path.exists(stored) else []
+    for number in issue_numbers():
+        issue_url = "https://api.github.com/repos/owner/repo/issues/%d" % number
+        if not any(item.get("issue_url") == issue_url and item.get("body", "").splitlines()[:1] == ["/taskfeed start"] for item in values):
+            values.append({"id":1000+number,"user":{"id":1,"login":"alice"},"body":"/taskfeed start\\n\\nImplement the fixture task.",
+                "created_at":now,"updated_at":now,"issue_url":issue_url})
+    approval = os.path.join(root, "approval.txt")
+    approval_json = os.path.join(root, "approval.json")
+    if os.path.exists(approval) and not os.path.exists(approval_json):
+        sequence = int(open(os.path.join(root, "approval-sequence")).read()) if os.path.exists(os.path.join(root, "approval-sequence")) else 600
+        open(os.path.join(root, "approval-sequence"), "w").write(str(sequence+1))
+        json.dump({"id":sequence,"user":{"id":1,"login":"alice"},"body":open(approval).read(),
+            "created_at":now,"updated_at":now,"issue_url":"https://api.github.com/repos/owner/repo/issues/9"}, open(approval_json, "w"))
+    if os.path.exists(approval_json):
+        approval_comment = json.load(open(approval_json))
+        if not any(item.get("id") == approval_comment["id"] for item in values): values.append(approval_comment)
+    json.dump(values, open(stored, "w"))
+    return values
 def out(v):
     print(json.dumps(v) if not isinstance(v, str) else v); sys.exit(0)
 if args[:1] == ["auth"]:
     print("Logged in", file=sys.stderr); sys.exit(0)
-if args[:1] == ["label"]:
-    if "list" in args: out([{"name":"agent-ready"},{"name":"agent-running"},{"name":"agent-review"},{"name":"agent-blocked"},{"name":"agent-completed"}])
-    out("")
-if args[:1] == ["issue"] and args[1:2] == ["edit"]:
-    number = int(args[2])
-    if number in issue_numbers():
-        current = set(labels(number))
-        for index, value in enumerate(args):
-            if value == "--add-label": current.add(args[index+1])
-            if value == "--remove-label": current.discard(args[index+1])
-        json.dump(sorted(current), open(label_file(number), "w"))
-    out("")
 if args[:1] == ["repo"]: out({"nameWithOwner":"owner/repo","defaultBranchRef":{"name":"main"}})
 if args[:1] != ["api"]: print("unhandled "+repr(args), file=sys.stderr); sys.exit(1)
 ep = next((a for a in args if a.startswith("repos/")), "")
 method = (args[args.index("--method")+1] if "--method" in args else "GET").upper()
 if "user" in args: out({"login":"taskfeed"})
-if ep.startswith("repos/owner/repo/labels"):
-    if method == "POST":
-        body = json.loads(sys.stdin.read() or "{}")
-        out({"name": body.get("name"), "color": body.get("color")})
-    out([{"name": "agent-ready"}, {"name": "agent-running"}, {"name": "agent-review"}, {"name": "agent-blocked"}, {"name": "agent-completed"}])
 if ep == "repos/owner/repo":
     out({"id":int(base_sha[:12],16),"full_name":"owner/repo","default_branch":"main","permissions":{"push":True,"admin":True}})
-m = re.match(r"repos/owner/repo/issues/(\\d+)/labels$", ep)
-if m and method == "POST":
-    number = int(m.group(1))
-    body = json.loads(sys.stdin.read() or "{}")
-    current = set(labels(number))
-    for name in body.get("labels", []):
-        current.add(name)
-    json.dump(sorted(current), open(label_file(number), "w"))
-    out([{"name": name} for name in sorted(current)])
-m = re.match(r"repos/owner/repo/issues/(\\d+)/labels/(.+)$", ep)
-if m and method == "DELETE":
-    number = int(m.group(1))
-    current = set(labels(number))
-    current.discard(re.sub(r"%([0-9A-Fa-f]{2})", lambda x: chr(int(x.group(1), 16)), m.group(2)))
-    json.dump(sorted(current), open(label_file(number), "w"))
-    out("")
-if ep.startswith("repos/owner/repo/issues?"):
-    trigger = parse_qs(urlsplit(ep).query).get("labels", ["agent-ready"])[0].split(",")
-    out([issue_summary(number) for number in issue_numbers() if set(trigger).issubset(labels(number))])
-m = re.match(r"repos/owner/repo/issues/(\\d+)/timeline", ep)
-if m:
-    number = int(m.group(1))
-    events = [{"id":10*number+index,"event":"labeled","actor":{"login":"alice"},"label":{"name":name},"created_at":stable_time}
-              for index, name in enumerate(["agent-ready", "agent-ready-second"]) if name in labels(number)]
-    events.append({"event":"cross-referenced","source":{"issue":{"number":9,"html_url":"https://github.com/owner/repo/pull/9","state":"open","pull_request":{}}}})
-    out(events)
 if "graphql" in args:
     request = json.loads(sys.stdin.read() or "{}")
     query = request.get("query", "")
@@ -218,8 +194,7 @@ if ep.startswith("repos/owner/repo/pulls"):
     out(pulls)
 if ep.startswith("repos/owner/repo/issues/comments/"):
     cid = ep.rsplit("/", 1)[-1]
-    comments_store = os.path.join(root, "comments.json")
-    published = json.load(open(comments_store)) if os.path.exists(comments_store) else []
+    published = issue_comments()
     for comment in published:
         if str(comment["id"]) == cid:
             out(comment)
@@ -230,32 +205,23 @@ if ep.startswith("repos/owner/repo/issues/comments/"):
             out(comment)
     out({})
 if ep.startswith("repos/owner/repo/issues/comments?"):
-    comments_store = os.path.join(root, "comments.json")
-    published = json.load(open(comments_store)) if os.path.exists(comments_store) else []
-    approval = os.path.join(root, "approval.txt")
-    stored = os.path.join(root, "approval.json")
-    approval_number = os.path.join(root, "approval-sequence")
-    if os.path.exists(approval) and not os.path.exists(stored):
-        sequence = int(open(approval_number).read()) if os.path.exists(approval_number) else 600
-        open(approval_number, "w").write(str(sequence + 1))
-        json.dump({"id":sequence,"user":{"login":"alice"},"body":open(approval).read(),"created_at":now,"updated_at":now,"issue_url":"https://api.github.com/repos/owner/repo/issues/9"}, open(stored, "w"))
-    out(published + ([json.load(open(stored))] if os.path.exists(stored) else []))
+    out(issue_comments())
 m = re.match(r"repos/owner/repo/issues/(\\d+)/comments", ep)
 if m:
     number = int(m.group(1))
     issue_url = "https://api.github.com/repos/owner/repo/issues/%d" % number
     comments_store = os.path.join(root, "comments.json")
-    published = json.load(open(comments_store)) if os.path.exists(comments_store) else []
+    published = issue_comments()
     if method == "POST":
         body = json.loads(sys.stdin.read() or "{}").get("body", "")
         counter = os.path.join(root, "next-comment-id")
         comment_id = int(open(counter).read()) if os.path.exists(counter) else 500+number
         open(counter, "w").write(str(comment_id + 1))
-        comment = {"id":comment_id,"user":{"login":"taskfeed"},"body":body,"created_at":now,"updated_at":now,"html_url":"https://github.com/owner/repo/issues/%d#issuecomment-%d" % (number, comment_id),"issue_url":issue_url}
+        comment = {"id":comment_id,"user":{"id":99,"login":"taskfeed[bot]"},"body":body,"created_at":now,"updated_at":now,"html_url":"https://github.com/owner/repo/issues/%d#issuecomment-%d" % (number, comment_id),"issue_url":issue_url}
         published = [item for item in published if item["id"] != comment["id"]] + [comment]
         json.dump(published, open(comments_store, "w"))
         open(os.path.join(root, "last-comment"), "w").write(body)
-        out({"id":comment["id"],"html_url":comment["html_url"]})
+        out(comment)
     if method == "PATCH":
         body = json.loads(sys.stdin.read() or "{}").get("body", "")
         comment_id = int(ep.rsplit("/", 1)[-1])
@@ -264,16 +230,6 @@ if m:
         json.dump(published, open(comments_store, "w"))
         out({"id":comment_id})
     comments = [item for item in published if item.get("issue_url") == issue_url]
-    approval = os.path.join(root, "approval.txt")
-    stored = os.path.join(root, "approval.json")
-    if number == 9 and os.path.exists(approval):
-        if os.path.exists(stored):
-            comment = json.load(open(stored))
-        else:
-            comment = {"id":600+number,"user":{"login":"alice"},"body":open(approval).read(),"created_at":now,"updated_at":now,"issue_url":issue_url}
-            json.dump(comment, open(stored, "w"))
-        if comment.get("issue_url") == issue_url: comments.append(comment)
-    comments.extend(item for item in ([json.load(open(stored))] if os.path.exists(stored) else []) if item.get("issue_url") == issue_url and item["id"] not in [comment["id"] for comment in comments])
     out(comments)
 m = re.match(r"repos/owner/repo/issues/(\\d+)(?:\\?.*)?$", ep)
 if m:
@@ -826,7 +782,6 @@ nodes:
     `version: 4
 source:
   repository: ${input.repository ?? "owner/repo"}
-  labels: [agent-ready]
   enqueue_users: [alice]
 execution:
   type: ${input.execution}
@@ -1612,10 +1567,13 @@ describe.skipIf(!enabled)("real OpenCode runtime", () => {
           ["blocked", "failed"].includes(job?.status ?? "") ? job : undefined
       }, 60_000, "first published candidate")
       expect(first.phase, JSON.stringify(first)).toBe("review")
+      await waitFor(async () => (await readFile(path.join(repo.fake.fakeRoot, "last-comment"), "utf8"))
+        .includes("<!-- taskfeed:review:v1:") ? true : undefined, 30_000, "actionable review notice")
       await writeFile(path.join(repo.fake.fakeRoot, "reviews.json"), JSON.stringify([{
         id: "PRR_fixture", state: "CHANGES_REQUESTED", body: "Add the follow-up in the fixture.",
         submittedAt: new Date().toISOString(), lastEditedAt: null, commit: { oid: first.commitSHA }, author: { login: "alice" },
       }]))
+      await writeApproval(repo.fake.fakeRoot, "/taskfeed rework\n\nAdd the follow-up in the fixture.")
       const second = await waitFor(async () => {
         const job = await load()
         return job?.phase === "review" && job.commitSHA && job.commitSHA !== first.commitSHA ||

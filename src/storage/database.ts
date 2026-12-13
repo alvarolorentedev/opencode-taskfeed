@@ -66,12 +66,29 @@ export class ProjectDatabase implements SchedulerStore {
 
   private migrateJobs() {
     this.tx(() => {
-      if (this.db.prepare("SELECT 1 FROM schema_migrations WHERE version=5").get()) return
+      if (this.db.prepare("SELECT 1 FROM schema_migrations WHERE version=6").get()) return
       for (const row of this.db.prepare("SELECT id, body FROM jobs").all()) {
         const body = JSON.parse(String(row.body)) as Record<string, unknown>
         let changed = false
-        for (const key of ["iterations", "autonomous", "reviewers", "policy", "publicationIntent", "mergeIntent"]) {
+        for (const key of ["iterations", "autonomous", "reviewers", "policy", "publicationIntent", "mergeIntent", "completionAfter"]) {
           if (key in body) { delete body[key]; changed = true }
+        }
+        if (typeof body.automaticConflicts !== "number") { body.automaticConflicts = 0; changed = true }
+        const pending = body.pendingDelivery as Record<string, unknown> | undefined
+        if (pending && pending.origin === undefined) {
+          const receipts = body.completionReceipts as Array<{ id?: unknown; sha?: unknown }> | undefined
+          const receipt = receipts?.find((item) => item.id === pending.receiptID)
+          pending.origin = "manual"
+          if (typeof receipt?.sha === "string") pending.sha = receipt.sha
+          changed = true
+        }
+        const conflict = body.conflict as Record<string, unknown> | undefined
+        if (conflict && conflict.deliveryID === undefined && typeof conflict.completionID === "string") {
+          conflict.deliveryID = conflict.completionID
+          delete conflict.completionID
+          conflict.automatic = false
+          conflict.counted = false
+          changed = true
         }
         const health = body.health as { code?: unknown } | undefined
         const obsolete = ["feedback_limit", "merge_unconfirmed", "candidate_changed"].includes(String(health?.code)) ||
@@ -83,7 +100,7 @@ export class ProjectDatabase implements SchedulerStore {
         const migrated = JobRecord.parse(body)
         if (changed) this.db.prepare("UPDATE jobs SET body=? WHERE id=?").run(JSON.stringify(migrated), String(row.id))
       }
-      this.db.prepare("INSERT INTO schema_migrations(version, applied_at) VALUES (5, ?)").run(Date.now())
+      this.db.prepare("INSERT INTO schema_migrations(version, applied_at) VALUES (6, ?)").run(Date.now())
     })
   }
 

@@ -481,7 +481,7 @@ function TaskfeedPage(props: { data?: Record<string, unknown> }) {
               <text fg={context.theme.text.muted}>
                 {state().config.status === "missing"
                   ? "Add .taskfeed.yaml to start watching GitHub."
-                  : "No Taskfeed jobs yet. Label an issue agent-ready from an authorized account."}
+                  : "No Taskfeed jobs yet. Comment /taskfeed start on an issue from an authorized account."}
               </text>
             </Show>
             <Show when={compactBoard()} fallback={(

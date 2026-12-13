@@ -56,7 +56,7 @@ describe("candidate recovery in a real worktree", () => {
     let status: ExecutionStatus = { kind: "active" }
     let admissions = 0
     const published: string[] = []
-    const policy: SchedulePolicy = { enabled: true, concurrency: 1, publication: true,
+    const policy: SchedulePolicy = { enabled: true, concurrency: 1, publication: true, deliveryMode: "manual",
       selection: { type: "fixture", name: "work" }, attempts: 2, pollMs: 1 }
     const scheduler = new Scheduler({
       store: db, project: "fixture", id: () => "candidate-job", clock: Date.now, policy: () => policy,
@@ -64,7 +64,8 @@ describe("candidate recovery in a real worktree", () => {
       source: {
         observe: async (jobs) => ({ ready: jobs.length ? [] : [intake], issues: new Map([[intake.issue.key, "open"]]),
           pulls: new Map(), waiting: new Map(), controls: [] }),
-        authorize: async (candidate) => candidate, consume: async () => {}, requirements: async () => "Commit the requested implementation",
+        authorize: async (candidate) => candidate, authorizeStart: async () => true,
+        requirements: async () => "Commit the requested implementation",
       },
       workspace: {
         prepare: async () => ({ directory: tree, branch, baseSHA, baseBranch: "main", strategy: "git", createdAt: Date.now() }),
@@ -91,6 +92,7 @@ describe("candidate recovery in a real worktree", () => {
         feedback: async () => undefined, authorizeFeedback: async () => false,
         completion: async () => undefined, authorizeCompletion: async () => false,
         merge: async () => ({ kind: "rejected", message: "not used" }),
+        openReviewWindow: async () => Date.now(), notifyReview: async () => 1, findReviewNotice: async () => undefined,
       },
     })
 

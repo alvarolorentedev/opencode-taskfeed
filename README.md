@@ -23,16 +23,18 @@ publication:
   enabled: false
 ```
 
-Choose an existing primary OpenCode agent. Set `execution.type: workflow` and name an existing Flowgraph workflow to use that provider. Configure GitHub credentials in the OpenCode server environment or its Git credential helper. Apply `agent-ready` from an authorized account to enqueue an open issue.
+Choose an existing primary OpenCode agent. Set `execution.type: workflow` and name an existing Flowgraph workflow to use that provider. Configure GitHub credentials in the OpenCode server environment or its Git credential helper. Post `/taskfeed start` as the exact first line of an issue comment from an account in `source.enqueue_users` to authorize implementation. Priority labels remain classification metadata only.
 
-Set `publication.enabled: true` to push committed changes and open a PR after execution. List authorized reviewers under `delivery.reviewers`. They can request rework with a `CHANGES_REQUESTED` review or a `/taskfeed rework` PR comment bound to the reviewed SHA. They authorize delivery with `/taskfeed complete` and the reviewed SHA; Taskfeed asks GitHub to merge that exact head, and GitHub enforces repository rules. A confirmed merge conflict uses a dedicated OpenCode agent and returns the PR to Review for fresh authorization. OpenCode owns execution permissions. Worktrees isolate Git checkouts, not the operating system.
+Set `publication.enabled: true` to push committed changes and open a PR after execution. `delivery.mode` defaults to `manual`: reviewers listed in `delivery.reviewers` use `/taskfeed rework` or `/taskfeed merge` as the exact first line of a PR comment. Set `delivery.mode: automatic` to authorize delivery of each successfully published Taskfeed commit automatically. Both modes use the same exact-SHA GitHub merge request; GitHub enforces repository rules. Native reviews provide rework context but do not trigger work. Confirmed merge conflicts use a dedicated OpenCode agent and publish a new revision. OpenCode owns execution permissions. Worktrees isolate Git checkouts, not the operating system.
+
+The remote commands are `/taskfeed start` on an issue and `/taskfeed rework`, `/taskfeed merge`, `/taskfeed retry`, or `/taskfeed cancel` on its PR. Commands need no identifiers. Start and rework comments may contain optional instructions after the command line.
 
 Open Taskfeed from the OpenCode command palette or use `/taskfeed` in the TUI. A session opens its current project. **All projects** opens the aggregate dashboard where the host supports discovery. Issue commands remain available to authorized enqueue accounts; associated PR commands use `delivery.reviewers`.
 
 - [Configuration](docs/configuration.md)
 - [User guide](docs/user-guide.md)
-- [Operations and v3 migration](docs/operations.md)
-- [Integrations and supervisor cutover](docs/integrations.md)
+- [Operations and command migration](docs/operations.md)
+- [Integrations and external supervisor discovery](docs/integrations.md)
 - [Architecture](docs/architecture.md)
 - [Publication security](docs/security.md)
 - [Development and verification](docs/development.md)

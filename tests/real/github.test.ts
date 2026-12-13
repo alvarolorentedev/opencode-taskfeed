@@ -33,7 +33,6 @@ describe.skipIf(!enabled)("GitHub playground", () => {
     const suffix = randomUUID().slice(0, 10)
     const base = `taskfeed-playground/${suffix}`
     const branch = `taskfeed/playground-${suffix}`
-    const label = `tf-test-${suffix}`
     let issue: number | undefined, pr: number | undefined
     let pushed = false
     const gh = (...args: string[]) => run(root, "gh", ...args)
@@ -50,11 +49,10 @@ describe.skipIf(!enabled)("GitHub playground", () => {
       const baseSHA = git("rev-parse", "HEAD")
       git("push", "origin", `HEAD:refs/heads/${base}`)
       pushed = true
-      gh("label", "create", label, "--repo", repository, "--color", "ededed")
       const issueURL = gh("issue", "create", "--repo", repository,
         "--title", `Taskfeed v2 disposable validation ${suffix}`, "--body", "Exercise Taskfeed publication on temporary refs.")
       issue = Number(new URL(issueURL).pathname.split("/").at(-1))
-      gh("issue", "edit", String(issue), "--repo", repository, "--add-label", label)
+      gh("issue", "comment", String(issue), "--repo", repository, "--body", "/taskfeed start\n\nImplement the disposable Taskfeed publication check.")
 
       const runner = new NodeCommandRunner()
       const logger = new MemoryLogger()
@@ -65,7 +63,7 @@ describe.skipIf(!enabled)("GitHub playground", () => {
       if (reviewerLogin?.toLowerCase() === actor.toLowerCase()) throw new Error("The playground reviewer must be independently authenticated")
       const source = new GitHubSource({ client, repository })
       const config = TaskfeedConfigSchema.parse({
-        version: 4, source: { repository, labels: [label], enqueue_users: [actor] },
+        version: 4, source: { repository, enqueue_users: [actor] },
         execution: { type: "agent", name: "fixture" }, publication: { enabled: true },
         delivery: reviewerLogin ? { reviewers: [reviewerLogin] } : undefined,
       })
@@ -81,9 +79,8 @@ describe.skipIf(!enabled)("GitHub playground", () => {
       }
       expect(candidates.ready).toHaveLength(1)
       const admitted = await adapter.authorize(candidates.ready[0]!)
-      expect(admitted.authorization.events?.[0]?.actor.toLowerCase()).toBe(actor.toLowerCase())
-      await adapter.consume(admitted)
-      await expect(adapter.authorize(candidates.ready[0]!)).rejects.toThrow()
+      expect(admitted.authorization.actor.toLowerCase()).toBe(actor.toLowerCase())
+      await expect(adapter.authorize(candidates.ready[0]!)).resolves.toMatchObject({ authorization: { actor: admitted.authorization.actor } })
       git("worktree", "add", "-b", branch, tree, baseSHA)
       await writeFile(path.join(tree, `playground-${suffix}.txt`), "Taskfeed publication verification\n")
       run(tree, "git", "add", `playground-${suffix}.txt`)
@@ -100,8 +97,11 @@ describe.skipIf(!enabled)("GitHub playground", () => {
       expect(artifact.sha).toBe(sha)
       expect(await adapter.publish(publishing, async () => {})).toEqual(artifact)
       const review = change(publishing, Date.now(), { phase: "review", artifact })
-      expect((await adapter.observe([review], false)).pulls.get(review.id)).toEqual({ kind: "open" })
-      expect(await adapter.feedback(review)).toBeUndefined()
+      const openedAt = await adapter.openReviewWindow(review)
+      const reviewWithWindow = { ...review, reviewWindow: { id: `test-window-${suffix}`, openedAt },
+        reviewContext: { sha, openedAt } }
+      expect((await adapter.observe([reviewWithWindow], false)).pulls.get(review.id)).toEqual({ kind: "open", sha })
+      expect(await adapter.feedback(reviewWithWindow)).toBeUndefined()
       expect(gh("pr", "view", String(pr), "--repo", repository, "--json", "state", "--jq", ".state")).toBe("OPEN")
       if (reviewer) {
         const reviews = `${repositoryPath(repository)}/pulls/${pr}/reviews`
@@ -109,10 +109,13 @@ describe.skipIf(!enabled)("GitHub playground", () => {
           method: "POST", body: { commit_id: commit, event, body: "Disposable Taskfeed review" },
         })
         await reviewAs(sha, "REQUEST_CHANGES")
-        await adapter.observe([review], false)
-        const feedback = await adapter.feedback(review)
+        await reviewer.api(`${repositoryPath(repository)}/issues/${pr}/comments`, {
+          method: "POST", body: { body: "/taskfeed rework" },
+        })
+        await adapter.observe([reviewWithWindow], true)
+        const feedback = await adapter.feedback(reviewWithWindow)
         expect(feedback?.sha).toBe(sha)
-        expect(await adapter.authorizeFeedback({ ...review, feedback })).toBe(true)
+        expect(await adapter.authorizeFeedback({ ...reviewWithWindow, feedback })).toBe(true)
         await writeFile(path.join(tree, `playground-${suffix}.txt`), "Taskfeed rework verification\n")
         run(tree, "git", "add", `playground-${suffix}.txt`)
         run(tree, "git", "commit", "-m", "Revise disposable Taskfeed verification")
@@ -132,7 +135,6 @@ describe.skipIf(!enabled)("GitHub playground", () => {
         try { git("push", "origin", "--delete", branch) } catch { /* The candidate may never have been pushed. */ }
         git("push", "origin", "--delete", base)
       }
-      try { gh("label", "delete", label, "--repo", repository, "--yes") } catch { /* The label may never have been created. */ }
       await rm(root, { force: true, recursive: true })
     }
   }, 120_000)
