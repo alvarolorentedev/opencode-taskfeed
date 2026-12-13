@@ -30,10 +30,10 @@ Releases use [semantic-release](https://semantic-release.org/) with Conventional
 |---|---|
 | `fix:` or `perf:` (including a dependency or runtime fix that reaches consumers) | patch |
 | `feat:` | minor |
-| `!` or a `BREAKING CHANGE:` footer after any type | major |
+| `feat!:` or any type with a `BREAKING CHANGE:` footer | major |
 | `docs:`, `test:`, `ci:`, `chore:`, `refactor:` without package-visible behavior | none |
 
-Scopes are optional and describe the affected area, for example `fix(registry):`. A breaking change needs the `!` marker or a `BREAKING CHANGE:` footer and a migration note in the same pull request when the public API, configuration or CLI changes. A dependency or security fix that affects consumers is a `fix:` (or the appropriate release-bearing type), not an internal chore.
+Scopes are optional and describe the affected area, for example `fix(registry):`. A breaking change needs the `!` marker or a `BREAKING CHANGE:` footer and a migration note in the same pull request when the public API, configuration or CLI changes. Any public API, configuration or CLI behavior change updates its documentation in the same pull request; deprecate a public surface before removing it when a compatible path exists, and treat the removal as a breaking change. A dependency or security fix that affects consumers is a `fix:` (or the appropriate release-bearing type), not an internal chore.
 
 `.github/workflows/release.yml` runs on package-affecting pushes to `main` and is the only candidate publisher. It checks out the newest `main`, lints the commits since the last release tag, installs, and runs semantic-release with the committed `main` history. The release branch is `{ name: "main", channel: "next" }`: candidates are ordinary immutable SemVer versions on npm `@next`, never `@latest`.
 
@@ -89,4 +89,8 @@ Before the first automatic semantic-release run, reconcile the existing registry
 - GitHub Latest still points at `v2.2.0` while npm `latest` is `2.2.3`.
 
 semantic-release takes the highest stable reachable tag as its last release, so the first release after this change is `2.2.4` (or the next commit-driven version) and must be unused. A read-only semantic-release dry run of the committed history selects `2.2.4`, and neither npm versions nor Git tags contain it. A maintainer must decide whether to backfill the missing `v2.2.2` tag/release metadata and align GitHub Latest with npm `latest`; semantic-release and this repository do not invent or overwrite release identities.
+
+### Flowgraph reference
+
+This configuration is the reference implementation for Flowgraph releases: the same semantic-release plugins and `conventionalcommits` preset, a `main` branch with `channel: next`, a small exec hook for exact-tarball verification and publication, and a separate OIDC promotion workflow. Copy the pattern and keep only each project's identity checks; do not create a shared release package until two consumers need the same non-trivial behavior.
 
