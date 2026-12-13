@@ -37,6 +37,7 @@ export const CommandReceipt = Receipt.extend({
   action: z.enum(["start", "rework", "merge", "retry", "cancel"]),
   actorID: z.string().min(1), bodyHash: z.string().min(1), windowID: z.string().optional(),
   generation: Time.optional(),
+  context: z.object({ kind: z.enum(["issue", "pr"]), number: z.number().int().positive() }).optional(),
 })
 export type CommandReceipt = z.infer<typeof CommandReceipt>
 export const Phase = z.enum(["queued", "executing", "publishing", "review", "done"])

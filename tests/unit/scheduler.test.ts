@@ -3,7 +3,7 @@ import { DatabaseSync } from "node:sqlite"
 import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import path from "node:path"
-import { change, createJob, type Artifact, type CommandReceipt, type CompletionReceipt, type Job } from "../../src/core/job.js"
+import { change, createJob, type Artifact, type CommandReceipt, type CompletionReceipt, type Intake, type Job } from "../../src/core/job.js"
 import { Scheduler, ActionError, type ExecutionStatus, type Observation, type SchedulePolicy } from "../../src/core/scheduler.js"
 import { conflictPrompt } from "../../src/core/review.js"
 import { ProjectDatabase } from "../../src/storage/database.js"
@@ -49,8 +49,13 @@ function fixture(database?: ProjectDatabase) {
   let candidateCapacity: number | undefined
   let dependencyWait: string | undefined
   let issueState: "open" | "closed" = "open"
+  let intakeCandidate: Intake = intake
+  let forceIntake = false
+  let startAuthorizationError: Error | undefined
   let observedPull: Observation["pulls"] extends ReadonlyMap<string, infer Pull> ? Pull : never = { kind: "open", sha }
   let authorized = true
+  let commandControls: Observation["controls"] = []
+  let controlAuthorization: boolean | Error = true
   let commandRejections: Observation["rejections"] = []
   const feedback: string[] = []
   const notices: Array<{ marker: string; outcome: string; windowID: string }> = []
@@ -59,13 +64,20 @@ function fixture(database?: ProjectDatabase) {
   const createScheduler = () => new Scheduler({
     store: db, project: "p", id: () => "job", clock: () => now, policy: () => policy, report: (error) => String(error),
     source: {
-      observe: async (jobs) => ({ ready: jobs.length ? [] : [intake], issues: new Map([
+      observe: async (jobs) => ({ ready: !jobs.length || forceIntake ? [intakeCandidate] : [], issues: new Map([
         [intake.issue.key, issueState], ...jobs.map((job) => [job.issue.key, issueState] as const),
       ]),
         pulls: new Map(jobs.filter((job) => job.artifact).map((job) => [job.id, observedPull])),
-        waiting: new Map(dependencyWait ? [[intake.issue.key, dependencyWait]] : []), controls: [], rejections: commandRejections }),
-      authorize: async (candidate) => ({ ...candidate, authorization: { ...candidate.authorization, actor: "authorized-maintainer" } }),
+        waiting: new Map(dependencyWait ? [[intake.issue.key, dependencyWait]] : []), controls: commandControls, rejections: commandRejections }),
+      authorize: async (candidate) => {
+        if (startAuthorizationError) throw startAuthorizationError
+        return { ...candidate, authorization: { ...candidate.authorization, actor: "authorized-maintainer" } }
+      },
       authorizeStart: async () => true,
+      authorizeControl: async () => {
+        if (controlAuthorization instanceof Error) throw controlAuthorization
+        return controlAuthorization
+      },
       requirements: async () => { requirementsCount++; return "Implementation requirements" },
     },
     workspace: {
@@ -129,6 +141,7 @@ function fixture(database?: ProjectDatabase) {
   return {
     db, policy, job: () => db.get("job")!,
     tick: async () => { now += 10_000; await scheduler.tick() },
+    poll: async () => { scheduler.refresh(); return scheduler.poll(policy) },
     restart: () => { scheduler = createScheduler() },
     status: (value: ExecutionStatus) => { status = value },
     feedback: (id: string) => { feedback.push(id) },
@@ -140,6 +153,8 @@ function fixture(database?: ProjectDatabase) {
     deliveryMode: (value: "manual" | "automatic") => { policy.deliveryMode = value },
     noticeFailure: (value: boolean) => { noticeFailure = value },
     issue: (value: "open" | "closed") => { issueState = value },
+    intakeCandidate: (value: Intake) => { intakeCandidate = value; forceIntake = true },
+    startAuthorizationFails: (error?: Error) => { startAuthorizationError = error },
     pull: (value: typeof observedPull) => { observedPull = value },
     waitForDependency: (message: string) => { dependencyWait = message },
     admissionFails: (error: Error) => { admissionError = error },
@@ -155,7 +170,11 @@ function fixture(database?: ProjectDatabase) {
     complete: (id = "pr-comment:complete-1", shaValue = sha) => { completion = { id, sha: shaValue, actor: "reviewer", at: now + 1 } },
     authorizeCompletion: (value: boolean) => { completionAuthorized = value },
     mergeResult: (value: import("../../src/core/scheduler.js").MergeResult) => { mergeResult = value },
-    rejectComment: (message: string) => { commandRejections = [{ jobID: "job", id: "pr-comment:bad", message }] },
+    control: (value: Observation["controls"][number]) => { commandControls = [value] },
+    authorizeControl: (value: boolean | Error) => { controlAuthorization = value },
+    rejectComment: (message: string, receipt?: NonNullable<Job["commandReceipts"]>[number], renewReview = false) => {
+      commandRejections = [{ jobID: "job", id: receipt?.id ?? "pr-comment:bad", message, ...(receipt ? { receipt } : {}), ...(renewReview ? { renewReview: true } : {}) }]
+    },
     merges: () => mergeCount,
     mergeSHAs: () => mergeSHAs,
     notices: () => notices,
@@ -368,13 +387,20 @@ describe("portable scheduling", () => {
     expect(f.job()).toMatchObject({ phase: "publishing", candidate: nextSha, artifact: { sha } })
     const publicationAttempts = f.published()
     f.deliveryMode("automatic")
-    f.pull({ kind: "open", sha: nextSha })
+    f.pull({ kind: "open", sha })
     expect(f.scheduler().control(f.job(), "cancel")).toBe(true)
     await f.tick()
-    expect(f.job()).toMatchObject({ phase: "review", artifact: { sha: nextSha }, health: { code: "operation_cancelled" } })
+    expect(f.job()).toMatchObject({ phase: "review", artifact: { sha }, candidate: nextSha,
+      health: { code: "operation_cancelled" } })
     expect(f.job().pendingDelivery).toBeUndefined()
     expect(publicationAttempts).toBe(2)
     expect(f.published()).toBe(publicationAttempts)
+    f.pull({ kind: "open", sha: nextSha })
+    await f.tick()
+    expect(f.job()).toMatchObject({ phase: "review", artifact: { sha: nextSha }, candidate: nextSha,
+      health: { code: "publication_recovered" } })
+    expect(f.job().pendingDelivery).toBeUndefined()
+    expect(f.merges()).toBe(0)
   })
 
   it("does not auto-deliver an old revision after a failed automatic-mode rework", async () => {
@@ -544,7 +570,7 @@ describe("portable scheduling", () => {
     expect(f.merges()).toBe(1)
   })
 
-  it("recovers a Taskfeed candidate observed after the job already returned to Review", async () => {
+  it("adopts a Taskfeed candidate observed after the job already returned to Review for a fresh manual decision", async () => {
     const f = fixture()
     const publishing = f.seedPublishing("late-publication-observation", 2)
     const previousArtifact = { ...artifact, branch: "task/2" }
@@ -556,32 +582,62 @@ describe("portable scheduling", () => {
     expect(f.db.save(publishing, staleReview)).toBe(true)
     f.pull({ kind: "open", sha: nextSha })
     await f.tick()
-    expect(f.db.get("late-publication-observation")).toMatchObject({ phase: "review", artifact: { sha: nextSha }, candidate: nextSha,
-      handle: { runID: "rework-run" }, request: { id: "rework-request" }, health: { code: "publication_recovered" } })
-    expect(f.db.get("late-publication-observation")?.operationGeneration).toBe(staleReview.operationGeneration)
+    const adopted = f.db.get("late-publication-observation")!
+    expect(adopted).toMatchObject({ phase: "review", artifact: { sha: nextSha }, candidate: nextSha,
+      health: { code: "publication_recovered" } })
+    expect(adopted.handle).toBeUndefined()
+    expect(adopted.request).toBeUndefined()
+    expect(adopted.pendingDelivery).toBeUndefined()
+    expect(adopted.workspace).toEqual(staleReview.workspace)
+    expect(adopted.operationGeneration).toBe(staleReview.operationGeneration + 1)
     expect(f.admitted()).toBe(0)
     await f.tick()
     expect(f.notices()).toHaveLength(1)
     expect(f.notices()[0]?.outcome).toContain("rework")
   })
 
-  it("recovers a verified Taskfeed candidate for automatic delivery without losing execution identity", async () => {
+  it("does not automatically deliver a candidate merely because it appears while already in Review", async () => {
     const f = fixture()
     f.deliveryMode("automatic")
     const publishing = f.seedPublishing("late-automatic-publication", 2)
     const staleReview = change(publishing, f.now() + 1, {
       phase: "review", artifact: { ...artifact, branch: "task/2" }, candidate: nextSha,
       handle: { runID: "rework-run" }, request: { id: "rework-request", prompt: "rework", dispatched: true },
+      pendingDelivery: { origin: "automatic", publicationID: "previous-publication", sha, pullNumber: artifact.number, status: "ready" },
     })
     expect(f.db.save(publishing, staleReview)).toBe(true)
     f.pull({ kind: "open", sha: nextSha })
     await f.tick()
-    expect(f.db.get("late-automatic-publication")).toMatchObject({ phase: "review", artifact: { sha: nextSha },
-      handle: { runID: "rework-run" }, pendingDelivery: { origin: "automatic", sha: nextSha, status: "ready" } })
+    const adopted = f.db.get("late-automatic-publication")!
+    expect(adopted).toMatchObject({ phase: "review", artifact: { sha: nextSha }, health: { code: "publication_recovered" } })
+    expect(adopted.handle).toBeUndefined()
+    expect(adopted.request).toBeUndefined()
+    expect(adopted.pendingDelivery).toBeUndefined()
+    expect(adopted.workspace).toEqual(staleReview.workspace)
     expect(f.merges()).toBe(0)
+    f.restart()
+    await f.tick()
+    expect(f.mergeSHAs()).toEqual([])
+    expect(f.admitted()).toBe(0)
+  })
+
+  it("authorizes automatic delivery only after successful Publishing-phase reconciliation", async () => {
+    const f = fixture()
+    f.deliveryMode("automatic")
+    const publishing = f.seedPublishing("publishing-recovery-auto", 2)
+    const recovered = () => f.db.get("publishing-recovery-auto")!
+    const previousArtifact = { ...artifact, branch: "task/2" }
+    const interrupted = change(publishing, f.now() + 1, { artifact: previousArtifact, candidate: nextSha })
+    expect(f.db.save(publishing, interrupted)).toBe(true)
+    f.pull({ kind: "open", sha: nextSha })
+    f.candidate({ sha: nextSha, unchanged: false, dirty: false })
+    await f.tick()
+    expect(recovered()).toMatchObject({ phase: "review", artifact: { sha: nextSha },
+      pendingDelivery: { origin: "automatic", sha: nextSha, status: "ready" } })
+    expect(f.published()).toBe(1)
+    expect(f.admitted()).toBe(0)
     await f.tick()
     expect(f.mergeSHAs()).toEqual([nextSha])
-    expect(f.admitted()).toBe(0)
   })
 
   it("adopts an externally updated review revision and opens a fresh actionable window", async () => {
@@ -1063,6 +1119,138 @@ describe("portable scheduling", () => {
     expect(f.job()).toMatchObject({ health: { kind: "blocked", code: "execution_failed" } })
     expect(f.job().health?.message).toContain("Rejected command: The reviewed SHA is stale")
     expect(f.merges()).toBe(0)
+  })
+
+  it("keeps rejected remote controls from changing blockers, retry budget, or automatic delivery", async () => {
+    const cancelFixture = fixture()
+    await cancelFixture.tick()
+    cancelFixture.status({ kind: "success" })
+    await cancelFixture.tick()
+    let current = cancelFixture.job()
+    const exhausted = change(current, cancelFixture.now(), { health: { kind: "blocked", code: "execution_failed", message: "Corrections failed." },
+      retry: undefined, retryEligibleAt: cancelFixture.now() - 1_000 })
+    expect(cancelFixture.db.save(current, exhausted)).toBe(true)
+    const cancel = { id: "comment:unauthorized-cancel", action: "cancel" as const, actor: "other", actorID: "2",
+      at: cancelFixture.now() + 2_000, bodyHash: "edited", generation: exhausted.operationGeneration }
+    cancelFixture.authorizeControl(false)
+    cancelFixture.control({ jobID: exhausted.id, action: "cancel", id: cancel.id, receipt: cancel })
+    await cancelFixture.poll()
+    expect(cancelFixture.job()).toMatchObject({ health: { kind: "blocked", code: "execution_failed" },
+      retryEligibleAt: exhausted.retryEligibleAt, operationGeneration: exhausted.operationGeneration })
+    expect(cancelFixture.job().cancellation).toBeUndefined()
+    expect(cancelFixture.job().retry).toBeUndefined()
+
+    const retryFixture = fixture()
+    const publishing = retryFixture.seedPublishing("blocked-publication", 2)
+    const failed = change(publishing, retryFixture.now(), { artifact, health: { kind: "blocked", code: "action_failed", message: "Push failed." },
+      retry: { failures: 2, due: retryFixture.now() + 30_000 }, retryEligibleAt: Math.max(0, retryFixture.now() - 1_000) })
+    expect(retryFixture.db.save(publishing, failed)).toBe(true)
+    const retry = { id: "comment:stale-retry", action: "retry" as const, actor: "reviewer", actorID: "20",
+      at: retryFixture.now() + 2_000, bodyHash: "body", generation: failed.operationGeneration - 1 }
+    retryFixture.control({ jobID: failed.id, action: "retry", id: retry.id, receipt: retry })
+    await retryFixture.poll()
+    expect(retryFixture.db.get(failed.id)).toMatchObject({ phase: "publishing", health: { kind: "blocked", code: "action_failed" },
+      retry: failed.retry, retryEligibleAt: failed.retryEligibleAt, operationGeneration: failed.operationGeneration })
+
+    const automatic = fixture()
+    automatic.deliveryMode("automatic")
+    await automatic.tick()
+    automatic.status({ kind: "success" })
+    await automatic.tick()
+    current = automatic.job()
+    expect(current.pendingDelivery).toMatchObject({ origin: "automatic", status: "ready" })
+    const rejected = change(current, automatic.now(), { health: { kind: "blocked", code: "automatic_delivery_rejected", message: "GitHub rejected delivery." } })
+    expect(automatic.db.save(current, rejected)).toBe(true)
+    const edited = { id: "comment:edited-retry", action: "retry" as const, actor: "reviewer", actorID: "20",
+      at: automatic.now() + 2_000, bodyHash: "old", generation: rejected.operationGeneration }
+    automatic.authorizeControl(false)
+    automatic.control({ jobID: rejected.id, action: "retry", id: edited.id, receipt: edited })
+    await automatic.poll()
+    expect(automatic.job()).toMatchObject({ health: { kind: "blocked", code: "automatic_delivery_rejected" },
+      pendingDelivery: { origin: "automatic", status: "ready" } })
+    expect(automatic.job().retry).toBeUndefined()
+    expect(automatic.merges()).toBe(0)
+  })
+
+  it("persists rejected command receipts and renews review windows without changing eligibility", async () => {
+    const f = fixture()
+    await f.tick()
+    f.status({ kind: "success" })
+    await f.tick()
+    const current = f.job()
+    const blocker = change(current, f.now(), { health: { kind: "blocked", code: "execution_failed", message: "Provider failed." },
+      retry: undefined, retryEligibleAt: f.now() - 1_000,
+      reviewWindow: { id: "old-window", openedAt: Math.max(0, f.now() - 30_000) },
+      reviewContext: { sha, openedAt: Math.max(0, f.now() - 30_000) },
+      reviewNotice: { marker: "<!-- old -->", windowID: "old-window", status: "sent", attempts: 1, misses: 0, outcome: "Review" } })
+    expect(f.db.save(current, blocker)).toBe(true)
+    const receipt: CommandReceipt = { id: "comment:renew", action: "merge", actor: "reviewer", actorID: "20",
+      at: f.now() - 2_000, bodyHash: "same" }
+    f.rejectComment("The command is ambiguous; repeat it in the new review window.", receipt, true)
+    await f.poll()
+    expect(f.job()).toMatchObject({ health: { kind: "blocked", code: "execution_failed" },
+      retryEligibleAt: blocker.retryEligibleAt, commandReceipts: [receipt] })
+    expect(f.job().reviewWindow).toBeUndefined()
+    expect(f.job().reviewNotice).toBeUndefined()
+    expect(f.job().reviewContext).toBeUndefined()
+    f.restart()
+    await f.poll()
+    expect(f.job().commandReceipts?.filter((item) => item.id === receipt.id)).toHaveLength(1)
+    expect(f.job().health?.message.match(/Rejected command:/gu)).toHaveLength(1)
+    expect(f.job().health?.kind).toBe("blocked")
+  })
+
+  it("lets a valid authorized retry clear its blocker", async () => {
+    const f = fixture()
+    await f.tick()
+    f.status({ kind: "success" })
+    await f.tick()
+    const current = f.job()
+    const failed = change(current, f.now(), { health: { kind: "blocked", code: "action_failed", message: "Provider failed." },
+      retry: undefined, retryEligibleAt: f.now() - 1_000 })
+    expect(f.db.save(current, failed)).toBe(true)
+    const retry: CommandReceipt = { id: "comment:valid-retry", action: "retry", actor: "reviewer", actorID: "20",
+      at: f.now() + 2_000, bodyHash: "current", generation: failed.operationGeneration }
+    f.control({ jobID: failed.id, action: "retry", id: retry.id, receipt: retry })
+    await f.poll()
+    expect(f.job().health).toBeUndefined()
+    expect(f.job().retry).toBeUndefined()
+    expect(f.job().retryEligibleAt).toBeUndefined()
+    expect(f.job().commandReceipts).toEqual([retry])
+    expect(f.job().controls).toEqual([retry.id])
+  })
+
+  it("durably rejects a changed start before advancing its command page and permits a new comment", async () => {
+    const f = fixture()
+    const start = (id: string, at: number, bodyHash: string): Intake => ({
+      ...intake, issue: { ...intake.issue, key: "external:issue-5", number: 5 },
+      authorization: { id, actor: "maintainer", at, command: { actorID: "10", bodyHash } },
+    })
+    const rejected = start("comment:edited", 10, "old-body")
+    f.intakeCandidate(rejected)
+    f.startAuthorizationFails(new ActionError("The start command was edited", false))
+    await f.poll()
+    expect(f.db.jobs()).toHaveLength(1)
+    expect(f.db.jobs()[0]).toMatchObject({ phase: "queued", health: { kind: "blocked", code: "command_rejected" },
+      commandReceipts: [{ id: "comment:edited", action: "start" }] })
+
+    f.restart()
+    f.startAuthorizationFails()
+    await f.poll()
+    expect(f.db.jobs()).toHaveLength(1)
+    expect(f.db.jobs()[0]?.health?.kind).toBe("blocked")
+    f.startAuthorizationFails(new ActionError("The replacement start was edited", false))
+    f.intakeCandidate(start("comment:invalid-replacement", 15, "edited-body"))
+    await f.poll()
+    expect(f.db.jobs()[0]?.commandReceipts?.map((receipt) => receipt.id)).toEqual(["comment:edited", "comment:invalid-replacement"])
+    expect(f.db.jobs()[0]?.health?.kind).toBe("blocked")
+    f.startAuthorizationFails()
+    f.intakeCandidate(start("comment:fresh", 20, "new-body"))
+    await f.poll()
+    expect(f.db.jobs()).toHaveLength(1)
+    expect(f.db.jobs()[0]).toMatchObject({ phase: "queued", operationGeneration: 2,
+      authorization: { id: "comment:fresh" }, commandReceipts: [{ id: "comment:edited" }, { id: "comment:invalid-replacement" }, { id: "comment:fresh" }] })
+    expect(f.db.jobs()[0]?.health).toBeUndefined()
   })
 
   it("does not send another merge request after cancellation while the prior outcome is uncertain", async () => {

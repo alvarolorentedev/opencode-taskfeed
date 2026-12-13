@@ -16,6 +16,7 @@ export interface Observation {
   pulls: ReadonlyMap<string, PullObservation>
   waiting: ReadonlyMap<string, string>
   controls: readonly { jobID: string; action: "cancel" | "retry"; id: string; receipt?: CommandReceipt }[]
+  acknowledgeCommand?: (id: string) => void
   rejections?: readonly { jobID: string; id: string; message: string; renewReview?: boolean;
     receipt?: NonNullable<Job["commandReceipts"]>[number] }[]
 }
@@ -112,6 +113,16 @@ export class Scheduler {
     })
   }
 
+  private rejectCommand(job: Job, message: string, receipt?: CommandReceipt, renewReview = false): Job | undefined {
+    const commandReceipts = receipt && !job.commandReceipts?.some((item) => item.id === receipt.id)
+      ? [...(job.commandReceipts ?? []), receipt] : job.commandReceipts
+    const rejected = `Rejected command: ${message}`
+    const health = job.health?.message.split("\n").includes(rejected) ? job.health : job.health
+      ? { ...job.health, message: `${job.health.message}\n${rejected}` } : { kind: "waiting" as const, code: "command_rejected", message }
+    return this.save(job, { ...(commandReceipts ? { commandReceipts } : {}), ...(health === job.health ? {} : { health }),
+      ...(renewReview && job.phase === "review" ? { reviewWindow: undefined, reviewNotice: undefined, reviewContext: undefined } : {}) })
+  }
+
   async poll(policy: SchedulePolicy) {
     if (this.nextPoll > this.options.clock()) return false
     const { source, store } = this.options
@@ -123,50 +134,49 @@ export class Scheduler {
     try {
       const observed = await source.observe(jobs, policy.enabled)
       this.observation = observed
+      const acknowledge = observed.acknowledgeCommand
+      const reject = (job: Job, id: string, message: string, receipt?: CommandReceipt, renewReview = false) => this.rejectCommand(job, message, receipt, renewReview) && acknowledge?.(id)
       for (const rejection of observed.rejections ?? []) {
-        let job = store.get(rejection.jobID)
-        if (!job) continue
-        if (rejection.receipt && !job.commandReceipts?.some((receipt) => receipt.id === rejection.receipt!.id)) {
-          job = this.save(job, { commandReceipts: [...(job.commandReceipts ?? []), rejection.receipt] })
-          if (!job) continue
-        }
-        if (rejection.renewReview && rejection.receipt && job.phase === "review") {
-          this.save(job, { reviewWindow: undefined, reviewNotice: undefined,
-            health: { kind: "waiting", code: "review_window_renewed", message: `${rejection.message} A fresh actionable review notification will be posted.` } })
-          continue
-        }
-        if (job.phase !== "review") continue
-        const health = job.health?.kind === "blocked"
-          ? { ...job.health, message: `${job.health.message.split("\nRejected command: ")[0]}\nRejected command: ${rejection.message}` }
-          : { kind: "waiting" as const, code: "command_rejected", message: rejection.message }
-        if (job.health?.message !== health.message) this.save(job, { health })
+        const job = store.get(rejection.jobID); if (job) reject(job, rejection.id, rejection.message, rejection.receipt, rejection.renewReview && job.phase === "review"); else acknowledge?.(rejection.id)
       }
       for (const control of observed.controls) {
         let job = store.get(control.jobID)
-        if (!job || job.controls.includes(control.id) || job.commandReceipts?.some((item) => item.id === control.id)) continue
+        if (!job || job.controls.includes(control.id) || job.commandReceipts?.some((item) => item.id === control.id)) {
+          acknowledge?.(control.id)
+          continue
+        }
         if (control.receipt) {
           if (control.receipt.generation !== job.operationGeneration) {
-            this.save(job, { commandReceipts: [...(job.commandReceipts ?? []), control.receipt],
-              health: { kind: "waiting", code: "command_rejected", message: "This command belongs to an earlier Taskfeed operation and was not applied." } })
+            reject(job, control.id, "This command belongs to an earlier Taskfeed operation and was not applied.", control.receipt)
             continue
           }
           if (source.authorizeControl && !await source.authorizeControl(job, control.action, control.receipt)) {
-            this.save(job, { commandReceipts: [...(job.commandReceipts ?? []), control.receipt],
-              health: { kind: "waiting", code: "command_rejected", message: "The command changed or no longer applies to the current Taskfeed operation. Post a new command after the current status is shown." } })
+            reject(job, control.id, "The command changed or no longer applies to the current Taskfeed operation. Post a new command after the current status is shown.", control.receipt)
             continue
           }
           job = store.get(job.id)
-          if (!job || job.operationGeneration !== control.receipt.generation) continue
+          if (!job) continue
+          if (job.operationGeneration !== control.receipt.generation) {
+            reject(job, control.id, "This command belongs to an earlier Taskfeed operation and was not applied.", control.receipt)
+            continue
+          }
           store.assertCurrent(job)
         }
-        this.control(job, control.action, control.id, control.receipt)
+        const applied = this.control(job, control.action, control.id, control.receipt)
+        const handled = store.get(job.id)
+        if (applied || !handled || handled.controls.includes(control.id) || handled.commandReceipts?.some((item) => item.id === control.id)) {
+          acknowledge?.(control.id)
+        }
       }
       for (const candidate of observed.ready) {
         try { await this.enqueue(candidate) }
         catch (error) {
           this.error = this.options.report(error)
           if (error instanceof ActionError && error.retryable) throw error
+          if (error instanceof ActionError) acknowledge?.(candidate.authorization.id)
+          continue
         }
+        acknowledge?.(candidate.authorization.id)
       }
       this.failures = 0
       this.lastSuccess = this.options.clock()
@@ -185,9 +195,17 @@ export class Scheduler {
     const existing = store.jobs().find((job) => job.issue.key === candidate.issue.key)
     if (existing) {
       if (existing.phase !== "queued" || existing.artifact || existing.health?.code !== "command_rejected" || !candidate.authorization.command) return
-      const intake = await source.authorize(candidate)
-      const id = intake.authorization.id
+      const id = candidate.authorization.id
       if (existing.commandReceipts?.some((receipt) => receipt.id === id)) return
+      let intake: Intake
+      try { intake = await source.authorize(candidate) }
+      catch (error) {
+        if (error instanceof ActionError && !error.retryable && !this.rejectCommand(existing, error.message, {
+          id, action: "start", actor: candidate.authorization.actor, actorID: candidate.authorization.command.actorID,
+          at: candidate.authorization.at, bodyHash: candidate.authorization.command.bodyHash, generation: existing.operationGeneration,
+        })) throw new ActionError("The rejected start command could not be saved", true)
+        throw error
+      }
       const command = intake.authorization.command
       if (!command) return
       const receipt = { id, action: "start" as const, actor: intake.authorization.actor, actorID: command.actorID,
@@ -200,7 +218,18 @@ export class Scheduler {
     }
     if (store.seen(candidate.issue.key)) return
     const policy = this.options.policy()
-    const intake = await source.authorize(candidate)
+    let intake: Intake
+    try { intake = await source.authorize(candidate) }
+    catch (error) {
+      if (error instanceof ActionError && !error.retryable && candidate.authorization.command) {
+        const rejected = createJob(candidate, { id: this.options.id(), project: this.options.project, now: this.options.clock(),
+          selection: policy.selection, publication: policy.publication })
+        const blocked = { ...rejected, health: { kind: "blocked" as const, code: "command_rejected", message: error.message } }
+        if (!store.insert(blocked)) throw new ActionError("The rejected start command could not be saved", true)
+        store.assertCurrent(blocked)
+      }
+      throw error
+    }
     const job = createJob(intake, {
       id: this.options.id(), project: this.options.project, now: this.options.clock(),
       selection: policy.selection, publication: policy.publication,
@@ -267,7 +296,7 @@ export class Scheduler {
       this.wait(job, "blocked", "pull_request_changed", "The associated pull request no longer matches its recorded branch and base")
       return
     }
-    const revision = pullRevisionPatch(job, pull, this.options.clock(), this.options.policy().deliveryMode)
+    const revision = pullRevisionPatch(job, pull, this.options.clock())
     if (revision) { this.save(job, revision); return }
     if (job.cancellation && job.pendingDelivery && job.pendingDelivery.status !== "ready" && pull?.kind === "open") {
       this.wait(job, "waiting", "delivery_cancel_observing", "Cancellation stopped further merge requests. Taskfeed is observing the PR because an earlier merge request may already have succeeded.")
@@ -295,6 +324,7 @@ export class Scheduler {
           clock: this.options.clock, report: this.options.report, due: (current) => this.due(current),
           save: (current, patch) => this.save(current, patch), wait: (current, kind, code, message) => this.wait(current, kind, code, message),
           assertCurrent: (current) => store.assertCurrent(current),
+          acknowledgeCommand: this.observation?.acknowledgeCommand,
           failure: (current, error, status) => this.failure(current, error, {}, status),
         })
         return
@@ -603,8 +633,7 @@ export class Scheduler {
         : job.phase !== "executing" && !job.cancellation &&
           (job.phase !== "done" || !job.artifact && ["failed", "cancelled"].includes(job.outcome ?? ""))
       if (boundary === undefined || command.at <= boundary || Math.floor(command.at / 1000) <= Math.floor(boundary / 1000) || !current) {
-        this.save(job, { commandReceipts: [...(job.commandReceipts ?? []), command],
-          health: { kind: "waiting", code: "command_rejected", message: `This ${action} command no longer applies to the current Taskfeed operation. Post a new command after the current status is shown.` } })
+        this.rejectCommand(job, `This ${action} command no longer applies to the current Taskfeed operation. Post a new command after the current status is shown.`, command)
         return false
       }
     }

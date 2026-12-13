@@ -16,22 +16,17 @@ export interface ReviewPolicy {
   conflictAgent?: string
 }
 
-export function pullRevisionPatch(job: Job, pull: PullObservation | undefined, now = Date.now(),
-  deliveryMode: "manual" | "automatic" = "manual"): Partial<Job> | undefined {
+export function pullRevisionPatch(job: Job, pull: PullObservation | undefined, now = Date.now()): Partial<Job> | undefined {
   if (!job.artifact || pull?.kind !== "open" || !pull.sha || pull.sha === job.artifact.sha) return
   if (job.phase === "review" && pull.sha === job.candidate) {
-    const automatic = deliveryMode === "automatic" && !job.cancellation
     return {
       phase: "review", artifact: { ...job.artifact, sha: pull.sha }, candidate: pull.sha,
-      pendingDelivery: automatic ? { origin: "automatic",
-        publicationID: stableHash(`${job.id}:${job.revision + 1}:${job.artifact.number}:${pull.sha}`, 32),
-        sha: pull.sha, pullNumber: job.artifact.number, status: "ready" } : undefined,
+      pendingDelivery: undefined,
       reviewWindow: undefined, reviewNotice: undefined, reviewContext: undefined,
       feedback: undefined, conflict: undefined, retry: undefined, retryEligibleAt: undefined,
-      ...(automatic ? { operationGeneration: job.operationGeneration + 1, operationStartedAt: now } : {}),
-      health: automatic
-        ? { kind: "waiting", code: "automatic_delivery", message: "Taskfeed verified its recorded publication at the PR head and is requesting an exact-SHA merge. The hosting platform enforces repository policy." }
-        : { kind: "waiting", code: "publication_recovered", message: "Taskfeed verified its recorded publication at the PR head. Review the current implementation and use /taskfeed rework or /taskfeed merge." },
+      operationGeneration: job.operationGeneration + 1, operationStartedAt: now,
+      request: undefined, handle: undefined, previous: undefined, cancellation: undefined,
+      health: { kind: "waiting", code: "publication_recovered", message: "Taskfeed observed its recorded candidate on the PR while already in Review. Review this revision and use /taskfeed rework or /taskfeed merge." },
     }
   }
   if (job.phase === "publishing" && pull.sha === job.candidate) return
@@ -78,6 +73,7 @@ export async function reviewJob(job: Job, pull: PullObservation | undefined, opt
   save: (job: Job, patch: Partial<Job>) => Job | undefined
   wait: (job: Job, kind: "waiting" | "blocked" | "unknown", code: string, message: string) => void
   assertCurrent: (job: Job) => void
+  acknowledgeCommand?: (id: string) => void
   failure: (job: Job, error: ActionError, status: "ready" | "uncertain") => void
 }): Promise<void> {
   const { delivery } = options
@@ -133,13 +129,14 @@ export async function reviewJob(job: Job, pull: PullObservation | undefined, opt
         return
       }
     }
-    options.save(job, {
+    const saved = options.save(job, {
       phase: "queued", feedback, conflict: undefined, pendingDelivery: undefined,
       reviewWindow: undefined, reviewNotice: undefined,
       previous: job.handle, handle: undefined, request: undefined, candidate: undefined,
       health: undefined, retry: undefined, retryEligibleAt: undefined,
       operationGeneration: job.operationGeneration + 1, operationStartedAt: feedback.at, cancellation: undefined,
     })
+    if (saved) options.acknowledgeCommand?.(feedback.id)
     return
   }
   // A rework request that arrived with this observation takes precedence over a
@@ -157,6 +154,7 @@ export async function reviewJob(job: Job, pull: PullObservation | undefined, opt
     health: undefined, retry: undefined, retryEligibleAt: undefined,
     operationGeneration: job.operationGeneration + 1, operationStartedAt: completion.at, cancellation: undefined,
   })
+  if (authorized) options.acknowledgeCommand?.(completion.id)
   await deliver(authorized, pull, options)
 }
 

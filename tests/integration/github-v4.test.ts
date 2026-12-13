@@ -1,11 +1,13 @@
 import { describe, expect, it } from "vitest"
 import { TaskfeedConfigSchema } from "../../src/config/schema.js"
-import { createJob, type Job } from "../../src/core/job.js"
+import { CommandReceipt, createJob, type Job } from "../../src/core/job.js"
+import { Scheduler } from "../../src/core/scheduler.js"
 import { GitHubClient, type GitHubTransport } from "../../src/sources/github/client.js"
 import { GitHubRepository } from "../../src/sources/github/repository.js"
 import { GitHubSource } from "../../src/sources/github/source.js"
 import { ProjectDatabase } from "../../src/storage/database.js"
 import { NodeCommandRunner } from "../../src/util/process.js"
+import { stableHash } from "../../src/util/ids.js"
 
 const repository = "example/fixture"
 const sha = "a".repeat(40)
@@ -15,6 +17,7 @@ type CommentRow = { id: number; issue_url: string; body: string; created_at: str
 
 function fixture(database?: ProjectDatabase) {
   const calls: string[] = []
+  const commentRequests: string[] = []
   const queries: string[] = []
   let headSHA = sha
   let comments: CommentRow[] = []
@@ -28,9 +31,12 @@ function fixture(database?: ProjectDatabase) {
   let mergeError: { status: number; message: string } | undefined
   let mergeRequest: unknown
   let mergeable: boolean | null = true
+  let failedCommentLookup: number | undefined
+  let failReviewContext = false
   const transport: GitHubTransport = { async request<T>(request: Parameters<GitHubTransport["request"]>[0]) {
     const endpoint = request.endpoint
     calls.push(`${request.method} ${endpoint.split("?")[0]}`)
+    if (endpoint.startsWith(`/repos/${repository}/issues/comments?`)) commentRequests.push(endpoint)
     const issue = (number: number) => ({ number, title: "Task", html_url: `https://github.com/${repository}/issues/${number}`,
       body: "Implement the requirement.", state: "open", updated_at: "2025-01-01T00:00:00Z", labels: [] })
     const pull = (number: number) => ({ number, html_url: `https://github.com/${repository}/pull/${number}`, state: "open",
@@ -42,7 +48,10 @@ function fixture(database?: ProjectDatabase) {
     if (issueNumber) data = issue(Number(issueNumber))
     const pullNumber = new RegExp(`^/repos/${repository}/pulls/(\\d+)$`, "u").exec(endpoint)?.[1]
     if (pullNumber) data = { ...pull(Number(pullNumber)), head: { ...pull(Number(pullNumber)).head, sha: headSHA } }
-    if (endpoint.startsWith(`/repos/${repository}/issues/comments?`)) data = comments
+    if (endpoint.startsWith(`/repos/${repository}/issues/comments?`)) {
+      const page = Number(new URLSearchParams(endpoint.split("?", 2)[1]).get("page") ?? 1)
+      data = comments.slice((page - 1) * 100, page * 100)
+    }
     if (endpoint.startsWith(`/repos/${repository}/issues/1/comments?`) && request.method === "GET") data = comments
     if (endpoint === `/repos/${repository}/issues/1/comments` && request.method === "POST") {
       const body = (request.body as { body: string }).body
@@ -55,6 +64,7 @@ function fixture(database?: ProjectDatabase) {
     }
     const commentID = new RegExp(`^/repos/${repository}/issues/comments/(\\d+)$`, "u").exec(endpoint)?.[1]
     if (commentID) {
+      if (failedCommentLookup === Number(commentID)) throw Object.assign(new Error("Service unavailable"), { status: 503 })
       const live = comments.find((comment) => comment.id === Number(commentID))
       if (!live) throw Object.assign(new Error("Not Found"), { status: 404 })
       data = live
@@ -76,9 +86,12 @@ function fixture(database?: ProjectDatabase) {
         { id: "inline-1", path: "src/api.ts", body: "Keep the exported signature.",
           createdAt: new Date(now + 2_000).toISOString(), author: { login: inlineAuthors[0] } },
       ], pageInfo: { hasNextPage: false, endCursor: null } } } } }
-      else if (query.includes("reviews(first:100")) data = { data: { repository: { pullRequest: {
+      else if (query.includes("reviews(first:100")) {
+        if (failReviewContext) throw Object.assign(new Error("Service unavailable"), { status: 503 })
+        data = { data: { repository: { pullRequest: {
         reviews: { nodes: reviews, pageInfo: { hasNextPage: false, endCursor: null } },
-      } } } }
+        } } } }
+      }
       else {
         const aliases = [...query.matchAll(/([ip])(\d+):/gu)]
         data = { data: { repository: Object.fromEntries(aliases.map(([, kind, number]) =>
@@ -102,7 +115,7 @@ function fixture(database?: ProjectDatabase) {
   return {
     get adapter() { return adapter },
     restart() { adapter = createAdapter() },
-    source, calls, queries,
+    source, calls, commentRequests, queries,
     comment(id: number, body: string, login = "reviewer", userID = 20, issueNumber = 1) {
       const date = new Date(++now + 5_000).toISOString()
       const row: CommentRow = { id, node_id: `IC_comment_${id}`, issue_url: `https://api.github.com/repos/${repository}/issues/${issueNumber}`, body,
@@ -118,6 +131,8 @@ function fixture(database?: ProjectDatabase) {
       return row
     },
     deleteComment(id: number) { comments = comments.filter((item) => item.id !== id) },
+    failCommentLookup(id?: number) { failedCommentLookup = id },
+    failReviewContext(value: boolean) { failReviewContext = value },
     setHead(value: string) { headSHA = value },
     setReviews(value: ReviewRow[]) { reviews = value },
     setInlineAuthors(value: string[]) { inlineAuthors = value },
@@ -216,6 +231,178 @@ describe("GitHub command protocol and review context", () => {
     expect(await f.adapter.authorizeControl(active, "retry", command!.receipt!)).toBe(true)
     f.edited(true)
     expect(await f.adapter.authorizeControl(active, "retry", command!.receipt!)).toBe(false)
+  })
+
+  it("binds retry and cancel authorization to the original issue or associated PR", async () => {
+    const active = { ...job(), issue: { ...job().issue, key: `github:700#3`, number: 3 },
+      operationStartedAt: Date.now() - 60_000, retryEligibleAt: Date.now() - 30_000 }
+    const issue = fixture()
+    issue.comment(31, "/taskfeed retry", "owner", 10, 3)
+    issue.comment(32, "/taskfeed cancel", "owner", 10, 3)
+    const issueCommands = (await issue.adapter.observe([active], true)).controls
+    expect(issueCommands.map((value) => value.receipt?.context)).toEqual([
+      { kind: "issue", number: 3 }, { kind: "issue", number: 3 },
+    ])
+    for (const command of issueCommands) expect(await issue.adapter.authorizeControl(active, command.action, command.receipt!)).toBe(true)
+
+    const pr = fixture()
+    pr.comment(33, "/taskfeed retry")
+    pr.comment(34, "/taskfeed cancel")
+    const prCommands = (await pr.adapter.observe([active], true)).controls
+    expect(prCommands.map((value) => value.receipt?.context)).toEqual([
+      { kind: "pr", number: 1 }, { kind: "pr", number: 1 },
+    ])
+    for (const command of prCommands) expect(await pr.adapter.authorizeControl(active, command.action, command.receipt!)).toBe(true)
+
+    const redirected = { ...prCommands[0]!.receipt!, context: { kind: "issue" as const, number: 4 } }
+    expect(await pr.adapter.authorizeControl(active, "retry", redirected)).toBe(false)
+  })
+
+  it("keeps issue and PR control allowlists separate and loads historical receipts without context", async () => {
+    const active = { ...job(), issue: { ...job().issue, key: "github:700#3", number: 3 } }
+    const ownerOnPR = fixture()
+    const ownerComment = ownerOnPR.comment(35, "/taskfeed retry", "owner", 10, 1)
+    expect((await ownerOnPR.adapter.observe([active], true)).controls).toHaveLength(0)
+    expect(await ownerOnPR.adapter.authorizeControl(active, "retry", CommandReceipt.parse({
+      id: "comment:35", action: "retry", actor: "owner", actorID: "10", at: Date.parse(ownerComment.created_at),
+      bodyHash: stableHash(ownerComment.body, 64), generation: active.operationGeneration, context: { kind: "pr", number: 1 },
+    }))).toBe(false)
+
+    const reviewerOnIssue = fixture()
+    const reviewerComment = reviewerOnIssue.comment(36, "/taskfeed retry", "reviewer", 20, 3)
+    expect((await reviewerOnIssue.adapter.observe([active], true)).controls).toHaveLength(0)
+    expect(await reviewerOnIssue.adapter.authorizeControl(active, "retry", CommandReceipt.parse({
+      id: "comment:36", action: "retry", actor: "reviewer", actorID: "20", at: Date.parse(reviewerComment.created_at),
+      bodyHash: stableHash(reviewerComment.body, 64), generation: active.operationGeneration, context: { kind: "issue", number: 3 },
+    }))).toBe(false)
+
+    expect(CommandReceipt.parse({ id: "comment:old", action: "cancel", actor: "reviewer", actorID: "20",
+      at: 1, bodyHash: "legacy" }).context).toBeUndefined()
+  })
+
+  it("retains the comment cursor after transient native review context failure", async () => {
+    const f = fixture()
+    const active = await f.openWindow(job())
+    f.comment(40, "/taskfeed rework")
+    f.failReviewContext(true)
+    await expect(f.adapter.observe([active], true)).rejects.toThrow()
+    const failedRequest = new URLSearchParams(f.commentRequests.at(-1)!.split("?", 2)[1])
+    expect(failedRequest.get("page")).toBe("1")
+
+    f.failReviewContext(false)
+    const recovered = await f.adapter.observe([active], true)
+    const retryRequest = new URLSearchParams(f.commentRequests.at(-1)!.split("?", 2)[1])
+    expect(retryRequest.get("page")).toBe("1")
+    expect(retryRequest.get("since")).toBe(failedRequest.get("since"))
+    const feedback = await f.adapter.feedback(active)
+    expect(feedback?.id).toBe("pr-comment:40")
+    recovered.acknowledgeCommand?.("pr-comment:40")
+    await f.adapter.observe([{ ...active, feedback }], true)
+    expect(f.commentRequests.length).toBe(3)
+  })
+
+  it("does not advance a full 100-comment page until its applicable command is acknowledged", async () => {
+    const f = fixture()
+    const active = { ...job(), retryEligibleAt: f.clock() - 10_000 }
+    for (let index = 0; index < 100; index++) {
+      f.comment(100 + index, index === 0 ? "/taskfeed retry" : "ordinary discussion")
+    }
+    const first = await f.adapter.observe([active], true)
+    expect(first.controls).toHaveLength(1)
+    expect(new URLSearchParams(f.commentRequests.at(-1)!.split("?", 2)[1]).get("page")).toBe("1")
+    await f.adapter.observe([active], true)
+    expect(new URLSearchParams(f.commentRequests.at(-1)!.split("?", 2)[1]).get("page")).toBe("1")
+
+    first.acknowledgeCommand?.(first.controls[0]!.id)
+    const consumed = { ...active, commandReceipts: [first.controls[0]!.receipt!] }
+    await f.adapter.observe([consumed], true)
+    expect(new URLSearchParams(f.commentRequests.at(-1)!.split("?", 2)[1]).get("page")).toBe("2")
+  })
+
+  it("keeps idle polling to the existing single repository comment request per observation", async () => {
+    const f = fixture()
+    await f.adapter.observe([job()], true)
+    await f.adapter.observe([job()], true)
+    expect(f.commentRequests).toHaveLength(2)
+    expect(f.commentRequests.every((url) => new URLSearchParams(url.split("?", 2)[1]).has("since"))).toBe(true)
+  })
+
+  it("replays a page after transient command authorization and does not duplicate earlier admission", async () => {
+    const database = new ProjectDatabase("p", 1, ":memory:")
+    database.lease()
+    try {
+      const f = fixture(database)
+      const original = { ...job(), project: "p", issue: { ...job().issue, key: "github:700#3", number: 3 },
+        operationStartedAt: f.clock() - 60_000, retryEligibleAt: f.clock() - 30_000 }
+      expect(database.insert(original)).toBe(true)
+      f.comment(70, "/taskfeed start\n\nImplement the requested fix.", "owner", 10, 2)
+      f.comment(71, "/taskfeed retry")
+      f.comment(72, "/taskfeed retry")
+      f.failCommentLookup(72)
+      const policy = { enabled: true, concurrency: 1, publication: true, deliveryMode: "manual" as const,
+        selection: { type: "agent", name: "build" }, attempts: 2, pollMs: 1 }
+      const scheduler = new Scheduler({ store: database, project: "p", source: f.adapter, delivery: f.adapter,
+        workspace: { prepare: async () => { throw new Error("poll must not prepare a workspace") },
+          candidate: async () => ({ sha, unchanged: false, dirty: false }) },
+        execution: () => ({ requestID: () => "unused", admit: async () => { throw new Error("poll must not execute") },
+          observe: async () => ({ kind: "active" }), cancel: async () => {} }),
+        id: () => "started", clock: f.clock, policy: () => policy, report: (error) => String(error) })
+
+      expect(await scheduler.poll(policy)).toBe(false)
+      expect(database.jobs()).toHaveLength(1)
+      expect(database.get(original.id)?.commandReceipts?.map((receipt) => receipt.id)).toContain("comment:71")
+      expect(database.get(original.id)?.commandReceipts?.map((receipt) => receipt.id)).not.toContain("comment:72")
+      const failedPage = new URLSearchParams(f.commentRequests.at(-1)!.split("?", 2)[1])
+
+      f.failCommentLookup(undefined)
+      scheduler.refresh()
+      expect(await scheduler.poll(policy)).toBe(true)
+      expect(new URLSearchParams(f.commentRequests.at(-1)!.split("?", 2)[1]).get("since")).toBe(failedPage.get("since"))
+      expect(database.jobs()).toHaveLength(2)
+      expect(database.get(original.id)?.commandReceipts?.map((receipt) => receipt.id)).toEqual(["comment:71", "comment:72"])
+      const started = database.jobs().find((item) => item.issue.number === 2)
+      expect(started).toMatchObject({ phase: "queued", authorization: { id: "comment:70" } })
+
+      scheduler.refresh()
+      expect(await scheduler.poll(policy)).toBe(true)
+      expect(database.jobs().filter((item) => item.issue.number === 2)).toHaveLength(1)
+      expect(f.commentRequests).toHaveLength(3)
+    } finally { database.close(true) }
+  })
+
+  it("retains a start comment until transient live authorization succeeds", async () => {
+    const database = new ProjectDatabase("p", 1, ":memory:")
+    database.lease()
+    try {
+      const f = fixture(database)
+      f.comment(80, "/taskfeed start", "owner", 10, 2)
+      f.failCommentLookup(80)
+      const policy = { enabled: true, concurrency: 1, publication: true, deliveryMode: "manual" as const,
+        selection: { type: "agent", name: "build" }, attempts: 2, pollMs: 1 }
+      const scheduler = new Scheduler({ store: database, project: "p", source: f.adapter, delivery: f.adapter,
+        workspace: { prepare: async () => { throw new Error("poll must not prepare a workspace") },
+          candidate: async () => ({ sha, unchanged: false, dirty: false }) },
+        execution: () => ({ requestID: () => "unused", admit: async () => { throw new Error("poll must not execute") },
+          observe: async () => ({ kind: "active" }), cancel: async () => {} }),
+        id: () => "started", clock: f.clock, policy: () => policy, report: (error) => String(error) })
+
+      expect(await scheduler.poll(policy)).toBe(false)
+      expect(database.jobs()).toHaveLength(0)
+      const failedPage = new URLSearchParams(f.commentRequests.at(-1)!.split("?", 2)[1])
+      f.failCommentLookup(undefined)
+      scheduler.refresh()
+      expect(await scheduler.poll(policy)).toBe(true)
+      const recoveredPage = new URLSearchParams(f.commentRequests.at(-1)!.split("?", 2)[1])
+      expect(recoveredPage.get("page")).toBe(failedPage.get("page"))
+      expect(recoveredPage.get("since")).toBe(failedPage.get("since"))
+      expect(database.jobs()).toHaveLength(1)
+      expect(database.jobs()[0]).toMatchObject({ phase: "queued", authorization: { id: "comment:80" },
+        commandReceipts: [{ id: "comment:80", action: "start" }] })
+
+      scheduler.refresh()
+      expect(await scheduler.poll(policy)).toBe(true)
+      expect(database.jobs()).toHaveLength(1)
+    } finally { database.close(true) }
   })
 
   it("keeps native review data inert until an authorized rework command selects it", async () => {

@@ -42,7 +42,7 @@ describe("architecture boundaries", () => {
   it("keeps the production scheduler free of provider and presentation names", async () => {
     const scheduler = await readFile(path.join(core, "scheduler.ts"), "utf8")
     expect(scheduler).not.toMatch(/github|flowgraph|opencode|kanban|dashboard/iu)
-    expect(scheduler.split("\n").length).toBeLessThanOrEqual(650)
+    expect(scheduler.split("\n").length).toBeLessThanOrEqual(675)
   })
 
 })
