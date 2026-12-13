@@ -111,14 +111,14 @@ def issue_comments():
     for number in issue_numbers():
         issue_url = "https://api.github.com/repos/owner/repo/issues/%d" % number
         if not any(item.get("issue_url") == issue_url and item.get("body", "").splitlines()[:1] == ["/taskfeed start"] for item in values):
-            values.append({"id":1000+number,"user":{"id":1,"login":"alice"},"body":"/taskfeed start\\n\\nImplement the fixture task.",
+            values.append({"id":1000+number,"node_id":"IC_%d" % (1000+number),"user":{"id":1,"login":"alice"},"body":"/taskfeed start\\n\\nImplement the fixture task.",
                 "created_at":now,"updated_at":now,"issue_url":issue_url})
     approval = os.path.join(root, "approval.txt")
     approval_json = os.path.join(root, "approval.json")
     if os.path.exists(approval) and not os.path.exists(approval_json):
         sequence = int(open(os.path.join(root, "approval-sequence")).read()) if os.path.exists(os.path.join(root, "approval-sequence")) else 600
         open(os.path.join(root, "approval-sequence"), "w").write(str(sequence+1))
-        json.dump({"id":sequence,"user":{"id":1,"login":"alice"},"body":open(approval).read(),
+        json.dump({"id":sequence,"node_id":"IC_%d" % sequence,"user":{"id":1,"login":"alice"},"body":open(approval).read(),
             "created_at":now,"updated_at":now,"issue_url":"https://api.github.com/repos/owner/repo/issues/9"}, open(approval_json, "w"))
     if os.path.exists(approval_json):
         approval_comment = json.load(open(approval_json))
@@ -139,16 +139,22 @@ if ep == "repos/owner/repo":
 if "graphql" in args:
     request = json.loads(sys.stdin.read() or "{}")
     query = request.get("query", "")
+    if "IssueComment" in query:
+        node_id = request.get("variables", {}).get("id")
+        comment = next((item for item in issue_comments() if item.get("node_id") == node_id), None)
+        out({"data":{"node":None if not comment else {"lastEditedAt":None,"includesCreatedEdit":False}}})
     if "PullRequestReview" in query:
         out({"data":{"node":{"comments":{"nodes":[]}}}})
-    if "latestOpinionatedReviews" in query and "pullRequest(number:" in query:
+    if "timelineItems" in query and "pullRequest(number:" in query:
+        out({"data":{"repository":{"pullRequest":{"timelineItems":{"nodes":[],"pageInfo":{"hasNextPage":False,"endCursor":None}}}}}})
+    if "reviews(first:100" in query and "pullRequest(number:" in query:
         number = request.get("variables", {}).get("number")
         pulls = json.load(open(os.path.join(root, "pulls.json"))) if os.path.exists(os.path.join(root, "pulls.json")) else []
         pull = next((p for p in pulls if p["number"] == number), None)
         reviews_file = os.path.join(root, "reviews.json")
         reviews = json.load(open(reviews_file)) if os.path.exists(reviews_file) else []
         out({"data":{"repository":{"pullRequest":None if not pull else {
-            "latestOpinionatedReviews":{"nodes":reviews,"pageInfo":{"hasNextPage":False,"endCursor":None}}}}}})
+            "reviews":{"nodes":reviews,"pageInfo":{"hasNextPage":False,"endCursor":None}}}}}})
     values = {}
     for value in re.findall(r"i(\\d+):issue", query):
         number = int(value)
@@ -166,7 +172,7 @@ if "graphql" in args:
         sha = head_sha(pull["head"]["ref"]) or pull["head"]["sha"]
         values["p"+value] = {"number":int(value),"state":pull["state"].upper(),"url":pull["html_url"],"isDraft":pull["draft"],"headRefName":pull["head"]["ref"],
             "baseRefName":pull["base"]["ref"],"headRefOid":sha,"headRepository":{"nameWithOwner": "owner/repo"},"baseRepository":{"nameWithOwner": "owner/repo"},
-            "mergeStateStatus":"CLEAN","reviewDecision":None,"mergeCommit":None,"latestOpinionatedReviews":{"nodes":reviews,"pageInfo":{"hasNextPage":False}}}
+            "mergeStateStatus":"CLEAN","reviewDecision":None,"mergeCommit":None,"reviews":{"nodes":reviews,"pageInfo":{"hasNextPage":False}}}
     out({"data":{"repository":values}})
 if ep.startswith("repos/owner/repo/pulls/9"):
     store = os.path.join(root, "pulls.json")
@@ -217,7 +223,7 @@ if m:
         counter = os.path.join(root, "next-comment-id")
         comment_id = int(open(counter).read()) if os.path.exists(counter) else 500+number
         open(counter, "w").write(str(comment_id + 1))
-        comment = {"id":comment_id,"user":{"id":99,"login":"taskfeed[bot]"},"body":body,"created_at":now,"updated_at":now,"html_url":"https://github.com/owner/repo/issues/%d#issuecomment-%d" % (number, comment_id),"issue_url":issue_url}
+        comment = {"id":comment_id,"node_id":"IC_%d" % comment_id,"user":{"id":99,"login":"taskfeed[bot]"},"body":body,"created_at":now,"updated_at":now,"html_url":"https://github.com/owner/repo/issues/%d#issuecomment-%d" % (number, comment_id),"issue_url":issue_url}
         published = [item for item in published if item["id"] != comment["id"]] + [comment]
         json.dump(published, open(comments_store, "w"))
         open(os.path.join(root, "last-comment"), "w").write(body)
@@ -1172,6 +1178,7 @@ describe.skipIf(!enabled)("real OpenCode runtime", () => {
         const job = snapshot.jobs.find((item: any) => item.task.issueNumber === 1)
         return job && ["starting", "running"].includes(job.status) && job.sessionID ? { snapshot, job } : undefined
       }, 90_000, "project A starting its first execution")
+      await waitFor(async () => model.calls() === 1 ? true : undefined, 30_000, "project A starting its first model request")
       expect(model.calls()).toBe(1)
       await driveActivation()
       const snapshots = await waitFor(async () => {
@@ -1574,6 +1581,13 @@ describe.skipIf(!enabled)("real OpenCode runtime", () => {
         submittedAt: new Date().toISOString(), lastEditedAt: null, commit: { oid: first.commitSHA }, author: { login: "alice" },
       }]))
       await writeApproval(repo.fake.fakeRoot, "/taskfeed rework\n\nAdd the follow-up in the fixture.")
+      if (execution === "workflow") {
+        const rerun = await waitFor(async () => {
+          const job = await load()
+          return job?.runID && job.runID !== first.runID ? job : undefined
+        }, 45_000, "new Flowgraph rework run identity")
+        expect(rerun.runID).not.toBe(first.runID)
+      }
       const second = await waitFor(async () => {
         const job = await load()
         return job?.phase === "review" && job.commitSHA && job.commitSHA !== first.commitSHA ||
@@ -1587,7 +1601,6 @@ describe.skipIf(!enabled)("real OpenCode runtime", () => {
       expect(second.workspaceDirectory).toBe(first.workspaceDirectory)
       expect(second.attempts).toBe(2)
       if (execution === "agent") expect(second.sessionID).toBe(first.sessionID)
-      else expect(second.runID).not.toBe(first.runID)
       expect(await readFile(path.join(second.workspaceDirectory, "taskfeed-result.txt"), "utf8")).toContain("reworked")
     } finally {
       await server.close()

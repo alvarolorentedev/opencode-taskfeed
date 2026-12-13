@@ -16,12 +16,30 @@ export interface ReviewPolicy {
   conflictAgent?: string
 }
 
-export function pullRevisionPatch(job: Job, pull: PullObservation | undefined): Partial<Job> | undefined {
+export function pullRevisionPatch(job: Job, pull: PullObservation | undefined, now = Date.now(),
+  deliveryMode: "manual" | "automatic" = "manual"): Partial<Job> | undefined {
   if (!job.artifact || pull?.kind !== "open" || !pull.sha || pull.sha === job.artifact.sha) return
+  if (job.phase === "review" && pull.sha === job.candidate) {
+    const automatic = deliveryMode === "automatic" && !job.cancellation
+    return {
+      phase: "review", artifact: { ...job.artifact, sha: pull.sha }, candidate: pull.sha,
+      pendingDelivery: automatic ? { origin: "automatic",
+        publicationID: stableHash(`${job.id}:${job.revision + 1}:${job.artifact.number}:${pull.sha}`, 32),
+        sha: pull.sha, pullNumber: job.artifact.number, status: "ready" } : undefined,
+      reviewWindow: undefined, reviewNotice: undefined, reviewContext: undefined,
+      feedback: undefined, conflict: undefined, retry: undefined, retryEligibleAt: undefined,
+      ...(automatic ? { operationGeneration: job.operationGeneration + 1, operationStartedAt: now } : {}),
+      health: automatic
+        ? { kind: "waiting", code: "automatic_delivery", message: "Taskfeed verified its recorded publication at the PR head and is requesting an exact-SHA merge. The hosting platform enforces repository policy." }
+        : { kind: "waiting", code: "publication_recovered", message: "Taskfeed verified its recorded publication at the PR head. Review the current implementation and use /taskfeed rework or /taskfeed merge." },
+    }
+  }
   if (job.phase === "publishing" && pull.sha === job.candidate) return
   return {
-    phase: "review", artifact: { ...job.artifact, sha: pull.sha }, pendingDelivery: undefined,
+    phase: "review", artifact: { ...job.artifact, sha: pull.sha }, candidate: undefined, pendingDelivery: undefined,
     reviewWindow: undefined, reviewNotice: undefined, reviewContext: undefined, feedback: undefined, retry: undefined,
+    operationGeneration: job.operationGeneration + 1, operationStartedAt: now, retryEligibleAt: undefined,
+    conflict: undefined, request: undefined, handle: undefined, previous: undefined, cancellation: undefined,
     health: { kind: "waiting", code: "external_head_adopted", message: `The PR head changed outside Taskfeed to ${pull.sha}. Taskfeed adopted the published revision and preserved local or unpublished work in the assigned worktree. Review this PR and use /taskfeed rework or /taskfeed merge.` },
   }
 }
@@ -94,9 +112,10 @@ export async function reviewJob(job: Job, pull: PullObservation | undefined, opt
   }
 
   // A confirmed conflict is already authorized for its dedicated execution.
-  if (job.conflict && job.health?.code !== "conflict_failed") {
+  if (job.conflict && !job.conflict.failed) {
     if (options.due(job)) save(options, job, { phase: "queued", candidate: undefined, request: undefined, handle: undefined,
-      reviewWindow: undefined, reviewNotice: undefined })
+      reviewWindow: undefined, reviewNotice: undefined, operationGeneration: job.operationGeneration + 1,
+      operationStartedAt: options.clock(), retryEligibleAt: undefined, cancellation: undefined })
     return
   }
 
@@ -107,7 +126,7 @@ export async function reviewJob(job: Job, pull: PullObservation | undefined, opt
   const feedback = await delivery.feedback(job)
   if (feedback && !job.reviews.includes(feedback.id)) {
     if (job.conflict) {
-      const safe = job.health?.kind === "blocked" && options.workspace.canReplaceConflict
+      const safe = job.conflict.failed && options.workspace.canReplaceConflict
         ? await options.workspace.canReplaceConflict(job) : false
       if (!safe) {
         options.wait(job, "blocked", "conflict_unresolved", "A merge conflict execution is still required. Taskfeed will not run ordinary rework in a worktree containing unresolved merge work.")
@@ -118,14 +137,9 @@ export async function reviewJob(job: Job, pull: PullObservation | undefined, opt
       phase: "queued", feedback, conflict: undefined, pendingDelivery: undefined,
       reviewWindow: undefined, reviewNotice: undefined,
       previous: job.handle, handle: undefined, request: undefined, candidate: undefined,
-      health: undefined, retry: undefined,
+      health: undefined, retry: undefined, retryEligibleAt: undefined,
+      operationGeneration: job.operationGeneration + 1, operationStartedAt: feedback.at, cancellation: undefined,
     })
-    return
-  }
-  if (job.conflict) {
-    if (!options.due(job)) return
-    save(options, job, { phase: "queued", candidate: undefined, request: undefined, handle: undefined,
-      reviewWindow: undefined, reviewNotice: undefined })
     return
   }
   // A rework request that arrived with this observation takes precedence over a
@@ -140,7 +154,8 @@ export async function reviewJob(job: Job, pull: PullObservation | undefined, opt
   const authorized = save(options, job, {
     completionReceipts: [...(job.completionReceipts ?? []), completion],
     pendingDelivery: { origin: "manual", receiptID: completion.id, sha: completion.sha, status: "ready" },
-    health: undefined, retry: undefined,
+    health: undefined, retry: undefined, retryEligibleAt: undefined,
+    operationGeneration: job.operationGeneration + 1, operationStartedAt: completion.at, cancellation: undefined,
   })
   await deliver(authorized, pull, options)
 }
@@ -152,7 +167,7 @@ async function actionableReview(job: Job, options: { delivery: Delivery;
     try {
       const openedAt = await options.delivery.openReviewWindow(job)
       const id = stableHash(`${job.id}:${job.revision}:${openedAt}:${job.artifact.sha}`, 32)
-      const reviewContext = job.reviewContext?.sha === job.artifact.sha ? job.reviewContext : { sha: job.artifact.sha, openedAt }
+      const reviewContext = { sha: job.artifact.sha, openedAt }
       job = save(options, job, { reviewWindow: { id, openedAt }, reviewContext })
     } catch (error) {
       options.wait(job, "waiting", "review_window_unavailable", `Taskfeed could not establish a fresh review window: ${options.report(error)}. It will retry without restarting execution or publication.`)

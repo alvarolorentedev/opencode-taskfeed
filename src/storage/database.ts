@@ -62,6 +62,7 @@ export class ProjectDatabase implements SchedulerStore {
       );
     `)
     this.migrateJobs()
+    this.migrateOperations()
   }
 
   private migrateJobs() {
@@ -101,6 +102,39 @@ export class ProjectDatabase implements SchedulerStore {
         if (changed) this.db.prepare("UPDATE jobs SET body=? WHERE id=?").run(JSON.stringify(migrated), String(row.id))
       }
       this.db.prepare("INSERT INTO schema_migrations(version, applied_at) VALUES (6, ?)").run(Date.now())
+    })
+  }
+
+  private migrateOperations() {
+    this.tx(() => {
+      if (this.db.prepare("SELECT 1 FROM schema_migrations WHERE version=7").get()) return
+      const appliedAt = Date.now()
+      for (const row of this.db.prepare("SELECT id, body FROM jobs").all()) {
+        const body = JSON.parse(String(row.body)) as Record<string, unknown>
+        let changed = false
+        if (typeof body.operationGeneration !== "number" || body.operationGeneration < 1) {
+          body.operationGeneration = 1
+          changed = true
+        }
+        if (typeof body.operationStartedAt !== "number") {
+          body.operationStartedAt = typeof body.started === "number" ? body.started
+            : typeof body.created === "number" ? body.created : appliedAt
+          changed = true
+        }
+        const health = body.health as { code?: unknown } | undefined
+        if (typeof body.retryEligibleAt !== "number" && (body.retry ||
+            ["execution_failed", "conflict_failed", "workspace_sync", "merge_deferred", "merge_uncertain"].includes(String(health?.code)))) {
+          body.retryEligibleAt = appliedAt
+          changed = true
+        }
+        const conflict = body.conflict as Record<string, unknown> | undefined
+        if (conflict && conflict.failed === undefined) {
+          conflict.failed = health?.code === "conflict_failed"
+          changed = true
+        }
+        if (changed) this.db.prepare("UPDATE jobs SET body=? WHERE id=?").run(JSON.stringify(JobRecord.parse(body)), String(row.id))
+      }
+      this.db.prepare("INSERT INTO schema_migrations(version, applied_at) VALUES (7, ?)").run(appliedAt)
     })
   }
 

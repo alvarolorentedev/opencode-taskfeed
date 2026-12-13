@@ -3,7 +3,7 @@ import { DatabaseSync } from "node:sqlite"
 import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import path from "node:path"
-import { change, createJob, type Artifact, type CompletionReceipt, type Job } from "../../src/core/job.js"
+import { change, createJob, type Artifact, type CommandReceipt, type CompletionReceipt, type Job } from "../../src/core/job.js"
 import { Scheduler, ActionError, type ExecutionStatus, type Observation, type SchedulePolicy } from "../../src/core/scheduler.js"
 import { conflictPrompt } from "../../src/core/review.js"
 import { ProjectDatabase } from "../../src/storage/database.js"
@@ -262,8 +262,119 @@ describe("portable scheduling", () => {
     expect(f.job().pendingDelivery?.origin).toBe("automatic")
     expect(f.scheduler().control(f.job(), "cancel")).toBe(true)
     await f.tick()
-    expect(f.job()).toMatchObject({ phase: "done", outcome: "cancelled" })
+    expect(f.job()).toMatchObject({ phase: "review", artifact: { sha }, health: { code: "operation_cancelled" } })
+    expect(f.job().cancellation).toBeUndefined()
+    expect(f.job().pendingDelivery).toBeUndefined()
     expect(f.merges()).toBe(0)
+  })
+
+  it("cancelling queued rework returns the existing PR to Review and preserves its workspace", async () => {
+    const f = fixture()
+    await f.tick()
+    const workspace = f.job().workspace
+    f.status({ kind: "success" })
+    await f.tick()
+    f.feedback("queued-rework")
+    await f.tick()
+    expect(f.job()).toMatchObject({ phase: "queued", feedback: { id: "queued-rework" }, artifact: { sha } })
+    expect(f.scheduler().control(f.job(), "cancel")).toBe(true)
+    await f.tick()
+    expect(f.job()).toMatchObject({ phase: "review", artifact: { sha }, health: { code: "operation_cancelled" } })
+    expect(f.job().workspace).toEqual(workspace)
+    expect(f.job().feedback).toBeUndefined()
+    expect(f.job().cancellation).toBeUndefined()
+  })
+
+  it("cancelling executing rework waits for provider inactivity and preserves its local changes", async () => {
+    const f = fixture()
+    await f.tick()
+    f.status({ kind: "success" })
+    await f.tick()
+    const workspace = f.job().workspace
+    f.feedback("executing-rework")
+    await f.tick()
+    f.status({ kind: "active" })
+    await f.tick()
+    expect(f.job()).toMatchObject({ phase: "executing", feedback: { id: "executing-rework" }, reserved: true })
+    expect(f.scheduler().control(f.job(), "cancel")).toBe(true)
+    await f.tick()
+    expect(f.job()).toMatchObject({ phase: "executing", cancellation: true, reserved: true })
+    expect(f.db.capacity().used).toBe(1)
+    f.status({ kind: "cancelled" })
+    await f.tick()
+    expect(f.job()).toMatchObject({ phase: "review", artifact: { sha }, reserved: false,
+      health: { code: "operation_cancelled" } })
+    expect(f.job().workspace).toEqual(workspace)
+    expect(f.job().cancellation).toBeUndefined()
+  })
+
+  it("rejects a cancellation created before a retried operation began", async () => {
+    const f = fixture()
+    await f.tick()
+    f.status({ kind: "failure", message: "Initial attempt failed", retryable: false })
+    await f.tick()
+    const failed = f.job()
+    expect(failed).toMatchObject({ phase: "done", outcome: "failed" })
+    const oldCancel: CommandReceipt = { id: "comment:old-cancel", action: "cancel", actor: "maintainer",
+      actorID: "1", at: failed.operationStartedAt! + 3_000, bodyHash: "old-body", generation: failed.operationGeneration }
+
+    expect(f.scheduler().control(failed, "retry")).toBe(true)
+    const retried = f.job()
+    expect(retried.operationStartedAt).toBeGreaterThan(oldCancel.at)
+    expect(f.scheduler().control(retried, "cancel", oldCancel.id, oldCancel)).toBe(false)
+    expect(f.job().cancellation).toBeUndefined()
+  })
+
+  it("rejects stale cancellation and retry receipts after an operation is replaced", async () => {
+    const f = fixture()
+    await f.tick()
+    const current = f.job()
+    const replaced = change(current, f.now() + 1, { operationGeneration: current.operationGeneration + 1,
+      operationStartedAt: f.now() })
+    expect(f.db.save(current, replaced)).toBe(true)
+    const stale: CommandReceipt = { id: "comment:stale-cancel", action: "cancel", actor: "maintainer",
+      actorID: "1", at: f.now() + 2_000, bodyHash: "old-body", generation: current.operationGeneration }
+    expect(f.scheduler().control(replaced, "cancel", stale.id, stale)).toBe(false)
+    expect(f.job().cancellation).toBeUndefined()
+
+    const retryFixture = fixture()
+    await retryFixture.tick()
+    retryFixture.status({ kind: "success" })
+    await retryFixture.tick()
+    const published = retryFixture.job()
+    const now = retryFixture.now()
+    const failed = change(published, now + 1, { operationGeneration: published.operationGeneration + 1,
+      operationStartedAt: now, retryEligibleAt: now, health: { kind: "blocked", code: "execution_failed", message: "Failed" } })
+    expect(retryFixture.db.save(published, failed)).toBe(true)
+    const oldRetry: CommandReceipt = { id: "comment:old-retry", action: "retry", actor: "maintainer",
+      actorID: "1", at: now + 3_000, bodyHash: "old-body", generation: published.operationGeneration }
+    expect(retryFixture.scheduler().control(failed, "retry", oldRetry.id, oldRetry)).toBe(false)
+    expect(retryFixture.job().phase).toBe("review")
+    expect(retryFixture.job().health?.code).toBe("execution_failed")
+  })
+
+  it("adopts a publication that completed before cancellation without authorizing automatic delivery", async () => {
+    const f = fixture()
+    await f.tick()
+    f.status({ kind: "success" })
+    await f.tick()
+    f.feedback("rework-before-publication-cancel")
+    await f.tick()
+    await f.tick()
+    f.status({ kind: "success" })
+    f.candidate({ sha: nextSha, unchanged: false, dirty: false })
+    f.failPublication(1, true)
+    await f.tick()
+    expect(f.job()).toMatchObject({ phase: "publishing", candidate: nextSha, artifact: { sha } })
+    const publicationAttempts = f.published()
+    f.deliveryMode("automatic")
+    f.pull({ kind: "open", sha: nextSha })
+    expect(f.scheduler().control(f.job(), "cancel")).toBe(true)
+    await f.tick()
+    expect(f.job()).toMatchObject({ phase: "review", artifact: { sha: nextSha }, health: { code: "operation_cancelled" } })
+    expect(f.job().pendingDelivery).toBeUndefined()
+    expect(publicationAttempts).toBe(2)
+    expect(f.published()).toBe(publicationAttempts)
   })
 
   it("does not auto-deliver an old revision after a failed automatic-mode rework", async () => {
@@ -433,6 +544,46 @@ describe("portable scheduling", () => {
     expect(f.merges()).toBe(1)
   })
 
+  it("recovers a Taskfeed candidate observed after the job already returned to Review", async () => {
+    const f = fixture()
+    const publishing = f.seedPublishing("late-publication-observation", 2)
+    const previousArtifact = { ...artifact, branch: "task/2" }
+    const staleReview = change(publishing, f.now() + 1, {
+      phase: "review", artifact: previousArtifact, candidate: nextSha,
+      handle: { runID: "rework-run" }, request: { id: "rework-request", prompt: "rework", dispatched: true },
+      reviews: ["pr-comment:rework"],
+    })
+    expect(f.db.save(publishing, staleReview)).toBe(true)
+    f.pull({ kind: "open", sha: nextSha })
+    await f.tick()
+    expect(f.db.get("late-publication-observation")).toMatchObject({ phase: "review", artifact: { sha: nextSha }, candidate: nextSha,
+      handle: { runID: "rework-run" }, request: { id: "rework-request" }, health: { code: "publication_recovered" } })
+    expect(f.db.get("late-publication-observation")?.operationGeneration).toBe(staleReview.operationGeneration)
+    expect(f.admitted()).toBe(0)
+    await f.tick()
+    expect(f.notices()).toHaveLength(1)
+    expect(f.notices()[0]?.outcome).toContain("rework")
+  })
+
+  it("recovers a verified Taskfeed candidate for automatic delivery without losing execution identity", async () => {
+    const f = fixture()
+    f.deliveryMode("automatic")
+    const publishing = f.seedPublishing("late-automatic-publication", 2)
+    const staleReview = change(publishing, f.now() + 1, {
+      phase: "review", artifact: { ...artifact, branch: "task/2" }, candidate: nextSha,
+      handle: { runID: "rework-run" }, request: { id: "rework-request", prompt: "rework", dispatched: true },
+    })
+    expect(f.db.save(publishing, staleReview)).toBe(true)
+    f.pull({ kind: "open", sha: nextSha })
+    await f.tick()
+    expect(f.db.get("late-automatic-publication")).toMatchObject({ phase: "review", artifact: { sha: nextSha },
+      handle: { runID: "rework-run" }, pendingDelivery: { origin: "automatic", sha: nextSha, status: "ready" } })
+    expect(f.merges()).toBe(0)
+    await f.tick()
+    expect(f.mergeSHAs()).toEqual([nextSha])
+    expect(f.admitted()).toBe(0)
+  })
+
   it("adopts an externally updated review revision and opens a fresh actionable window", async () => {
     const f = fixture()
     await f.tick()
@@ -506,8 +657,9 @@ describe("portable scheduling", () => {
     f.pull({ kind: "open", sha: "d".repeat(40) })
     await f.tick()
     expect(f.db.get("unexpected-remote-head")).toMatchObject({
-      phase: "review", candidate: nextSha, health: { kind: "waiting", code: "external_head_adopted" },
+      phase: "review", health: { kind: "waiting", code: "external_head_adopted" },
     })
+    expect(f.db.get("unexpected-remote-head")?.candidate).toBeUndefined()
     expect(f.published()).toBe(0)
   })
 
@@ -653,18 +805,27 @@ describe("portable scheduling", () => {
     legacyConflictBody.conflict = { completionID: receipt.id, agent: "build" }
     delete legacyConflictBody.automaticConflicts
     raw.prepare("UPDATE jobs SET body=? WHERE id='legacy-conflict'").run(JSON.stringify(legacyConflictBody))
+    for (const row of raw.prepare("SELECT id, body FROM jobs").all()) {
+      const oldRecord = JSON.parse(String(row.body)) as Record<string, unknown>
+      delete oldRecord.operationGeneration
+      delete oldRecord.operationStartedAt
+      delete oldRecord.retryEligibleAt
+      raw.prepare("UPDATE jobs SET body=? WHERE id=?").run(JSON.stringify(oldRecord), String(row.id))
+    }
     raw.prepare("DELETE FROM schema_migrations WHERE version=6").run()
+    raw.prepare("DELETE FROM schema_migrations WHERE version=7").run()
     raw.close()
 
     const current = new ProjectDatabase("p", 1, filename)
     const migrated = current.get("job")!
-    expect(migrated).toMatchObject({ phase: "publishing", attempt: 1, candidate: sha, workspace: { branch: artifact.branch } })
+    expect(migrated).toMatchObject({ phase: "publishing", attempt: 1, candidate: sha, workspace: { branch: artifact.branch },
+      operationGeneration: 1, operationStartedAt: migrated.started })
     expect(migrated.health).toBeUndefined()
     expect(migrated.retry).toBeUndefined()
     expect(current.get("legacy-pending")).toMatchObject({ automaticConflicts: 0,
       pendingDelivery: { origin: "manual", receiptID: receipt.id, sha, status: "ready" } })
     expect(current.get("legacy-conflict")).toMatchObject({ automaticConflicts: 0,
-      conflict: { deliveryID: receipt.id, automatic: false, counted: false, agent: "build" } })
+      operationGeneration: 1, conflict: { deliveryID: receipt.id, automatic: false, counted: false, agent: "build", failed: false } })
     for (const item of legacy) {
       const record = current.get(item.id)!
       expect(record.id).toBe(item.id)
@@ -962,6 +1123,36 @@ describe("portable scheduling", () => {
     expect(f.merges()).toBe(before)
   })
 
+  it("cancels obsolete conflict execution before adopting an external PR head", async () => {
+    const f = fixture()
+    await f.tick()
+    f.status({ kind: "success" })
+    await f.tick()
+    const workspace = f.job().workspace
+    f.complete("conflict-delivery")
+    f.mergeResult({ kind: "conflict", message: "Target branch conflicts" })
+    await f.tick()
+    await f.tick()
+    await f.tick()
+    expect(f.job()).toMatchObject({ phase: "executing", conflict: { agent: "build" }, reserved: true })
+    const before = f.admitted()
+
+    f.pull({ kind: "open", sha: nextSha })
+    f.status({ kind: "active" })
+    await f.tick()
+    await f.tick()
+    expect(f.job()).toMatchObject({ phase: "executing", cancellation: true, conflict: { agent: "build" }, reserved: true })
+    expect(f.db.capacity().used).toBe(1)
+    f.status({ kind: "cancelled" })
+    await f.tick()
+    expect(f.job()).toMatchObject({ phase: "review", artifact: { sha: nextSha }, reserved: false,
+      health: { code: "external_head_adopted" } })
+    expect(f.job().conflict).toBeUndefined()
+    expect(f.job().cancellation).toBeUndefined()
+    expect(f.job().workspace).toEqual(workspace)
+    expect(f.admitted()).toBe(before)
+  })
+
   it("tells the conflict agent to merge the pinned target and preserve the assigned work", () => {
     const f = fixture()
     const publishing = f.seedPublishing("conflict-prompt", 1)
@@ -1004,6 +1195,32 @@ describe("portable scheduling", () => {
     await f.tick()
     expect(f.job()).toMatchObject({ phase: "queued", feedback: { id: "ordinary-after-conflict" } })
     expect(f.job().conflict).toBeUndefined()
+  })
+
+  it("allows an explicit merge after settled conflict failure without inspecting local workspace state", async () => {
+    const f = fixture()
+    await f.tick()
+    f.status({ kind: "success" })
+    await f.tick()
+    f.complete("first-conflict-request")
+    f.mergeResult({ kind: "conflict", message: "Target branch conflicts" })
+    await f.tick()
+    await f.tick()
+    await f.tick()
+    f.status({ kind: "failure", message: "Conflict resolution failed", retryable: true })
+    await f.tick()
+    await f.tick()
+    f.status({ kind: "failure", message: "Conflict resolution failed again", retryable: true })
+    await f.tick()
+    expect(f.job()).toMatchObject({ phase: "review", health: { code: "conflict_failed" }, conflict: { failed: true } })
+    const candidatesBeforeMerge = f.candidateInspections()
+    f.mergeResult({ kind: "merged" })
+    f.complete("accept-published-revision", sha)
+    await f.tick()
+    expect(f.merges()).toBe(2)
+    expect(f.mergeSHAs()).toEqual([sha, sha])
+    expect(f.candidateInspections()).toBe(candidatesBeforeMerge)
+    expect(f.job()).toMatchObject({ phase: "review", pendingDelivery: { origin: "manual", status: "accepted" } })
   })
 
   it("retries the existing conflict intent through the general review retry path", async () => {

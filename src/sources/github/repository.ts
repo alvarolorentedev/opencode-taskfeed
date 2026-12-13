@@ -10,6 +10,7 @@ import { GitHubClient, GitHubError, repositoryPath } from "./client.js"
 import { CommandFailure } from "../../util/process.js"
 import type { GitHubSource } from "./source.js"
 import type { GitHubPublisher } from "../../workspaces/publication.js"
+import type { ProjectDatabase } from "../../storage/database.js"
 
 const NumberId = z.number().int().positive()
 const DateTime = z.iso.datetime()
@@ -39,7 +40,7 @@ const PullFields = `number state url headRefName baseRefName headRefOid headRepo
   baseRepository{nameWithOwner} mergeCommit{oid}`
 const IssueFields = "number title body url state stateReason closedByPullRequestsReferences(first:10,includeClosedPrs:true){nodes{state} pageInfo{hasNextPage}}"
 const Comment = z.object({ id: NumberId, issue_url: z.string(), body: z.string(), created_at: DateTime, updated_at: DateTime,
-  user: z.object({ id: NumberId, login: z.string() }).nullable() })
+  node_id: z.string().optional(), user: z.object({ id: NumberId, login: z.string() }).nullable() })
 type Comment = z.infer<typeof Comment>
 const PullMergeObservation = z.object({ number: NumberId, html_url: z.string().url(), state: z.string(),
   head: z.object({ sha: Sha, ref: z.string(), repo: z.object({ full_name: z.string() }).nullable() }),
@@ -49,6 +50,10 @@ type ParsedPRCommand =
   | { action: "start" | "rework"; text: string }
   | { action: "merge" }
   | { action: "retry" | "cancel" }
+
+const CommentEdit = z.object({ data: z.object({ node: z.object({ lastEditedAt: DateTime.nullable(), includesCreatedEdit: z.boolean() }).nullable() }) })
+const ReviewInlineComment = z.object({ id: z.string(), body: z.string(), path: z.string(), createdAt: DateTime,
+  author: z.object({ login: z.string() }).nullable() })
 
 function parseTaskfeedCommand(body: string): { action?: ParsedPRCommand["action"]; command?: ParsedPRCommand; error?: string } {
   const lines = body.split(/\r?\n/u)
@@ -67,7 +72,7 @@ function parseTaskfeedCommand(body: string): { action?: ParsedPRCommand["action"
 
 function reviewCommands(job: Job): string[] {
   if (job.pendingDelivery && job.health?.kind === "blocked") return ["/taskfeed retry", "/taskfeed cancel"]
-  if (job.health?.code === "conflict_failed") return ["/taskfeed retry", "/taskfeed rework", "/taskfeed cancel", "/taskfeed merge"]
+  if (job.health?.code === "conflict_failed") return ["/taskfeed retry", "/taskfeed rework", "/taskfeed merge"]
   if (job.health?.code === "execution_failed") return ["/taskfeed retry", "/taskfeed rework", "/taskfeed merge"]
   return ["/taskfeed rework", "/taskfeed merge"]
 }
@@ -88,10 +93,12 @@ export class GitHubRepository implements TaskSource, Delivery {
   private prRejections: { jobID: string; id: string; message: string; renewReview?: boolean; receipt?: CommandReceipt }[] = []
   private commentSince = Date.now() - CommandAge
   private commentPage = 1
-  private commentRows: Comment[] = []
+  private activationAt?: number
+  private activationCandidate?: number
 
   constructor(private readonly state: LoadedConfig, private readonly client: GitHubClient,
-    private readonly source: GitHubSource, private readonly publisher: () => GitHubPublisher) {
+    private readonly source: GitHubSource, private readonly publisher: () => GitHubPublisher,
+    private readonly database?: Pick<ProjectDatabase, "readRemoteState" | "remoteState">) {
     this.repository = state.repository
     this.base = repositoryPath(state.repository)
   }
@@ -110,8 +117,10 @@ export class GitHubRepository implements TaskSource, Delivery {
       await this.identify()
       const active = jobs.filter((job) => job.phase !== "done" && job.issue.repository === this.repository)
       const tracked = new Map(jobs.filter((job) => job.issue.repository === this.repository).map((job) => [job.issue.number, job]))
-      const rows = discover || active.length ? await this.comments() : []
-      const ready = discover ? await this.discover(tracked, rows) : []
+      const commentObservation = discover || active.length ? await this.comments() : undefined
+      const rows = commentObservation?.values ?? []
+      this.activationCandidate = commentObservation ? this.activation(commentObservation.serverAt) : this.activationAt
+      const ready = discover ? await this.discover(tracked, rows, this.activationCandidate) : []
       const issue = new Map<number, z.infer<typeof Issue>>()
       const missing = new Set<number>()
       const pulls = new Map<number, Pull>()
@@ -169,26 +178,84 @@ export class GitHubRepository implements TaskSource, Delivery {
           : pr.state === "CLOSED" ? { kind: "closed" as const } : { kind: "open" as const, sha: pr.headRefOid }
         return [[job.id, state]]
       }))
-      const controls = await this.controls(tracked, rows)
-      await this.collectPRCommands(active, rows)
-      return { ready, issues: states, pulls: artifacts, waiting, controls, rejections: this.prRejections }
+      const controls = await this.controls(tracked, rows, this.activationCandidate)
+      await this.collectPRCommands(active, rows, this.activationCandidate)
+      const result = { ready, issues: states, pulls: artifacts, waiting, controls, rejections: this.prRejections }
+      if (this.activationCandidate !== undefined && this.activationAt === undefined) this.saveActivation(this.activationCandidate)
+      return result
     } catch (error) { throw githubFailure(error) }
   }
 
-  private async comments(): Promise<Comment[]> {
+  private async comments(): Promise<{ values: Comment[]; serverAt: number }> {
     const params = new URLSearchParams({ since: new Date(this.commentSince).toISOString(),
       per_page: "100", sort: "updated", direction: "asc", page: String(this.commentPage) })
-    const rows = z.array(Comment).parse(await this.client.api(`${this.base}/issues/comments?${params}`))
-    this.commentRows = rows
+    const response = await this.client.apiResponse<unknown>(`${this.base}/issues/comments?${params}`)
+    const rows = z.array(Comment).parse(response.data)
+    const serverAt = Date.parse(response.headers.date ?? "")
+    if (!Number.isSafeInteger(serverAt)) throw new ActionError("GitHub did not provide a server timestamp for command activation", true)
     if (rows.length === 100) this.commentPage++
     else {
       this.commentPage = 1
       if (rows.length) this.commentSince = Math.max(this.commentSince, Date.parse(rows.at(-1)!.updated_at) - 1000)
     }
-    return rows
+    return { values: rows, serverAt }
   }
 
-  private async discover(tracked: ReadonlyMap<number, Job>, rows: readonly Comment[]): Promise<Intake[]> {
+  private activation(serverAt: number): number {
+    if (this.activationAt !== undefined) return this.activationAt
+    const raw = this.database?.readRemoteState(this.activationKey())
+    if (raw !== undefined) {
+      const value = Number(raw)
+      if (!Number.isSafeInteger(value) || value < 0) throw new ActionError("The stored GitHub command activation timestamp is invalid")
+      return this.activationAt = value
+    }
+    return serverAt
+  }
+
+  private activationKey() { return `taskfeed:github:command-activation:${this.repository.toLowerCase()}` }
+
+  private saveActivation(value: number) {
+    if (this.database) {
+      this.activationAt = this.database.remoteState(this.activationKey(), (raw) => {
+        const persisted = raw === undefined ? value : Number(raw)
+        if (!Number.isSafeInteger(persisted) || persisted < 0) throw new ActionError("The stored GitHub command activation timestamp is invalid")
+        return { body: raw ?? String(value), result: persisted }
+      })
+    } else this.activationAt ??= value
+  }
+
+  private eligibleCommand(comment: Comment, activationAt = this.activationCandidate): boolean {
+    return activationAt !== undefined && Date.parse(comment.created_at) > activationAt &&
+      Date.parse(comment.created_at) >= Date.now() - CommandAge
+  }
+
+  private async validateCommand(id: number, action: ParsedPRCommand["action"], expected: {
+    issueURL: string; actorID: string; actor: string; at: number; bodyHash: string
+  }): Promise<Comment | undefined> {
+    const live = await this.client.api(`${this.base}/issues/comments/${NumberId.parse(id)}`).then((value) => Comment.parse(value)).catch((error) => {
+      if (error instanceof GitHubError && error.code === "not_found") return undefined
+      throw error
+    })
+    if (!live || !live.node_id || live.id !== id || live.issue_url.toLowerCase() !== expected.issueURL.toLowerCase() ||
+        !live.user || String(live.user.id) !== expected.actorID || live.user.login.toLowerCase() !== expected.actor.toLowerCase() ||
+        Date.parse(live.created_at) !== expected.at || stableHash(live.body, 64) !== expected.bodyHash ||
+        Date.parse(live.created_at) !== Date.parse(live.updated_at) || !this.eligibleCommand(live)) return undefined
+    const edit = CommentEdit.parse(await this.client.api("graphql", { method: "POST", body: { query:
+      "query($id:ID!){node(id:$id){... on IssueComment{lastEditedAt includesCreatedEdit}}}",
+      variables: { id: live.node_id },
+    } }))
+    if (!edit.data.node || edit.data.node.includesCreatedEdit || edit.data.node.lastEditedAt !== null) return undefined
+    const parsed = parseTaskfeedCommand(live.body)
+    return parsed.command?.action === action && !parsed.error ? live : undefined
+  }
+
+  private async liveCommand(comment: Comment, action: ParsedPRCommand["action"], issueURL: string): Promise<Comment | undefined> {
+    if (!comment.user) return
+    return await this.validateCommand(comment.id, action, { issueURL, actorID: String(comment.user.id),
+      actor: comment.user.login, at: Date.parse(comment.created_at), bodyHash: stableHash(comment.body, 64) })
+  }
+
+  private async discover(tracked: ReadonlyMap<number, Job>, rows: readonly Comment[], activationAt?: number): Promise<Intake[]> {
     const enqueueUsers = new Set(this.state.enqueueUsers.map((login) => login.toLowerCase()))
     const starts: Intake[] = []
     for (const comment of rows) {
@@ -197,7 +264,7 @@ export class GitHubRepository implements TaskSource, Delivery {
       const number = Number(comment.issue_url.split("/").at(-1))
       const existing = tracked.get(number)
       const retrying = existing?.phase === "queued" && !existing.artifact && existing.health?.code === "command_rejected"
-      if (!Number.isSafeInteger(number) || Date.parse(comment.created_at) < Date.now() - CommandAge ||
+      if (!Number.isSafeInteger(number) || !this.eligibleCommand(comment, activationAt) ||
           existing && (!retrying || existing.commandReceipts?.some((receipt) => receipt.id === `comment:${comment.id}`))) continue
       const item = ListIssue.parse(await this.client.api(`${this.base}/issues/${number}`))
       if (item.pull_request || item.number !== number) continue
@@ -220,13 +287,13 @@ export class GitHubRepository implements TaskSource, Delivery {
   async authorize(intake: Intake): Promise<Intake> {
     if (intake.authorization.command) {
       const id = Number(intake.authorization.id.slice("comment:".length))
-      const live = await this.client.api(`${this.base}/issues/comments/${id}`).then((value) => Comment.parse(value))
+      const live = await this.validateCommand(id, "start", {
+        issueURL: `https://api.github.com/repos/${this.repository}/issues/${intake.issue.number}`,
+        actorID: intake.authorization.command.actorID, actor: intake.authorization.actor,
+        at: intake.authorization.at, bodyHash: intake.authorization.command.bodyHash,
+      })
       const allowed = this.state.enqueueUsers.map((value) => value.toLowerCase())
-      if (!live.user || String(live.user.id) !== intake.authorization.command.actorID ||
-          live.user.login.toLowerCase() !== intake.authorization.actor.toLowerCase() || !allowed.includes(live.user.login.toLowerCase()) ||
-          stableHash(live.body, 64) !== intake.authorization.command.bodyHash || live.created_at !== live.updated_at ||
-          Date.parse(live.created_at) !== intake.authorization.at || parseTaskfeedCommand(live.body).command?.action !== "start" ||
-          live.issue_url.toLowerCase() !== `https://api.github.com/repos/${this.repository}/issues/${intake.issue.number}`.toLowerCase()) {
+      if (!live || !allowed.includes(live.user!.login.toLowerCase())) {
         throw new ActionError("The start command changed, was deleted, or is no longer authorized")
       }
     }
@@ -264,19 +331,34 @@ export class GitHubRepository implements TaskSource, Delivery {
     return command.text
   }
 
-  private async reviewText(feedback: Feedback): Promise<string> {
-    const result = await this.client.api("graphql", { method: "POST", body: { query:
-      "query($id:ID!){node(id:$id){... on PullRequestReview{comments(first:20){nodes{body path}}}}}",
-      variables: { id: feedback.id },
-    } })
-    const parsed = z.object({ data: z.object({ node: z.object({
-      comments: z.object({ nodes: z.array(z.object({ body: z.string(), path: z.string() })) }),
-    }).nullable() }) }).parse(result)
-    const comments = parsed.data.node?.comments.nodes ?? []
-    return [feedback.text, ...comments.map(({ path, body }) => `${path}: ${body}`)].join("\n").slice(0, 8000)
+  private async reviewComments(reviewID: string, openedAt: number, commandAt: number, reviewers: ReadonlySet<string>, remaining: number) {
+    const values: Array<{ id: string; at: number; actor: string; text: string }> = []
+    let after: string | null = null
+    while (remaining > 0) {
+      const parsed = z.object({ data: z.object({ node: z.object({ comments: z.object({
+        nodes: z.array(ReviewInlineComment), pageInfo: z.object({ hasNextPage: z.boolean(), endCursor: z.string().nullable() }),
+      }) }).nullable() }) }).parse(await this.client.api("graphql", { method: "POST", body: { query:
+        "query($id:ID!,$after:String){node(id:$id){... on PullRequestReview{comments(first:100,after:$after){nodes{id body path createdAt author{login}} pageInfo{hasNextPage endCursor}}}}}",
+        variables: { id: reviewID, after },
+      } }))
+      const page = parsed.data.node?.comments
+      if (!page) break
+      for (const comment of page.nodes) {
+        const at = Date.parse(comment.createdAt)
+        const actor = comment.author?.login ?? ""
+        if (at > openedAt && this.beforeBoundary(at, commandAt) && comment.body.trim() && reviewers.has(actor.toLowerCase())) {
+          values.push({ id: comment.id, at, actor, text: `${comment.path}: ${comment.body.trim()}` })
+          if (values.reduce((size, item) => size + item.text.length, 0) >= remaining) break
+        }
+      }
+      if (!page.pageInfo.hasNextPage || values.reduce((size, item) => size + item.text.length, 0) >= remaining) break
+      if (!page.pageInfo.endCursor || page.pageInfo.endCursor === after) throw new ActionError("GitHub review comment pagination did not advance", true)
+      after = page.pageInfo.endCursor
+    }
+    return values.sort((a, b) => a.at - b.at || a.id.localeCompare(b.id))
   }
 
-  private async controls(tracked: ReadonlyMap<number, Job>, rows: readonly Comment[]): Promise<Observation["controls"]> {
+  private async controls(tracked: ReadonlyMap<number, Job>, rows: readonly Comment[], activationAt?: number): Promise<Observation["controls"]> {
     this.prRejections = []
     const result: Observation["controls"][number][] = []
     const prs = new Map<number, Job>([...tracked.values()].flatMap((job) => job.artifact ? [[job.artifact.number, job] as const] : []))
@@ -291,8 +373,7 @@ export class GitHubRepository implements TaskSource, Delivery {
       const isPR = Boolean(prJob && row.issue_url.toLowerCase() === `https://api.github.com/repos/${this.repository}/issues/${number}`.toLowerCase())
       const isIssue = Boolean(issueJob && row.issue_url.toLowerCase() === `https://api.github.com/repos/${this.repository}/issues/${number}`.toLowerCase())
       const job = isPR ? prJob : isIssue ? issueJob : undefined
-      if (!action || action === "start" || !job || !row.user ||
-          Date.parse(row.created_at) < Math.max(job.created - 1000, Date.now() - CommandAge)) continue
+      if (!action || action === "start" || !job || !row.user || !this.eligibleCommand(row, activationAt)) continue
       const authorized = isPR ? reviewers.has(row.user.login.toLowerCase())
         : isIssue && enqueueUsers.has(row.user.login.toLowerCase()) && (action === "retry" || action === "cancel")
       if (!authorized) continue
@@ -304,29 +385,11 @@ export class GitHubRepository implements TaskSource, Delivery {
         continue
       }
       if (action !== "retry" && action !== "cancel") continue
-      const workspaceRecovery = isPR && job.phase === "queued" && job.health?.code === "workspace_sync" && Boolean(job.feedback)
-      if (action === "retry" && isPR && !workspaceRecovery &&
-          (!job.reviewWindow || job.phase !== "review" || Date.parse(row.created_at) <= job.reviewWindow.openedAt)) {
-        this.reject(job, receipt, "The review window changed. Review the current PR and post /taskfeed retry again.")
-        continue
-      }
-      if ((action === "retry" || action === "cancel") && isPR && !reviewers.has(row.user.login.toLowerCase())) continue
-      const live = await this.client.api(`${this.base}/issues/comments/${row.id}`).then((value) => Comment.parse(value)).catch((error) => {
-        if (error instanceof GitHubError && error.code === "not_found") return undefined
-        throw error
-      })
-      if (!live) continue
-      const unchanged = live.id === row.id && live.issue_url.toLowerCase() === row.issue_url.toLowerCase() &&
-        live.body === row.body && live.created_at === row.created_at && live.updated_at === row.updated_at &&
-        live.user?.id === row.user.id && live.user.login.toLowerCase() === row.user.login.toLowerCase()
-      if (!unchanged || row.created_at !== row.updated_at) {
-        this.reject(job, receipt, "This command was edited or changed. Post a new command comment.")
-        continue
-      }
-      result.push({ jobID: job.id, action, id: receipt,
-        receipt: { id: receipt, action, actor: live.user!.login, actorID: String(live.user!.id),
-          at: Date.parse(live.created_at), bodyHash: stableHash(live.body, 64),
-          ...(isPR && job.reviewWindow ? { windowID: job.reviewWindow.id } : {}) } })
+      result.push({ jobID: job.id, action, id: receipt, receipt: {
+        id: receipt, action, actor: row.user.login, actorID: String(row.user.id),
+        at: Date.parse(row.created_at), bodyHash: stableHash(row.body, 64), generation: job.operationGeneration,
+        ...(isPR && job.reviewWindow ? { windowID: job.reviewWindow.id } : {}),
+      } })
     }
     return result
   }
@@ -337,7 +400,7 @@ export class GitHubRepository implements TaskSource, Delivery {
     }
   }
 
-  private async collectPRCommands(jobs: readonly Job[], rows: readonly Comment[]) {
+  private async collectPRCommands(jobs: readonly Job[], rows: readonly Comment[], activationAt?: number) {
     this.prFeedback.clear()
     this.prCompletions.clear()
     const reviewers = new Set(this.state.config.delivery.reviewers.map((login) => login.toLowerCase()))
@@ -345,7 +408,7 @@ export class GitHubRepository implements TaskSource, Delivery {
     for (const comment of rows) {
       const number = Number(comment.issue_url.split("/").at(-1))
       const job = byNumber.get(number)
-      if (!job) continue
+      if (!job || !this.eligibleCommand(comment, activationAt)) continue
       const id = `pr-comment:${comment.id}`
       if (job.reviews.includes(id) || job.commandReceipts?.some((receipt) => receipt.id === `comment:${comment.id}`) || job.completionReceipts?.some((receipt) => receipt.id === id)) continue
       if (!job.artifact || !comment.user || !reviewers.has(comment.user.login.toLowerCase()) ||
@@ -362,30 +425,34 @@ export class GitHubRepository implements TaskSource, Delivery {
         this.reject(job, `comment:${comment.id}`, "The PR revision changed before this command could be authorized. Review the current PR and post the command again.")
         continue
       }
-      if (comment.created_at !== comment.updated_at) {
-        this.reject(job, `comment:${comment.id}`, "This command was edited. Post a new command comment.")
+      const issueURL = `https://api.github.com/repos/${this.repository}/issues/${number}`
+      const live = await this.liveCommand(comment, command.action, issueURL)
+      if (!live) {
+        this.reject(job, `comment:${comment.id}`, "This command was edited, deleted, or changed. Post a new command comment.",
+          this.commandReceipt(comment, command.action, job.reviewWindow?.id))
         continue
       }
-      if (job.phase !== "review" || !job.reviewWindow || Date.parse(comment.created_at) <= job.reviewWindow.openedAt) {
+      if (job.phase !== "review" || !job.reviewWindow || !this.afterBoundary(Date.parse(live.created_at), job.reviewWindow.openedAt)) {
         this.reject(job, `comment:${comment.id}`, "The command could not be tied to the current review window. Taskfeed opened a fresh review window; repeat the command.",
-          this.commandReceipt(comment, command.action, job.reviewWindow?.id), job.phase === "review")
+          this.commandReceipt(live, command.action, job.reviewWindow?.id), job.phase === "review")
         continue
       }
       if (command.action === "rework") {
-        const context = await this.reviewsForCommand(job)
-        if (!command.text && !context) {
+        const context = command.text ? { text: "", contributors: [] as string[] }
+          : await this.reviewsForCommand(job, Date.parse(live.created_at))
+        if (!command.text && !context.text) {
           this.reject(job, `comment:${comment.id}`, "No authorized review feedback was available for this rework. Add corrections below /taskfeed rework, or submit an authorized native review, then repeat the command.",
-            this.commandReceipt(comment, command.action, job.reviewWindow.id), true)
+            this.commandReceipt(live, command.action, job.reviewWindow.id), true)
           continue
         }
-        const value: Feedback = { id, source: "comment", sha: job.artifact.sha, text: context, instructions: command.text,
-          actor: comment.user.login, actorID: String(comment.user.id), bodyHash: stableHash(comment.body, 64),
-          windowID: job.reviewWindow.id, windowOpenedAt: job.reviewWindow.openedAt, at: Date.parse(comment.created_at) }
+        const value: Feedback = { id, source: "comment", sha: job.artifact.sha, text: context.text, instructions: command.text,
+          contributors: context.contributors, actor: live.user!.login, actorID: String(live.user!.id), bodyHash: stableHash(live.body, 64),
+          windowID: job.reviewWindow.id, windowOpenedAt: job.reviewWindow.openedAt, at: Date.parse(live.created_at) }
         this.prFeedback.set(job.id, [...(this.prFeedback.get(job.id) ?? []), value])
       } else {
-        const value = CompletionReceipt.parse({ id, sha: job.artifact.sha, actor: comment.user.login,
-          actorID: String(comment.user.id), bodyHash: stableHash(comment.body, 64), windowID: job.reviewWindow.id,
-          at: Date.parse(comment.created_at) })
+        const value = CompletionReceipt.parse({ id, sha: job.artifact.sha, actor: live.user!.login,
+          actorID: String(live.user!.id), bodyHash: stableHash(live.body, 64), windowID: job.reviewWindow.id,
+          at: Date.parse(live.created_at) })
         this.prCompletions.set(job.id, [...(this.prCompletions.get(job.id) ?? []), value])
       }
     }
@@ -396,22 +463,37 @@ export class GitHubRepository implements TaskSource, Delivery {
       at: Date.parse(comment.created_at), bodyHash: stableHash(comment.body, 64), ...(windowID ? { windowID } : {}) }
   }
 
-  private async reviewsForCommand(job: Job): Promise<string> {
-    if (!job.reviewWindow || !job.artifact) return ""
-    const since = job.reviewContext?.sha === job.artifact.sha ? job.reviewContext.openedAt : job.reviewWindow.openedAt
+  private async reviewsForCommand(job: Job, commandAt: number): Promise<{ text: string; contributors: string[] }> {
+    if (!job.reviewWindow || !job.artifact) return { text: "", contributors: [] }
     const reviewers = new Set(this.state.config.delivery.reviewers.map((login) => login.toLowerCase()))
     const reviews = (await this.reviewRecords(job.artifact.number)).filter((review) =>
-      review.submittedAt && Date.parse(review.submittedAt) > since && review.commit?.oid === job.artifact!.sha &&
+      review.submittedAt && Date.parse(review.submittedAt) > job.reviewWindow!.openedAt &&
+      this.beforeBoundary(Date.parse(review.submittedAt), commandAt) && review.commit?.oid === job.artifact!.sha &&
+      ["CHANGES_REQUESTED", "COMMENTED", "APPROVED"].includes(review.state) &&
       review.author && reviewers.has(review.author.login.toLowerCase()))
+      .sort((a, b) => Date.parse(a.submittedAt!) - Date.parse(b.submittedAt!) || a.id.localeCompare(b.id))
     const values: string[] = []
-    for (const review of reviews) {
-      const body = review.state === "APPROVED" && /^(?:approved!?|lgtm)$/iu.test(review.body.trim()) ? "" : review.body
-      const item: Feedback = { id: review.id, sha: job.artifact.sha, actor: review.author!.login,
-        at: Date.parse(review.submittedAt!), text: body }
-      const text = await this.reviewText(item)
-      if (text.trim()) values.push(`${review.author!.login}: ${text}`)
+    const contributors = new Set<string>()
+    const seen = new Set<string>()
+    const append = (id: string, text: string, actor: string) => {
+      if (!text.trim() || seen.has(id) || values.join("\n\n").length >= 8000) return
+      seen.add(id)
+      contributors.add(actor)
+      const remaining = Math.max(0, 8000 - values.join("\n\n").length - (values.length ? 2 : 0))
+      if (remaining) values.push(text.slice(0, remaining))
     }
-    return values.join("\n\n").slice(0, 8000)
+    for (const review of reviews) {
+      const author = review.author!.login
+      if (["CHANGES_REQUESTED", "COMMENTED"].includes(review.state) && review.body.trim()) {
+        append(review.id, `${author} (${review.state}): ${review.body.trim()}`, author)
+      }
+      const remaining = Math.max(0, 8000 - values.join("\n\n").length)
+      if (!remaining) break
+      const comments = await this.reviewComments(review.id, job.reviewWindow!.openedAt, commandAt, reviewers, remaining)
+      for (const comment of comments) append(comment.id, `${comment.actor}: ${comment.text}`, comment.actor)
+      if (values.join("\n\n").length >= 8000) break
+    }
+    return { text: values.join("\n\n").slice(0, 8000), contributors: [...contributors].sort((a, b) => a.localeCompare(b)) }
   }
 
   private async query(issues: readonly number[], prs: readonly number[]) {
@@ -449,18 +531,65 @@ export class GitHubRepository implements TaskSource, Delivery {
       pull.baseRepository.nameWithOwner.toLowerCase() === this.repository.toLowerCase()
   }
 
+  private afterBoundary(at: number, boundary: number): boolean {
+    return at > boundary && Math.floor(at / 1000) > Math.floor(boundary / 1000)
+  }
+
+  private beforeBoundary(at: number, boundary: number): boolean {
+    return at < boundary && Math.floor(at / 1000) < Math.floor(boundary / 1000)
+  }
+
+  private async disruptiveTimeline(job: Job, openedAt: number): Promise<"changed" | "ambiguous" | "clear" | "unavailable"> {
+    const [owner, repo] = this.repository.split("/")
+    let after: string | null = null
+    try {
+      for (;;) {
+        const raw = await this.client.api("graphql", { method: "POST", body: { query:
+          `query($owner:String!,$repo:String!,$number:Int!,$since:DateTime!,$after:String){repository(owner:$owner,name:$repo){pullRequest(number:$number){timelineItems(first:100,after:$after,since:$since,itemTypes:[HEAD_REF_FORCE_PUSHED_EVENT,HEAD_REF_DELETED_EVENT,HEAD_REF_RESTORED_EVENT,BASE_REF_CHANGED_EVENT,REOPENED_EVENT]){nodes{__typename ... on HeadRefForcePushedEvent{createdAt} ... on HeadRefDeletedEvent{createdAt} ... on HeadRefRestoredEvent{createdAt} ... on BaseRefChangedEvent{createdAt} ... on ReopenedEvent{createdAt}} pageInfo{hasNextPage endCursor}}}}}`,
+          variables: { owner, repo, number: job.artifact!.number, since: new Date(openedAt).toISOString(), after },
+        } })
+        const parsed = z.object({ data: z.object({ repository: z.object({ pullRequest: z.object({
+          timelineItems: z.object({ nodes: z.array(z.object({ __typename: z.string(), createdAt: DateTime.optional() })),
+            pageInfo: z.object({ hasNextPage: z.boolean(), endCursor: z.string().nullable() }) }),
+        }).nullable() }) }) }).safeParse(raw)
+        if (!parsed.success) return "unavailable"
+        const page = parsed.data.data.repository.pullRequest?.timelineItems
+        if (!page) return "unavailable"
+        for (const event of page.nodes) {
+          if (!event.createdAt) return "ambiguous"
+          const at = Date.parse(event.createdAt)
+          if (!Number.isFinite(at)) return "ambiguous"
+          if (at >= openedAt) return "changed"
+        }
+        if (!page.pageInfo.hasNextPage) return "clear"
+        if (!page.pageInfo.endCursor || page.pageInfo.endCursor === after) return "ambiguous"
+        after = page.pageInfo.endCursor
+      }
+    } catch { return "unavailable" }
+  }
+
+  async authorizeControl(job: Job, action: "retry" | "cancel", receipt: CommandReceipt): Promise<boolean> {
+    if (receipt.action !== action) return false
+    const commentID = Number(receipt.id.slice("comment:".length))
+    const live = await this.validateCommand(commentID, action, { issueURL: `https://api.github.com/repos/${this.repository}/issues/${job.artifact?.number ?? job.issue.number}`,
+      actorID: receipt.actorID, actor: receipt.actor, at: receipt.at, bodyHash: receipt.bodyHash })
+    if (!live || !this.eligibleCommand(live)) return false
+    const allowed = (job.artifact ? this.state.config.delivery.reviewers : this.state.enqueueUsers).map((value) => value.toLowerCase())
+    return Boolean(live.user && allowed.includes(live.user.login.toLowerCase()))
+  }
+
   private async reviewRecords(number: number): Promise<Review[]> {
     const [owner, repo] = this.repository.split("/")
     const reviews: Review[] = []
     let after: string | null = null
     for (;;) {
       const result = z.object({ data: z.object({ repository: z.object({ pullRequest: z.object({
-        latestOpinionatedReviews: z.object({ nodes: z.array(Review), pageInfo: z.object({ hasNextPage: z.boolean(), endCursor: z.string().nullable() }) }),
+        reviews: z.object({ nodes: z.array(Review), pageInfo: z.object({ hasNextPage: z.boolean(), endCursor: z.string().nullable() }) }),
       }).nullable() }) }) }).parse(await this.client.api("graphql", { method: "POST", body: {
-        query: `query($owner:String!,$repo:String!,$number:Int!,$after:String){repository(owner:$owner,name:$repo){pullRequest(number:$number){latestOpinionatedReviews(first:100,after:$after,writersOnly:false){nodes{id state body submittedAt commit{oid} author{login}} pageInfo{hasNextPage endCursor}}}}}`,
+        query: `query($owner:String!,$repo:String!,$number:Int!,$after:String){repository(owner:$owner,name:$repo){pullRequest(number:$number){reviews(first:100,after:$after){nodes{id state body submittedAt commit{oid} author{login}} pageInfo{hasNextPage endCursor}}}}}`,
         variables: { owner, repo, number, after },
       } }))
-      const page = result.data.repository.pullRequest?.latestOpinionatedReviews
+      const page = result.data.repository.pullRequest?.reviews
       if (!page) return []
       reviews.push(...page.nodes)
       if (!page.pageInfo.hasNextPage) return reviews
@@ -475,6 +604,8 @@ export class GitHubRepository implements TaskSource, Delivery {
 
   async authorizeFeedback(job: Job): Promise<boolean> {
     if (!job.artifact || !job.feedback) return false
+    const reviewers = new Set(this.state.config.delivery.reviewers.map((login) => login.toLowerCase()))
+    if (job.feedback.contributors?.some((login) => !reviewers.has(login.toLowerCase()))) return false
     return this.authorizePRComment(job, job.feedback.id, "rework", job.feedback)
   }
 
@@ -491,19 +622,20 @@ export class GitHubRepository implements TaskSource, Delivery {
     const commentID = Number(id.slice("pr-comment:".length))
     if (!Number.isSafeInteger(commentID) || commentID <= 0) return false
     try {
-      const comment = await this.client.api(`${this.base}/issues/comments/${commentID}`).then((value) => Comment.parse(value)).catch((error) => {
-        if (error instanceof GitHubError && error.code === "not_found") return undefined
-        throw error
+      const comment = await this.validateCommand(commentID, action, {
+        issueURL: `https://api.github.com/repos/${this.repository}/issues/${job.artifact.number}`,
+        actorID: expected.actorID ?? "", actor: expected.actor, at: expected.at, bodyHash: expected.bodyHash ?? "",
       })
-      if (!comment || !comment.user || comment.id !== commentID ||
-          comment.issue_url.toLowerCase() !== `https://api.github.com/repos/${this.repository}/issues/${job.artifact.number}`.toLowerCase() ||
-          comment.created_at !== comment.updated_at || Date.parse(comment.created_at) !== expected.at) return false
+      if (!comment || !comment.user || !this.eligibleCommand(comment)) return false
       const reviewers = this.state.config.delivery.reviewers.map((login) => login.toLowerCase())
       if (!reviewers.includes(comment.user.login.toLowerCase()) || comment.user.login.toLowerCase() !== expected.actor.toLowerCase() ||
-          String(comment.user.id) !== expected.actorID || !expected.bodyHash || stableHash(comment.body, 64) !== expected.bodyHash ||
-          action === "merge" && (!job.reviewWindow || expected.windowID !== job.reviewWindow.id || Date.parse(comment.created_at) <= job.reviewWindow.openedAt) ||
-          action === "rework" && (!expected.windowID || !("windowOpenedAt" in expected) || expected.windowOpenedAt === undefined ||
-            Date.parse(comment.created_at) <= expected.windowOpenedAt)) return false
+          String(comment.user.id) !== expected.actorID || !expected.bodyHash) return false
+      const openedAt = action === "merge" ? job.reviewWindow?.openedAt : (expected as Feedback).windowOpenedAt
+      if (!openedAt || action === "merge" && (!job.reviewWindow || expected.windowID !== job.reviewWindow.id) ||
+          action === "rework" && (!expected.windowID || !this.afterBoundary(expected.at, openedAt))) return false
+      if (action === "merge" && !this.afterBoundary(expected.at, openedAt)) return false
+      const timeline = await this.disruptiveTimeline(job, openedAt)
+      if (timeline === "changed" || timeline === "ambiguous") return false
       const parsed = parseTaskfeedCommand(comment.body).command
       if (!parsed || parsed.action !== action ||
           (action === "rework" && parsed.action === "rework" && parsed.text !== (expected as Feedback).instructions)) return false

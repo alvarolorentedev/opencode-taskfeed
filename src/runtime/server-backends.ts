@@ -26,7 +26,7 @@ export async function serverBackends(state: LoadedConfig, ctx: OpenCodePluginCon
   const repositoryAdapter = new GitHubRepository(state, client, source, () => new GitHubPublisher({
     runner, client, logger, repository, canonicalDirectory,
     remote: config.workspace.remote, branchPrefix: config.workspace.branch_prefix,
-  }))
+  }), database)
   const workspace: WorkspacePort = {
     async prepare(job, savePlan) {
       if (job.issue.repository !== repository) throw new ActionError("The configured repository changed")

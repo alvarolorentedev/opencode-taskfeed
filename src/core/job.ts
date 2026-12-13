@@ -29,13 +29,14 @@ export const Artifact = z.object({
 export type Artifact = z.infer<typeof Artifact>
 export const Feedback = Receipt.extend({ source: z.literal("comment").optional(), sha: Sha, text: z.string().max(8000),
   instructions: z.string().max(8000).optional(), actorID: z.string().optional(), bodyHash: z.string().optional(),
-  windowID: z.string().optional(), windowOpenedAt: Time.optional() })
+  windowID: z.string().optional(), windowOpenedAt: Time.optional(), contributors: z.array(z.string()).optional() })
 export type Feedback = z.infer<typeof Feedback>
 export const CompletionReceipt = Receipt.extend({ sha: Sha, actorID: z.string().optional(), bodyHash: z.string().optional(), windowID: z.string().optional() })
 export type CompletionReceipt = z.infer<typeof CompletionReceipt>
 export const CommandReceipt = Receipt.extend({
   action: z.enum(["start", "rework", "merge", "retry", "cancel"]),
   actorID: z.string().min(1), bodyHash: z.string().min(1), windowID: z.string().optional(),
+  generation: Time.optional(),
 })
 export type CommandReceipt = z.infer<typeof CommandReceipt>
 export const Phase = z.enum(["queued", "executing", "publishing", "review", "done"])
@@ -45,7 +46,8 @@ export const Health = z.object({
 export type Health = z.infer<typeof Health>
 const StoredJob = IntakeSchema.extend({
   id: JobId, project: z.string().min(1), phase: Phase, revision: Time,
-  created: Time, updated: Time, attempt: Time,
+  created: Time, updated: Time, attempt: Time, operationGeneration: Time.default(0),
+  operationStartedAt: Time.optional(), retryEligibleAt: Time.optional(),
   selection: ProviderSelection, publication: z.boolean(),
   reserved: z.boolean(), started: Time.optional(), cancellation: z.boolean().optional(),
   plan: WorkspacePlanSchema.optional(), workspace: WorkspaceSchema.optional(),
@@ -63,7 +65,7 @@ const StoredJob = IntakeSchema.extend({
     status: z.enum(["pending", "uncertain", "sent"]), attempts: z.number().int().min(0).max(3),
     misses: z.number().int().min(0).max(2), outcome: z.string().min(1), commentID: z.number().int().positive().optional() }).optional(),
   conflict: z.object({ deliveryID: z.string().min(1), agent: z.string().min(1), automatic: z.boolean().optional(),
-    counted: z.boolean().optional(), targetSHA: Sha.optional() }).optional(),
+    counted: z.boolean().optional(), failed: z.boolean().optional(), targetSHA: Sha.optional() }).optional(),
   automaticConflicts: z.number().int().min(0).optional(),
   candidate: Sha.optional(), artifact: Artifact.optional(),
   summary: z.string().optional(), mergeCommit: Sha.optional(),
@@ -117,10 +119,11 @@ export function createJob(input: Intake, options: {
   return JobRecord.parse({
     ...input, id: options.id, project: options.project, phase: "queued", revision: 1,
     created: options.now, updated: options.now, attempt: 0, reserved: false,
+    operationGeneration: 1, operationStartedAt: input.authorization.at,
     selection: options.selection, publication: options.publication, reviews: [], controls: [],
     automaticConflicts: 0,
     ...(input.authorization.command ? { commandReceipts: [{ id: input.authorization.id, action: "start",
       actor: input.authorization.actor, actorID: input.authorization.command.actorID,
-      at: input.authorization.at, bodyHash: input.authorization.command.bodyHash }] } : {}),
+      at: input.authorization.at, bodyHash: input.authorization.command.bodyHash, generation: 1 }] } : {}),
   })
 }
