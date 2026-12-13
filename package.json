@@ -36,8 +36,11 @@
     "check:version": "bun run scripts/release.ts check-version",
     "check": "bun run check:version && bun run typecheck && bun run test",
     "verify:pack": "bun run scripts/verify-pack.ts",
-    "release:info": "bun run scripts/release.ts info",
-    "release:publish": "bun run scripts/release.ts publish",
+    "release:candidate": "bun run scripts/release.ts plan-candidate",
+    "release:apply-version": "bun run scripts/release.ts apply-version",
+    "release:publish-next": "bun run scripts/release.ts publish-candidate",
+    "release:promote-check": "bun run scripts/release.ts promote-check",
+    "release:verify-promotion": "bun run scripts/release.ts verify-promotion",
     "prepublishOnly": "bun run check && bun run verify:pack"
   },
   "engines": {
@@ -111,6 +114,7 @@
     "url": "https://github.com/alvarolorentedev/opencode-taskfeed/issues"
   },
   "publishConfig": {
-    "access": "public"
+    "access": "public",
+    "tag": "next"
   }
 }
