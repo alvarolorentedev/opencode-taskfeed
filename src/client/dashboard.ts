@@ -71,7 +71,7 @@ export class TaskfeedDashboardController {
   private catalogError: string | null = null
   private generation = 0
   private full?: AbortController
-  private batch?: AbortController
+  private batch?: { readonly controller: AbortController; readonly keys: readonly string[] }
   private readonly dirty = new Set<string>()
   private needsFullRefresh = false
   private live?: ProjectLive
@@ -207,10 +207,16 @@ export class TaskfeedDashboardController {
       return
     }
     const generation = this.generation
-    this.batch?.abort()
+    if (this.batch) {
+      // A superseded batch keeps its projects dirty so the next batch re-reads them.
+      this.batch.controller.abort()
+      for (const key of this.batch.keys) this.dirty.add(key)
+      this.batch = undefined
+    }
+    const keys = [...this.dirty]
     const controller = new AbortController()
-    this.batch = controller
-    const entries = [...this.dirty]
+    this.batch = { controller, keys }
+    const entries = keys
       .map((key) => this.entries.find((entry) => projectKey(entry.project) === key))
       .filter((entry): entry is ProjectCatalogEntry => entry !== undefined && this.shouldRead(entry))
     this.dirty.clear()
@@ -220,7 +226,7 @@ export class TaskfeedDashboardController {
       if (this.disposed || generation !== this.generation || controller.signal.aborted) return
       this.publish()
     } finally {
-      if (this.batch === controller) this.batch = undefined
+      if (this.batch?.controller === controller) this.batch = undefined
     }
   }
 
@@ -301,7 +307,7 @@ export class TaskfeedDashboardController {
   private abortRequests(): void {
     this.full?.abort()
     this.full = undefined
-    this.batch?.abort()
+    this.batch?.controller.abort()
     this.batch = undefined
   }
 

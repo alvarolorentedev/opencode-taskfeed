@@ -385,6 +385,39 @@ describe("Taskfeed dashboard data controller", () => {
     test.controller.dispose()
   })
 
+  it("keeps a pending project's read when another project supersedes its batch", async () => {
+    const test = setup()
+    test.controller.start()
+    await vi.waitFor(() => expect(test.states.at(-1)?.loading).toBe(false))
+
+    const original = test.getOverview.getMockImplementation()!
+    const bReads = () =>
+      test.getOverview.mock.calls.filter(([, options]) => options.location.directory === "/repo/b").length
+    const before = bReads()
+    let release!: () => void
+    const gate = new Promise<void>((resolve) => { release = resolve })
+    let blocked = false
+    test.getOverview.mockImplementation(async (input, options) => {
+      if (options.location.directory === "/repo/b" && !blocked) {
+        blocked = true
+        await gate
+      }
+      return original(input, options)
+    })
+
+    test.emit("/repo/b")
+    await vi.waitFor(() => expect(blocked).toBe(true))
+    test.emit("/repo/a")
+    // B is re-read by the superseding batch instead of its pending read being dropped.
+    await vi.waitFor(() => expect(bReads()).toBe(before + 2))
+    release()
+    await vi.waitFor(() =>
+      expect(test.states.at(-1)?.model.projects.find((item) => item.entry.project.id === "b")?.overview?.project.id)
+        .toBe("b"))
+    expect(test.states.at(-1)?.loading).toBe(false)
+    test.controller.dispose()
+  })
+
   it("keeps a healthy project readable when one incremental read fails", async () => {
     const test = setup()
     test.controller.start()
