@@ -1,4 +1,5 @@
-import { spawn } from "node:child_process"
+import { execa } from "execa"
+import { redact } from "./redact.js"
 
 export interface CommandResult {
   readonly command: string
@@ -13,119 +14,56 @@ export interface CommandOptions {
   readonly cwd?: string
   readonly env?: NodeJS.ProcessEnv
   readonly timeoutMs?: number
-  readonly maxBytes?: number
   readonly stdin?: string
-  readonly onStdout?: (chunk: Buffer) => void
 }
 
 export interface CommandRunner {
   run(command: string, args: readonly string[], options?: CommandOptions): Promise<CommandResult>
 }
 
+const MAX_OUTPUT_BYTES = 8 * 1024 * 1024
+
 export class CommandFailure extends Error {
   constructor(readonly result: CommandResult) {
-    super(
-      `${result.command} exited with ${result.exitCode}: ${(result.stderr || result.stdout).trim().slice(0, 1_000)}`,
-    )
+    const invocation = [result.command, ...result.args].map((part) => redact(part)).join(" ")
+    const output = redact((result.stderr || result.stdout).trim().slice(0, 1_000))
+    super(`${invocation} exited with ${result.exitCode}${output ? `: ${output}` : ""}`)
     this.name = "CommandFailure"
   }
 }
 
+const TRANSIENT =
+  /timed out|timeout|connection reset|could not resolve host|temporary failure|network is unreachable|failed to connect|remote end hung up|early EOF|HTTP (?:408|429|50[0234])/iu
+
+/** A timeout or a transient network failure; a permanent Git failure is not retried. */
+export function isTransientCommandFailure(error: CommandFailure): boolean {
+  return error.result.exitCode === 124 || TRANSIENT.test(error.result.stderr || error.result.stdout)
+}
+
 /**
- * Spawns without a shell. Arguments are always passed as an array so untrusted
- * issue text can never become shell syntax.
+ * Spawns through Execa without a shell. Arguments are always passed as an
+ * array, output is bounded, and a timeout kills the process before it settles.
  */
-export class NodeCommandRunner implements CommandRunner {
+export class ExecaCommandRunner implements CommandRunner {
   async run(command: string, args: readonly string[], options: CommandOptions = {}): Promise<CommandResult> {
     const timeoutMs = options.timeoutMs ?? 30_000
-    const maxBytes = options.maxBytes ?? 8 * 1024 * 1024
-    return await new Promise((resolve, reject) => {
-      const child = spawn(command, [...args], {
-        cwd: options.cwd,
-        env: options.env === undefined ? process.env : { ...process.env, ...options.env },
-        shell: false,
-        stdio: [options.stdin === undefined ? "ignore" : "pipe", "pipe", "pipe"],
-      })
-      if (options.stdin !== undefined) {
-        child.stdin?.end(options.stdin)
-      }
-      const stdout: Buffer[] = []
-      const stderr: Buffer[] = []
-      let total = 0
-      let settled = false
-      const finish = (result: CommandResult) => {
-        if (settled) return
-        settled = true
-        clearTimeout(timer)
-        resolve(result)
-      }
-      const fail = (error: Error) => {
-        if (settled) return
-        settled = true
-        clearTimeout(timer)
-        reject(error)
-      }
-      const timer = setTimeout(() => {
-        child.kill("SIGKILL")
-        fail(
-          new CommandFailure({
-            command,
-            args,
-            exitCode: 124,
-            stdout: Buffer.concat(stdout).toString("utf8"),
-            stderr: `command timed out after ${timeoutMs}ms`,
-          }),
-        )
-      }, timeoutMs)
-      timer.unref?.()
-      const collect = (target: Buffer[], chunk: Buffer) => {
-        total += chunk.byteLength
-        if (total <= maxBytes) target.push(chunk)
-      }
-      child.stdout?.on("data", (chunk: Buffer) => {
-        if (!options.onStdout) {
-          collect(stdout, chunk)
-          return
-        }
-        try {
-          options.onStdout(chunk)
-        } catch (error) {
-          child.kill("SIGKILL")
-          fail(error instanceof Error ? error : new Error(String(error)))
-        }
-      })
-      child.stderr?.on("data", (chunk: Buffer) => collect(stderr, chunk))
-      child.on("error", fail)
-      child.on("close", (code) => {
-        const result: CommandResult = {
-          command,
-          args,
-          exitCode: code ?? 1,
-          stdout: Buffer.concat(stdout).toString("utf8"),
-          stderr: total > maxBytes ? `${Buffer.concat(stderr).toString("utf8")}\n[output truncated]` : Buffer.concat(stderr).toString("utf8"),
-          truncated: total > maxBytes,
-        }
-        finish(result)
-      })
+    const result = await execa(command, [...args], {
+      cwd: options.cwd,
+      env: options.env,
+      ...(options.stdin === undefined ? { stdin: "ignore" as const } : { input: options.stdin }),
+      timeout: timeoutMs,
+      killSignal: "SIGKILL",
+      maxBuffer: MAX_OUTPUT_BYTES,
+      reject: false,
+      stripFinalNewline: false,
     })
-  }
-}
-
-export async function runRequired(
-  runner: CommandRunner,
-  command: string,
-  args: readonly string[],
-  options?: CommandOptions,
-): Promise<string> {
-  const result = await runner.run(command, args, options)
-  if (result.exitCode !== 0) throw new CommandFailure(result)
-  return result.stdout
-}
-
-export function jsonCommand<T>(stdout: string, label: string): T {
-  try {
-    return JSON.parse(stdout) as T
-  } catch {
-    throw new Error(`${label} returned invalid JSON`)
+    return {
+      command,
+      args: [...args],
+      exitCode: result.timedOut ? 124 : result.exitCode ?? (result.isMaxBuffer ? 0 : 1),
+      stdout: result.stdout,
+      stderr: result.timedOut ? `command timed out after ${timeoutMs}ms\n${result.stderr}` : result.stderr,
+      ...(result.isMaxBuffer ? { truncated: true } : {}),
+    }
   }
 }

@@ -8,7 +8,7 @@ import { NativeWorkspaceProvider, type NativeWorktreeApi } from "../../src/works
 import { WorkspacePreparationError } from "../../src/core/ports.js"
 import type { Job } from "../../src/core/job.js"
 import type { WorkspacePlan } from "../../src/core/types.js"
-import { CommandFailure, NodeCommandRunner, type CommandRunner, type CommandResult } from "../../src/util/process.js"
+import { CommandFailure, ExecaCommandRunner, type CommandRunner, type CommandResult } from "../../src/util/process.js"
 import { MemoryLogger } from "../helpers/memory.js"
 
 const exec = promisify(execFile)
@@ -61,7 +61,7 @@ async function fixture(options: FixtureOptions = {}) {
     await git(repo, "push", "-q", "-u", remoteName, "main")
     await git(repo, "remote", "set-head", remoteName, "main")
   }
-  const runner = options.runner ?? new NodeCommandRunner()
+  const runner = options.runner ?? new ExecaCommandRunner()
   const worktrees = makeWorktrees(repo, trees, options)
   const provider = makeProvider(
     repo,
@@ -384,7 +384,7 @@ describe("native worktree isolation", () => {
   })
 
   it.each(["ls-remote", "fetch"])("retries a rejected %s timeout before worktree creation", async (operation) => {
-    const real = new NodeCommandRunner()
+    const real = new ExecaCommandRunner()
     let timeout = true
     const runner: CommandRunner = {
       async run(command, args, options) {
@@ -406,7 +406,7 @@ describe("native worktree isolation", () => {
   it("does not use stale refs when fetching fails, and succeeds on retry", async () => {
     let failed = false
     class FailFetchOnce implements CommandRunner {
-      private readonly inner = new NodeCommandRunner()
+      private readonly inner = new ExecaCommandRunner()
       async run(command: string, args: readonly string[], options?: Parameters<CommandRunner["run"]>[2]): Promise<CommandResult> {
         if (!failed && command === "git" && args[0] === "fetch") {
           failed = true

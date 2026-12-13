@@ -372,7 +372,7 @@ export class NativeWorkspaceProvider implements WorkspaceProvider {
     try {
       return await this.options.runner.run("git", args, {
         cwd: this.options.canonicalDirectory,
-        timeoutMs: 30_000,
+        timeoutMs: 120_000,
         env: { GIT_TERMINAL_PROMPT: "0" },
       })
     } catch (error) {
