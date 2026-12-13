@@ -47,6 +47,9 @@ jobs:
           node --version
           npm --version
 
+      - name: Install
+        run: bun install --frozen-lockfile
+
       - name: Require the release tag on main
         run: |
           set -euo pipefail

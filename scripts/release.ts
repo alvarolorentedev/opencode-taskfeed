@@ -136,6 +136,14 @@ export function parseReleaseNotes(body: string): { source: string; integrity: st
   return source && integrity ? { source, integrity } : undefined
 }
 
+// Recovery edits notes in place, so an interrupted run must not duplicate them.
+export function mergeReleaseMetadata(body: string, metadata: CandidateMetadata): string {
+  const missing = [`Source commit: ${metadata.source}`, `Registry integrity: ${metadata.integrity}`].filter(
+    (line) => !body.includes(line),
+  )
+  return missing.length > 0 ? `${body.trimEnd()}\n\n${missing.join("\n")}\n` : body
+}
+
 function run(command: string, args: string[], options: { inherit?: boolean; env?: NodeJS.ProcessEnv } = {}): RegistryResult {
   try {
     const stdout = execFileSync(command, args, {
@@ -175,8 +183,6 @@ function fail(message: string): never {
 }
 
 function sourceSha(): string {
-  const source = process.env.GITHUB_SHA?.trim()
-  if (source) return source
   const result = run("git", ["rev-parse", "HEAD"])
   if (result.code !== 0) fail(`cannot resolve the source commit: ${result.stderr.trim()}`)
   return result.stdout.trim()
@@ -272,7 +278,8 @@ function publishCandidate(version: string): void {
 }
 
 // The GitHub plugin creates the release after the publish step. Record the
-// tested source and bytes on it and keep the candidate out of Latest.
+// tested source and bytes on it and keep the candidate out of Latest. A run
+// interrupted after the plugin created the tag can recreate a missing release.
 function recordRelease(): void {
   if (!existsSync(CANDIDATE_FILE)) {
     console.log("release: no candidate metadata in this run; nothing to record")
@@ -280,12 +287,16 @@ function recordRelease(): void {
   }
   const metadata = JSON.parse(readFileSync(CANDIDATE_FILE, "utf8")) as CandidateMetadata
   const tag = `v${metadata.version}`
-  const view = github(["release", "view", tag, "--json", "body", "--jq", ".body"])
-  if (view.code !== 0) fail(`cannot read GitHub release ${tag}: ${view.stderr.trim()}`)
+  let view = github(["release", "view", tag, "--json", "body", "--jq", ".body"])
+  if (view.code !== 0) {
+    const create = github(["release", "create", tag, "--verify-tag", "--prerelease", "--title", tag, "--generate-notes"])
+    if (create.code !== 0) fail(`cannot create GitHub release ${tag}: ${create.stderr.trim()}`)
+    view = github(["release", "view", tag, "--json", "body", "--jq", ".body"])
+    if (view.code !== 0) fail(`cannot read GitHub release ${tag}: ${view.stderr.trim()}`)
+  }
   const body = view.stdout.trimEnd()
-  const marker = `Source commit: ${metadata.source}`
-  if (!body.includes(marker)) {
-    const notes = `${body}\n\n${marker}\nRegistry integrity: ${metadata.integrity}\n`
+  const notes = mergeReleaseMetadata(body, metadata)
+  if (notes.trimEnd() !== body) {
     const file = path.join(RELEASE_DIR, "release-notes.md")
     writeFileSync(file, notes)
     const edit = github(["release", "edit", tag, "--notes-file", file])

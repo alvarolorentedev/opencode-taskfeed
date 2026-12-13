@@ -5,6 +5,7 @@ import { describe, expect, it } from "vitest"
 import {
   assertConsistentVersions,
   candidateDecision,
+  mergeReleaseMetadata,
   parseReleaseNotes,
   promotionDecision,
   promotionIdentityDecision,
@@ -153,5 +154,21 @@ describe("promotion", () => {
       integrity: "sha512-abc123+/=",
     })
     expect(parseReleaseNotes("Source commit: 0123456")).toBeUndefined()
+  })
+
+  it("completes partial release metadata without duplicating recorded identity", () => {
+    const metadata = {
+      version: "2.2.4",
+      source: "0123456789abcdef0123456789abcdef01234567",
+      integrity: "sha512-abc123+/=",
+    }
+    const notes = mergeReleaseMetadata("## What changed\n", metadata)
+    expect(parseReleaseNotes(notes)).toEqual({ source: metadata.source, integrity: metadata.integrity })
+    expect(mergeReleaseMetadata(notes, metadata)).toBe(notes)
+    expect(
+      parseReleaseNotes(
+        mergeReleaseMetadata(`Source commit: ${metadata.source}\n`, metadata),
+      ),
+    ).toEqual({ source: metadata.source, integrity: metadata.integrity })
   })
 })
