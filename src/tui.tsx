@@ -223,14 +223,6 @@ function TaskfeedPage(props: { data?: Record<string, unknown> }) {
     if (requestedProject()) context.ui.router.navigate({ type: "plugin", name: TUI_DASHBOARD_PAGE })
   }
 
-  const toggleAutomation = () => {
-    const current = snapshot()
-    if (!current) return
-    void action(current.scheduler.enabled ? "Disable automation" : "Enable automation", () =>
-      rpc().setAutomation({ enabled: !current.scheduler.enabled }, { location: { directory: scopeDirectory() } }),
-    )
-  }
-
   const togglePaused = () => {
     const current = snapshot()
     if (!current) return
@@ -394,7 +386,6 @@ function TaskfeedPage(props: { data?: Record<string, unknown> }) {
       { id: "taskfeed.details", title: "Toggle Taskfeed card details", bind: "enter", run: toggleDetails },
       { id: "taskfeed.back", title: "Close details or return to Taskfeed dashboard", bind: "escape", run: back },
       { id: "taskfeed.open", title: "Open Taskfeed session", bind: "s", run: openSession },
-      { id: "taskfeed.automation", title: "Toggle Taskfeed automation", bind: "a", run: toggleAutomation },
       { id: "taskfeed.pause", title: "Pause Taskfeed scheduling", bind: "p", run: togglePaused },
       { id: "taskfeed.cancel", title: "Cancel Taskfeed job", bind: "x", run: cancel },
       { id: "taskfeed.retry", title: "Retry Taskfeed job", bind: "t", run: retry },
@@ -442,7 +433,7 @@ function TaskfeedPage(props: { data?: Record<string, unknown> }) {
               {state().config.repository ? ` · ${state().config.repository}` : " · not configured"}
             </text>
             <text fg={context.theme.text.muted}>
-              Automation: {state().scheduler.enabled ? "Enabled" : "Disabled"} · Scheduler:{" "}
+              Automation: {state().scheduler.enabled ? "Enabled" : "Disabled in .taskfeed.yaml"} · Scheduler:{" "}
               {state().scheduler.leader ? "Owner" : "Standby"} · {state().scheduler.ready ? "Ready" : "Preparing"}
               {state().scheduler.paused ? " · Paused" : ""}
             </text>
@@ -591,7 +582,7 @@ function TaskfeedPage(props: { data?: Record<string, unknown> }) {
             </Show>
             <text> </text>
             <text fg={context.theme.text.faint}>
-              ←/→ lane · ↑/↓ card · Enter details · Esc back · s session · a automation · p pause · r refresh · x cancel · t retry · o orphan · z delete · e enqueue · c cleanup · w workflow
+              ←/→ lane · ↑/↓ card · Enter details · Esc back · s session · p pause · r refresh · x cancel · t retry · o orphan · z delete · e enqueue · c cleanup · w workflow
             </text>
             <Show when={job() && !detailsOpen()}><text fg={context.theme.text.faint}>Selected #{job()?.task.issueNumber}. Press Enter to show card details.</text></Show>
             <Show when={busy()}>
@@ -657,7 +648,7 @@ export default Plugin.define({
         {
           id: "taskfeed.open",
           title: "Taskfeed",
-          description: "Open the Taskfeed automation panel",
+          description: "Open the Taskfeed board",
           group: "Taskfeed",
           palette: true,
           slash: { name: TUI_COMMAND, arguments: true },

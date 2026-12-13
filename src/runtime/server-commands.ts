@@ -7,8 +7,8 @@ import type { TaskfeedService } from "./service.js"
 
 const commands = {
   [SERVER_STATUS_COMMAND]: "Show Taskfeed project status or the status of an issue",
-  "taskfeed-on": "Enable Taskfeed automation",
-  "taskfeed-off": "Disable Taskfeed automation",
+  "taskfeed-on": "Resume Taskfeed scheduling (legacy enable alias)",
+  "taskfeed-off": "Pause Taskfeed scheduling (legacy disable alias)",
   "taskfeed-pause": "Pause Taskfeed scheduling",
   "taskfeed-resume": "Resume Taskfeed scheduling",
   "taskfeed-refresh": "Refresh the Taskfeed queue",
@@ -65,11 +65,16 @@ function githubStatus(snapshot: TaskfeedSnapshot): string | undefined {
   ].filter(Boolean).join("\n")
 }
 
+function automationStatus(scheduler: TaskfeedSnapshot["scheduler"]): string {
+  if (!scheduler.enabled) return `disabled in .taskfeed.yaml${scheduler.paused ? ", paused" : ""}`
+  return scheduler.paused ? "paused" : "enabled"
+}
+
 function projectStatus(snapshot: TaskfeedSnapshot): string {
   const scheduler = snapshot.scheduler
   return [
     `Taskfeed ${snapshot.plugin.version} · ${snapshot.config.repository ?? snapshot.project.canonical}`,
-    `Automation ${scheduler.enabled ? "enabled" : "disabled"}${scheduler.paused ? ", paused" : ""} · Scheduler ${scheduler.leader ? "owner" : "standby"}`,
+    `Automation ${automationStatus(scheduler)} · Scheduler ${scheduler.leader ? "owner" : "standby"}`,
     `Capacity ${scheduler.running}/${scheduler.concurrency} · Global ${scheduler.globalUsed}/${scheduler.globalLimit}`,
     githubStatus(snapshot),
     snapshot.config.error ?? scheduler.lastError,
@@ -121,18 +126,20 @@ async function execute(service: TaskfeedService, name: Name, text: string): Prom
   await service.requireCommandOwner()
   if (name === "taskfeed-refresh") {
     const snapshot = await service.refreshNow()
-    if (!snapshot.scheduler.enabled || snapshot.scheduler.paused) return "Taskfeed refreshed local state. Discovery is disabled or paused."
+    if (!snapshot.scheduler.enabled) return "Taskfeed refreshed local state. Scheduling is disabled by scheduler.enabled in .taskfeed.yaml."
+    if (snapshot.scheduler.paused) return "Taskfeed refreshed local state. Scheduling is paused."
     if (!snapshot.scheduler.ready || snapshot.scheduler.lastError || snapshot.scheduler.lastPollAt === null) {
       return `Taskfeed refresh failed. ${snapshot.scheduler.lastError ?? snapshot.config.error ?? "Scheduler is not ready"}`
     }
     return `Taskfeed refreshed. ${projectStatus(snapshot)}`
   }
-  const enabled = name === "taskfeed-on"
-  const paused = name === "taskfeed-pause"
-  const automation = enabled || name === "taskfeed-off"
-  const snapshot = automation ? await service.setEnabled(enabled) : await service.setPaused(paused)
-  const applied = automation ? snapshot.scheduler.enabled === enabled : snapshot.scheduler.paused === paused
-  return `Taskfeed ${applied ? "updated" : "could not confirm the requested setting"}. ${projectStatus(snapshot)}`
+  const paused = name === "taskfeed-pause" || name === "taskfeed-off"
+  const snapshot = await service.setPaused(paused)
+  const applied = snapshot.scheduler.paused === paused
+  const disabled = !snapshot.scheduler.enabled && !paused
+    ? " Scheduling stays disabled because scheduler.enabled is false in .taskfeed.yaml."
+    : ""
+  return `Taskfeed ${applied ? "updated" : "could not confirm the requested setting"}.${disabled} ${projectStatus(snapshot)}`
 }
 
 export async function registerServerCommands(ctx: OpenCodePluginContext, service: TaskfeedService): Promise<void> {

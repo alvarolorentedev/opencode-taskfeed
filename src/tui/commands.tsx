@@ -25,14 +25,14 @@ export function createTaskfeedCommandHandler(
           context.ui.router.navigate({ type: "plugin", name: TUI_DASHBOARD_PAGE })
           return
         }
-        if (command === "on" || command === "off") {
-          await rpc().setAutomation({ enabled: command === "on" }, { location: { directory: location().directory } })
-          toast(`Taskfeed automation ${command === "on" ? "enabled" : "disabled"}`, "success")
-          return
-        }
-        if (command === "pause" || command === "resume") {
-          await rpc().setPaused({ paused: command === "pause" }, { location: { directory: location().directory } })
-          toast(`Taskfeed scheduling ${command === "pause" ? "paused" : "resumed"}`, "success")
+        if (command === "on" || command === "off" || command === "pause" || command === "resume") {
+          const paused = command === "off" || command === "pause"
+          const snapshot = await rpc().setPaused({ paused }, { location: { directory: location().directory } })
+          if (!snapshot.scheduler.enabled) {
+            toast("Scheduling is disabled by scheduler.enabled in .taskfeed.yaml", "warning")
+          } else {
+            toast(`Taskfeed scheduling ${paused ? "paused" : "resumed"}`, "success")
+          }
           return
         }
         if (command === "refresh") {

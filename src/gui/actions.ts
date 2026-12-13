@@ -75,13 +75,6 @@ export class TaskfeedDesktopActions {
     }
   }
 
-  automation(snapshot: TaskfeedSnapshot): Promise<void> {
-    const enabled = !snapshot.scheduler.enabled
-    return this.apply(enabled ? "Enable automation" : "Disable automation", () =>
-      this.rpc().setAutomation({ enabled }, this.location()),
-    )
-  }
-
   pause(snapshot: TaskfeedSnapshot): Promise<void> {
     const paused = !snapshot.scheduler.paused
     return this.apply(paused ? "Pause scheduling" : "Resume scheduling", () =>

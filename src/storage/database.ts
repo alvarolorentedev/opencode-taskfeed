@@ -7,7 +7,8 @@ import { z } from "zod"
 import { JobRecord, type Job } from "../core/job.js"
 import type { SchedulerStore } from "../core/scheduler.js"
 
-const Settings = z.object({ enabled: z.boolean().optional(), paused: z.boolean().default(false), cutover: z.number().optional() })
+// Config owns scheduler.enabled; only runtime pause/resume and cutover are persisted here.
+const Settings = z.object({ paused: z.boolean().default(false), cutover: z.number().optional() })
 export const WorkerCall = z.object({
   id: z.string().uuid(), project: z.string(), owner: z.string().uuid(), directory: z.string(),
   expires: z.number(), method: z.enum(["capabilities", "listWorkflows", "listRuns", "getRun", "getRunStep", "startRun", "cancelRun"]),
