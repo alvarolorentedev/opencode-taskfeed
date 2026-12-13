@@ -12,7 +12,6 @@ on:
       - "tsconfig.json"
       - "vite.gui.config.ts"
       - "LICENSE"
-      - ".github/workflows/release.yml"
       - "!**/*.md"
   workflow_dispatch:
     inputs:
@@ -155,7 +154,7 @@ jobs:
         run: |
           set -euo pipefail
           TAG="v$VERSION"
-          INTEGRITY="$(npm view "$PACKAGE@$VERSION" dist.integrity --json | jq -r '.')"
+          INTEGRITY="$(npm view "$PACKAGE@$VERSION" dist.integrity)"
           test -n "$INTEGRITY" && test "$INTEGRITY" != "null"
           test "$INTEGRITY" = "$PACKED_INTEGRITY" || {
             echo "Registry integrity for $VERSION does not match the packed candidate."; exit 1; }
