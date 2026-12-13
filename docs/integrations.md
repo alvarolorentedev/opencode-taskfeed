@@ -42,7 +42,7 @@ GET /repos/{owner}/{repo}/issues/comments?since={overlapping-UTC-timestamp}&per_
 
 Continue pages while each page contains 100 comments. Select PR conversation comments containing `<!-- taskfeed:review:v1:` and deduplicate them by the complete marker. Keep an overlapping `since` timestamp between scans and rely on marker deduplication to cover timestamp boundaries and repeated results. Open the PR linked by the comment and post the command it describes. The notification lists only commands that apply to the current outcome and includes the ordinary commit link for traceability; no SHA is needed in a command.
 
-The Taskfeed adapter uses GitHub's repository-wide issue-comment endpoint for its own incremental discovery and the integration tests exercise the endpoint and marker convention with a mocked GitHub transport. The actual Engineering Supervisor Dot has not been run against this procedure in this implementation environment, so Dot-level discovery remains unverified. No extra label or passive metadata is added; the PR comment is the discovery record.
+The Taskfeed adapter uses GitHub's repository-wide issue-comment endpoint for its own incremental discovery and the integration tests exercise the endpoint and marker convention with a mocked Octokit fetch boundary. The actual Engineering Supervisor Dot has not been run against this procedure in this implementation environment, so Dot-level discovery remains unverified. No extra label or passive metadata is added; the PR comment is the discovery record.
 
 ## Execution providers
 
