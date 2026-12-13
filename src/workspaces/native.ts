@@ -627,7 +627,7 @@ export class NativeWorkspaceProvider implements WorkspaceProvider {
 }
 
 function assertSafeRef(value: string, label: string): string {
-  if (!SAFE_REF.test(value) || value.startsWith("/") || value.endsWith("/") || value.includes("..")) {
+  if (!SAFE_REF.test(value) || value.startsWith("-") || value.startsWith("/") || value.endsWith("/") || value.includes("..")) {
     throw new WorkspacePreparationError("base_branch_missing", `Invalid ${label}: ${value}`, false)
   }
   return value

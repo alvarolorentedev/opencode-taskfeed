@@ -366,8 +366,19 @@ describe("native worktree isolation", () => {
     expect(await git(workspace.directory, "rev-parse", "HEAD")).toBe(develop)
   })
 
-  it("refuses a missing configured remote and a missing base branch without creating anything", async () => {
-    const missingRemote = await fixture({ providerRemote: "missing" })
+  it.each(["--upload-pack=evil", "-h", "main..HEAD", "refs/heads/main; touch pwned", "main/"])(
+    "rejects a hostile configured base branch %s before touching Git",
+    async (baseBranch) => {
+      const { prepare, plans } = await fixture()
+      const error = await rejection(prepare({
+        jobID: "job-hostile-ref", issueNumber: 31, title: "Hostile ref", baseBranch,
+      }))
+      expect(error.code).toBe("base_branch_missing")
+      expect(plans).toHaveLength(0)
+    },
+  )
+
+  it("refuses a missing configured remote and a missing base branch without creating anything", async () => {    const missingRemote = await fixture({ providerRemote: "missing" })
     const remoteError = await rejection(missingRemote.prepare({
       jobID: "job-missing-remote", issueNumber: 14, title: "Missing remote",
     }))
