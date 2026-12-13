@@ -26,10 +26,17 @@ describe("execa command runner", () => {
     expect(isTransientCommandFailure(new CommandFailure(result))).toBe(false)
   })
 
-  it("flags bounded output instead of buffering it all", async () => {
+  it("fails closed when bounded output is truncated instead of reporting success", async () => {
     const result = await node("process.stdout.write('x'.repeat(9 * 1024 * 1024))")
     expect(result.truncated).toBe(true)
+    expect(result.exitCode).not.toBe(0)
     expect(result.stdout.length).toBeLessThanOrEqual(8 * 1024 * 1024)
+    expect(result.stderr).toContain("output exceeded")
+
+    const failure = new CommandFailure(result)
+    expect(failure.message).toContain(`exited with ${result.exitCode}`)
+    expect(failure.message).toContain("output exceeded")
+    expect(isTransientCommandFailure(failure)).toBe(false)
   })
 
   it("classifies only the process output, not a branch name that looks transient", () => {
@@ -52,6 +59,17 @@ describe("execa command runner", () => {
     })
     expect(failure.message).not.toContain(token)
     expect(failure.message).toContain("[redacted-github-token]")
+  })
+
+  it("redacts a credential straddling the diagnostic length limit before shortening it", () => {
+    const token = `ghp_${"b".repeat(36)}`
+    // The token starts 10 characters before the cutoff, so shortening first would hide it from the redactor.
+    const failure = new CommandFailure({
+      command: "git", args: ["fetch", "origin"], exitCode: 128, stdout: "",
+      stderr: `${":".repeat(990)}${token}`,
+    })
+    expect(failure.message).not.toContain("ghp_")
+    expect(failure.message).toContain("[redacted-")
   })
 })
 

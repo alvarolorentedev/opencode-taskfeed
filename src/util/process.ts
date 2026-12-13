@@ -26,7 +26,8 @@ const MAX_OUTPUT_BYTES = 8 * 1024 * 1024
 export class CommandFailure extends Error {
   constructor(readonly result: CommandResult) {
     const invocation = [result.command, ...result.args].map((part) => redact(part)).join(" ")
-    const output = redact((result.stderr || result.stdout).trim().slice(0, 1_000))
+    // Redact first: a credential cut in half by the length limit would no longer match any pattern.
+    const output = redact((result.stderr || result.stdout).trim()).slice(0, 1_000)
     super(`${invocation} exited with ${result.exitCode}${output ? `: ${output}` : ""}`)
     this.name = "CommandFailure"
   }
@@ -57,13 +58,19 @@ export class ExecaCommandRunner implements CommandRunner {
       reject: false,
       stripFinalNewline: false,
     })
+    const truncated = result.isMaxBuffer === true
     return {
       command,
       args: [...args],
-      exitCode: result.timedOut ? 124 : result.exitCode ?? (result.isMaxBuffer ? 0 : 1),
+      // A capped process is killed without a real exit status; never let that read as success.
+      exitCode: result.timedOut ? 124 : result.exitCode ?? 1,
       stdout: result.stdout,
-      stderr: result.timedOut ? `command timed out after ${timeoutMs}ms\n${result.stderr}` : result.stderr,
-      ...(result.isMaxBuffer ? { truncated: true } : {}),
+      stderr: result.timedOut
+        ? `command timed out after ${timeoutMs}ms\n${result.stderr}`
+        : truncated
+          ? `command output exceeded ${MAX_OUTPUT_BYTES} bytes and was terminated\n${result.stderr}`
+          : result.stderr,
+      ...(truncated ? { truncated: true } : {}),
     }
   }
 }

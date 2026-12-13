@@ -415,6 +415,7 @@ export class NativeWorkspaceProvider implements WorkspaceProvider {
       timeoutMs: 10_000,
     })
     const branch = result.stdout.trim()
+    if (result.truncated) throw new CommandFailure(result)
     if (result.exitCode === 0 && branch && branch !== "HEAD") return assertSafeRef(branch, "local checkout branch")
     throw new WorkspacePreparationError(
       "default_branch_unresolved",
@@ -526,6 +527,7 @@ export class NativeWorkspaceProvider implements WorkspaceProvider {
       cwd: this.options.canonicalDirectory,
       timeoutMs: 10_000,
     })
+    if (result.truncated) throw new CommandFailure(result)
     if (result.exitCode !== 0) {
       throw new WorkspacePreparationError(
         "base_mismatch",
@@ -540,6 +542,7 @@ export class NativeWorkspaceProvider implements WorkspaceProvider {
       cwd,
       timeoutMs: 10_000,
     })
+    if (result.truncated) throw new CommandFailure(result)
     if (result.exitCode === 0) return
     if (result.exitCode === 1) {
       throw new WorkspacePreparationError(
@@ -553,6 +556,7 @@ export class NativeWorkspaceProvider implements WorkspaceProvider {
 
   private async revParse(cwd: string, ref: string, optional = false): Promise<string> {
     const result = await this.options.runner.run("git", ["rev-parse", "--verify", ref], { cwd, timeoutMs: 10_000 })
+    if (result.truncated) throw new CommandFailure(result)
     if (result.exitCode === 0) return result.stdout.trim()
     if (optional) return ""
     throw new CommandFailure(result)
@@ -575,6 +579,7 @@ export class NativeWorkspaceProvider implements WorkspaceProvider {
       cwd: this.options.canonicalDirectory,
       timeoutMs: 10_000,
     })
+    if (result.truncated) throw new CommandFailure(result)
     return result.exitCode === 0
   }
 
