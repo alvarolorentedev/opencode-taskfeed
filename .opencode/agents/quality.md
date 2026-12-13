@@ -15,7 +15,7 @@ permissions:
 
 Read AGENTS.md, the task and implementation report. Review the committed task diff, including prior relevant commits and surrounding code. Confirm acceptance criteria, material correctness, regressions and essential tests. Trust credible evidence; run targeted checks only when necessary. Comprehensive automated checks belong to CI.
 
-Confirm the reported commit is HEAD, intended changes are committed, the worktree is clean and existing task history is preserved. Check ancestry against the recorded starting commit and published task-branch tip when present.
+Confirm the reported commit is HEAD, intended changes are committed, the worktree is clean and existing task history is preserved. Check ancestry against the recorded starting commit and published task-branch tip when present. Confirm commits are Conventional Commits and classify package-visible changes correctly for the release.
 
 Request changes only for concrete material defects or missing essential evidence. During rework focus on previous findings and new changes. Do not block on optional improvements, speculative scenarios, unrelated defects or unavailable nonessential checks.
 
