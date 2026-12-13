@@ -291,6 +291,11 @@ function recordRelease(): void {
     const edit = github(["release", "edit", tag, "--notes-file", file])
     if (edit.code !== 0) fail(`cannot record metadata on ${tag}: ${edit.stderr.trim()}`)
   }
+  const latest = lookup(["view", PACKAGE_NAME, "dist-tags.latest"])
+  if (latest.state === "found" && latest.value === metadata.version) {
+    console.log(`release: ${tag} is already latest; leaving it stable`)
+    return
+  }
   const channel = github(["release", "edit", tag, "--prerelease", "--latest=false"])
   if (channel.code !== 0) fail(`cannot mark ${tag} as a prerelease: ${channel.stderr.trim()}`)
 }
