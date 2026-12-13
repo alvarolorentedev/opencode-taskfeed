@@ -1,14 +1,16 @@
 import type { OpenCodeClient } from "@opencode/client/promise"
-import type { ProjectCatalogEntry, ProjectOverview, ProjectRef } from "../project-contract.js"
-import { dashboardModel, type TaskfeedDashboardModel } from "../ui/view-model.js"
-import { loadGlobalCapacity, loadProjectOverview, loadProjectOverviewAt } from "./overview.js"
+import type { ProjectCatalogEntry, ProjectOverview } from "../project-contract.js"
+import { dashboardModel, projectKey, type TaskfeedDashboardModel } from "../ui/view-model.js"
+import { loadGlobalCapacity, loadProjectOverviewAt } from "./overview.js"
 import { waitForTaskfeed } from "./activation.js"
 import {
   anchorForCurrentLocation,
   discoverTaskfeedProjects,
   hasProjectRegistry,
   mapLimit,
+  matchesProjectLocation,
   nativeProjectCapabilities,
+  sameProject,
   taskfeedRpc,
   type ProjectListEntry,
 } from "./projects.js"
@@ -16,16 +18,11 @@ import { createProjectLive, type ProjectLive } from "./project-live.js"
 import { withRequestTimeout } from "./request.js"
 
 const REFRESH_CONCURRENCY = 4
-const CHANGE_BATCH_MS = 250
 
 export interface DashboardState {
   readonly model: TaskfeedDashboardModel
   readonly loading: boolean
   readonly error: string | null
-}
-
-function projectKey(project: ProjectRef): string {
-  return `${project.id}\u0000${project.canonical}`
 }
 
 function locationIssue(error: unknown): string {
@@ -55,7 +52,11 @@ function entryForOverview(overview: ProjectOverview): ProjectCatalogEntry {
   }
 }
 
-/** Shared dashboard data owner for TUI and native Desktop views; reduced hosts poll on a bounded timer. */
+/**
+ * Shared dashboard data owner for TUI and native Desktop views. One live lifecycle coalesces change events
+ * and bounds reduced-host polling; a full refresh rescans the registry, while a project change only re-reads
+ * that project and shared capacity.
+ */
 export class TaskfeedDashboardController {
   private readonly client: OpenCodeClient
   private readonly anchorDirectory: () => string
@@ -69,13 +70,10 @@ export class TaskfeedDashboardController {
   private capacityError: string | null = null
   private catalogError: string | null = null
   private generation = 0
-  private fullController?: AbortController
-  private batchController?: AbortController
-  private readonly projectControllers = new Map<string, AbortController>()
+  private full?: AbortController
+  private batch?: AbortController
   private readonly dirty = new Set<string>()
-  private dirtyTimer?: ReturnType<typeof setTimeout>
-  private refreshTimer?: ReturnType<typeof setTimeout>
-  private unsubscribe?: () => void
+  private needsFullRefresh = false
   private live?: ProjectLive
   private scope: "all" | "current" = "all"
   private disposed = false
@@ -96,53 +94,28 @@ export class TaskfeedDashboardController {
   }
 
   start(): void {
-    if (this.disposed || this.unsubscribe) return
-    let eventsAvailable = false
-    try {
-      const dispose = this.rpc.events.on("changed", (event) => {
-        const directory = event.location.directory
-        const entry = hasProjectRegistry(this.client)
-          ? this.entries.find((item) => item.project.canonical === directory)
-          : undefined
-        if (!entry || entry.archived) {
-          // Worktree events carry the worktree directory, and reduced hosts have no registry;
-          // refresh the aggregate instead of dropping the change.
-          this.scheduleRefresh()
-          return
-        }
-        this.dirty.add(projectKey(entry.project))
-        if (this.dirtyTimer) clearTimeout(this.dirtyTimer)
-        this.dirtyTimer = setTimeout(() => void this.flushDirty(), CHANGE_BATCH_MS)
-      })
-      this.unsubscribe = typeof dispose === "function" ? dispose : () => {}
-      eventsAvailable = true
-    } catch {
-      // Reduced hosts may not expose change events; bounded polling below keeps the view fresh.
-      this.unsubscribe = () => {}
-    }
-    try {
-      // Full hosts refresh from Taskfeed change events. Reduced hosts may accept a
-      // subscription that never emits, so bound the fallback to a polling timer.
-      this.live = hasProjectRegistry(this.client) && eventsAvailable
-        ? undefined
-        : createProjectLive({ reduced: true, refresh: () => void this.refresh() })
-    } catch {
-      // A host without timers still has the explicit refresh action.
-      this.live = undefined
-    }
+    if (this.disposed || this.live) return
+    this.live = createProjectLive({
+      reduced: !hasProjectRegistry(this.client),
+      refresh: () => void this.reload(),
+      subscribeChanged: (onChange) => this.rpc.events.on("changed", (event) => {
+        const entry = this.entries.find((item) => item.project.canonical === event.location.directory)
+        if (hasProjectRegistry(this.client) && entry && !entry.archived) this.dirty.add(projectKey(entry.project))
+        // Worktree events carry the worktree directory, and reduced hosts have no registry;
+        // refresh the aggregate instead of dropping the change.
+        else this.needsFullRefresh = true
+        onChange()
+      }),
+    })
     void this.refresh()
   }
 
   async refresh(): Promise<void> {
     if (this.disposed) return
-    this.generation++
-    const generation = this.generation
+    const generation = ++this.generation
     this.abortRequests()
-    if (this.dirtyTimer) clearTimeout(this.dirtyTimer)
-    this.dirtyTimer = undefined
-    if (this.refreshTimer) clearTimeout(this.refreshTimer)
-    this.refreshTimer = undefined
     this.dirty.clear()
+    this.needsFullRefresh = false
     this.loading = true
     this.catalogError = null
     this.capacity = null
@@ -150,7 +123,7 @@ export class TaskfeedDashboardController {
     this.scope = hasProjectRegistry(this.client) ? "all" : "current"
     this.publish()
     const controller = new AbortController()
-    this.fullController = controller
+    this.full = controller
     try {
       const anchorDirectory = this.anchorDirectory()
       const native = hasProjectRegistry(this.client)
@@ -199,31 +172,11 @@ export class TaskfeedDashboardController {
       for (const [key, overview] of preloaded) this.overviews.set(key, overview)
       this.publish()
 
-      const batchController = new AbortController()
-      this.batchController = batchController
-      const capacityPromise = loadGlobalCapacity({
-        rpc: this.rpc,
-        anchorDirectory: directory,
-        signal: batchController.signal,
-      })
-      const results = discovered
-        ? await mapLimit(entries, REFRESH_CONCURRENCY, async (entry) => {
-          if (!this.shouldRead(entry)) return undefined
-          return await this.readProject(entry, controller.signal)
-        })
+      const read = discovered
+        ? entries.filter((entry) => this.shouldRead(entry))
         : []
-      const capacity = await capacityPromise.catch((error) => {
-        this.capacityError = locationIssue(error)
-        return null
-      })
+      await this.collect(read, directory, controller.signal, generation)
       if (this.disposed || generation !== this.generation) return
-      if (this.batchController === batchController) this.batchController = undefined
-      this.capacity = capacity
-      for (const result of results) {
-        if (!result) continue
-        if (result.overview) this.overviews.set(projectKey(result.entry.project), result.overview)
-        else if (result.error) this.errors.set(projectKey(result.entry.project), result.error)
-      }
       this.loading = false
       this.publish()
     } catch (error) {
@@ -232,7 +185,7 @@ export class TaskfeedDashboardController {
       this.loading = false
       this.publish()
     } finally {
-      if (this.fullController === controller) this.fullController = undefined
+      if (this.full === controller) this.full = undefined
     }
   }
 
@@ -240,13 +193,69 @@ export class TaskfeedDashboardController {
     if (this.disposed) return
     this.disposed = true
     this.generation++
-    if (this.dirtyTimer) clearTimeout(this.dirtyTimer)
-    if (this.refreshTimer) clearTimeout(this.refreshTimer)
     this.live?.dispose()
     this.live = undefined
-    this.unsubscribe?.()
     this.abortRequests()
     this.dirty.clear()
+  }
+
+  /** Re-read only the projects reported by coalesced change events, or rescan when one is not registered. */
+  private async reload(): Promise<void> {
+    if (this.disposed) return
+    if (this.needsFullRefresh || this.dirty.size === 0) {
+      await this.refresh()
+      return
+    }
+    const generation = this.generation
+    this.batch?.abort()
+    const controller = new AbortController()
+    this.batch = controller
+    const entries = [...this.dirty]
+      .map((key) => this.entries.find((entry) => projectKey(entry.project) === key))
+      .filter((entry): entry is ProjectCatalogEntry => entry !== undefined && this.shouldRead(entry))
+    this.dirty.clear()
+    this.needsFullRefresh = false
+    try {
+      await this.collect(entries, this.anchorDirectory(), controller.signal, generation)
+      if (this.disposed || generation !== this.generation || controller.signal.aborted) return
+      this.publish()
+    } finally {
+      if (this.batch === controller) this.batch = undefined
+    }
+  }
+
+  /** Read shared capacity and every selected project, keeping one project's failure isolated. */
+  private async collect(
+    entries: readonly ProjectCatalogEntry[],
+    anchorDirectory: string,
+    signal: AbortSignal,
+    generation: number,
+  ): Promise<void> {
+    const capacity = loadGlobalCapacity({ rpc: this.rpc, anchorDirectory, signal }).then(
+      (value) => ({ value, error: null as string | null }),
+      (error) => ({ value: null, error: locationIssue(error) }),
+    )
+    const results = await mapLimit(entries, REFRESH_CONCURRENCY, async (entry) => {
+      const result = await this.readProject(entry, signal)
+      // A newer refresh or project reload owns the cache once this request is cancelled.
+      if (signal.aborted) return undefined
+      return result
+    })
+    const shared = await capacity
+    if (this.disposed || generation !== this.generation || signal.aborted) return
+    this.capacity = shared.value
+    this.capacityError = shared.error
+    for (const result of results) {
+      if (!result) continue
+      const key = projectKey(result.entry.project)
+      if (result.overview) {
+        this.overviews.set(key, result.overview)
+        this.errors.delete(key)
+      } else if (result.error) {
+        this.overviews.delete(key)
+        this.errors.set(key, result.error)
+      }
+    }
   }
 
   private shouldRead(entry: ProjectCatalogEntry): boolean {
@@ -270,11 +279,7 @@ export class TaskfeedDashboardController {
             { signal: requestSignal },
           ),
         )
-        if (
-          location.directory !== entry.project.canonical ||
-          location.project.id !== entry.project.id ||
-          location.project.canonical !== entry.project.canonical
-        ) {
+        if (!matchesProjectLocation(location, entry.project)) {
           return { entry, error: "OpenCode returned a different project location" }
         }
       }
@@ -282,11 +287,8 @@ export class TaskfeedDashboardController {
         const active = await waitForTaskfeed(this.client, entry.project.canonical, signal)
         if (!active) return { entry, error: "Taskfeed did not become active in this project" }
       }
-      const overview = await loadProjectOverview({ rpc: this.rpc, project: entry.project, signal })
-      if (
-        overview.project.id !== entry.project.id ||
-        overview.project.canonical !== entry.project.canonical
-      ) {
+      const overview = await loadProjectOverviewAt({ rpc: this.rpc, directory: entry.project.canonical, signal })
+      if (!sameProject(overview.project, entry.project)) {
         return { entry, error: "Taskfeed returned a different project overview" }
       }
       return { entry, overview }
@@ -296,71 +298,11 @@ export class TaskfeedDashboardController {
     }
   }
 
-  private scheduleRefresh(): void {
-    if (this.disposed) return
-    if (this.refreshTimer) clearTimeout(this.refreshTimer)
-    this.refreshTimer = setTimeout(() => {
-      this.refreshTimer = undefined
-      void this.refresh()
-    }, CHANGE_BATCH_MS)
-  }
-
-  private async flushDirty(): Promise<void> {
-    this.dirtyTimer = undefined
-    if (this.disposed || this.dirty.size === 0) return
-    const keys = [...this.dirty]
-    this.dirty.clear()
-    const generation = this.generation
-    const controller = new AbortController()
-    this.batchController?.abort()
-    this.batchController = controller
-    const anchorDirectory = this.anchorDirectory()
-    const entries = keys
-      .map((key) => this.entries.find((entry) => projectKey(entry.project) === key))
-      .filter((entry): entry is ProjectCatalogEntry => entry !== undefined && this.shouldRead(entry))
-    const capacityPromise = loadGlobalCapacity({
-      rpc: this.rpc,
-      anchorDirectory,
-      signal: controller.signal,
-    }).then(
-      (capacity) => ({ capacity, error: null as string | null }),
-      (error) => ({ capacity: null, error: locationIssue(error) }),
-    )
-    await mapLimit(entries, REFRESH_CONCURRENCY, async (entry) => {
-      const key = projectKey(entry.project)
-      this.projectControllers.get(key)?.abort()
-      const requestController = new AbortController()
-      this.projectControllers.set(key, requestController)
-      try {
-        const result = await this.readProject(entry, requestController.signal)
-        if (this.disposed || generation !== this.generation || requestController.signal.aborted) return
-        if (result.overview) {
-          this.overviews.set(key, result.overview)
-          this.errors.delete(key)
-        } else if (result.error) {
-          this.overviews.delete(key)
-          this.errors.set(key, result.error)
-        }
-      } finally {
-        if (this.projectControllers.get(key) === requestController) this.projectControllers.delete(key)
-      }
-    })
-    const capacityResult = await capacityPromise
-    if (this.disposed || generation !== this.generation) return
-    if (this.batchController !== controller) return
-    if (this.batchController === controller) this.batchController = undefined
-    this.capacity = capacityResult.capacity
-    this.capacityError = capacityResult.error
-    this.publish()
-  }
-
   private abortRequests(): void {
-    this.fullController?.abort()
-    this.fullController = undefined
-    this.batchController?.abort()
-    this.batchController = undefined
-    for (const controller of this.projectControllers.values()) controller.abort()
-    this.projectControllers.clear()
+    this.full?.abort()
+    this.full = undefined
+    this.batch?.abort()
+    this.batch = undefined
   }
 
   private publish(): void {

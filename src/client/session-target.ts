@@ -1,6 +1,7 @@
 import type { OpenCodeClient } from "@opencode/client/promise"
 import { z } from "zod"
 import { ProjectRefSchema, type ProjectRef } from "../project-contract.js"
+import { matchesProjectLocation } from "./projects.js"
 import { withRequestTimeout } from "./request.js"
 
 const Directory = z
@@ -39,11 +40,7 @@ export async function resolveSessionTarget(input: {
     const location = await withRequestTimeout(input.signal, 12_000, (signal) =>
       input.client.location.get({ location: { directory: directory.data } }, { signal }),
     )
-    if (
-      location.directory !== directory.data ||
-      location.project.id !== project.data.id ||
-      location.project.canonical !== project.data.canonical
-    ) {
+    if (!matchesProjectLocation(location, project.data, directory.data)) {
       return { ok: false, reason: "location_mismatch" }
     }
     const session = await withRequestTimeout(input.signal, 12_000, (signal) =>

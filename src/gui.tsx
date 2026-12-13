@@ -3,7 +3,7 @@ import type { MenuItem as MenuItemDefinition } from "@opencode/plugin/gui"
 import type { OpenCodeClient } from "@opencode/client/promise"
 import { Show, createEffect, createSignal, onCleanup } from "solid-js"
 import { TaskfeedActivationController } from "./client/activation.js"
-import { hasNativeProjectDiscovery, nativeProjectCapabilities } from "./client/projects.js"
+import { hasNativeProjectDiscovery, matchesProjectLocation, nativeProjectCapabilities } from "./client/projects.js"
 import { withRequestTimeout } from "./client/request.js"
 import { ProjectRefSchema, type ProjectRef } from "./project-contract.js"
 import { TaskfeedDashboardSurface, GUI_CSS } from "./gui/dashboard.js"
@@ -134,11 +134,9 @@ export default Plugin.define({
             const anchor = await withRequestTimeout(controller.signal, 12_000, (signal) =>
               server.client.location.get({ location: { directory: project.canonical } }, { signal }),
             )
-            if (
-              anchor.directory !== project.canonical ||
-              anchor.project.id !== project.id ||
-              anchor.project.canonical !== project.canonical
-            ) throw new Error("OpenCode canonical startup location changed identity")
+            if (!matchesProjectLocation(anchor, project)) {
+              throw new Error("OpenCode canonical startup location changed identity")
+            }
             if (ctx.servers.get(id)?.client === server.client) startActivation(id, server.client, anchor.directory)
           })
           .catch(() => {

@@ -67,11 +67,12 @@ function overview(id: string, canonical: string): ProjectOverview {
   }
 }
 
-function setup(input: { failLocation?: string; extraProject?: { id: string; name: string; canonical: string; time: object } } = {}) {
+function setup(input: { failLocation?: string; extraProject?: { id: string; name: string; canonical: string; time: { created: number; updated: number; active: number }; sandboxes: string[] } } = {}) {
   let changed: ((event: { location: { directory: string } }) => void) | undefined
+  const time = { created: 1, updated: 1, active: 1 }
   const projects = [
-    { id: "a", name: "Project A", canonical: "/repo/a", time: {} },
-    { id: "b", name: "Project B", canonical: "/repo/b", time: {} },
+    { id: "a", name: "Project A", canonical: "/repo/a", time, sandboxes: [] },
+    { id: "b", name: "Project B", canonical: "/repo/b", time, sandboxes: [] },
     ...(input.extraProject ? [input.extraProject] : []),
   ]
   const getOverview = vi.fn(async (_input: unknown, options: { location: { directory: string } }) => {
@@ -143,7 +144,7 @@ describe("Taskfeed dashboard data controller", () => {
   })
 
   it("aggregates three projects without merging identical job identities", async () => {
-    const test = setup({ extraProject: { id: "c", name: "Project C", canonical: "/repo/c", time: {} } })
+    const test = setup({ extraProject: { id: "c", name: "Project C", canonical: "/repo/c", time: { created: 1, updated: 1, active: 1 }, sandboxes: [] } })
     await test.controller.refresh()
     const model = test.states.at(-1)?.model
     expect(test.getOverview).toHaveBeenCalledTimes(3)
@@ -366,6 +367,68 @@ describe("Taskfeed dashboard data controller", () => {
     expect(latest).toMatchObject({ model: { queued: null, running: null, capacity: { limit: 2 } }, loading: false })
     expect(test.getOverview).toHaveBeenCalledOnce()
     expect(test.getGlobalCapacity).toHaveBeenCalledOnce()
+    test.controller.dispose()
+  })
+
+  it("coalesces an event storm into one incremental project read", async () => {
+    const test = setup()
+    test.controller.start()
+    await vi.waitFor(() => expect(test.states.at(-1)?.loading).toBe(false))
+
+    for (let index = 0; index < 20; index++) test.emit("/repo/a")
+    await vi.waitFor(() => expect(test.getOverview).toHaveBeenCalledTimes(3))
+    await new Promise((resolve) => setTimeout(resolve, 100))
+
+    expect(test.getOverview).toHaveBeenCalledTimes(3)
+    expect(test.getGlobalCapacity).toHaveBeenCalledTimes(2)
+    expect(test.client.project.list).toHaveBeenCalledOnce()
+    test.controller.dispose()
+  })
+
+  it("keeps a healthy project readable when one incremental read fails", async () => {
+    const test = setup()
+    test.controller.start()
+    await vi.waitFor(() => expect(test.states.at(-1)?.loading).toBe(false))
+
+    test.getOverview.mockImplementation(async (_input: unknown, options: { location: { directory: string } }) => {
+      if (options.location.directory === "/repo/a") throw new Error("project state unavailable")
+      return overview("b", "/repo/b")
+    })
+    test.emit("/repo/a")
+    await vi.waitFor(() =>
+      expect(test.states.at(-1)?.model.projects.find((item) => item.entry.project.id === "a")?.error)
+        .toBe("project state unavailable"))
+
+    const latest = test.states.at(-1)
+    expect(latest?.loading).toBe(false)
+    expect(latest?.model.capacity).toEqual({ limit: 2, used: 1, ambiguous: 0 })
+    expect(latest?.model.projects.find((item) => item.entry.project.id === "b")?.overview?.project.id).toBe("b")
+    expect(latest?.model.projects.find((item) => item.entry.project.id === "a")?.overview).toBeNull()
+    test.controller.dispose()
+  })
+
+  it("drops a superseded full refresh result", async () => {
+    const test = setup()
+    const list = vi.mocked(test.client.project.list)
+    let releaseFirst!: () => void
+    const firstGate = new Promise<void>((resolve) => { releaseFirst = resolve })
+    list.mockImplementationOnce(async () => {
+      await firstGate
+      return test.projects
+    })
+    list.mockImplementationOnce(async () => [test.projects[1]!])
+
+    const first = test.controller.refresh()
+    await vi.waitFor(() => expect(list).toHaveBeenCalledTimes(1))
+    const second = test.controller.refresh()
+    await second
+
+    releaseFirst()
+    await first
+
+    const latest = test.states.at(-1)
+    expect(latest?.model.projects.map((item) => item.entry.project.id)).toEqual(["b"])
+    expect(latest?.loading).toBe(false)
     test.controller.dispose()
   })
 })

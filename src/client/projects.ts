@@ -1,4 +1,4 @@
-import type { OpenCodeClient, Project, ProjectListOutput } from "@opencode/client/promise"
+import type { OpenCodeClient, Project } from "@opencode/client/promise"
 import type { RpcClient } from "@opencode/client/promise"
 import type { TaskfeedSnapshot } from "../ui/contracts.js"
 import { ProjectRefSchema, type ProjectCatalogEntry, type ProjectRef } from "../project-contract.js"
@@ -89,6 +89,23 @@ export async function resolveCurrentProject(input: {
   )
   const project = ProjectRefSchema.parse({ id: snapshot.project.id, canonical: snapshot.project.canonical })
   return { project, snapshot }
+}
+
+/** Two project references identify the same project only when both the server id and canonical path match. */
+export function sameProject(
+  left?: Pick<ProjectRef, "id" | "canonical">,
+  right?: Pick<ProjectRef, "id" | "canonical">,
+): boolean {
+  return Boolean(left && right && left.id === right.id && left.canonical === right.canonical)
+}
+
+/** True when a native location response still describes the expected project (and directory). */
+export function matchesProjectLocation(
+  location: { readonly directory: string; readonly project: Pick<ProjectRef, "id" | "canonical"> },
+  project: Pick<ProjectRef, "id" | "canonical">,
+  directory: string = project.canonical,
+): boolean {
+  return location.directory === directory && sameProject(location.project, project)
 }
 
 export async function mapLimit<T, R>(
@@ -216,5 +233,3 @@ export async function anchorForCurrentLocation(
 export function taskfeedRpc(client: OpenCodeClient): TaskfeedRpcClient {
   return client.rpc(TaskfeedRpc)
 }
-
-export type NativeProjectList = ProjectListOutput

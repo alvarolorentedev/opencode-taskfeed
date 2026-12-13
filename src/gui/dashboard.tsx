@@ -108,7 +108,6 @@ export function TaskfeedDashboardSurface(props: {
   const [laneChosen, setLaneChosen] = createSignal(false)
   const [working, setWorking] = createSignal(false)
   const [navError, setNavError] = createSignal<string>()
-  const [refreshVersion, setRefreshVersion] = createSignal(0)
   const [dashboardRefresh, setDashboardRefresh] = createSignal(0)
   const [aggregateProject, setAggregateProject] = createSignal("all")
   const [aggregateLane, setAggregateLane] = createSignal<TaskfeedLaneID>("queued")
@@ -176,7 +175,6 @@ export function TaskfeedDashboardSurface(props: {
   const projectBoard = new ProjectBoardController({
     server: currentServer,
     anchorDirectory: () => props.anchorDirectory,
-    autoResolve: Boolean(props.autoResolveProject),
     showAll,
     onState: setProjectState,
     onSnapshot: applySnapshot,
@@ -219,7 +217,6 @@ export function TaskfeedDashboardSurface(props: {
       projectBoard.reset()
       return
     }
-    refreshVersion()
     const server = currentServer()
     if (!server?.connected) {
       projectBoard.disconnected()
@@ -227,7 +224,7 @@ export function TaskfeedDashboardSurface(props: {
     }
     const live = createProjectLive({
       reduced: !discoveryAvailable(),
-      refresh: () => setRefreshVersion((value) => value + 1),
+      refresh: () => void projectBoard.load(target),
       subscribeChanged: (onChange) =>
         server.client.rpc(TaskfeedRpc).events.on("changed", (event) => {
           if (target && event.location.directory !== target.canonical) return
@@ -380,7 +377,7 @@ export function TaskfeedDashboardSurface(props: {
         <div class="tf-actions">
           <Show when={!showAll()}>
             <ctx.ui.Button size="small" variant="ghost" onClick={() => { setShowAll(true); setProject(undefined); projectBoard.reset(); setSelectedJobID(undefined); setSelectedLane("queued"); setNavError(undefined) }}>{discoveryAvailable() ? "All projects" : "Dashboard"}</ctx.ui.Button>
-            <ctx.ui.Button size="small" variant="ghost" disabled={!canRefresh()} onClick={() => setRefreshVersion((value) => value + 1)}>Refresh</ctx.ui.Button>
+            <ctx.ui.Button size="small" variant="ghost" disabled={!canRefresh()} onClick={() => void projectBoard.load(project())}>Refresh</ctx.ui.Button>
           </Show>
           <Show when={props.onClose}>
             <ctx.ui.Button size="small" variant="ghost" onClick={props.onClose}>Close</ctx.ui.Button>

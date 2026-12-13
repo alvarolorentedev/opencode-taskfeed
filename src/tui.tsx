@@ -14,8 +14,10 @@ import type {
 } from "./ui/contracts.js"
 import { PLUGIN_VERSION } from "./version.js"
 import { TaskfeedActivationController } from "./client/activation.js"
+import { ProjectBoardController, type ProjectBoardState } from "./client/project-board.js"
+import { createProjectLive, type ProjectLive } from "./client/project-live.js"
+import { hasNativeProjectDiscovery } from "./client/projects.js"
 import { resolveSessionTarget } from "./client/session-target.js"
-import { withRequestTimeout } from "./client/request.js"
 import { ProjectRefSchema, type ProjectRef } from "./project-contract.js"
 import { TaskfeedDashboardPage } from "./tui/dashboard.js"
 import { safeGitHubUrl } from "./ui/links.js"
@@ -61,23 +63,19 @@ function TaskfeedPage(props: { data?: Record<string, unknown> }) {
   const context = usePlugin()
   const currentLocation = () => context.location ?? context.data.location.default()
   const rpc = (): TaskfeedClient => context.client.rpc(TaskfeedRpc)
-  const [snapshot, setSnapshot] = createSignal<TaskfeedSnapshot | undefined>(undefined)
-  const [scopeDirectory, setScopeDirectory] = createSignal(currentLocation().directory)
+  const [boardState, setBoardState] = createSignal<ProjectBoardState>({ loading: false, stale: false })
+  const [pageError, setPageError] = createSignal<string>()
   const [selectedID, setSelectedID] = createSignal<string | undefined>(undefined)
   const [selectedLane, setSelectedLane] = createSignal<TaskfeedLaneID>("queued")
   const [detailsOpen, setDetailsOpen] = createSignal(false)
-  const [error, setError] = createSignal<string | undefined>(undefined)
-  const [loading, setLoading] = createSignal(true)
   const [busy, setBusy] = createSignal(false)
   const [modal, setModal] = createSignal(false)
   const [operation, setOperation] = createSignal<OperationState | undefined>(undefined)
-  let unsubscribe: (() => void) | undefined
-  let unsubscribeConnected: (() => void) | undefined
-  let timer: ReturnType<typeof setTimeout> | undefined
-  let requestController: AbortController | undefined
   let navigationController: AbortController | undefined
-  let requestGeneration = 0
   let laneChosen = false
+  const snapshot = () => boardState().snapshot
+  const loading = () => boardState().loading
+  const error = () => pageError() ?? boardState().error
 
   const jobs = createMemo(() => snapshot()?.jobs ?? [])
   const lanes = createMemo(() => groupJobsByLane(jobs()))
@@ -93,8 +91,7 @@ function TaskfeedPage(props: { data?: Record<string, unknown> }) {
   })
   const laneJobs = createMemo(() => lanes()[activeLane()])
   const applySnapshot = (next: TaskfeedSnapshot) => {
-    setSnapshot(next)
-    setError(undefined)
+    setPageError(undefined)
     const selection = resolveKanbanSelection(next.jobs, selectedID(), selectedLane(), laneChosen)
     setSelectedLane(selection.lane)
     if (selection.jobID !== selectedID()) setDetailsOpen(false)
@@ -112,45 +109,22 @@ function TaskfeedPage(props: { data?: Record<string, unknown> }) {
     return parsed.success ? parsed.data : undefined
   }
 
+  const board = new ProjectBoardController({
+    server: () => ({ connected: true, client: context.client }),
+    anchorDirectory: () => currentLocation().directory,
+    showAll: () => false,
+    onState: setBoardState,
+    onSnapshot: applySnapshot,
+  })
   const reload = async () => {
-    const generation = ++requestGeneration
-    requestController?.abort()
-    const controller = new AbortController()
-    requestController = controller
-    setLoading(true)
-    try {
-      const requestedValue = props.data?.project
-      const requested = requestedProject()
-      if (requestedValue !== undefined && !requested) throw new Error("Selected project reference is invalid")
-      let directory = currentLocation().directory
-      if (requested) {
-        const nativeLocation = await withRequestTimeout(controller.signal, 12_000, (signal) =>
-          context.client.location.get({ location: { directory: requested.canonical } }, { signal }),
-        )
-        if (
-          nativeLocation.directory !== requested.canonical ||
-          nativeLocation.project.id !== requested.id ||
-          nativeLocation.project.canonical !== requested.canonical
-        ) {
-          throw new Error("OpenCode project identity changed; refusing to open this Taskfeed project")
-        }
-        directory = nativeLocation.directory
-      }
-      const next = await withRequestTimeout(controller.signal, 12_000, (signal) =>
-        rpc().getSnapshot({}, { location: { directory }, signal }),
-      )
-      if (requested && (next.project.id !== requested.id || next.project.canonical !== requested.canonical)) {
-        throw new Error("Taskfeed returned a different project than the selected registry entry")
-      }
-      if (generation !== requestGeneration || controller.signal.aborted) return
-      setScopeDirectory(directory)
-      applySnapshot(next)
-    } catch (cause) {
-      if (generation !== requestGeneration || controller.signal.aborted) return
-      setError(cause instanceof Error ? cause.message : String(cause))
-    } finally {
-      if (generation === requestGeneration) setLoading(false)
+    const requestedValue = props.data?.project
+    const requested = requestedProject()
+    if (requestedValue !== undefined && !requested) {
+      setPageError("Selected project reference is invalid")
+      return
     }
+    setPageError(undefined)
+    await board.load(requested)
   }
 
   const toast = (message: string, variant: "info" | "success" | "warning" | "error" = "info") =>
@@ -159,7 +133,7 @@ function TaskfeedPage(props: { data?: Record<string, unknown> }) {
   /** Runs one operation at a time and keeps its persisted outcome on screen. */
   const action = async (
     label: string,
-    fn: () => Promise<TaskfeedSnapshot | TaskfeedOperation>,
+    fn: (directory: string) => Promise<TaskfeedSnapshot | TaskfeedOperation>,
     confirm?: { title: string; message: string },
   ) => {
     if (busy()) return
@@ -173,11 +147,16 @@ function TaskfeedPage(props: { data?: Record<string, unknown> }) {
           return
         }
       }
-      const result = await fn()
+      const scope = board.scope()
+      if (!scope?.actionable()) {
+        setOperation({ label, outcome: "refused", message: "The selected project changed; refresh and try again." })
+        return
+      }
+      const result = await fn(scope.project.canonical)
       const next = "snapshot" in result ? result.snapshot : result
       const outcome: ControlOutcome = "outcome" in result ? result.outcome : "succeeded"
       const message = "message" in result ? result.message : null
-      applySnapshot(next)
+      if (board.apply(next)) applySnapshot(next)
       setOperation({ label, outcome, message })
       if (outcome === "succeeded") toast(label, "success")
       else toast(`${label}: ${outcome}${message ? ` — ${message}` : ""}`, outcome === "pending" ? "warning" : "error")
@@ -226,8 +205,8 @@ function TaskfeedPage(props: { data?: Record<string, unknown> }) {
   const togglePaused = () => {
     const current = snapshot()
     if (!current) return
-    void action(current.scheduler.paused ? "Resume scheduling" : "Pause scheduling", () =>
-      rpc().setPaused({ paused: !current.scheduler.paused }, { location: { directory: scopeDirectory() } }),
+    void action(current.scheduler.paused ? "Resume scheduling" : "Pause scheduling", (directory) =>
+      rpc().setPaused({ paused: !current.scheduler.paused }, { location: { directory } }),
     )
   }
 
@@ -236,7 +215,7 @@ function TaskfeedPage(props: { data?: Record<string, unknown> }) {
     if (!job) return
     void action(
       "Cancel job",
-      () => rpc().cancel({ jobID: job.jobID }, { location: { directory: scopeDirectory() } }),
+      (directory) => rpc().cancel({ jobID: job.jobID }, { location: { directory } }),
       { title: "Cancel execution", message: `Cancel #${job.task.issueNumber}? The workspace is retained.` },
     )
   }
@@ -246,10 +225,10 @@ function TaskfeedPage(props: { data?: Record<string, unknown> }) {
     if (!job) return
     void action(
       "Retry job",
-      () =>
+      (directory) =>
         rpc().retry(
           { jobID: job.jobID },
-          { location: { directory: scopeDirectory() } },
+          { location: { directory } },
         ),
       {
         title: "Retry job",
@@ -275,8 +254,13 @@ function TaskfeedPage(props: { data?: Record<string, unknown> }) {
           setOperation(undefined)
           return
         }
-        const next = await rpc().deleteJob({ jobID: job.jobID }, { location: { directory: scopeDirectory() } })
-        applySnapshot(next)
+        const scope = board.scope()
+        if (!scope?.actionable()) {
+          setOperation({ label, outcome: "refused", message: "The selected project changed; refresh and try again." })
+          return
+        }
+        const next = await rpc().deleteJob({ jobID: job.jobID }, { location: { directory: scope.project.canonical } })
+        if (board.apply(next)) applySnapshot(next)
         setOperation({ label, outcome: "succeeded", message: `Job ${job.jobID} archived.` })
         toast("Taskfeed job archived", "success")
         await reload()
@@ -312,8 +296,8 @@ function TaskfeedPage(props: { data?: Record<string, unknown> }) {
         setOperation({ label: "Re-enqueue issue", outcome: "refused", message: "Enter a positive GitHub issue number" })
         return
       }
-      await action(`Re-enqueue #${issueNumber}`, () =>
-        rpc().reEnqueue({ issueNumber }, { location: { directory: scopeDirectory() } }),
+      await action(`Re-enqueue #${issueNumber}`, (directory) =>
+        rpc().reEnqueue({ issueNumber }, { location: { directory } }),
       )
     })()
   }
@@ -323,7 +307,7 @@ function TaskfeedPage(props: { data?: Record<string, unknown> }) {
     if (!job) return
     void action(
       "Clean up workspace",
-      () => rpc().cleanupWorkspace({ jobID: job.jobID }, { location: { directory: scopeDirectory() } }),
+      (directory) => rpc().cleanupWorkspace({ jobID: job.jobID }, { location: { directory } }),
       {
         title: "Remove worktree",
         message: `Remove the clean worktree for #${job.task.issueNumber}? The branch and commits are kept.`,
@@ -396,24 +380,27 @@ function TaskfeedPage(props: { data?: Record<string, unknown> }) {
     ],
   }))
 
+  let live: ProjectLive | undefined
   onMount(() => {
-    void reload()
-    unsubscribe = rpc().events.on("changed", (event) => {
-      if (event.location.directory !== scopeDirectory()) return
-      if (timer) clearTimeout(timer)
-      timer = setTimeout(() => void reload(), 250)
+    live = createProjectLive({
+      reduced: !hasNativeProjectDiscovery(context.client),
+      refresh: () => void reload(),
+      subscribeChanged: (onChange) =>
+        rpc().events.on("changed", (event) => {
+          const target = requestedProject()
+          if (target && event.location.directory !== target.canonical) return
+          onChange()
+        }),
+      subscribeConnected: (onChange) => context.data.on("server.connected", onChange),
     })
-    unsubscribeConnected = context.data.on("server.connected", () => void reload())
+    void reload()
   })
   onCleanup(() => {
-    unsubscribe?.()
-    unsubscribeConnected?.()
-    requestController?.abort()
+    live?.dispose()
+    board.dispose()
     const pendingNavigation = navigationController
     navigationController = undefined
     pendingNavigation?.abort()
-    requestGeneration++
-    if (timer) clearTimeout(timer)
   })
 
   const current = () => snapshot()

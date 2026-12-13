@@ -2,6 +2,7 @@
 import { createEffect, createMemo, createSignal, onCleanup, onMount, Show } from "solid-js"
 import { usePlugin } from "@opencode/plugin/tui"
 import { TaskfeedDashboardController, type DashboardState } from "../client/dashboard.js"
+import { readSyncedProjectList } from "../client/projects.js"
 import { resolveSessionTarget } from "../client/session-target.js"
 import { TUI_DASHBOARD_PAGE, TUI_COMMAND } from "../commands.js"
 import type { ProjectCatalogEntry, ProjectJob } from "../project-contract.js"
@@ -70,15 +71,7 @@ export function TaskfeedDashboardPage() {
   const controller = new TaskfeedDashboardController({
     client,
     anchorDirectory,
-    listProjects: async () => {
-      await context.data.project.sync().catch(() => {})
-      return context.data.project.list().map((item) => ({
-        id: item.id,
-        canonical: item.canonical,
-        name: item.name,
-        archived: item.time.archived !== undefined,
-      }))
-    },
+    listProjects: () => readSyncedProjectList(context.data.project),
     onState: setState,
   })
   let navigationController: AbortController | undefined
