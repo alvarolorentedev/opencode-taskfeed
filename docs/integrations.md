@@ -54,7 +54,7 @@ Octokit owns transport concerns: Link-based pagination, timeouts, cancellation a
 | Active, `/taskfeed rework` with native review context | 8 total: review-window PR read, comment page, batched query, live comment revalidation, GraphQL edit check, review and inline-comment reads |
 | Multi-project, two repositories | 3 per repository: identity once, one comment page, one batched query; no cross-repository request |
 
-The `0d11f32` baseline and the current client produce the same request sequences for these scenarios when this same test file runs against a `0d11f32` source tree; these are fixture counts, not live GitHub measurements. A comment scan follows one `Link` page per request, and a full 100-comment page advances only after its command is acknowledged. Taskfeed does not poll per job, rescan complete PR lists, or retry mutation requests inside the client.
+The `0d11f32` baseline and the current client produce the same request sequences for these scenarios; the baseline run differs only in the fixture's client construction (the old transport boundary). These are fixture counts, not live GitHub measurements. A comment scan follows one `Link` page per request, and a full 100-comment page advances only after its command is acknowledged. Taskfeed does not poll per job, rescan complete PR lists, or retry mutation requests inside the client.
 
 ## Execution providers
 
