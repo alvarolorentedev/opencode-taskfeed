@@ -22,35 +22,58 @@ RUN_REAL_GITHUB=1 TASKFEED_TEST_REPOSITORY=owner/disposable-repo \
 
 The live suite uses temporary refs, issue and PR artifacts, and branch protection scoped to the temporary base. Set `TASKFEED_GITHUB_REVIEW_TOKEN` to enable the positive protected-merge scenario with a separately authenticated reviewer that has write access to the playground. Keep release tags and deployment out of development runs.
 
-## Release candidates and promotion
+## Releases
 
-Releases are owned by GitHub Actions. Taskfeed only delivers the merge; it has no release logic.
+Releases use [semantic-release](https://semantic-release.org/) with Conventional Commits and SemVer 2.0.0. There is one release model: commits on `main` decide the version, the notes and the publish. Do not bump `package.json`, hand-edit a changelog or choose a version manually.
 
-- `.github/workflows/release.yml` runs on package-affecting pushes to `main`. Under the shared lock it selects the newest `main` commit, validates, packs once, verifies that exact tarball, publishes it to npm with `--tag next --provenance --access public`, then creates an immutable `v<version>` tag and a GitHub prerelease. A source that does not descend from the source already on `next` is refused before any npm write, while an already-published version can still complete metadata. `latest` is checked before and after and must not move.
-- `.github/workflows/promote.yml` is dispatched from trusted `main` with an exact version. It verifies the published tarball, the tag source on `main`, that the tag resolves to the source in the release body, and the integrity recorded in the tag, then runs `npm dist-tag add @alvarolorentedev/opencode-taskfeed@VERSION latest` without rebuilding. It leaves `next` unchanged and marks the matching GitHub release stable.
-- Both workflows share the `npm-release` concurrency group with `queue: max`, so a pending candidate is not replaced by a later run. They never move tags, force-push, or write to a branch.
+| Commit | Release |
+|---|---|
+| `fix:` or `perf:` (including a dependency or runtime fix that reaches consumers) | patch |
+| `feat:` | minor |
+| `!` or a `BREAKING CHANGE:` footer after any type | major |
+| `docs:`, `test:`, `ci:`, `chore:`, `refactor:` without package-visible behavior | none |
 
-Ordinary SemVer candidates are published to `next`; there is no local `latest` publication path. `publishConfig.tag` is `next`, so an accidental `npm publish` still cannot move `latest`. Dogfood candidate builds and normal SemVer ranges can resolve them:
+Scopes are optional and describe the affected area, for example `fix(registry):`. A breaking change needs the `!` marker or a `BREAKING CHANGE:` footer and a migration note in the same pull request when the public API, configuration or CLI changes. A dependency or security fix that affects consumers is a `fix:` (or the appropriate release-bearing type), not an internal chore.
+
+`.github/workflows/release.yml` runs on package-affecting pushes to `main` and is the only candidate publisher. It installs, runs `bun run check`, builds, then runs semantic-release with the committed `main` history. The release branch is `{ name: "main", channel: "next" }`: candidates are ordinary immutable SemVer versions on npm `@next`, never `@latest`.
+
+- semantic-release selects the version from the commits since the highest stable tag. `scripts/release.ts sync-version` writes that version and the source commit into `package.json` and `src/version.ts`; the npm plugin packs the package once and `scripts/release.ts publish-candidate` runs `verify:pack` against that exact tarball, publishes it with `--tag next --provenance`, and refuses to republish an already published version unless its source and integrity match.
+- npm may accept a publish before its metadata is readable. An accepted publish is not retried; the candidate is recorded and the GitHub release is still created. Pending availability is not reported as a failed publish.
+- The GitHub plugin creates the `v<version>` tag, generated notes and the verified tarball asset. `scripts/release.ts record-release` adds `Source commit:` and `Registry integrity:` to the notes and marks the release as a prerelease, never GitHub Latest.
+- `@semantic-release/git` is intentionally absent: releases never commit a version bump to `main` or bypass branch protection.
+
+`.github/workflows/promote.yml` is dispatched manually from trusted `main` with an exact version. It verifies the release tag is on `main`, the release notes contain a source commit and registry integrity, the tag and npm `gitHead` agree with that source, npm serves that exact version with the recorded integrity, and the version is not a downgrade. It then runs `npm dist-tag add @alvarolorentedev/opencode-taskfeed@VERSION latest` without rebuilding or republishing, verifies `next` is unchanged, and marks the GitHub release stable. Promotion is idempotent: an equal `latest` is a no-op, so a partially completed run can be repeated.
+
+### Channels and pins
 
 ```sh
-npm install @alvarolorentedev/opencode-taskfeed@next
+npm install @alvarolorentedev/opencode-taskfeed@next    # newest tested candidate
+npm install @alvarolorentedev/opencode-taskfeed@latest  # stable promotion
+npm install @alvarolorentedev/opencode-taskfeed@2.2.3   # exact tested bytes
 ```
 
-For reproducible installs, pin the exact tested version. Promotion never rolls back; a downgrade needs separate explicit authorization.
+An ordinary range follows the `latest` dist-tag; it does not opt into `next`. Use `@next` for candidates and an exact version for reproducible installs. Promotion never rolls back; a downgrade requires separate explicit authorization. Historical release notes remain attached to their original tags under `docs/releases/`.
 
-### Version allocation and recovery
+### Commit enforcement
 
-The candidate workflow takes the highest tagged or published version, plus `package.json`, and increments it. The default is a patch bump. Dispatching with `bump: minor` or `bump: major` selects that component, and a committed `package.json`/`src/version.ts` bump is preserved. An exact `version` input allows safe recovery; it must be unpublished or already published from the same SHA. A `source_sha` input publishes an existing `main` commit instead of the newest one.
-
-Reruns are idempotent: a source already published to `next` reuses that version, its tag and release metadata are completed without a new registry write, and a version from another source or a mismatched tarball fails closed. Candidate recovery preserves an already promoted release's stable status. Because automatic runs select the newest `main` commit after acquiring the lock, queued merges publish the latest validated source rather than an older one, and a conflicting existing tag is rejected before publication.
+CI runs commitlint on the commits in a pull request, and the release workflow runs it on the commits between the last release tag and `main` before semantic-release. Taskfeed's native merge commits are ignored; the commits being merged must be conventional. A pull-request title alone is not enough because Taskfeed does not squash-merge.
 
 ### External setup
 
 The repository uses npm trusted publishing, never long-lived tokens. Configure two trusted publishers for the package:
 
-1. `release.yml` with environment `npm`, for the normal publish and provenance.
+1. `release.yml` with environment `npm`, for candidate publication and provenance.
 2. `promote.yml` with environment `npm` and **Allow npm dist-tag** enabled, for promotion only.
 
-The `npm` environment can require maintainer approval in repository settings. Publishing runners are GitHub-hosted, with `contents: write` and `id-token: write` only. Use Node 24 with npm 11.21+ (11.x) or 12.2+ (12.x), which support OIDC dist-tag operations; the workflows install the latest npm before publishing.
+The `npm` environment can require maintainer approval in repository settings. Publishing runners are GitHub-hosted with `contents: write` and `id-token: write` only. Use Node 24 and let the workflow install the current npm before publishing; OIDC dist-tag operations need npm 11.21+ (11.x) or 12.2+ (12.x). See https://docs.npmjs.com/trusted-publishers/ for the current trusted-publisher fields.
 
-See https://docs.npmjs.com/trusted-publishers/ for the current trusted-publisher fields.
+### Migration baseline
+
+Before the first automatic semantic-release run, reconcile the existing registry and Git release facts without creating or moving tags:
+
+- npm `latest` and `next` are `2.2.3`; `v2.2.3` is tagged and its release exists but is not marked as a prerelease.
+- `2.2.2` is published from `b7ae7fa` but has no Git tag or GitHub release.
+- GitHub Latest still points at `v2.2.0` while npm `latest` is `2.2.3`.
+
+semantic-release takes the highest stable reachable tag as its last release, so the first release after this change is `2.2.4` (or the next commit-driven version) and must be unused. A maintainer must decide whether to backfill the missing `v2.2.2` tag/release metadata and align GitHub Latest with npm `latest`; semantic-release and this repository do not invent or overwrite release identities.
+
