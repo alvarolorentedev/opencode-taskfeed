@@ -43,7 +43,7 @@ jobs:
 
       - name: Ensure npm supports OIDC dist-tag operations
         run: |
-          npm install -g npm@latest
+          npm install -g npm@11.21.3
           node --version
           npm --version
 
@@ -77,6 +77,9 @@ jobs:
         if: steps.check.outputs.decision == 'promote'
         run: npm dist-tag add "$PACKAGE@$VERSION" latest
 
+      - name: Verify registry tags
+        run: bun run scripts/release.ts verify-promotion "$VERSION" "${{ steps.check.outputs.next }}"
+
       - name: Mark the GitHub release stable
         env:
           GH_TOKEN: ${{ github.token }}
@@ -93,9 +96,6 @@ jobs:
               gh release create "$TAG" --verify-tag --title "$TAG" --generate-notes
             fi
           fi
-
-      - name: Verify registry tags
-        run: bun run scripts/release.ts verify-promotion "$VERSION" "${{ steps.check.outputs.next }}"
 
       - name: Promotion summary
         run: |

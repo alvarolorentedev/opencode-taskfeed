@@ -50,7 +50,7 @@ jobs:
 
       - name: Ensure npm supports trusted publishing
         run: |
-          npm install -g npm@latest
+          npm install -g npm@11.21.3
           node --version
           npm --version
 

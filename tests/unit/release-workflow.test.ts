@@ -32,6 +32,8 @@ describe("release candidate workflow", () => {
     expect(checkout("release.yml").with).toMatchObject({ ref: "main", "fetch-depth": 0 })
     const text = runs("release.yml")
     expect(text).toContain("bun run release")
+    expect(text).toContain("npm@11.21.3")
+    expect(text).not.toContain("npm@latest")
     for (const removed of ["plan-candidate", "apply-version", "release-status", "npm pack", "npm publish", "git tag", "gh release"]) {
       expect(text).not.toContain(removed)
     }
@@ -103,6 +105,9 @@ describe("promotion workflow", () => {
     expect(text).toContain("npm dist-tag add")
     expect(text).toContain("--prerelease=false")
     expect(text).toContain("verify-promotion")
+    expect(text).toContain("npm@11.21.3")
+    expect(text).not.toContain("npm@latest")
+    expect(text.indexOf("verify-promotion")).toBeLessThan(text.indexOf("gh release edit"))
     expect(text).not.toContain("npm publish")
     expect(text).not.toContain("git push")
   })
