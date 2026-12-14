@@ -14,12 +14,10 @@ const ResourceSchema = z.object({
   deferredOperations: z.number().int().nonnegative().default(0),
 }).strict()
 
+// Legacy CLI counters are dropped on read so persisted state upgrades in place.
 const GroupSchema = z.object({
-  cliInvocations: z.number().int().nonnegative().default(0),
   knownRequests: z.number().int().nonnegative().default(0),
-  estimatedRequests: z.number().int().nonnegative().default(0),
-  unmeasuredApiInvocations: z.number().int().nonnegative().default(0),
-}).strict()
+})
 
 const StateSchema = z.object({
   version: z.literal(1),
@@ -47,10 +45,6 @@ export interface RateLimitHeaders {
 
 export interface GitHubApiDiagnostics {
   readonly host: string
-  readonly cliInvocations: number
-  readonly knownApiRequests: number
-  readonly estimatedApiRequests: number
-  readonly unmeasuredApiInvocations: number
   readonly resources: Readonly<Record<string, {
     limit?: number
     remaining?: number
@@ -62,10 +56,7 @@ export interface GitHubApiDiagnostics {
     deferredOperations: number
   }>>
   readonly repositories: Readonly<Record<string, Readonly<Record<string, {
-    cliInvocations: number
     knownRequests: number
-    estimatedRequests: number
-    unmeasuredApiInvocations: number
   }>>>>
   readonly recentFailures: State["recentFailures"]
 }
@@ -101,9 +92,6 @@ export class GitHubRateLimitStore {
     repository: string,
     operation: string,
     resource: string,
-    knownApiRequest: boolean,
-    estimatedApiRequest: boolean,
-    unmeasuredApiInvocation: boolean,
   ): Promise<{
     readonly retryAt?: number
     readonly waitMs?: number
@@ -130,17 +118,11 @@ export class GitHubRateLimitStore {
       const previous = group[operation] ?? GroupSchema.parse({})
       const nextGroup = {
         ...group,
-        [operation]: {
-          ...previous,
-          cliInvocations: previous.cliInvocations + 1,
-          knownRequests: previous.knownRequests + Number(knownApiRequest),
-          estimatedRequests: previous.estimatedRequests + Number(estimatedApiRequest),
-          unmeasuredApiInvocations: previous.unmeasuredApiInvocations + Number(unmeasuredApiInvocation),
-        },
+        [operation]: { ...previous, knownRequests: previous.knownRequests + 1 },
       }
       const nextResources = {
         ...state.resources,
-        [key]: { ...current, knownRequests: current.knownRequests + Number(knownApiRequest) },
+        [key]: { ...current, knownRequests: current.knownRequests + 1 },
       }
       return {
         state: {
@@ -229,12 +211,10 @@ export class GitHubRateLimitStore {
 
   async diagnostics(): Promise<GitHubApiDiagnostics> {
     const { resources, repositories, recentFailures } = this.state()
-    const operations = Object.values(repositories).flatMap(Object.values)
-    const sum = (field: keyof z.infer<typeof GroupSchema>) => operations.reduce((total, item) => total + item[field], 0)
     return {
-      host: this.host, resources: Object.fromEntries(Object.entries(resources).map(([name, { failures, ...snapshot }]) => [name, snapshot])),
-      repositories, recentFailures, cliInvocations: sum("cliInvocations"), knownApiRequests: sum("knownRequests"),
-      estimatedApiRequests: sum("estimatedRequests"), unmeasuredApiInvocations: sum("unmeasuredApiInvocations"),
+      host: this.host,
+      resources: Object.fromEntries(Object.entries(resources).map(([name, { failures, ...snapshot }]) => [name, snapshot])),
+      repositories, recentFailures,
     }
   }
 }

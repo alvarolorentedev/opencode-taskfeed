@@ -114,10 +114,7 @@ const RemoteResourceStatusSchema = z.object({
 }).strict()
 
 const RemoteOperationCountsSchema = z.object({
-  cliInvocations: z.number().int().nonnegative(),
   knownRequests: z.number().int().nonnegative(),
-  estimatedRequests: z.number().int().nonnegative(),
-  unmeasuredApiInvocations: z.number().int().nonnegative(),
 }).strict()
 
 export const RemoteSourceStatusSchema = z.object({
@@ -126,10 +123,6 @@ export const RemoteSourceStatusSchema = z.object({
   reason: z.enum(["rate_limit", "transient"]).optional(),
   diagnostics: z.object({
     host: z.string(),
-    cliInvocations: z.number().int().nonnegative(),
-    knownApiRequests: z.number().int().nonnegative(),
-    estimatedApiRequests: z.number().int().nonnegative(),
-    unmeasuredApiInvocations: z.number().int().nonnegative(),
     resources: z.record(z.string(), RemoteResourceStatusSchema),
     repositories: z.record(z.string(), z.record(z.string(), RemoteOperationCountsSchema)),
     recentFailures: z.array(z.object({
