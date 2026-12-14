@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest"
 import { TaskfeedConfigSchema } from "../../src/config/schema.js"
 import { CommandReceipt, createJob, type Job } from "../../src/core/job.js"
 import { Scheduler } from "../../src/core/scheduler.js"
-import { GitHubClient, type GitHubTransport } from "../../src/sources/github/client.js"
+import { GitHubClient } from "../../src/sources/github/client.js"
 import { GitHubRepository } from "../../src/sources/github/repository.js"
 import { GitHubSource } from "../../src/sources/github/source.js"
 import { ProjectDatabase } from "../../src/storage/database.js"
@@ -15,7 +15,7 @@ const otherSHA = "b".repeat(40)
 type ReviewRow = { id: string; state: string; body: string; submittedAt: string; commit: { oid: string }; author: { login: string } }
 type CommentRow = { id: number; issue_url: string; body: string; created_at: string; updated_at: string; node_id?: string; user: { id: number; login: string } }
 
-function fixture(database?: ProjectDatabase) {
+function fixture(database?: ProjectDatabase, repository = "example/fixture") {
   const calls: string[] = []
   const commentRequests: string[] = []
   const queries: string[] = []
@@ -33,28 +33,38 @@ function fixture(database?: ProjectDatabase) {
   let mergeable: boolean | null = true
   let failedCommentLookup: number | undefined
   let failReviewContext = false
-  const transport: GitHubTransport = { async request<T>(request: Parameters<GitHubTransport["request"]>[0]) {
-    const endpoint = request.endpoint
-    calls.push(`${request.method} ${endpoint.split("?")[0]}`)
-    if (endpoint.startsWith(`/repos/${repository}/issues/comments?`)) commentRequests.push(endpoint)
+  const fetcher = async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+    const url = new URL(String(input))
+    const endpoint = url.pathname
+    const method = (init?.method ?? "GET").toUpperCase()
+    const requestBody = typeof init?.body === "string" ? JSON.parse(init.body) as Record<string, unknown> : undefined
+    calls.push(`${method} ${endpoint}`)
+    if (endpoint === `/repos/${repository}/issues/comments`) commentRequests.push(`${endpoint}?${url.searchParams}`)
     const issue = (number: number) => ({ number, title: "Task", html_url: `https://github.com/${repository}/issues/${number}`,
       body: "Implement the requirement.", state: "open", updated_at: "2025-01-01T00:00:00Z", labels: [] })
     const pull = (number: number) => ({ number, html_url: `https://github.com/${repository}/pull/${number}`, state: "open",
       head: { sha: headSHA, ref: "task/1", repo: { full_name: repository } },
       base: { ref: "main", repo: { full_name: repository } }, mergeable })
     let data: unknown = []
+    let status = 200
+    let link: string | undefined
     if (endpoint === `/repos/${repository}`) data = { id: 700 }
     const issueNumber = new RegExp(`^/repos/${repository}/issues/(\\d+)$`, "u").exec(endpoint)?.[1]
     if (issueNumber) data = issue(Number(issueNumber))
     const pullNumber = new RegExp(`^/repos/${repository}/pulls/(\\d+)$`, "u").exec(endpoint)?.[1]
     if (pullNumber) data = { ...pull(Number(pullNumber)), head: { ...pull(Number(pullNumber)).head, sha: headSHA } }
-    if (endpoint.startsWith(`/repos/${repository}/issues/comments?`)) {
-      const page = Number(new URLSearchParams(endpoint.split("?", 2)[1]).get("page") ?? 1)
+    if (endpoint === `/repos/${repository}/issues/comments`) {
+      const page = Number(url.searchParams.get("page") ?? 1)
       data = comments.slice((page - 1) * 100, page * 100)
+      if (comments.length > page * 100) {
+        const next = new URL(url)
+        next.searchParams.set("page", String(page + 1))
+        link = `<${next}>; rel="next"`
+      }
     }
-    if (endpoint.startsWith(`/repos/${repository}/issues/1/comments?`) && request.method === "GET") data = comments
-    if (endpoint === `/repos/${repository}/issues/1/comments` && request.method === "POST") {
-      const body = (request.body as { body: string }).body
+    if (endpoint === `/repos/${repository}/issues/1/comments` && method === "GET") data = comments
+    if (endpoint === `/repos/${repository}/issues/1/comments` && method === "POST") {
+      const body = (requestBody as { body: string }).body
       const date = new Date(++now + 5_000).toISOString()
       const comment: CommentRow = { id: comments.length + 100, node_id: `IC_comment_${comments.length + 100}`,
         issue_url: `https://api.github.com/repos/${repository}/issues/1`,
@@ -64,18 +74,20 @@ function fixture(database?: ProjectDatabase) {
     }
     const commentID = new RegExp(`^/repos/${repository}/issues/comments/(\\d+)$`, "u").exec(endpoint)?.[1]
     if (commentID) {
-      if (failedCommentLookup === Number(commentID)) throw Object.assign(new Error("Service unavailable"), { status: 503 })
-      const live = comments.find((comment) => comment.id === Number(commentID))
-      if (!live) throw Object.assign(new Error("Not Found"), { status: 404 })
-      data = live
+      if (failedCommentLookup === Number(commentID)) { status = 503; data = { message: "Service unavailable" } }
+      else {
+        const live = comments.find((comment) => comment.id === Number(commentID))
+        if (!live) { status = 404; data = { message: "Not Found" } }
+        else data = live
+      }
     }
-    if (endpoint === `/repos/${repository}/pulls/1/merge` && request.method === "PUT") {
-      mergeRequest = request.body
-      if (mergeError) throw Object.assign(new Error(mergeError.message), { status: mergeError.status })
-      data = mergeResponse
+    if (endpoint === `/repos/${repository}/pulls/1/merge` && method === "PUT") {
+      mergeRequest = requestBody
+      if (mergeError) { status = mergeError.status; data = { message: mergeError.message } }
+      else data = mergeResponse
     }
     if (endpoint === "/graphql") {
-      const { query } = request.body as { query: string }
+      const { query } = requestBody as { query: string }
       queries.push(query)
       if (query.includes("IssueComment")) data = { data: { node: { lastEditedAt: edited ? new Date(now).toISOString() : null,
         includesCreatedEdit: edited } } }
@@ -87,8 +99,8 @@ function fixture(database?: ProjectDatabase) {
           createdAt: new Date(now + 2_000).toISOString(), author: { login: inlineAuthors[0] } },
       ], pageInfo: { hasNextPage: false, endCursor: null } } } } }
       else if (query.includes("reviews(first:100")) {
-        if (failReviewContext) throw Object.assign(new Error("Service unavailable"), { status: 503 })
-        data = { data: { repository: { pullRequest: {
+        if (failReviewContext) { status = 503; data = { message: "Service unavailable" } }
+        else data = { data: { repository: { pullRequest: {
         reviews: { nodes: reviews, pageInfo: { hasNextPage: false, endCursor: null } },
         } } } }
       }
@@ -103,9 +115,11 @@ function fixture(database?: ProjectDatabase) {
               mergeCommit: null }])) } }
       }
     }
-    return { data: data as T, headers: { date: new Date(now).toUTCString() }, status: 200 }
-  } }
-  const client = new GitHubClient({ runner: new ExecaCommandRunner(), cwd: "/tmp", repository, transport })
+    return new Response(JSON.stringify(data), { status,
+      headers: { "content-type": "application/json", date: new Date(now).toUTCString(), ...(link === undefined ? {} : { link }) } })
+  }
+  const client = new GitHubClient({ runner: new ExecaCommandRunner(), cwd: "/tmp", repository, token: "test-token",
+    fetch: (input, init) => fetcher(input, init) })
   const config = TaskfeedConfigSchema.parse({ version: 4, source: { repository, enqueue_users: ["owner"] },
     execution: { type: "agent", name: "build" }, publication: { enabled: true }, delivery: { reviewers: ["reviewer"] } })
   const source = new GitHubSource({ client, repository })
@@ -160,7 +174,7 @@ function fixture(database?: ProjectDatabase) {
   }
 }
 
-function job(phase: Job["phase"] = "review"): Job {
+function job(phase: Job["phase"] = "review", repository = "example/fixture"): Job {
   const intake = { issue: { key: "github:700#1", repository, number: 1, title: "Task", url: `https://github.com/${repository}/issues/1` },
     authorization: { id: "local", actor: "owner", at: 1 }, priority: 1 }
   const base = createJob(intake, { id: "job-1", project: "fixture", now: 1,
@@ -586,6 +600,78 @@ describe("GitHub command protocol and review context", () => {
     expect(f.mergeRequest()).toEqual({ sha, merge_method: "merge" })
     f.mergeable(null)
     expect(await f.adapter.merge(job(), receipt.sha, async () => {})).toMatchObject({ kind: "rejected" })
+  })
+})
+
+describe("GitHub request budget", () => {
+  const graphql = (calls: readonly string[]) => calls.filter((call) => call === "POST /graphql").length
+
+  it("keeps two idle observations to one comment page and one batched query each", async () => {
+    const f = fixture()
+    await f.adapter.observe([job()], true)
+    await f.adapter.observe([job()], true)
+    expect(f.calls).toEqual([
+      `GET /repos/${repository}`,
+      `GET /repos/${repository}/issues/comments`,
+      "POST /graphql",
+      `GET /repos/${repository}/issues/comments`,
+      "POST /graphql",
+    ])
+    expect(f.queries).toHaveLength(2)
+  })
+
+  it("validates an active rework command once without duplicate scans or mutations", async () => {
+    const f = fixture()
+    const active = await f.openWindow(job())
+    f.comment(20, "/taskfeed rework")
+    await f.adapter.observe([active], true)
+    expect(await f.adapter.feedback(active)).toMatchObject({ id: "pr-comment:20" })
+    expect(f.calls).toEqual([
+      `GET /repos/${repository}/pulls/1`,
+      `GET /repos/${repository}`,
+      `GET /repos/${repository}/issues/comments`,
+      "POST /graphql",
+      `GET /repos/${repository}/issues/comments/20`,
+      "POST /graphql",
+      "POST /graphql",
+      "POST /graphql",
+    ])
+    expect(f.calls.filter((call) => /^(POST|PUT|PATCH|DELETE) /u.test(call) && call !== "POST /graphql")).toEqual([])
+  })
+
+  it("batches multi-project observation per repository without cross-repo fan-out", async () => {
+    const one = fixture(undefined, "example/one")
+    const two = fixture(undefined, "example/two")
+    const second = { ...job("review", "example/one"), id: "job-2",
+      issue: { ...job("review", "example/one").issue, number: 2 },
+      artifact: { number: 2, url: "https://github.com/example/one/pull/2", sha, branch: "task/1", base: "main" } }
+    await one.adapter.observe([job("review", "example/one"), second], true)
+    await two.adapter.observe([job("review", "example/two")], true)
+    expect(one.calls).toEqual([
+      "GET /repos/example/one",
+      "GET /repos/example/one/issues/comments",
+      "POST /graphql",
+    ])
+    expect(two.calls).toEqual([
+      "GET /repos/example/two",
+      "GET /repos/example/two/issues/comments",
+      "POST /graphql",
+    ])
+    expect(one.queries[0]).toContain("i2:")
+    expect(graphql(one.calls) + graphql(two.calls)).toBe(2)
+  })
+
+  it("counts each paginated page of a comment scan exactly once", async () => {
+    const f = fixture()
+    for (let index = 0; index < 150; index++) {
+      f.comment(300 + index, `<!-- taskfeed:review:v1:job-1:window-${index} -->`)
+    }
+    const markers = await f.discoverActionableReviews()
+    expect(markers).toHaveLength(150)
+    expect(f.calls).toEqual([
+      `GET /repos/${repository}/issues/comments`,
+      `GET /repos/${repository}/issues/comments`,
+    ])
   })
 })
 

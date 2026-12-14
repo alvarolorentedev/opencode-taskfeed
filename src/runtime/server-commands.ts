@@ -39,12 +39,7 @@ function githubStatus(snapshot: TaskfeedSnapshot): string | undefined {
   const repository = snapshot.config.repository
   if (!remote || !repository) return undefined
   const operations = Object.entries(remote.diagnostics.repositories[repository] ?? {})
-  const counts = operations.reduce((total, [, value]) => ({
-    cli: total.cli + value.cliInvocations,
-    known: total.known + value.knownRequests,
-    estimated: total.estimated + value.estimatedRequests,
-    unmeasured: total.unmeasured + value.unmeasuredApiInvocations,
-  }), { cli: 0, known: 0, estimated: 0, unmeasured: 0 })
+  const known = operations.reduce((total, [, value]) => total + value.knownRequests, 0)
   const top = operations
     .sort((left, right) => right[1].knownRequests - left[1].knownRequests)
     .slice(0, 3)
@@ -58,7 +53,7 @@ function githubStatus(snapshot: TaskfeedSnapshot): string | undefined {
   const deferred = Object.values(remote.diagnostics.resources).reduce((sum, item) => sum + item.deferredOperations, 0)
   const cooldown = remote.retryAt === undefined ? "available" : `deferred until ${new Date(remote.retryAt).toISOString()}`
   return [
-    `GitHub ${repository}: ${cooldown} · ${counts.known} known requests, ${counts.estimated} estimated, ${counts.unmeasured} unmeasured API invocations across ${counts.cli} requests`,
+    `GitHub ${repository}: ${cooldown} · ${known} known requests across ${operations.length} operations`,
     `GitHub allowance: ${resource("core")} · ${resource("graphql")} · ${deferred} deferred attempts`,
     top.length === 0 ? undefined : `GitHub top operations: ${top.join(" · ")}`,
     remote.diagnostics.recentFailures.length === 0 ? undefined : `Recent GitHub failures: ${remote.diagnostics.recentFailures.slice(-3).map((failure) => `${failure.kind} ${failure.resource} until ${new Date(failure.retryAt).toISOString()}`).join(" · ")}`,

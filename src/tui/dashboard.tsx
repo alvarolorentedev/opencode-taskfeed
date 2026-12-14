@@ -33,8 +33,6 @@ function githubSummary(summary: ProjectSummary): string {
   if (!remote || !repository) return ""
   const operations = Object.values(remote.diagnostics.repositories[repository] ?? {})
   const known = operations.reduce((total, item) => total + item.knownRequests, 0)
-  const estimated = operations.reduce((total, item) => total + item.estimatedRequests, 0)
-  const unmeasured = operations.reduce((total, item) => total + item.unmeasuredApiInvocations, 0)
   const core = remote.diagnostics.resources.core
   const graphql = remote.diagnostics.resources.graphql
   const allowance = [
@@ -42,7 +40,7 @@ function githubSummary(summary: ProjectSummary): string {
     graphql?.remaining === undefined ? undefined : `GraphQL ${graphql.remaining} remaining`,
   ].filter(Boolean).join(" · ") || "allowance unknown"
   return remote.available
-    ? ` · GitHub ${known} known${estimated > 0 ? `, ${estimated} estimated` : ""}${unmeasured > 0 ? `, ${unmeasured} unmeasured` : ""} API requests · ${allowance}`
+    ? ` · GitHub ${known} known API requests · ${allowance}`
     : ` · GitHub deferred until ${new Date(remote.retryAt!).toISOString()} · ${allowance}`
 }
 

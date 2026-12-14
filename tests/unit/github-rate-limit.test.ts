@@ -4,7 +4,7 @@ import os from "node:os"
 import path from "node:path"
 import { afterEach, describe, expect, it } from "vitest"
 import { GitHubRateLimitStore } from "../../src/storage/github-rate-limit.js"
-import { GitHubClient, GitHubError, type GitHubTransport } from "../../src/sources/github/client.js"
+import { GitHubClient, GitHubError } from "../../src/sources/github/client.js"
 import type { CommandResult, CommandRunner } from "../../src/util/process.js"
 
 const roots: string[] = []
@@ -35,37 +35,36 @@ class NoToolRunner implements CommandRunner {
   }
 }
 
-function httpError(status: number, headers: Record<string, string>, message: string): Error {
-  return Object.assign(new Error(message), { status, response: { headers } })
+function emptyResponse(): Response {
+  return new Response(JSON.stringify({}), { status: 200, headers: { "content-type": "application/json" } })
 }
 
-class ResponseTransport implements GitHubTransport {
-  readonly requests: Array<{ method: string; endpoint: string }> = []
+class MockFetch {
+  readonly requests: Array<{ method: string; url: string }> = []
   constructor(private readonly responses: Array<{
     data?: unknown
     headers?: Record<string, string>
     status?: number
-    error?: Error
   }>) {}
-  async request<T>(input: { method: string; endpoint: string }): Promise<{ data: T; headers: Record<string, string>; status: number }> {
-    this.requests.push({ method: input.method, endpoint: input.endpoint })
-    const response = this.responses.shift() ?? { data: {} }
-    if (response.error) throw response.error
-    return {
-      data: response.data as T,
-      headers: response.headers ?? {},
+  async fetch(input: string | URL | Request, init?: RequestInit): Promise<Response> {
+    this.requests.push({ method: init?.method ?? "GET", url: String(input) })
+    const response = this.responses.shift()
+    if (!response) return emptyResponse()
+    return new Response(response.data === undefined ? "" : JSON.stringify(response.data), {
       status: response.status ?? 200,
-    }
+      headers: { "content-type": "application/json", ...response.headers },
+    })
   }
 }
 
-function clientFor(store: GitHubRateLimitStore, transport: GitHubTransport): GitHubClient {
+function clientFor(store: GitHubRateLimitStore, mock: MockFetch): GitHubClient {
   return new GitHubClient({
     runner: new NoToolRunner(),
     cwd: "/tmp",
+    token: "test-token",
     repository: "owner/repo",
     rateLimit: store,
-    transport,
+    fetch: (input, init) => mock.fetch(input, init),
   })
 }
 
@@ -76,18 +75,18 @@ describe("shared GitHub rate-limit coordination", () => {
     const first = new GitHubRateLimitStore("github.com", database(file), () => now, 0)
     const resetAt = now + 60_000
 
-    await first.reserve("one/repo", "GET issues", "core", true, false, false)
+    await first.reserve("one/repo", "GET issues", "core")
     await first.recordResponse("core", { limit: 5_000, remaining: 0, used: 5_000, resetAt, resource: "core" })
 
     const restarted = new GitHubRateLimitStore("github.com", database(file), () => now, 0)
-    await expect(restarted.reserve("two/repo", "GET issues", "core", true, false, false)).resolves.toMatchObject({ retryAt: resetAt })
-    await expect(restarted.reserve("two/repo", "graphql", "graphql", true, false, false)).resolves.toEqual({})
-    await expect(restarted.reserve("two/repo", "raw command", "unknown", false, false, false)).resolves.toMatchObject({ retryAt: resetAt })
+    await expect(restarted.reserve("two/repo", "GET issues", "core")).resolves.toMatchObject({ retryAt: resetAt })
+    await expect(restarted.reserve("two/repo", "graphql", "graphql")).resolves.toEqual({})
+    await expect(restarted.reserve("two/repo", "raw command", "unknown")).resolves.toMatchObject({ retryAt: resetAt })
 
     now = resetAt + 1
     await restarted.recordResponse("core", { limit: 5_000, remaining: 4_999, used: 1, resetAt: now + 3_600_000, resource: "core" })
     await expect(restarted.cooldown("core")).resolves.toBeUndefined()
-    await expect(restarted.reserve("two/repo", "GET issues", "core", true, false, false)).resolves.toEqual({})
+    await expect(restarted.reserve("two/repo", "GET issues", "core")).resolves.toEqual({})
 
     const diagnostics = await restarted.diagnostics()
     expect(diagnostics.repositories["one/repo"]?.["GET issues"]?.knownRequests).toBe(1)
@@ -99,20 +98,20 @@ describe("shared GitHub rate-limit coordination", () => {
     const file = await statePath()
     const store = new GitHubRateLimitStore("github.com", database(file), () => now, 0)
     const resetSeconds = Math.ceil((now + 10_000) / 1_000)
-    const transport = new ResponseTransport([
+    const mock = new MockFetch([
       { data: [], headers: { "x-ratelimit-limit": "5000", "x-ratelimit-remaining": "0", "x-ratelimit-used": "5000", "x-ratelimit-reset": String(resetSeconds), "x-ratelimit-resource": "core" } },
       { data: [] },
     ])
-    const client = clientFor(store, transport)
+    const client = clientFor(store, mock)
 
     await expect(client.api("repos/owner/repo/issues")).resolves.toEqual([])
-    expect(transport.requests).toHaveLength(1)
+    expect(mock.requests).toHaveLength(1)
     await expect(client.api("repos/owner/repo/issues")).rejects.toMatchObject({ code: "rate_limit" })
-    expect(transport.requests).toHaveLength(1)
+    expect(mock.requests).toHaveLength(1)
 
     now = resetSeconds * 1_000 + 1
     await expect(client.api("repos/owner/repo/issues")).resolves.toEqual([])
-    expect(transport.requests).toHaveLength(2)
+    expect(mock.requests).toHaveLength(2)
     const diagnostics = await client.diagnostics()
     expect(diagnostics.repositories["owner/repo"]?.["GET repos/owner/repo/issues"]?.knownRequests).toBe(2)
     expect(diagnostics.resources.core?.remaining).toBe(0)
@@ -122,11 +121,11 @@ describe("shared GitHub rate-limit coordination", () => {
     const now = 1_800_000_000_000
     const file = await statePath()
     const store = new GitHubRateLimitStore("github.com", database(file), () => now, 0)
-    const transport = new ResponseTransport([{
+    const mock = new MockFetch([{
       data: { data: { viewer: { login: "taskfeed" } } },
       headers: { "x-ratelimit-limit": "5000", "x-ratelimit-remaining": "4999", "x-ratelimit-used": "1", "x-ratelimit-reset": "1800003600", "x-ratelimit-resource": "graphql" },
     }])
-    const client = clientFor(store, transport)
+    const client = clientFor(store, mock)
 
     await expect(client.api("graphql", { method: "POST", body: { query: "query { viewer { login } }" } }))
       .resolves.toEqual({ data: { viewer: { login: "taskfeed" } } })
@@ -135,14 +134,31 @@ describe("shared GitHub rate-limit coordination", () => {
     expect(diagnostics.resources.core).toBeUndefined()
   })
 
+  it("keeps resource classification under a custom API base path", async () => {
+    const now = 1_800_000_000_000
+    const file = await statePath()
+    const store = new GitHubRateLimitStore("github.example", database(file), () => now, 0)
+    const mock = new MockFetch([{ data: { data: {} },
+      headers: { "x-ratelimit-remaining": "4999", "x-ratelimit-resource": "graphql" } }])
+    const client = new GitHubClient({ runner: new NoToolRunner(), cwd: "/tmp", token: "test-token",
+      repository: "owner/repo", rateLimit: store, baseUrl: "https://github.example/api/v3",
+      fetch: (input, init) => mock.fetch(input, init) })
+
+    await client.api("graphql", { method: "POST", body: { query: "query { viewer { login } }" } })
+    const diagnostics = await client.diagnostics()
+    expect(diagnostics.resources.graphql?.knownRequests).toBe(1)
+    expect(diagnostics.repositories["owner/repo"]?.["POST graphql"]?.knownRequests).toBe(1)
+  })
+
   it("respects Retry-After for secondary limits and shares it with other processes", async () => {
     const now = 1_800_000_000_000
     const file = await statePath()
     const store = new GitHubRateLimitStore("github.com", database(file), () => now, 0)
-    const transport = new ResponseTransport([{
-      error: httpError(429, { "retry-after": "8", "x-ratelimit-resource": "core" }, "You have exceeded a secondary rate limit"),
+    const mock = new MockFetch([{
+      status: 429, data: { message: "You have exceeded a secondary rate limit" },
+      headers: { "retry-after": "8", "x-ratelimit-resource": "core" },
     }])
-    const client = clientFor(store, transport)
+    const client = clientFor(store, mock)
 
     let failure: unknown
     try {
@@ -154,7 +170,7 @@ describe("shared GitHub rate-limit coordination", () => {
     expect(failure).toMatchObject({ code: "rate_limit", retryAt: now + 8_000 })
 
     const otherProcess = new GitHubRateLimitStore("github.com", database(file), () => now, 0)
-    await expect(otherProcess.reserve("other/repo", "GET issues", "core", true, false, false))
+    await expect(otherProcess.reserve("other/repo", "GET issues", "core"))
       .resolves.toMatchObject({ retryAt: now + 8_000 })
     expect((await readFile(file, "utf8"))).not.toMatch(/token|credential|secret/iu)
   })
@@ -163,22 +179,23 @@ describe("shared GitHub rate-limit coordination", () => {
     const now = Date.now()
     const file = await statePath()
     const store = new GitHubRateLimitStore("github.com", database(file), () => now, 0)
-    const transport = new ResponseTransport([{
-      error: httpError(403, { "x-ratelimit-remaining": "0", "x-ratelimit-resource": "core" }, "Resource not accessible by integration"),
+    const mock = new MockFetch([{
+      status: 403, data: { message: "Resource not accessible by integration" },
+      headers: { "x-ratelimit-remaining": "0", "x-ratelimit-resource": "core" },
     }])
-    const client = clientFor(store, transport)
+    const client = clientFor(store, mock)
 
     await expect(client.api("repos/owner/repo/issues")).rejects.toMatchObject({ code: "forbidden", retryable: false })
     await expect(client.assertAvailable()).resolves.toBeUndefined()
-    expect(transport.requests).toHaveLength(1)
+    expect(mock.requests).toHaveLength(1)
   })
 
   it("coordinates transient server failures across REST and GraphQL, then recovers", async () => {
     let now = 1_800_000_000_000
     const file = await statePath()
     const store = new GitHubRateLimitStore("github.com", database(file), () => now, 0)
-    const transport = new ResponseTransport([{ error: httpError(502, {}, "temporary outage") }])
-    const client = clientFor(store, transport)
+    const mock = new MockFetch([{ status: 502, data: { message: "temporary outage" } }])
+    const client = clientFor(store, mock)
     let failure: unknown
     try {
       await client.api("repos/owner/repo/issues")
@@ -188,10 +205,87 @@ describe("shared GitHub rate-limit coordination", () => {
     expect(failure).toMatchObject({ code: "network", retryable: true })
     const retryAt = (failure as GitHubError).retryAt!
     const restarted = new GitHubRateLimitStore("github.com", database(file), () => now, 0)
-    await expect(restarted.reserve("other/repo", "graphql", "graphql", true, false, false))
+    await expect(restarted.reserve("other/repo", "graphql", "graphql"))
       .resolves.toMatchObject({ retryAt })
 
     now = retryAt
-    await expect(restarted.reserve("other/repo", "graphql", "graphql", true, false, false)).resolves.toEqual({})
+    await expect(restarted.reserve("other/repo", "graphql", "graphql")).resolves.toEqual({})
+  })
+
+  it("honours an HTTP-date Retry-After header", async () => {
+    const now = Date.now()
+    const file = await statePath()
+    const store = new GitHubRateLimitStore("github.com", database(file), () => now, 0)
+    const retryAt = now + 5_000
+    const mock = new MockFetch([{ status: 429, data: { message: "You have exceeded a secondary rate limit" },
+      headers: { "retry-after": new Date(retryAt).toUTCString() } }])
+    const client = clientFor(store, mock)
+
+    const failure = await client.api("repos/owner/repo/issues").catch((error: unknown) => error)
+    expect(failure).toMatchObject({ code: "rate_limit", retryable: true })
+    expect((failure as GitHubError).retryAt).toBeGreaterThanOrEqual(retryAt - 1_000)
+    expect((failure as GitHubError).retryAt).toBeLessThanOrEqual(retryAt + 1_000)
+  })
+
+  it("treats a timed-out request as a retryable network failure and defers other processes", async () => {
+    const now = 1_800_000_000_000
+    const file = await statePath()
+    const store = new GitHubRateLimitStore("github.com", database(file), () => now, 0)
+    const client = new GitHubClient({
+      runner: new NoToolRunner(), cwd: "/tmp", token: "test-token", repository: "owner/repo",
+      rateLimit: store, timeoutMs: 20,
+      fetch: async (_input, init) => await new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener("abort", () => reject(new DOMException("The operation was aborted.", "AbortError")))
+      }),
+    })
+
+    await expect(client.api("repos/owner/repo/issues")).rejects.toMatchObject({ code: "network", retryable: true })
+    const otherProcess = new GitHubRateLimitStore("github.com", database(file), () => now, 0)
+    await expect(otherProcess.reserve("other/repo", "GET issues", "core")).resolves.toMatchObject({ retryAt: expect.any(Number) })
+  })
+
+  it("does not retry definitive authentication failures", async () => {
+    const now = 1_800_000_000_000
+    const file = await statePath()
+    const store = new GitHubRateLimitStore("github.com", database(file), () => now, 0)
+    const mock = new MockFetch([{ status: 401, data: { message: "Bad credentials" } }])
+    const client = clientFor(store, mock)
+
+    await expect(client.api("repos/owner/repo/issues")).rejects.toMatchObject({ code: "auth", retryable: false })
+    await expect(client.assertAvailable()).resolves.toBeUndefined()
+  })
+
+  it("counts every Octokit pagination request and enforces the page bound", async () => {
+    const now = 1_800_000_000_000
+    const file = await statePath()
+    const store = new GitHubRateLimitStore("github.com", database(file), () => now, 0)
+    const next = '<https://api.github.com/repos/owner/repo/issues?page=2>; rel="next"'
+    const mock = new MockFetch([
+      { data: [{ id: 1 }], headers: { link: next } },
+      { data: [{ id: 2 }] },
+      { data: [{ id: 3 }], headers: { link: next } },
+    ])
+    const client = clientFor(store, mock)
+
+    await expect(client.apiPages("repos/owner/repo/issues")).resolves.toEqual([{ id: 1 }, { id: 2 }])
+    const diagnostics = await client.diagnostics()
+    expect(diagnostics.repositories["owner/repo"]?.["GET repos/owner/repo/issues"]?.knownRequests).toBe(2)
+    expect(diagnostics.resources.core?.knownRequests).toBe(2)
+
+    await expect(client.apiPages("repos/owner/repo/issues", 1)).rejects.toThrow(/safety limit/u)
+    expect(mock.requests).toHaveLength(3)
+  })
+
+  it("upgrades persisted legacy counter fields in place", async () => {
+    const file = await statePath()
+    const db = database(file)
+    db.remoteState("github.com", () => ({ body: JSON.stringify({ version: 1, nextRequestAt: 0, resources: {},
+      repositories: { "a/b": { "GET issues": { cliInvocations: 3, knownRequests: 2, estimatedRequests: 1, unmeasuredApiInvocations: 0 } } },
+      recentFailures: [] }), result: undefined }))
+    const store = new GitHubRateLimitStore("github.com", db, () => 1_800_000_000_000, 0)
+
+    await expect(store.reserve("a/b", "GET issues", "core")).resolves.toEqual({})
+    expect((await store.diagnostics()).repositories["a/b"]?.["GET issues"]?.knownRequests).toBe(3)
+    expect(JSON.parse(db.readRemoteState("github.com")!).repositories["a/b"]["GET issues"]).toEqual({ knownRequests: 3 })
   })
 })
