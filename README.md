@@ -39,7 +39,11 @@ Local operator controls never require a GitHub comment: `/taskfeed-recover-orpha
 - [Integrations and external supervisor discovery](docs/integrations.md)
 - [Architecture](docs/architecture.md)
 - [Publication security](docs/security.md)
-- [Development and verification](docs/development.md)
+- [Development, releases and verification](docs/development.md)
 - [Rewrite comparison](docs/reliability-report.md)
+
+## Releases
+
+Taskfeed follows SemVer 2.0.0 and Conventional Commits. Stable releases are promoted from tested `@next` candidates; `fix:` is a patch, `feat:` is a minor, and a breaking change is a major release. Use `@next` for the newest tested candidate, `@latest` for the stable channel, or an exact version such as `@2.2.3` for reproducible installs. See [Development, releases and verification](docs/development.md).
 
 Apache-2.0. See [LICENSE](LICENSE).

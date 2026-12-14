@@ -16,7 +16,7 @@ export const WorkerCall = z.object({
   input: z.unknown().optional(), job: z.string().optional(), revision: z.number().optional(),
 })
 export type WorkerCall = z.infer<typeof WorkerCall>
-export type WorkerResult = { output: unknown } | { error: string; rejected: boolean }
+export type WorkerResult = { output: unknown } | { error: string; rejected: boolean; transient?: boolean }
 const leaseMs = 20_000
 
 function secureFile(filename: string) {

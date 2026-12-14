@@ -54,7 +54,9 @@ export interface FlowgraphExecutorOptions {
 
 export const PRE_ADMISSION_START_ERRORS = new Set([
   "invalid_input",
+  "invalid_state",
   "invalid_workflow",
+  "not_found",
   "unsafe_path",
   "too_many_runs",
   "project_busy",
@@ -117,6 +119,19 @@ export class FlowgraphExecutor implements Executor {
     } catch (error) {
       if (error instanceof PreAdmissionError) throw error
       throw new PreAdmissionError(`Flowgraph pre-admission check failed: ${errorText(error)}`, { cause: error })
+    }
+
+    const limit = await this.advertisedObjectiveLimit(input.workspace.directory)
+    if (limit !== undefined) {
+      const bytes = Buffer.byteLength(input.prompt, "utf8")
+      if (bytes > limit) {
+        throw new PreAdmissionError(
+          `Flowgraph advertises a maximum objective of ${limit} bytes, but this task's assembled objective is ${bytes} bytes. ` +
+          "Taskfeed will not truncate or rewrite task requirements, authorized instructions, or review feedback. " +
+          "Upgrade Flowgraph to a release without an application-level objective limit (companion Flowgraph issue #25), " +
+          "or reduce the source task content, then retry this job.",
+        )
+      }
     }
 
     let started: { runID: string; status: string; revision: number }
@@ -409,6 +424,20 @@ export class FlowgraphExecutor implements Executor {
       }
     }
     return { kind: "clear", evidence: `checked ${sessionIDs.size} associated harness session(s)` }
+  }
+
+  private async advertisedObjectiveLimit(directory: string): Promise<number | undefined> {
+    try {
+      const capabilities = await this.client.capabilities({}, callOptions(directory))
+      const parsed = FlowgraphRpc.methods.capabilities.output.safeParse(capabilities)
+      if (!parsed.success) return undefined
+      const limit = parsed.data.limits?.maxObjectiveBytes
+      return typeof limit === "number" && Number.isFinite(limit) && limit > 0 ? limit : undefined
+    } catch {
+      // Capability discovery is advisory: absent, unavailable, or malformed
+      // output imposes no fallback cap and leaves the decision to startRun.
+      return undefined
+    }
   }
 
   private async detail(runID: string, directory: string): Promise<FlowgraphRunDetail> {

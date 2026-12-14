@@ -27,8 +27,8 @@ export const Artifact = z.object({
   branch: z.string().min(1), base: z.string().min(1),
 })
 export type Artifact = z.infer<typeof Artifact>
-export const Feedback = Receipt.extend({ source: z.literal("comment").optional(), sha: Sha, text: z.string().max(8000),
-  instructions: z.string().max(8000).optional(), actorID: z.string().optional(), bodyHash: z.string().optional(),
+export const Feedback = Receipt.extend({ source: z.literal("comment").optional(), sha: Sha, text: z.string(),
+  instructions: z.string().optional(), actorID: z.string().optional(), bodyHash: z.string().optional(),
   windowID: z.string().optional(), windowOpenedAt: Time.optional(), contributors: z.array(z.string()).optional() })
 export type Feedback = z.infer<typeof Feedback>
 export const CompletionReceipt = Receipt.extend({ sha: Sha, actorID: z.string().optional(), bodyHash: z.string().optional(), windowID: z.string().optional() })

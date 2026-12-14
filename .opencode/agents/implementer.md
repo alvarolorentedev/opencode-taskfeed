@@ -27,7 +27,7 @@ Provide a compact evidence handoff: tested commit or equivalent tree, exact comm
 
 Work only in the assigned worktree and branch. Record the starting HEAD and verify the current published task-branch tip if it exists. Preserve both as ancestors of the resulting HEAD.
 
-Commit scoped, validated changes as you go or at completion. Stage only intended files; preserve unrelated work. If upstream changes are needed, merge the authorized target normally and resolve conflicts. Never reset, rebase, amend, rewrite history, force-push or instruct others to do so. Taskfeed owns remote publication and PR merging.
+Commit scoped, validated changes as you go or at completion. Stage only intended files; preserve unrelated work. Write Conventional Commits: use the release-bearing type for package-visible changes (`fix:`, `feat:`, or `!`/`BREAKING CHANGE:` for a breaking change) and a non-releasing type for docs, tests, CI or internal work; never bump the version by hand. If upstream changes are needed, merge the authorized target normally and resolve conflicts. Never reset, rebase, amend, rewrite history, force-push or instruct others to do so. Taskfeed owns remote publication and PR merging.
 
 Before reporting ready, ensure all intended changes are committed, the worktree is clean, and git merge-base --is-ancestor confirms the starting HEAD and any published task-branch tip are ancestors of HEAD. If ancestry is wrong, reconcile safely through an ordinary merge and verify the result. Do not invent changes or empty commits.
 
