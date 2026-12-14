@@ -1,3 +1,5 @@
+> **Superseded:** On 2026-12-14 the maintainer approved the full production XState v5 migration in issue #51. The handwritten lifecycle has been replaced by the single authoritative machine described in `docs/architecture.md`; this feasibility record is retained only as the Gate 0 inventory and slice evidence. See `docs/plans/issue-51/IMPLEMENTATION.md` for the delivered change and measurements.
+
 # Issue #51 feasibility: XState durable job lifecycle
 
 Status: **gate failed, maintainer decision required** (do not land a same-size or larger machine).

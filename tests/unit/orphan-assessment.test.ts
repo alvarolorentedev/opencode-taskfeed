@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest"
-import { change, createJob, type Job } from "../../src/core/job.js"
+import { createJob, type Job } from "../../src/core/job.js"
+import { fixtureChange as change } from "../helpers/job.js"
 import type { Executor } from "../../src/core/ports.js"
 import { NativeExecutor } from "../../src/executors/native/executor.js"
 import type { NativeBridge, NativeSession } from "../../src/executors/native/bridge.js"

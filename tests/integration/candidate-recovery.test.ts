@@ -78,7 +78,7 @@ describe("candidate recovery in a real worktree", () => {
         },
       },
       execution: () => ({
-        requestID: (job) => `admit-${job.attempt}`,
+        requestID: (job, attempt = job.attempt) => `admit-${attempt}`,
         admit: async (_job, verify, save) => { await verify(); admissions++; const handle = { runID: "fixture-run" }; save(handle); return handle },
         observe: async () => status, cancel: async () => {},
       }),

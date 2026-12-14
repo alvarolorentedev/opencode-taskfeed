@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest"
-import { change, createJob, type Job } from "../../src/core/job.js"
+import { createJob, type Job } from "../../src/core/job.js"
+import { fixtureChange as change } from "../helpers/job.js"
 import type { ExecutionRecovery, Executor } from "../../src/core/ports.js"
 import type { ExecutionObservation } from "../../src/core/types.js"
 import { Provider } from "../../src/executors/provider.js"

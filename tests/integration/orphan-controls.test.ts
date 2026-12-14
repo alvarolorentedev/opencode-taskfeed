@@ -2,7 +2,8 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
 import os from "node:os"
 import path from "node:path"
 import { afterEach, describe, expect, it, vi } from "vitest"
-import { change, createJob, type Artifact, type Intake, type Job } from "../../src/core/job.js"
+import { createJob, type Artifact, type Intake, type Job } from "../../src/core/job.js"
+import { fixtureChange as change } from "../helpers/job.js"
 import { ORPHAN_RECOVERY_CODE } from "../../src/core/controls.js"
 import type { OrphanAssessment } from "../../src/core/ports.js"
 import type { Scheduler } from "../../src/core/scheduler.js"
@@ -148,7 +149,7 @@ describe("operator orphan recovery through the local service", () => {
     expect(f.internals.db.capacity()).toMatchObject({ used: 1 })
     expect(await readFile(path.join(f.worktree, "keep.txt"), "utf8")).toBe("preserved")
     // Stale scheduler/command state cannot overwrite the retired job or its generation fence.
-    const stale = { ...job, health: { kind: "unknown" as const, code: "unknown", message: "stale" }, revision: job.revision + 1 }
+    const stale = change(job, 2, { health: { kind: "unknown" as const, code: "unknown", message: "stale" } })
     expect(f.internals.db.save(job, stale)).toBe(false)
     const view = (await f.service.snapshot()).jobs.find((item) => item.jobID === "orphan")!
     expect(view).toMatchObject({ canRecoverOrphan: false, canDelete: true })

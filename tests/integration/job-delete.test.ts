@@ -2,7 +2,8 @@ import { mkdtemp, rm } from "node:fs/promises"
 import os from "node:os"
 import path from "node:path"
 import { afterEach, describe, expect, it } from "vitest"
-import { change, createJob, type Artifact, type Intake, type Job } from "../../src/core/job.js"
+import { createJob, type Artifact, type Intake, type Job } from "../../src/core/job.js"
+import { fixtureChange as change } from "../helpers/job.js"
 import { ProjectDatabase, WorkerCall } from "../../src/storage/database.js"
 
 const roots: string[] = []
@@ -87,7 +88,7 @@ describe("permanent local job deletion", () => {
       "comment:1", "comment:3", "comment:11", "pr-comment:12", "pr-comment:13",
     ]))
     // Stale worker fencing: the row no longer exists so saves and inserts cannot revive it.
-    const stale = { ...jobA, revision: jobA.revision + 1, archived: true }
+    const stale = change(jobA, 2, { archived: true })
     expect(dbA.save(jobA, stale)).toBe(false)
     expect(dbA.insert(jobA)).toBe(false)
 

@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest"
 import { JobViewSchema } from "../../src/ui/contracts.js"
-import { change, createJob } from "../../src/core/job.js"
+import { createJob } from "../../src/core/job.js"
+import { fixtureChange as change } from "../helpers/job.js"
 import { projectJob } from "../../src/runtime/projection.js"
 import { jobStatus } from "../../src/runtime/server-commands.js"
 

@@ -9,8 +9,8 @@ export class Provider implements ExecutionProvider {
   constructor(private readonly executor: Executor, private readonly native?: NativeExecutor,
     private readonly location?: FlowgraphLocation, private readonly deadlineMs = 0) {}
 
-  requestID(job: Job) {
-    return this.native ? `msg_tf-${stableHash(`${job.id}:${job.attempt}`, 32)}` : `tf:${job.id}:${job.attempt}:run`
+  requestID(job: Job, attempt = job.attempt) {
+    return this.native ? `msg_tf-${stableHash(`${job.id}:${attempt}`, 32)}` : `tf:${job.id}:${attempt}:run`
   }
 
   async admit(job: Job, verify: () => Promise<void>, saveHandle: (handle: NonNullable<Job["handle"]>) => void) {
@@ -35,8 +35,8 @@ export class Provider implements ExecutionProvider {
     }
   }
 
-  private inspection(job: Job) {
-    const { operation: _operation, ...handle } = job.handle ?? {}
+  private inspection(job: Job, current: Job["handle"] = job.handle) {
+    const { operation: _operation, ...handle } = current ?? {}
     return { jobID: job.id, workspaceDirectory: job.workspace?.directory,
       attempt: job.attempt, ...handle }
   }
@@ -57,13 +57,13 @@ export class Provider implements ExecutionProvider {
       const status = await recover()
       if (status) return status
     }
-    let observed = await this.executor.inspect(this.inspection({ ...job, handle }))
+    let observed = await this.executor.inspect(this.inspection(job, handle))
     // A persisted run that Flowgraph no longer has is re-established from the
     // exact request ID instead of being reported as permanently unverifiable.
     if (observed.state === "blocked" && observed.error?.code === "run_missing") {
       const status = await recover()
       if (status) return status
-      observed = await this.executor.inspect(this.inspection({ ...job, handle }))
+      observed = await this.executor.inspect(this.inspection(job, handle))
     }
     const { state, error } = observed
     if (observed.admitted === false) return { kind: "unknown", handle, message: "The deterministic prompt has not been confirmed" }
