@@ -21,6 +21,12 @@ import { FlowgraphRpc, type FlowgraphRpcDefinition, type FlowgraphRunDetail, typ
 
 export type FlowgraphClient = RpcClient<FlowgraphRpcDefinition>
 
+// listRuns is the only public inventory. It returns this location's currently
+// stored runs up to the limit and exposes neither a requestID lookup nor a
+// tombstone, so no page length can prove that a run was never admitted or that
+// its harness execution stopped. Only affirmative evidence may retire a request.
+const INVENTORY_LIMIT = 200
+
 export class FlowgraphUnavailableError extends Error {
   constructor(message: string, cause?: string) {
     super(message, { cause })
@@ -235,10 +241,17 @@ export class FlowgraphExecutor implements Executor {
     objective?: string
   }): Promise<ExecutionRecovery> {
     const directory = input.workspace.directory
-    const result = await this.client.listRuns({ limit: 200 }, this.observationLocation(directory))
+    const context = `request ${input.requestID} (job ${input.jobID}, attempt ${input.attempt}) in ${directory}`
+    let result: Awaited<ReturnType<FlowgraphClient["listRuns"]>>
+    try {
+      result = await this.client.listRuns({ limit: INVENTORY_LIMIT }, this.observationLocation(directory))
+    } catch (error) {
+      return { kind: "unknown", message: `Flowgraph could not list its runs for ${context}: ${errorText(error)}. Taskfeed keeps the execution reservation and re-observes instead of launching a second execution.` }
+    }
+    const truncated = result.runs.length >= INVENTORY_LIMIT
     // Older Flowgraph releases omit requestID from list summaries. Resolve the
-    // candidates that could still belong to this request before concluding that
-    // a complete inventory has no match.
+    // candidates that could still belong to this request before treating the
+    // page as having no match.
     const candidates = result.runs.filter((run) => run.requestID === undefined || run.requestID === input.requestID)
     const detailed: FlowgraphRunDetail[] = []
     try {
@@ -246,19 +259,31 @@ export class FlowgraphExecutor implements Executor {
         detailed.push(await this.detail(candidate.runID, directory))
       }
     } catch (error) {
-      return { kind: "unknown", message: `The Flowgraph run inventory could not be verified: ${errorText(error)}` }
+      return { kind: "unknown", message: `Flowgraph could not verify its run inventory for ${context}: ${errorText(error)}. Taskfeed keeps the execution reservation and re-observes instead of launching a second execution.` }
     }
     const matching = detailed.filter((detail) => detail.run.requestID === input.requestID)
     if (matching.some((detail) => detail.run.project && detail.run.project.directory !== directory)) {
-      return { kind: "unknown", message: "A Flowgraph run matches the admitted request in a different worktree; admission cannot be safely adopted" }
+      return { kind: "unknown", message: `A Flowgraph run for ${context} belongs to a different worktree, so Taskfeed can neither adopt it nor prove the assigned worktree idle. The execution reservation is kept; inspect that run before restarting this work.` }
     }
     const runs = matching.filter((detail) => !detail.run.project || detail.run.project.directory === directory)
-    if (runs.length > 1) return { kind: "unknown", message: "Multiple Flowgraph runs match the admitted request" }
+    if (runs.length > 1) {
+      return { kind: "unknown", message: `Flowgraph reports ${runs.length} runs for ${context}. The execution reservation is kept; resolve the duplicate Flowgraph runs before retrying this work.` }
+    }
     const detail = runs[0]
-    if (!detail) return { kind: "unknown", message: "No Flowgraph run matches the admitted request" }
+    if (!detail) {
+      // A short page is not proof of non-admission: listRuns scans the currently
+      // stored run records, so a record lost across a restart looks identical to
+      // a request that was never admitted, and a stopped harness execution looks
+      // identical to one still running. Keep the attempt reserved until Flowgraph
+      // or the harness affirms absence or inactivity.
+      const inventory = truncated
+        ? `a truncated ${result.runs.length}-run page`
+        : `a ${result.runs.length}-run inventory`
+      return { kind: "unknown", message: `Flowgraph returned ${inventory} without a run for ${context}. listRuns only scans its currently stored run records, so a missing entry proves neither that the request was never admitted nor that its harness execution stopped. Taskfeed keeps the execution reservation and re-observes; it will not launch a second execution until Flowgraph or the harness affirmatively settles this attempt.` }
+    }
     const verification = await this.verifyRun(detail, { jobID: input.jobID, attempt: input.attempt, workspaceDirectory: directory })
     if (verification !== "verified") {
-      return { kind: "unknown", message: "The matching Flowgraph run has no verified sessions in the assigned worktree" }
+      return { kind: "unknown", message: `The Flowgraph run for ${context} has no verified sessions in the assigned worktree. Taskfeed keeps the execution reservation and re-observes; it will not launch a second execution.` }
     }
     return {
       kind: "found",

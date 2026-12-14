@@ -43,17 +43,28 @@ export class Provider implements ExecutionProvider {
 
   async observe(job: Job): Promise<ExecutionStatus> {
     let handle = job.handle
-    if (!handle?.sessionID && !handle?.runID) {
+    const recover = async (): Promise<ExecutionStatus | undefined> => {
       const recovered = await this.executor.recover({
         jobID: job.id, requestID: job.request!.id, attempt: job.attempt, workspace: job.workspace!,
         objective: job.conflict ? "conflict" : undefined,
       })
-      if (recovered.kind === "not_admitted") return recovered
+      if (recovered.kind === "not_admitted") return { kind: "not_admitted", message: recovered.message }
       if (recovered.kind === "unknown") return { kind: "unknown", message: recovered.message }
       handle = recovered.handle
+      return undefined
     }
-    const input = this.inspection({ ...job, handle })
-    const observed = await this.executor.inspect(input)
+    if (!handle?.sessionID && !handle?.runID) {
+      const status = await recover()
+      if (status) return status
+    }
+    let observed = await this.executor.inspect(this.inspection({ ...job, handle }))
+    // A persisted run that Flowgraph no longer has is re-established from the
+    // exact request ID instead of being reported as permanently unverifiable.
+    if (observed.state === "blocked" && observed.error?.code === "run_missing") {
+      const status = await recover()
+      if (status) return status
+      observed = await this.executor.inspect(this.inspection({ ...job, handle }))
+    }
     const { state, error } = observed
     if (observed.admitted === false) return { kind: "unknown", handle, message: "The deterministic prompt has not been confirmed" }
     if (observed.rootSessionID) handle = { ...handle, rootSessionID: observed.rootSessionID }

@@ -47,11 +47,12 @@ function runDetail(runID: string, requestID: string, dir = directory) {
   }
 }
 
-function executor(lists: { listRuns: unknown[]; getRun?: unknown; startRun?: unknown }) {
+function executor(lists: { listRuns: unknown[] | Error; getRun?: unknown; startRun?: unknown }) {
   const calls: string[] = []
   const client = {
     async listRuns() {
       calls.push("listRuns")
+      if (lists.listRuns instanceof Error) throw lists.listRuns
       return { runs: lists.listRuns }
     },
     async getRun(input: { runID: string }) {
@@ -85,17 +86,20 @@ const recoverInput = (requestID: string, extra: { workflowID?: string; objective
 })
 
 describe("rework recovery after a pre-admission failure", () => {
-  it("retains ambiguity when an inventory has no matching run", async () => {
+  it("keeps a request that a short inventory cannot prove absent reserved", async () => {
     // Mirrors alvarolorentedev/opencode-mobile#147: the primary run is present
-    // but the failed rework request was never admitted.
+    // but the failed rework request has no stored run. listRuns only scans the
+    // currently stored records, so a short page cannot distinguish a request
+    // that was never admitted from a record lost across a restart.
     const { instance, calls } = executor({
       listRuns: [runSummary("run_primary", primaryRequestID), runSummary("run_other", "tf:other:1:primary")],
     })
     const recovery = await instance.recover(recoverInput(decisionRequestID))
-    expect(recovery).toEqual({
-      kind: "unknown",
-      message: "No Flowgraph run matches the admitted request",
-    })
+    expect(recovery.kind).toBe("unknown")
+    expect(recovery.kind === "unknown" && recovery.message).toContain(decisionRequestID)
+    expect(recovery.kind === "unknown" && recovery.message).toContain(directory)
+    expect(recovery.kind === "unknown" && recovery.message).toContain("2-run inventory")
+    expect(recovery.kind === "unknown" && recovery.message).toContain("will not launch a second execution")
     expect(calls).toEqual(["listRuns"])
   })
 
@@ -128,7 +132,35 @@ describe("rework recovery after a pre-admission failure", () => {
     })
     const recovery = await instance.recover(recoverInput(decisionRequestID))
     expect(recovery.kind).toBe("unknown")
+    expect(recovery.kind === "unknown" && recovery.message).toContain("truncated")
+    expect(recovery.kind === "unknown" && recovery.message).toContain("will not launch a second execution")
     expect(calls).toEqual(["listRuns"])
+  })
+
+  it("keeps an unreadable run inventory ambiguous instead of inferring absence", async () => {
+    const { instance } = executor({
+      listRuns: [runSummary("run_unknown_request", decisionRequestID)],
+      getRun: new Error("Flowgraph worker did not answer"),
+    })
+    const recovery = await instance.recover(recoverInput(decisionRequestID))
+    expect(recovery.kind).toBe("unknown")
+    expect(recovery.kind === "unknown" && recovery.message).toContain("could not verify its run inventory")
+  })
+
+  it("keeps an unavailable run inventory ambiguous instead of inferring absence", async () => {
+    const { instance } = executor({ listRuns: new Error("Flowgraph RPC is unavailable") })
+    const recovery = await instance.recover(recoverInput(decisionRequestID))
+    expect(recovery.kind).toBe("unknown")
+    expect(recovery.kind === "unknown" && recovery.message).toContain("could not list its runs")
+    expect(recovery.kind === "unknown" && recovery.message).toContain("instead of launching a second execution")
+  })
+
+  it("keeps a request reserved when the inventory is empty", async () => {
+    const { instance } = executor({ listRuns: [] })
+    const recovery = await instance.recover(recoverInput(decisionRequestID))
+    expect(recovery).toMatchObject({ kind: "unknown" })
+    expect(recovery.kind === "unknown" && recovery.message).toContain("0-run inventory")
+    expect(recovery.kind === "unknown" && recovery.message).toContain(decisionRequestID)
   })
 
   it("preserves a worker pre-admission rejection across the executor boundary", async () => {

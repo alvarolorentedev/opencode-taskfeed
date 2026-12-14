@@ -60,7 +60,7 @@ The `0d11f32` baseline and the current client produce the same request sequences
 
 OpenCode owns agent configuration, models, tools and execution permissions. A merge conflict uses `execution.conflict_agent` (default `build`) instead of the configured development workflow. It receives the target branch, pinned target commit and assigned worktree, resolves conflicts, validates affected files and commits a resolution. Taskfeed handles publication and delivery. A worktree isolates a Git checkout; it does not sandbox processes at the operating-system level.
 
-Flowgraph is used only when `execution.type: workflow` selects a configured workflow for implementation or rework. Conflict resolution remains a dedicated native OpenCode agent. Taskfeed uses Flowgraph's public location-scoped API and does not read its storage or replace its internal gates.
+Flowgraph is used only when `execution.type: workflow` selects a configured workflow for implementation or rework. Conflict resolution remains a dedicated native OpenCode agent. Taskfeed uses Flowgraph's public location-scoped API and does not read its storage or replace its internal gates. Restart recovery looks the exact recorded request ID up in Flowgraph's run inventory. `listRuns` returns only the currently stored runs up to 200, so an empty, short or truncated page proves neither non-admission nor inactivity; Taskfeed keeps the request, handle, reservation and worktree/PR, re-adopts an exact run if it reappears, and retires the attempt only on affirmative provider or harness evidence (a request-scoped lookup or tombstone from companion Flowgraph issue #17).
 
 ## Credential trust boundary
 
