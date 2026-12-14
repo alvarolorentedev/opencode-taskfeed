@@ -1,6 +1,6 @@
 import type { OpenCodeClient } from "@opencode/client/promise"
 import type { TaskfeedRpcClient } from "./projects.js"
-import { anchorForCurrentLocation, discoverTaskfeedProjects, mapLimit, taskfeedRpc } from "./projects.js"
+import { anchorForCurrentLocation, discoverTaskfeedProjects, mapLimit, matchesProjectLocation, taskfeedRpc } from "./projects.js"
 import type { ProjectCatalogEntry } from "../project-contract.js"
 import { withRequestTimeout } from "./request.js"
 
@@ -77,11 +77,7 @@ async function activateOne(
           { signal: requestSignal },
         ),
     )
-    if (
-      location.project.id !== entry.project.id ||
-      location.project.canonical !== entry.project.canonical ||
-      location.directory !== entry.project.canonical
-    ) {
+    if (!matchesProjectLocation(location, entry.project)) {
       return { ...entry, availability: "unavailable", issue: "stale_project", active: false }
     }
     const active = await withRequestTimeout(signal, PLUGIN_WAIT_MS, async (waitSignal) =>

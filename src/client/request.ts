@@ -3,33 +3,31 @@ function abortedError(signal: AbortSignal): Error {
   return new DOMException("Taskfeed request was cancelled", "AbortError")
 }
 
-/** Bounds one native client request and propagates owner disposal to its fetch signal. */
+function timeoutError(): Error {
+  const error = new Error("Taskfeed request timed out")
+  error.name = "TimeoutError"
+  return error
+}
+
+/**
+ * Bounds one native client request, propagates owner disposal to its abort signal, and rejects with a
+ * TimeoutError even when the underlying RPC ignores that signal.
+ */
 export async function withRequestTimeout<T>(
   parent: AbortSignal,
   timeoutMs: number,
   request: (signal: AbortSignal) => Promise<T>,
 ): Promise<T> {
   if (parent.aborted) throw abortedError(parent)
-  const controller = new AbortController()
-  let rejectInterruption!: (error: Error) => void
+  const timeout = new AbortController()
+  const signal = AbortSignal.any([parent, timeout.signal])
   const interruption = new Promise<never>((_resolve, reject) => {
-    rejectInterruption = reject
+    signal.addEventListener("abort", () => reject(abortedError(signal)), { once: true })
   })
-  const abort = () => {
-    controller.abort(parent.reason)
-    rejectInterruption(abortedError(parent))
-  }
-  parent.addEventListener("abort", abort, { once: true })
-  const timer = setTimeout(() => {
-    const error = new Error("Taskfeed request timed out")
-    error.name = "TimeoutError"
-    controller.abort(error)
-    rejectInterruption(error)
-  }, timeoutMs)
+  const timer = setTimeout(() => timeout.abort(timeoutError()), timeoutMs)
   try {
-    return await Promise.race([request(controller.signal), interruption])
+    return await Promise.race([request(signal), interruption])
   } finally {
     clearTimeout(timer)
-    parent.removeEventListener("abort", abort)
   }
 }

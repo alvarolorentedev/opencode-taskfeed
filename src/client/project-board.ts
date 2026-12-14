@@ -2,7 +2,13 @@ import type { OpenCodeClient } from "@opencode/client/promise"
 import type { TaskfeedSnapshot } from "../ui/contracts.js"
 import type { ProjectRef } from "../project-contract.js"
 import { waitForTaskfeed } from "./activation.js"
-import { nativeProjectCapabilities, resolveCurrentProject, taskfeedRpc } from "./projects.js"
+import {
+  matchesProjectLocation,
+  nativeProjectCapabilities,
+  resolveCurrentProject,
+  sameProject,
+  taskfeedRpc,
+} from "./projects.js"
 import { withRequestTimeout } from "./request.js"
 
 export interface ProjectBoardState {
@@ -32,14 +38,9 @@ export interface ProjectBoardActionScope {
 export interface ProjectBoardInput {
   readonly server: () => ProjectBoardServer | undefined
   readonly anchorDirectory: () => string
-  readonly autoResolve: boolean
   readonly showAll: () => boolean
   readonly onState: (state: ProjectBoardState) => void
   readonly onSnapshot: (snapshot: TaskfeedSnapshot) => void
-}
-
-export function sameProject(left?: ProjectRef, right?: ProjectRef): boolean {
-  return Boolean(left && right && left.id === right.id && left.canonical === right.canonical)
 }
 
 /** Mutations require a snapshot validated for the active project and connection; a stale cache stays read-only. */
@@ -60,15 +61,9 @@ export function projectBoardActionable(
   target: ProjectRef,
   server?: ProjectBoardServer,
 ): boolean {
-  return Boolean(
-    server?.connected &&
-    !state.loading &&
-    !state.error &&
-    !state.stale &&
-    state.client === server.client &&
+  return projectBoardMutable(state, server) &&
     sameProject(state.project, target) &&
-    sameProject(state.snapshot?.project, target),
-  )
+    sameProject(state.snapshot?.project, target)
 }
 
 function errorText(error: unknown): string {
@@ -258,11 +253,9 @@ export class ProjectBoardController {
       const location = await withRequestTimeout(signal, 12_000, (requestSignal) =>
         server.client.location.get({ location: { directory: target.canonical } }, { signal: requestSignal }),
       )
-      if (
-        location.directory !== target.canonical ||
-        location.project.id !== target.id ||
-        location.project.canonical !== target.canonical
-      ) throw new Error("OpenCode project identity changed; refusing to open this Taskfeed project")
+      if (!matchesProjectLocation(location, target)) {
+        throw new Error("OpenCode project identity changed; refusing to open this Taskfeed project")
+      }
     }
     if (capabilities.plugin) {
       const active = await waitForTaskfeed(server.client, target.canonical, signal)
@@ -274,7 +267,7 @@ export class ProjectBoardController {
         { location: { directory: target.canonical }, signal: requestSignal },
       ),
     )
-    if (snapshot.project.id !== target.id || snapshot.project.canonical !== target.canonical) {
+    if (!sameProject(snapshot.project, target)) {
       throw new Error("Taskfeed returned a different project than the selected registry entry")
     }
     return { project: target, snapshot }
