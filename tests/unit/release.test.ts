@@ -10,6 +10,7 @@ import {
   promotionDecision,
   promotionIdentityDecision,
   publicationOutcome,
+  publishRejected,
   readPackageVersion,
   readRuntimeVersion,
   recoveryDecision,
@@ -127,14 +128,26 @@ describe("interrupted publication", () => {
     recordedIntegrity: "sha512-abc",
   }
 
-  it("resumes a tagged candidate whose tarball exists but npm never accepted it", () => {
+  it("resumes only when no publish was accepted", () => {
     expect(recoveryDecision({ ...recorded, versionLookup: "missing" })).toBe("resume")
-    expect(recoveryDecision({ source: "abc123", integrity: "sha512-abc", versionLookup: "missing" })).toBe("resume")
+    expect(recoveryDecision({ ...recorded, recordedState: "not-attempted", versionLookup: "missing" })).toBe("resume")
+    expect(recoveryDecision({ ...recorded, recordedState: "rejected", versionLookup: "missing" })).toBe("resume")
+  })
+
+  it("treats accepted and ambiguous attempts as pending without a republish", () => {
+    expect(recoveryDecision({ ...recorded, recordedState: "accepted", versionLookup: "missing" })).toBe("pending")
+    expect(recoveryDecision({ ...recorded, recordedState: "attempted", versionLookup: "missing" })).toBe("pending")
   })
 
   it("never republishes a version npm already accepted", () => {
     expect(
-      recoveryDecision({ ...recorded, versionLookup: "found", gitHead: "abc123", publishedIntegrity: "sha512-abc" }),
+      recoveryDecision({
+        ...recorded,
+        recordedState: "accepted",
+        versionLookup: "found",
+        gitHead: "abc123",
+        publishedIntegrity: "sha512-abc",
+      }),
     ).toBe("published")
     expect(
       recoveryDecision({ ...recorded, versionLookup: "found", gitHead: "abc123", publishedIntegrity: "sha512-def" }),
@@ -149,6 +162,24 @@ describe("interrupted publication", () => {
     expect(recoveryDecision({ ...recorded, recordedIntegrity: "sha512-def", versionLookup: "missing" })).toBe("invalid")
     expect(recoveryDecision({ ...recorded, integrity: "", versionLookup: "missing" })).toBe("invalid")
     expect(recoveryDecision({ ...recorded, versionLookup: "error" })).toBe("invalid")
+  })
+
+  it("keeps an accepted publish on verification while npm metadata is delayed", () => {
+    const lookups = [
+      { versionLookup: "missing" as const, gitHead: "", publishedIntegrity: "" },
+      { versionLookup: "missing" as const, gitHead: "", publishedIntegrity: "" },
+      { versionLookup: "found" as const, gitHead: "abc123", publishedIntegrity: "sha512-abc" },
+    ]
+    const decisions = lookups.map((lookup) => recoveryDecision({ ...recorded, recordedState: "accepted", ...lookup }))
+    expect(decisions).toEqual(["pending", "pending", "published"])
+    expect(decisions).not.toContain("resume")
+  })
+
+  it("only resumes a rejected publish for errors that could not accept it", () => {
+    expect(publishRejected("npm error code E401")).toBe(true)
+    expect(publishRejected("npm error code EOTP")).toBe(true)
+    expect(publishRejected("npm error code E403\ncannot publish over previously published version")).toBe(false)
+    expect(publishRejected("npm error network request to https://registry.npmjs.org failed")).toBe(false)
   })
 })
 
@@ -204,5 +235,19 @@ describe("promotion", () => {
         mergeReleaseMetadata(`Source commit: ${metadata.source}\n`, metadata),
       ),
     ).toEqual({ source: metadata.source, integrity: metadata.integrity })
+  })
+
+  it("records and replaces the durable publish state without duplicating it", () => {
+    const metadata = {
+      version: "2.2.4",
+      source: "0123456789abcdef0123456789abcdef01234567",
+      integrity: "sha512-abc123+/=",
+      publishState: "attempted" as const,
+    }
+    const attempted = mergeReleaseMetadata("## What changed\n", metadata)
+    expect(parseReleaseNotes(attempted)).toMatchObject({ source: metadata.source, publishState: "attempted" })
+    const accepted = mergeReleaseMetadata(attempted, { ...metadata, publishState: "accepted" })
+    expect(accepted.match(/^Publish state:/gmu)).toHaveLength(1)
+    expect(parseReleaseNotes(accepted)?.publishState).toBe("accepted")
   })
 })

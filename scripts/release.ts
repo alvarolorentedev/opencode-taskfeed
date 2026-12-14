@@ -8,7 +8,6 @@ import semver from "semver"
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..")
 const PACKAGE_NAME = "@alvarolorentedev/opencode-taskfeed"
 const RELEASE_DIR = path.join(root, "dist", "release")
-const CANDIDATE_FILE = path.join(RELEASE_DIR, "candidate.json")
 
 export interface RegistryResult {
   code: number
@@ -16,10 +15,13 @@ export interface RegistryResult {
   stderr: string
 }
 
+export type PublishState = "not-attempted" | "attempted" | "accepted" | "rejected"
+
 export interface CandidateMetadata {
   version: string
   source: string
   integrity: string
+  publishState?: PublishState
 }
 
 export type RegistryState = "found" | "missing" | "error"
@@ -27,7 +29,7 @@ export type PromotionDecision = "promote" | "current" | "downgrade" | "invalid"
 export type PromotionIdentityDecision = "match" | "invalid" | "mismatch" | "unverified"
 export type PublicationDecision = "publish" | "existing" | "error"
 export type PublicationOutcome = "verified" | "pending" | "error"
-export type RecoveryDecision = "resume" | "published" | "invalid"
+export type RecoveryDecision = "resume" | "published" | "pending" | "invalid"
 
 export function readPackageVersion(directory = root): string {
   const source = JSON.parse(readFileSync(path.join(directory, "package.json"), "utf8")) as { version?: unknown }
@@ -110,24 +112,33 @@ export function publicationOutcome(input: {
   return "error"
 }
 
-// semantic-release pushes the tag and creates the draft release with the
-// tested tarball before npm publishes, so an interrupted publish is resumed
-// from those recorded bytes: an accepted version is never republished.
+// A recorded attempt is only resumable when no publish was accepted. An
+// accepted or ambiguous attempt is verified from the registry instead.
 export function recoveryDecision(input: {
   versionLookup: RegistryState
   source?: string
   integrity?: string
   recordedSource?: string
   recordedIntegrity?: string
+  recordedState?: PublishState
   gitHead?: string
   publishedIntegrity?: string
 }): RecoveryDecision {
   if (!input.source || !input.integrity) return "invalid"
   if (input.recordedSource && input.recordedSource !== input.source) return "invalid"
   if (input.recordedIntegrity && input.recordedIntegrity !== input.integrity) return "invalid"
-  if (input.versionLookup === "missing") return "resume"
+  if (input.versionLookup === "missing") {
+    if (input.recordedState === "accepted" || input.recordedState === "attempted") return "pending"
+    return "resume"
+  }
   if (input.versionLookup !== "found") return "invalid"
   return input.gitHead === input.source && input.publishedIntegrity === input.integrity ? "published" : "invalid"
+}
+
+// A nonzero npm exit is ambiguous unless npm rejected the request before
+// accepting it, so only these errors allow a later publish attempt.
+export function publishRejected(stderr: string): boolean {
+  return /\bnpm (?:error|ERR!) code (?:E400|E401|E402|E404|EOTP|ENEEDAUTH|EINVALIDPACKAGENAME)\b/u.test(stderr)
 }
 
 export function promotionDecision(input: { version: string; latest?: string }): PromotionDecision {
@@ -151,18 +162,29 @@ export function promotionIdentityDecision(input: {
   return input.registryIntegrity === input.releaseIntegrity ? "match" : "mismatch"
 }
 
-export function parseReleaseNotes(body: string): { source: string; integrity: string } | undefined {
+const PUBLISH_STATES: PublishState[] = ["not-attempted", "attempted", "accepted", "rejected"]
+
+export function parseReleaseNotes(body: string): { source: string; integrity: string; publishState?: PublishState } | undefined {
   const source = /^Source commit: ([0-9a-f]{7,40})$/mu.exec(body)?.[1]
   const integrity = /^Registry integrity: (sha512-[A-Za-z0-9+/=]+)$/mu.exec(body)?.[1]
-  return source && integrity ? { source, integrity } : undefined
+  const state = /^Publish state: ([a-z-]+)$/mu.exec(body)?.[1] as PublishState | undefined
+  if (!source || !integrity) return undefined
+  return state && PUBLISH_STATES.includes(state) ? { source, integrity, publishState: state } : { source, integrity }
 }
 
 // Recovery edits notes in place, so an interrupted run must not duplicate them.
 export function mergeReleaseMetadata(body: string, metadata: CandidateMetadata): string {
-  const missing = [`Source commit: ${metadata.source}`, `Registry integrity: ${metadata.integrity}`].filter(
-    (line) => !body.includes(line),
-  )
-  return missing.length > 0 ? `${body.trimEnd()}\n\n${missing.join("\n")}\n` : body
+  const lines = [`Source commit: ${metadata.source}`, `Registry integrity: ${metadata.integrity}`]
+  if (metadata.publishState) lines.push(`Publish state: ${metadata.publishState}`)
+  let merged = body
+  const missing: string[] = []
+  for (const line of lines) {
+    const key = line.slice(0, line.indexOf(":"))
+    const pattern = new RegExp(`^${key}: .*$`, "mu")
+    if (pattern.test(merged)) merged = merged.replace(pattern, line)
+    else missing.push(line)
+  }
+  return missing.length > 0 ? `${merged.trimEnd()}\n\n${missing.join("\n")}\n` : merged
 }
 
 function run(command: string, args: string[], options: { inherit?: boolean; env?: NodeJS.ProcessEnv } = {}): RegistryResult {
@@ -172,7 +194,7 @@ function run(command: string, args: string[], options: { inherit?: boolean; env?
       encoding: "utf8",
       timeout: 180_000,
       env: options.env ? { ...process.env, ...options.env } : process.env,
-      stdio: options.inherit ? "inherit" : ["ignore", "pipe", "pipe"],
+      stdio: options.inherit ? ["ignore", "inherit", "pipe"] : ["ignore", "pipe", "pipe"],
     })
     return { code: 0, stdout: `${stdout ?? ""}`, stderr: "" }
   } catch (error) {
@@ -220,9 +242,45 @@ function wait(ms: number): void {
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms)
 }
 
-function writeCandidate(metadata: CandidateMetadata): void {
+function releaseBody(tag: string): string | undefined {
+  const view = github(["release", "view", tag, "--json", "body", "--jq", ".body"])
+  return view.code === 0 ? view.stdout.trimEnd() : undefined
+}
+
+// The release notes are the durable recovery record: the draft release exists
+// on a fresh runner and records the tested bytes and the publish outcome.
+function persistCandidate(metadata: CandidateMetadata): void {
+  const tag = `v${metadata.version}`
+  const body = releaseBody(tag)
+  if (body === undefined) {
+    fail(`cannot read the GitHub release ${tag}; refusing to continue without durable recovery state.`)
+  }
+  const notes = mergeReleaseMetadata(body, metadata)
+  if (notes === body) return
   mkdirSync(RELEASE_DIR, { recursive: true })
-  writeFileSync(CANDIDATE_FILE, `${JSON.stringify(metadata, null, 2)}\n`)
+  const file = path.join(RELEASE_DIR, "release-notes.md")
+  writeFileSync(file, notes)
+  const edit = github(["release", "edit", tag, "--notes-file", file])
+  if (edit.code !== 0) fail(`cannot record metadata on ${tag}: ${edit.stderr.trim()}`)
+}
+
+function publishedVersion(version: string): { state: RegistryState; gitHead: string; integrity: string } {
+  const state = lookup(["view", `${PACKAGE_NAME}@${version}`, "version"]).state
+  if (state !== "found") return { state, gitHead: "", integrity: "" }
+  return {
+    state,
+    gitHead: lookup(["view", `${PACKAGE_NAME}@${version}`, "gitHead"]).value,
+    integrity: lookup(["view", `${PACKAGE_NAME}@${version}`, "dist.integrity"]).value,
+  }
+}
+
+function awaitPublished(version: string): { state: RegistryState; gitHead: string; integrity: string } {
+  let result = publishedVersion(version)
+  for (let attempt = 0; attempt < 6 && result.state === "missing"; attempt++) {
+    wait(5_000)
+    result = publishedVersion(version)
+  }
+  return result
 }
 
 function publishCandidate(version: string, source = sourceSha()): void {
@@ -233,25 +291,19 @@ function publishCandidate(version: string, source = sourceSha()): void {
   const verified = run("bun", ["run", "verify:pack"], { inherit: true, env: { TASKFEED_PACK_TARBALL: tarball } })
   if (verified.code !== 0) fail("the packed artifact failed verify:pack; refusing to publish it.")
 
-  const existing = lookup(["view", `${PACKAGE_NAME}@${version}`, "version"])
-  const existingGitHead = existing.state === "found" ? lookup(["view", `${PACKAGE_NAME}@${version}`, "gitHead"]).value : ""
-  const existingIntegrity =
-    existing.state === "found" ? lookup(["view", `${PACKAGE_NAME}@${version}`, "dist.integrity"]).value : ""
+  const existing = publishedVersion(version)
   const decision = candidateDecision({
     versionLookup: existing.state,
     source,
-    gitHead: existingGitHead,
+    gitHead: existing.gitHead,
     integrity,
-    publishedIntegrity: existingIntegrity,
+    publishedIntegrity: existing.integrity,
   })
   if (decision === "error") {
     fail(`${PACKAGE_NAME}@${version} already exists with a different source or tarball; refusing to republish it.`)
   }
-  // Record the tested bytes before publishing: the tag is already pushed, so a
-  // rejected publish must stay recoverable from the draft release and this file.
-  const metadata = { version, source, integrity }
-  writeCandidate(metadata)
   if (decision === "existing") {
+    persistCandidate({ version, source, integrity, publishState: "accepted" })
     console.log(`${PACKAGE_NAME}@${version} is already published from ${source}; skipping publication.`)
     return
   }
@@ -264,38 +316,38 @@ function publishCandidate(version: string, source = sourceSha()): void {
   const latestBefore = lookup(["view", PACKAGE_NAME, "dist-tags.latest"])
   if (latestBefore.state === "error") fail(`npm latest lookup failed for ${PACKAGE_NAME}.`)
 
+  // Record acceptance-aware state before publishing; an attempt that is
+  // accepted or ambiguous must never be resumed by publishing again.
+  const attempted = { version, source, integrity, publishState: "attempted" as const }
+  persistCandidate(attempted)
+
   const published = npm(["publish", tarball, "--tag", "next", "--provenance", "--access", "public"], { inherit: true })
   const accepted = published.code === 0
   if (!accepted) console.error(`npm publish exited ${published.code}; checking whether the registry accepted it.`)
 
-  let visible = lookup(["view", `${PACKAGE_NAME}@${version}`, "version"])
-  for (let attempt = 0; attempt < 6 && visible.state === "missing"; attempt++) {
-    wait(5_000)
-    visible = lookup(["view", `${PACKAGE_NAME}@${version}`, "version"])
-    if (!accepted && visible.state === "found") break
-  }
-  const gitHead = visible.state === "found" ? lookup(["view", `${PACKAGE_NAME}@${version}`, "gitHead"]).value : ""
-  const publishedIntegrity =
-    visible.state === "found" ? lookup(["view", `${PACKAGE_NAME}@${version}`, "dist.integrity"]).value : ""
+  const visible = awaitPublished(version)
   const outcome = publicationOutcome({
     versionLookup: visible.state,
     accepted,
     source,
-    gitHead,
+    gitHead: visible.gitHead,
     integrity,
-    publishedIntegrity,
+    publishedIntegrity: visible.integrity,
   })
+  const publishState: PublishState =
+    accepted || outcome === "verified" ? "accepted" : publishRejected(published.stderr) ? "rejected" : "attempted"
+  persistCandidate({ version, source, integrity, publishState })
   if (outcome === "error") {
-    fail(`npm did not confirm ${PACKAGE_NAME}@${version} from ${source}; refusing to report a successful publish.`)
+    fail(`npm did not confirm ${PACKAGE_NAME}@${version} from ${source}; publication state is ${publishState}.`)
   }
   if (outcome === "pending") {
-    console.log(`${PACKAGE_NAME}@${version} was accepted by npm; registry metadata is not visible yet.`)
-  } else {
-    const latestAfter = lookup(["view", PACKAGE_NAME, "dist-tags.latest"])
-    if (latestAfter.state === "error") fail(`npm latest lookup failed for ${PACKAGE_NAME}.`)
-    if ((latestBefore.value || "") !== (latestAfter.value || "")) {
-      fail(`latest moved from ${latestBefore.value || "<unset>"} to ${latestAfter.value || "<unset>"}; a candidate must not move latest.`)
-    }
+    console.log(`${PACKAGE_NAME}@${version} was accepted by npm but is not visible yet; pending=${version}`)
+    return
+  }
+  const latestAfter = lookup(["view", PACKAGE_NAME, "dist-tags.latest"])
+  if (latestAfter.state === "error") fail(`npm latest lookup failed for ${PACKAGE_NAME}.`)
+  if ((latestBefore.value || "") !== (latestAfter.value || "")) {
+    fail(`latest moved from ${latestBefore.value || "<unset>"} to ${latestAfter.value || "<unset>"}; a candidate must not move latest.`)
   }
   console.log(`next=${version}`)
 }
@@ -308,30 +360,48 @@ function recoverCandidate(version: string): void {
   if (!source) fail(`tag v${version} is missing; refusing to recover.`)
   const tarball = recordedTarball(version)
   const integrity = tarballIntegrity(tarball)
-  const recorded = existsSync(CANDIDATE_FILE) ? (JSON.parse(readFileSync(CANDIDATE_FILE, "utf8")) as CandidateMetadata) : undefined
-  const existing = lookup(["view", `${PACKAGE_NAME}@${version}`, "version"])
-  const decision = recoveryDecision({
+  const body = releaseBody(`v${version}`)
+  const recorded = body ? parseReleaseNotes(body) : undefined
+  const existing = publishedVersion(version)
+  let decision = recoveryDecision({
     versionLookup: existing.state,
     source,
     integrity,
     recordedSource: recorded?.source,
     recordedIntegrity: recorded?.integrity,
-    gitHead: existing.state === "found" ? lookup(["view", `${PACKAGE_NAME}@${version}`, "gitHead"]).value : "",
-    publishedIntegrity:
-      existing.state === "found" ? lookup(["view", `${PACKAGE_NAME}@${version}`, "dist.integrity"]).value : "",
+    recordedState: recorded?.publishState,
+    gitHead: existing.gitHead,
+    publishedIntegrity: existing.integrity,
   })
   if (decision === "invalid") {
     fail(`${version} does not match tag v${version}, its tested tarball or the recorded candidate; refusing to recover.`)
   }
-  // record-release needs the same identity to finish the metadata.
-  writeCandidate({ version, source, integrity })
-  if (decision === "published") {
-    console.log(`${PACKAGE_NAME}@${version} is already published from ${source}; nothing to recover.`)
-  } else {
+  if (decision === "pending") {
+    const visible = awaitPublished(version)
+    decision = recoveryDecision({
+      versionLookup: visible.state,
+      source,
+      integrity,
+      recordedSource: recorded?.source,
+      recordedIntegrity: recorded?.integrity,
+      recordedState: recorded?.publishState,
+      gitHead: visible.gitHead,
+      publishedIntegrity: visible.integrity,
+    })
+    if (decision === "pending") {
+      fail(`${PACKAGE_NAME}@${version} was accepted by npm but is not visible yet; pending=${version}, not republished.`)
+    }
+  }
+  if (decision === "invalid") {
+    fail(`${version} does not match tag v${version}, its tested tarball or the published bytes; refusing to recover.`)
+  }
+  if (decision === "resume") {
     syncVersion(version, source)
     publishCandidate(version, source)
+  } else {
+    console.log(`${PACKAGE_NAME}@${version} is already published from ${source}; nothing to recover.`)
   }
-  recordRelease()
+  recordRelease(version)
 }
 
 // Recovery starts from a fresh checkout, so the tested bytes come from the
@@ -352,28 +422,14 @@ function remoteRef(ref: string): string {
 
 // npm publishing follows semantic-release's own tag push, so the release must
 // be created as a draft and published only with the tested source and bytes.
-function recordRelease(): void {
-  if (!existsSync(CANDIDATE_FILE)) {
-    console.log("release: no candidate metadata in this run; nothing to record")
-    return
-  }
-  const metadata = JSON.parse(readFileSync(CANDIDATE_FILE, "utf8")) as CandidateMetadata
-  const tag = `v${metadata.version}`
-  let view = github(["release", "view", tag, "--json", "body", "--jq", ".body"])
-  if (view.code !== 0) {
-    const create = github(["release", "create", tag, "--verify-tag", "--draft", "--title", tag, "--generate-notes"])
-    if (create.code !== 0) fail(`cannot create GitHub release ${tag}: ${create.stderr.trim()}`)
-    view = github(["release", "view", tag, "--json", "body", "--jq", ".body"])
-    if (view.code !== 0) fail(`cannot read GitHub release ${tag}: ${view.stderr.trim()}`)
-  }
-  const body = view.stdout.trimEnd()
-  const notes = mergeReleaseMetadata(body, metadata)
-  if (notes.trimEnd() !== body) {
-    const file = path.join(RELEASE_DIR, "release-notes.md")
-    writeFileSync(file, notes)
-    const edit = github(["release", "edit", tag, "--notes-file", file])
-    if (edit.code !== 0) fail(`cannot record metadata on ${tag}: ${edit.stderr.trim()}`)
-  }
+function recordRelease(version: string): void {
+  if (!semver.valid(version) || semver.prerelease(version)) fail(`record-release needs an exact semantic version, not "${version}".`)
+  const tag = `v${version}`
+  const body = releaseBody(tag)
+  const recorded = body ? parseReleaseNotes(body) : undefined
+  if (!recorded) fail(`GitHub release ${tag} has no recorded source and integrity; refusing to complete it.`)
+  const metadata = { version, ...recorded, publishState: recorded.publishState ?? "accepted" as const }
+  persistCandidate(metadata)
   const tagSource = remoteRef(`refs/tags/${tag}`)
   if (!tagSource) fail(`tag ${tag} is missing; refusing to publish its release.`)
   if (tagSource !== metadata.source) fail(`tag ${tag} points at ${tagSource}, not the tested source ${metadata.source}; refusing to publish it.`)
@@ -389,6 +445,35 @@ function recordRelease(): void {
   ])
   if (channel.code !== 0) fail(`cannot publish ${tag}: ${channel.stderr.trim()}`)
   if (promoted) console.log(`release: ${tag} is already latest; left it stable`)
+}
+
+// semantic-release selects from Git tags. If npm already serves a version that
+// has no matching tag, the next dry run would reuse that published version.
+function baselineCheck(): void {
+  const published = (["latest", "next"] as const)
+    .map((channel) => {
+      const result = lookup(["view", PACKAGE_NAME, `dist-tags.${channel}`])
+      if (result.state === "error") fail(`npm ${channel} lookup failed for ${PACKAGE_NAME}.`)
+      return result.value
+    })
+    .filter(Boolean)
+    .sort((left, right) => semver.rcompare(left, right))
+  const highest = published[0]
+  if (!highest) {
+    console.log("baseline: no published candidate")
+    return
+  }
+  if (!semver.valid(highest)) fail(`npm serves an invalid version: ${highest}`)
+  const gitHead = lookup(["view", `${PACKAGE_NAME}@${highest}`, "gitHead"]).value
+  if (!gitHead) fail(`npm serves ${highest} without a gitHead; cannot reconcile the release baseline.`)
+  const tag = remoteRef(`refs/tags/v${highest}`)
+  if (!tag) {
+    fail(`npm serves ${highest} from ${gitHead} but v${highest} is missing; reconcile the tag and release metadata before automatic releases.`)
+  }
+  if (tag !== gitHead) {
+    fail(`tag v${highest} points at ${tag}, not the published source ${gitHead}; reconcile the release metadata before automatic releases.`)
+  }
+  console.log(`baseline: ${highest} is tagged at ${gitHead}`)
 }
 
 function promoteCheck(version: string): void {
@@ -450,18 +535,22 @@ function main(): void {
     return
   }
   if (command === "record-release") {
-    recordRelease()
+    recordRelease(process.argv[3] ?? "")
     return
   }
   if (command === "promote-check") {
     promoteCheck(process.argv[3] ?? process.env.VERSION ?? "")
     return
   }
+  if (command === "baseline-check") {
+    baselineCheck()
+    return
+  }
   if (command === "verify-promotion") {
     verifyPromotion(process.argv[3] ?? "", process.argv[4] ?? "")
     return
   }
-  fail("usage: release.ts check-version | sync-version <version> | publish-candidate <version> | recover-candidate <version> | record-release | promote-check <version> | verify-promotion <version> <next>")
+  fail("usage: release.ts check-version | sync-version <version> | publish-candidate <version> | recover-candidate <version> | record-release <version> | baseline-check | promote-check <version> | verify-promotion <version> <next>")
 }
 
 const invoked = process.argv[1] !== undefined && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)

@@ -64,6 +64,7 @@ describe("release configuration", () => {
     expect(names.indexOf("@semantic-release/github")).toBeLessThan(names.indexOf("@semantic-release/exec"))
     expect(names).toContain("@semantic-release/npm")
     const exec = config.plugins.find((plugin: any) => plugin[0] === "@semantic-release/exec")[1]
+    expect(exec.verifyConditionsCmd).toContain("baseline-check")
     expect(exec.prepareCmd).toContain("sync-version")
     expect(exec.prepareCmd).toContain("bun run check")
     expect(exec.prepareCmd).toContain("bun run build")
@@ -89,9 +90,11 @@ describe("release configuration", () => {
 
   it("records the tested candidate before publishing so an interrupted publish stays recoverable", () => {
     const script = readFileSync(path.join(root, "scripts/release.ts"), "utf8")
-    expect(script.indexOf("writeCandidate(metadata)")).toBeGreaterThan(script.indexOf('"verify:pack"'))
-    expect(script.indexOf("writeCandidate(metadata)")).toBeLessThan(script.indexOf("const published = npm(["))
+    expect(script.indexOf("persistCandidate(attempted)")).toBeGreaterThan(script.indexOf('"verify:pack"'))
+    expect(script.indexOf("persistCandidate(attempted)")).toBeLessThan(script.indexOf("const published = npm(["))
+    expect(script).toContain("Publish state:")
     expect(script).toContain("recover-candidate")
+    expect(script).toContain("baseline-check")
   })
 
   it("recovers exactly one tagged version without rerunning semantic-release", () => {

@@ -38,8 +38,9 @@ Scopes are optional and describe the affected area, for example `fix(registry):`
 `.github/workflows/release.yml` runs on package-affecting pushes to `main` and is the only candidate publisher. It checks out the newest `main`, lints the commits since the last release tag, installs, and runs semantic-release with the committed `main` history. The release branch is `{ name: "main", channel: "next" }`: candidates are ordinary immutable SemVer versions on npm `@next`, never `@latest`.
 
 - semantic-release selects the version from the commits since the highest stable tag. `scripts/release.ts sync-version` writes that version and the source commit into `package.json` and `src/version.ts`; the prepare hook then runs `bun run check` and `bun run build`, so validation and the artifact use the selected version. The npm plugin packs the package once and `scripts/release.ts publish-candidate` runs `verify:pack` against that exact tarball, publishes it with `--tag next --provenance`, and refuses to republish an already published version unless its source and integrity match.
-- npm may accept a publish before its metadata is readable. An accepted publish is not retried; the candidate is recorded and the draft release is still published. Pending availability is not reported as a failed publish.
-- semantic-release creates and pushes `v<version>` at the tested source before the publish plugins run. The GitHub plugin runs before the publish hook and creates a draft release with generated notes and the verified tarball asset, so the exact tested bytes survive a failed publish. `scripts/release.ts record-release` aborts unless the remote tag still points at that source, adds `Source commit:` and `Registry integrity:` to the notes, and publishes the draft as a prerelease that is never GitHub Latest.
+- npm may accept a publish before its metadata is readable. An accepted publish is not retried. The candidate release record distinguishes `pending` (accepted, not yet visible) from a verified publish and from a failed one; the pending path never prints `next=` as if the registry had confirmed it.
+- semantic-release creates and pushes `v<version>` at the tested source before the publish plugins run. The GitHub plugin runs before the publish hook and creates a draft release with generated notes and the verified tarball asset, so the exact tested bytes survive a failed publish. `scripts/release.ts record-release` aborts unless the remote tag still points at that source, adds `Source commit:`, `Registry integrity:` and `Publish state:` to the notes, and publishes the draft as a prerelease that is never GitHub Latest.
+- `scripts/release.ts baseline-check` runs as the semantic-release verify condition. It fails closed when npm `latest` or `next` names a version whose Git tag is missing or points at a different source, so automatic releases cannot reuse a published version or invent a tag identity.
 - `@semantic-release/git` is intentionally absent: releases never commit a version bump to `main` or bypass branch protection.
 
 `.github/workflows/promote.yml` is dispatched manually from trusted `main` with an exact version. It verifies the release tag is on `main`, the release notes contain a source commit and registry integrity, the tag and npm `gitHead` agree with that source, npm serves that exact version with the recorded integrity, and the version is not a downgrade. It then runs `npm dist-tag add @alvarolorentedev/opencode-taskfeed@VERSION latest` without rebuilding or republishing, verifies `next` is unchanged, and marks the GitHub release stable. Promotion is idempotent: an equal `latest` is a no-op, so a partially completed run can be repeated.
@@ -48,16 +49,18 @@ Scopes are optional and describe the affected area, for example `fix(registry):`
 
 semantic-release pushes `v<version>` before the publish steps, and a run can stop after that push but before npm publishes, while the registry is still propagating metadata, or before the draft release is published. A rerun consumes no new commits because the tag already exists, so it cannot choose that version again. Never delete, move or force-push the tag, and never republish a version npm accepted.
 
-The durable record of an interrupted candidate is the pushed tag plus the draft release the GitHub plugin creates before `npm publish`; the tag names the tested source and the draft holds the exact tested tarball. `scripts/release.ts publish-candidate` also writes `dist/release/candidate.json` with the version, source commit and tarball integrity before it calls `npm publish`.
+The durable record of an interrupted candidate is the pushed tag plus the GitHub release the GitHub plugin creates before `npm publish`; the tag names the tested source, the release holds the exact tested tarball, and its notes carry `Source commit:`, `Registry integrity:` and `Publish state:`. There is no runner-local candidate state: a fresh runner recovers entirely from the tag, the release notes and the attached tarball.
 
-Dispatch `release.yml` on `main` with `recover` set to the exact version to resume it. The recovery step downloads that tarball from the draft release and runs `recover-candidate`, which refuses unless the tag points at the recorded source, the tarball matches any recorded candidate metadata, and npm does not already serve a different version. It then publishes the same bytes with the tagged source, records the release metadata and publishes the draft; a version npm already accepted is reported as published and is never republished.
+Before calling `npm publish`, `publish-candidate` writes `Publish state: attempted` to the release notes. On exit it records `accepted` when npm exited successfully (even if the registry is not visible yet) or when the published source and integrity verify, `rejected` only when npm rejected the request before accepting it (`E400`, `E401`, `E402`, `E404`, `EOTP`, `ENEEDAUTH`, `EINVALIDPACKAGENAME`), and leaves `attempted` for every other nonzero or ambiguous outcome.
+
+Dispatch `release.yml` on `main` with `recover` set to the exact version to resume it. The recovery step downloads that tarball from the release and runs `recover-candidate`, which refuses unless the tag points at the recorded source and the tarball matches the recorded integrity. It resumes publication only when no publish was accepted (`Publish state: rejected`, or `not-attempted` from an interruption before the publish step); `accepted` or `attempted` is verified from the registry for a bounded period and never republished. A fresh runner whose registry lookup is still delayed reports `pending=<version>` and fails that run rather than claiming availability. A version npm already accepted is reported as published and its metadata is completed without rebuilding or promoting.
 
 Without those facts, verify them manually:
 
 1. `git rev-parse v<version>` matches the `Source commit:` recorded on the GitHub release.
 2. `npm view @alvarolorentedev/opencode-taskfeed@<version> gitHead dist.integrity` matches that source and the recorded `Registry integrity:`.
 3. A missing version right after an accepted publish is pending availability, not a failure. A confirmed `E404` after that is a failed publication.
-4. If the version is published and verified, complete the release manually: add the `Source commit:` and `Registry integrity:` lines to the release notes, then `gh release edit v<version> --draft=false --prerelease --latest=false` (or `--prerelease=false` only if that exact version is already npm `latest`).
+4. If the version is published and verified, complete the release manually: add the `Source commit:`, `Registry integrity:` and `Publish state: accepted` lines to the release notes, then `gh release edit v<version> --draft=false --prerelease --latest=false` (or `--prerelease=false` only if that exact version is already npm `latest`).
 
 The `npm next` tag and GitHub release identity are preserved throughout; record the recovery outcome rather than reporting a successful release that did not complete.
 
@@ -86,13 +89,35 @@ The `npm` environment can require maintainer approval in repository settings. Pu
 
 ### Migration baseline
 
-Before the first automatic semantic-release run, reconcile the existing registry and Git release facts without creating or moving tags:
+Verified read-only on 2026-12-14 against the registry, `origin/main` and GitHub releases:
 
-- npm `latest` and `next` are `2.2.3`; `v2.2.3` is tagged and its release exists but is not marked as a prerelease.
-- `2.2.2` is published from `b7ae7fa` but has no Git tag or GitHub release.
-- GitHub Latest still points at `v2.2.0` while npm `latest` is `2.2.3`.
+- npm `next` is `2.2.5`, published from `f67d6c46a8f6cb5b37aec35b5aecc3f0613cef41` with integrity `sha512-g1056PYMvHPEavMch1zjtFRruHalJcUgHdJkpA7628waTvpyPs1IZTE6tSiskgKp4slm8fokFVeQsXzsQwIEpA==`. That is the merge of pull request #56. There is no `v2.2.5` tag or GitHub release.
+- npm `2.2.4` is published from `74d0a7c8b096b8f17fa3a1e0aa162aa94b227291` with integrity `sha512-A8nxbr/INU4HpVKhN0xhFis7f+0y5eiS+joOiNr/3EHdV9FUXMsSk6HyXyLbW1MA9iSXTOdnvOpg48WdjyV1jA==`; its tag and GitHub release are also missing.
+- npm `latest` is `2.2.3`, published from `0d11f32f0b9e4a2f0179be44fa812aff693a142b` with integrity `sha512-VZixOUjR7Lk+YzJlCbsZ2ZoA9mSOyKBZhVmsHj5kS0KQaKfamT5PXDGQemAwdBHLNFM9awdCprRaJPiYSNG37g==`; `v2.2.3` is tagged at that commit and its GitHub release exists but is neither prerelease nor Latest.
+- Git tags are `v2.2.0`, `v2.2.1` and `v2.2.3`. GitHub releases exist for those three; `v2.2.1` is a prerelease and GitHub Latest still points at `v2.2.0`.
+- `2.2.2` is published from `b7ae7fa04a731c283390a0a7e17021713a376a46` with integrity `sha512-5TVper1KnajjI20SX/1y0meWMutGPOPWbDN/Kbd0G7UZCcjsGBb0ePiFtMKxIr9d+Y98zweM0AQCwY4sQbxmRw==` but has no tag or release.
 
-semantic-release takes the highest stable reachable tag as its last release, so the first release after this change is `2.2.4` (or the next commit-driven version) and must be unused. A read-only semantic-release dry run of the committed history selects `2.2.4`, and neither npm versions nor Git tags contain it. A maintainer must decide whether to backfill the missing `v2.2.2` tag/release metadata and align GitHub Latest with npm `latest`; semantic-release and this repository do not invent or overwrite release identities.
+A read-only semantic-release dry run of the current committed history selects `2.2.4`, which is already published from a different source. `bun run scripts/release.ts baseline-check` fails closed (`npm serves 2.2.5 ... but v2.2.5 is missing`) and automatic releases must stay blocked. semantic-release's verify condition runs that check before it can tag or publish. The legacy release workflow on `main` can publish another untagged candidate on every merge, so pause merges during reconciliation and re-run the check immediately before enabling cutover.
+
+Required metadata-only reconciliation by a maintainer, with no rebuild and no republish. Backfill the highest published version first; repeat for any lower published version that lacks metadata:
+
+```sh
+# 1. Backfill the missing tag at the already published source.
+git tag -a v2.2.5 f67d6c46a8f6cb5b37aec35b5aecc3f0613cef41 -m 2.2.5
+git push origin v2.2.5
+
+# 2. Create the missing release from the verified identity, marked prerelease
+#    and never GitHub Latest. Do not attach a new tarball.
+gh release create v2.2.5 --verify-tag --prerelease --latest=false \
+  --title v2.2.5 \
+  --notes "Source commit: f67d6c46a8f6cb5b37aec35b5aecc3f0613cef41
+Registry integrity: sha512-g1056PYMvHPEavMch1zjtFRruHalJcUgHdJkpA7628waTvpyPs1IZTE6tSiskgKp4slm8fokFVeQsXzsQwIEpA==
+Publish state: accepted"
+```
+
+Then do the same for `v2.2.4` at `74d0a7c` and, optionally, `v2.2.2` at `b7ae7fa`; align GitHub Latest with npm `latest` when convenient. No tag is created more than once and no existing release identity is moved or overwritten.
+
+Prove the reconciled baseline before enabling cutover. In a throwaway clone at this commit with local `v2.2.4` and `v2.2.5` tags at their published sources, the dry run selects `2.2.6`, npm has no `2.2.6`, and `baseline-check` passes. Until that is true, leave this pull request unmerged or the automatic release blocked: merging now would make semantic-release select the published `2.2.4` from a different source and fail after pushing a conflicting tag. This repository does not create, move or overwrite release tags or releases as part of implementation.
 
 ### Flowgraph reference
 
