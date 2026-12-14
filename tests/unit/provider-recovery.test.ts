@@ -55,24 +55,28 @@ describe("provider recovery of an orphaned admitted execution", () => {
     })
   })
 
-  it("reports definitive provider absence with its actionable evidence", async () => {
+  it("forwards affirmative provider absence evidence without discarding the attempt itself", async () => {
+    // not_admitted is reserved for affirmative evidence, which Flowgraph's
+    // listRuns cannot produce today. The scheduler keeps owning retirement.
     const { executor } = fakeExecutor(
-      { kind: "not_admitted", message: "Flowgraph recorded no run for request tf:job_1:1:run in a complete 0-run inventory." },
+      { kind: "not_admitted", message: "The provider confirmed the request was never admitted." },
       [],
     )
     expect(await new Provider(executor).observe(executingJob({ runID: "run_stale" }))).toEqual({
-      kind: "not_admitted", message: "Flowgraph recorded no run for request tf:job_1:1:run in a complete 0-run inventory.",
+      kind: "not_admitted", message: "The provider confirmed the request was never admitted.",
     })
   })
 
   it("keeps the execution ambiguous when the inventory cannot prove absence", async () => {
     const { executor, inspections } = fakeExecutor(
-      { kind: "unknown", message: "Flowgraph returned a full 200-run page without a run for this request" },
+      { kind: "unknown", message: "Flowgraph returned a 0-run inventory without a run for this request" },
       [{ state: "blocked", error: { code: "run_missing", message: "The recorded Flowgraph run or worktree is missing" } }],
     )
-    expect(await new Provider(executor).observe(executingJob({ runID: "run_stale" }))).toEqual({
-      kind: "unknown", message: "Flowgraph returned a full 200-run page without a run for this request",
+    const job = executingJob({ runID: "run_stale" })
+    expect(await new Provider(executor).observe(job)).toMatchObject({
+      kind: "unknown", message: "Flowgraph returned a 0-run inventory without a run for this request",
     })
+    expect(job).toMatchObject({ request: { id: "tf:job_1:1:run" }, handle: { runID: "run_stale" } })
     expect(inspections).toHaveLength(1)
   })
 })

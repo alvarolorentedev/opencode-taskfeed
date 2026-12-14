@@ -144,28 +144,30 @@ describe("orphaned admitted execution recovery", () => {
     expect(h.db.capacity().used).toBe(0)
   })
 
-  it("retires a proven-absent attempt and admits exactly one replacement in the same worktree", async () => {
+  it("keeps a persisted handle reserved when its stored run disappears across a restart", async () => {
     const h = await harness()
     const seeded = h.seed({ runID: "run_lost", runRevision: 3 })
     h.restart()
     await h.tick()
-    const retired = h.job()
-    expect(retired).toMatchObject({ phase: "done", outcome: "failed", health: { kind: "blocked", code: "execution_failed" } })
-    expect(retired.health?.message).toContain("complete 0-run inventory")
-    expect(retired.health?.message).toContain(seeded.request!.id)
-    expect(retired.request).toBeUndefined()
-    expect(retired.handle).toBeUndefined()
-    expect(retired.workspace).toEqual(seeded.workspace)
-    expect(retired.operationGeneration).toBe(seeded.operationGeneration + 1)
-    expect(retired.retryEligibleAt).toBeDefined()
-    expect(h.db.capacity().used).toBe(0)
+    const pending = h.job()
+    // A missing entry in an empty or short inventory cannot prove that the
+    // acknowledged run was never admitted or that its harness stopped.
+    expect(pending).toMatchObject({ phase: "executing", reserved: true, attempt: 1, health: { kind: "unknown" },
+      request: { id: seeded.request!.id }, handle: { runID: "run_lost", runRevision: 3 } })
+    expect(pending.workspace).toEqual(seeded.workspace)
+    expect(pending.health?.message).toContain(seeded.request!.id)
+    expect(pending.health?.message).toContain("will not launch a second execution")
+    expect(pending.operationGeneration).toBe(seeded.operationGeneration)
+    expect(pending.retryEligibleAt).toBeUndefined()
+    expect(h.db.capacity()).toMatchObject({ used: 1, ambiguous: 1 })
     expect(h.startCalls).toHaveLength(0)
+    expect(h.scheduler().control(pending, "retry")).toBe(false)
 
-    expect(h.scheduler().control(retired, "retry")).toBe(true)
+    h.runs.set("run_lost", h.run("run_lost", seeded.request!.id, "completed"))
     await h.tick()
-    expect(h.job()).toMatchObject({ phase: "executing", attempt: 2, workspace: seeded.workspace })
-    expect(h.startCalls).toEqual([{ requestID: "tf:job:2:run", directory: h.workspace.directory }])
-    expect(h.db.capacity().used).toBe(1)
+    expect(h.job()).toMatchObject({ phase: "done", outcome: "local", handle: { runID: "run_lost" } })
+    expect(h.startCalls).toHaveLength(0)
+    expect(h.db.capacity().used).toBe(0)
   })
 
   it("keeps capacity and a duplicate-free reservation while the inventory cannot prove absence", async () => {
@@ -190,9 +192,10 @@ describe("orphaned admitted execution recovery", () => {
 
     h.runs.clear()
     await h.tick()
-    expect(h.job()).toMatchObject({ phase: "done", outcome: "failed" })
-    expect(h.job().health?.message).toContain("complete 0-run inventory")
-    expect(h.db.capacity().used).toBe(0)
+    expect(h.job()).toMatchObject({ phase: "executing", handle: seeded.handle, health: { kind: "unknown" } })
+    expect(h.job().health?.message).toContain("0-run inventory")
+    expect(h.db.capacity()).toMatchObject({ used: 1, ambiguous: 1 })
+    expect(h.startCalls).toHaveLength(0)
   })
 
   it("publishes the recorded candidate after a restart without re-admitting execution", async () => {

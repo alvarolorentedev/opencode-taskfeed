@@ -29,21 +29,21 @@ Executing jobs are reconciled from persisted state and never relaunched blindly.
 
 - **Found and resumable**: Taskfeed adopts the provider handle and keeps observing the same execution. No second execution is started.
 - **Terminal**: the recorded outcome is reconciled and publication continues from the exact committed candidate.
-- **Proven absent**: only a complete provider inventory that contains no run for the exact request proves absence. Taskfeed then retires the stale attempt atomically: the worktree, branch, commits, candidate, authorized rework and existing PR are preserved, only the request and handle are cleared, earlier commands are fenced out, and the attempt is repeated within the configured limit or offered through **Retry**.
-- **Unknown or unavailable**: Taskfeed keeps the execution reservation, re-observes, and reports the specific reason in the job diagnostic. It does not launch duplicate work and does not release capacity on a guess.
+- **Proven absent**: only affirmative evidence from the execution provider that the request was not admitted, or that its execution is inactive or gone, retires the attempt. Taskfeed then retires the stale attempt atomically: the worktree, branch, commits, candidate, authorized rework and existing PR are preserved, only the request and handle are cleared, earlier commands are fenced out, and the attempt is repeated within the configured limit or offered through **Retry**.
+- **Unknown or unavailable**: Taskfeed keeps the request, handle, execution reservation and assigned worktree/PR, re-observes, and reports the specific reason in the job diagnostic. It does not launch duplicate work and does not release capacity on a guess.
 
 While an execution is ambiguous, **Retry** is refused with the reason and the next action: wait for the provider to confirm inactivity, or cancel. Cancellation also keeps the reservation until provider inactivity is confirmed.
 
 #### Flowgraph contract gap
 
-Flowgraph's public API exposes runs only through `listRuns`, which is capped at 200 runs and offers neither a request-scoped lookup nor a tombstone, and `getRun`. Taskfeed therefore treats absence as proven only by a complete page that does not contain the request. A full page, an unreadable run record, a run owned by another worktree and duplicate matches all stay ambiguous. Distinguishing "never admitted" from "record dropped" needs a request lookup or tombstone in Flowgraph; Taskfeed does not invent that evidence.
+Flowgraph's public API exposes runs only through `listRuns`, which returns the currently stored runs of this location up to 200 and offers neither a request-scoped lookup nor a tombstone, and `getRun`. The length of the returned page therefore proves nothing: a request missing from an empty, short or truncated page looks the same whether it was never admitted, its stored run record was lost across a restart, or its harness execution is still running. `getRun` returning not found for a persisted handle is the same gap. Taskfeed keeps the request, handle, reservation and worktree/PR in every one of those cases and does not retire the attempt; it re-adopts an exact matching run when it reappears. Distinguishing "never admitted" or "confirmed inactive" from "record dropped" needs a request-scoped lookup or tombstone in Flowgraph (companion Flowgraph issue #17); Taskfeed does not invent that evidence.
 
 To recover an orphaned admitted execution after an abrupt restart:
 
 1. Read the job diagnostic and note the request ID, attempt, assigned worktree and associated PR.
-2. Confirm in Flowgraph that no run exists for that request in the assigned worktree. Leave the worktree, branch, commits and PR untouched.
-3. Let Taskfeed re-observe. Once the run inventory is complete it retires the stale attempt and resumes in the same worktree and PR; if the attempt limit is exhausted, use **Retry** or post `/taskfeed retry` on the PR.
-4. If Taskfeed reports an unprovable or truncated inventory, do not reset the worktree, recreate the PR or edit SQLite. The job stays reserved and Retry stays refused with that reason; wait for the Flowgraph inventory to become readable. If it stays truncated, the companion Flowgraph change must expose a request-scoped lookup or tombstone before the job can be settled safely.
+2. Leave the worktree, branch, commits and PR untouched. Do not reset the worktree, recreate the PR, discard commits or edit SQLite.
+3. Let Taskfeed re-observe. It re-adopts the exact run if Flowgraph still records it or the run reappears, and it never retires the attempt from a missing inventory page.
+4. If Flowgraph no longer records the run, the job stays reserved and **Retry** stays refused with that reason. Once the companion Flowgraph change exposes a request-scoped lookup or tombstone, that affirmative answer lets Taskfeed retire the stale attempt safely and unlock **Retry**; until then no automatic path can settle the attempt without risking a duplicate or lost execution.
 
 ## Upgrade from Taskfeed 2.1
 

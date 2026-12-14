@@ -1622,12 +1622,12 @@ describe("portable scheduling", () => {
 })
 
 describe("orphaned admitted execution recovery", () => {
-  it("retires a proven-absent attempt and retries without a duplicate launch", async () => {
+  it("retires an attempt only on affirmative provider absence and retries without a duplicate launch", async () => {
     const f = fixture()
     await f.tick()
     const first = f.job()
     expect(first).toMatchObject({ phase: "executing", attempt: 1 })
-    f.status({ kind: "not_admitted", message: "Flowgraph recorded no run for request start-1 in a complete 0-run inventory." })
+    f.status({ kind: "not_admitted", message: "The provider confirmed request start-1 was never admitted." })
     f.restart()
     await f.tick()
     const retired = f.job()
@@ -1644,7 +1644,7 @@ describe("orphaned admitted execution recovery", () => {
     expect(f.admitted()).toBe(2)
   })
 
-  it("preserves the published PR and authorized rework when the rework attempt is proven absent", async () => {
+  it("preserves the published PR and authorized rework when the rework attempt is affirmatively absent", async () => {
     const f = fixture()
     f.policy.attempts = 1
     await f.tick()
@@ -1657,13 +1657,13 @@ describe("orphaned admitted execution recovery", () => {
     await f.tick()
     expect(f.job()).toMatchObject({ phase: "executing", attempt: 2, feedback: { id: "rework-after-restart" } })
     const rework = f.job()
-    f.status({ kind: "not_admitted", message: "Flowgraph recorded no run for request start-2 in a complete 3-run inventory." })
+    f.status({ kind: "not_admitted", message: "The provider confirmed request start-2 was never admitted." })
     f.restart()
     await f.tick()
     const retired = f.job()
     expect(retired).toMatchObject({ phase: "review", artifact: { sha }, feedback: { id: "rework-after-restart" },
       health: { kind: "blocked", code: "execution_failed" } })
-    expect(retired.health?.message).toContain("complete 3-run inventory")
+    expect(retired.health?.message).toContain("never admitted")
     expect(retired.request).toBeUndefined()
     expect(retired.handle).toBeUndefined()
     expect(retired.workspace).toEqual(published.workspace)
@@ -1676,6 +1676,40 @@ describe("orphaned admitted execution recovery", () => {
     await f.tick()
     expect(f.job()).toMatchObject({ phase: "executing", attempt: 3, artifact: { sha }, workspace: published.workspace })
     expect(f.admitted()).toBe(3)
+  })
+
+  it("keeps the published PR and authorized rework reserved while the rework execution is unconfirmed", async () => {
+    const f = fixture()
+    f.policy.attempts = 1
+    await f.tick()
+    f.status({ kind: "success" })
+    await f.tick()
+    const published = f.job()
+    f.feedback("rework-after-restart")
+    await f.tick()
+    await f.tick()
+    const rework = f.job()
+    expect(rework).toMatchObject({ phase: "executing", attempt: 2, artifact: { sha }, feedback: { id: "rework-after-restart" } })
+    const message = "Flowgraph returned a 0-run inventory without a run for request start-2."
+    f.status({ kind: "unknown", message })
+    f.restart()
+    await f.tick()
+    const pending = f.job()
+    expect(pending).toMatchObject({ phase: "executing", reserved: true, attempt: 2, artifact: { sha },
+      feedback: { id: "rework-after-restart" }, health: { kind: "unknown", code: "unknown", message } })
+    expect(pending.request).toBeDefined()
+    expect(pending.handle).toBeDefined()
+    expect(pending.workspace).toEqual(published.workspace)
+    expect(pending.operationGeneration).toBe(rework.operationGeneration)
+    expect(pending.retryEligibleAt).toBeUndefined()
+    expect(f.db.capacity()).toMatchObject({ used: 1, ambiguous: 1 })
+    expect(f.scheduler().control(pending, "retry")).toBe(false)
+    expect(f.admitted()).toBe(2)
+
+    await f.tick()
+    expect(f.job()).toMatchObject({ phase: "executing", artifact: { sha } })
+    expect(f.db.capacity().used).toBe(1)
+    expect(f.admitted()).toBe(2)
   })
 
   it("retains capacity and explains a retry refusal while execution is unconfirmed", async () => {
@@ -1705,7 +1739,7 @@ describe("orphaned admitted execution recovery", () => {
     expect(f.admitted()).toBe(1)
     expect(f.db.capacity().used).toBe(1)
 
-    f.status({ kind: "not_admitted", message: "Flowgraph recorded no run for request start-1 in a complete 2-run inventory." })
+    f.status({ kind: "not_admitted", message: "The provider confirmed request start-1 is inactive." })
     await f.tick()
     expect(f.job()).toMatchObject({ phase: "done", outcome: "failed", health: { code: "execution_failed" } })
     expect(f.job().retryEligibleAt).toBeDefined()

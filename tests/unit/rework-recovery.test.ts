@@ -86,19 +86,20 @@ const recoverInput = (requestID: string, extra: { workflowID?: string; objective
 })
 
 describe("rework recovery after a pre-admission failure", () => {
-  it("retires a request that a complete inventory proves absent", async () => {
+  it("keeps a request that a short inventory cannot prove absent reserved", async () => {
     // Mirrors alvarolorentedev/opencode-mobile#147: the primary run is present
-    // but the failed rework request was never admitted. A complete inventory is
-    // the only evidence Flowgraph exposes for that absence, so Taskfeed retires
-    // the stale attempt instead of keeping it unverifiable forever.
+    // but the failed rework request has no stored run. listRuns only scans the
+    // currently stored records, so a short page cannot distinguish a request
+    // that was never admitted from a record lost across a restart.
     const { instance, calls } = executor({
       listRuns: [runSummary("run_primary", primaryRequestID), runSummary("run_other", "tf:other:1:primary")],
     })
     const recovery = await instance.recover(recoverInput(decisionRequestID))
-    expect(recovery.kind).toBe("not_admitted")
-    expect(recovery.kind === "not_admitted" && recovery.message).toContain(decisionRequestID)
-    expect(recovery.kind === "not_admitted" && recovery.message).toContain(directory)
-    expect(recovery.kind === "not_admitted" && recovery.message).toContain("complete")
+    expect(recovery.kind).toBe("unknown")
+    expect(recovery.kind === "unknown" && recovery.message).toContain(decisionRequestID)
+    expect(recovery.kind === "unknown" && recovery.message).toContain(directory)
+    expect(recovery.kind === "unknown" && recovery.message).toContain("2-run inventory")
+    expect(recovery.kind === "unknown" && recovery.message).toContain("will not launch a second execution")
     expect(calls).toEqual(["listRuns"])
   })
 
@@ -154,11 +155,12 @@ describe("rework recovery after a pre-admission failure", () => {
     expect(recovery.kind === "unknown" && recovery.message).toContain("instead of launching a second execution")
   })
 
-  it("retires a request when a complete inventory is empty", async () => {
+  it("keeps a request reserved when the inventory is empty", async () => {
     const { instance } = executor({ listRuns: [] })
     const recovery = await instance.recover(recoverInput(decisionRequestID))
-    expect(recovery).toMatchObject({ kind: "not_admitted" })
-    expect(recovery.kind === "not_admitted" && recovery.message).toContain("complete 0-run inventory")
+    expect(recovery).toMatchObject({ kind: "unknown" })
+    expect(recovery.kind === "unknown" && recovery.message).toContain("0-run inventory")
+    expect(recovery.kind === "unknown" && recovery.message).toContain(decisionRequestID)
   })
 
   it("preserves a worker pre-admission rejection across the executor boundary", async () => {

@@ -21,9 +21,10 @@ import { FlowgraphRpc, type FlowgraphRpcDefinition, type FlowgraphRunDetail, typ
 
 export type FlowgraphClient = RpcClient<FlowgraphRpcDefinition>
 
-// listRuns is the only public inventory. It returns this location's runs up to
-// the limit and exposes neither a requestID lookup nor a tombstone, so a full
-// page cannot prove that a run never existed while a shorter page is complete.
+// listRuns is the only public inventory. It returns this location's currently
+// stored runs up to the limit and exposes neither a requestID lookup nor a
+// tombstone, so no page length can prove that a run was never admitted or that
+// its harness execution stopped. Only affirmative evidence may retire a request.
 const INVENTORY_LIMIT = 200
 
 export class FlowgraphUnavailableError extends Error {
@@ -249,8 +250,8 @@ export class FlowgraphExecutor implements Executor {
     }
     const truncated = result.runs.length >= INVENTORY_LIMIT
     // Older Flowgraph releases omit requestID from list summaries. Resolve the
-    // candidates that could still belong to this request before concluding that
-    // a complete inventory has no match.
+    // candidates that could still belong to this request before treating the
+    // page as having no match.
     const candidates = result.runs.filter((run) => run.requestID === undefined || run.requestID === input.requestID)
     const detailed: FlowgraphRunDetail[] = []
     try {
@@ -270,10 +271,15 @@ export class FlowgraphExecutor implements Executor {
     }
     const detail = runs[0]
     if (!detail) {
-      if (truncated) {
-        return { kind: "unknown", message: `Flowgraph returned a full ${result.runs.length}-run page without a run for ${context}, so its inventory is truncated and absence is unproven. Taskfeed keeps the execution reservation and re-observes; it will not launch a second execution.` }
-      }
-      return { kind: "not_admitted", message: `Flowgraph recorded no run for ${context} in a complete ${result.runs.length}-run inventory. Taskfeed preserves the assigned worktree, branch, commits and published PR revision; the attempt is repeated within the configured limit or can be resumed with Retry.` }
+      // A short page is not proof of non-admission: listRuns scans the currently
+      // stored run records, so a record lost across a restart looks identical to
+      // a request that was never admitted, and a stopped harness execution looks
+      // identical to one still running. Keep the attempt reserved until Flowgraph
+      // or the harness affirms absence or inactivity.
+      const inventory = truncated
+        ? `a truncated ${result.runs.length}-run page`
+        : `a ${result.runs.length}-run inventory`
+      return { kind: "unknown", message: `Flowgraph returned ${inventory} without a run for ${context}. listRuns only scans its currently stored run records, so a missing entry proves neither that the request was never admitted nor that its harness execution stopped. Taskfeed keeps the execution reservation and re-observes; it will not launch a second execution until Flowgraph or the harness affirmatively settles this attempt.` }
     }
     const verification = await this.verifyRun(detail, { jobID: input.jobID, attempt: input.attempt, workspaceDirectory: directory })
     if (verification !== "verified") {
