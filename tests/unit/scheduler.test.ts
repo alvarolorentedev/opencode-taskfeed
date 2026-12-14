@@ -36,6 +36,9 @@ function fixture(database?: ProjectDatabase) {
   let feedbackError: Error | undefined
   let feedbackCount = 0
   let requirementsCount = 0
+  let observeCount = 0
+  let observeError: Error | undefined
+  let wakeCount = 0
   let completion: CompletionReceipt | undefined
   let completionAuthorized = true
   let mergeResult: import("../../src/core/scheduler.js").MergeResult = { kind: "merged" }
@@ -66,12 +69,17 @@ function fixture(database?: ProjectDatabase) {
     selection: { type: "fixture-engine", name: "work" }, conflictAgent: "build", attempts: 2, pollMs: 1 }
   const createScheduler = () => new Scheduler({
     store: db, project: "p", id: () => "job", clock: () => now, policy: () => policy, report: (error) => String(error),
+    wake: () => { wakeCount++ },
     source: {
-      observe: async (jobs) => ({ ready: !jobs.length || forceIntake ? [intakeCandidate] : [], issues: new Map([
-        [intake.issue.key, issueState], ...jobs.map((job) => [job.issue.key, issueState] as const),
-      ]),
-        pulls: new Map(jobs.filter((job) => job.artifact).map((job) => [job.id, observedPull])),
-        waiting: new Map(dependencyWait ? [[intake.issue.key, dependencyWait]] : []), controls: commandControls, rejections: commandRejections }),
+      observe: async (jobs) => {
+        observeCount++
+        if (observeError) throw observeError
+        return { ready: !jobs.length || forceIntake ? [intakeCandidate] : [], issues: new Map([
+          [intake.issue.key, issueState], ...jobs.map((job) => [job.issue.key, issueState] as const),
+        ]),
+          pulls: new Map(jobs.filter((job) => job.artifact).map((job) => [job.id, observedPull])),
+          waiting: new Map(dependencyWait ? [[intake.issue.key, dependencyWait]] : []), controls: commandControls, rejections: commandRejections }
+      },
       authorize: async (candidate) => {
         if (startAuthorizationError) throw startAuthorizationError
         return { ...candidate, authorization: { ...candidate.authorization, actor: "authorized-maintainer" } }
@@ -152,7 +160,10 @@ function fixture(database?: ProjectDatabase) {
   let scheduler = createScheduler()
   return {
     db, policy, job: () => db.get("job")!,
-    tick: async () => { now += 10_000; await scheduler.tick() },
+    tick: async (advance = 10_000) => { now += advance; await scheduler.tick() },
+    observeCount: () => observeCount,
+    observeFails: (error?: Error) => { observeError = error },
+    wakes: () => wakeCount,
     poll: async () => { scheduler.refresh(); return scheduler.poll(policy) },
     restart: () => { scheduler = createScheduler() },
     status: (value: ExecutionStatus) => { status = value },
@@ -1963,6 +1974,132 @@ describe("orphaned admitted execution recovery", () => {
     await f.tick()
     expect(f.job()).toMatchObject({ phase: "executing", attempt: 2 })
     expect(f.admitted()).toBe(2)
+  })
+})
+
+describe("event-driven scheduler wakeups", () => {
+  it("prompts one early observation and automatic delivery after local completion", async () => {
+    const f = fixture()
+    f.policy.pollMs = 60_000
+    f.deliveryMode("automatic")
+    await f.tick(0)
+    expect(f.observeCount()).toBe(1)
+    expect(f.job()).toMatchObject({ phase: "executing" })
+    const wakes = f.wakes()
+
+    f.status({ kind: "success", summary: "Done" })
+    await f.tick(1_000)
+    expect(f.observeCount()).toBe(1)
+    expect(f.published()).toBe(1)
+    expect(f.merges()).toBe(0)
+    expect(f.job()).toMatchObject({ phase: "review", pendingDelivery: { origin: "automatic", status: "ready" } })
+    expect(f.wakes()).toBeGreaterThan(wakes)
+
+    await f.tick(1_000)
+    expect(f.observeCount()).toBe(2)
+    expect(f.mergeSHAs()).toEqual([sha])
+    expect(f.job().pendingDelivery?.status).toBe("accepted")
+    await f.tick(1_000)
+    expect(f.observeCount()).toBe(2)
+    expect(f.merges()).toBe(1)
+  })
+
+  it("starts queued work promptly when confirmed completion releases capacity", async () => {
+    const f = fixture()
+    f.policy.pollMs = 60_000
+    f.deliveryMode("automatic")
+    await f.tick(0)
+    expect(f.job()).toMatchObject({ phase: "executing" })
+    const queued = createJob({
+      issue: { ...intake.issue, key: "external:issue-2", number: 2 },
+      authorization: { ...intake.authorization, id: "evt-2" }, priority: 1,
+    }, { id: "next", project: "p", now: f.now(), selection: f.policy.selection, publication: true })
+    expect(f.db.insert(queued)).toBe(true)
+    const review = change(queued, f.now() + 1, { phase: "review", artifact: { ...artifact, number: 2 } })
+    expect(f.db.save(queued, review)).toBe(true)
+    const waiting = change(review, f.now() + 2, { phase: "queued" })
+    expect(f.db.save(review, waiting)).toBe(true)
+
+    f.status({ kind: "success" })
+    await f.tick(1_000)
+    expect(f.job()).toMatchObject({ phase: "review" })
+    expect(f.db.get("next")).toMatchObject({ phase: "executing", reserved: true })
+    expect(f.admitted()).toBe(2)
+    expect(f.db.capacity()).toMatchObject({ used: 1, limit: 1 })
+    expect(f.observeCount()).toBe(1)
+  })
+
+  it("keeps the review gate and poll timing without a local transition", async () => {
+    const f = fixture()
+    f.policy.pollMs = 60_000
+    await f.tick(0)
+    f.status({ kind: "success" })
+    await f.tick(1_000)
+    await f.tick(1_000)
+    expect(f.job()).toMatchObject({ phase: "review", artifact: { sha } })
+    expect(f.observeCount()).toBe(2)
+    expect(f.notices()).toHaveLength(1)
+
+    const wakes = f.wakes()
+    await f.tick(1_000)
+    expect(f.observeCount()).toBe(2)
+    expect(f.wakes()).toBe(wakes)
+
+    f.complete()
+    await f.tick(1_000)
+    expect(f.observeCount()).toBe(2)
+    expect(f.merges()).toBe(0)
+    expect(f.job().pendingDelivery).toBeUndefined()
+
+    await f.tick(58_000)
+    expect(f.observeCount()).toBe(3)
+    expect(f.mergeSHAs()).toEqual([sha])
+    await f.tick(1_000)
+    expect(f.observeCount()).toBe(3)
+    expect(f.merges()).toBe(1)
+  })
+
+  it("preserves observe backoff and rate-limit timing across local transitions and wakes", async () => {
+    const f = fixture()
+    f.policy.pollMs = 60_000
+    f.deliveryMode("automatic")
+    await f.tick(0)
+    f.status({ kind: "success" })
+    f.observeFails(new ActionError("GitHub rate limited", true, 150_000))
+    await f.tick(60_000)
+    expect(f.observeCount()).toBe(2)
+    expect(f.scheduler().error).toContain("GitHub rate limited")
+    expect(f.job()).toMatchObject({ phase: "review", pendingDelivery: { origin: "automatic", status: "ready" } })
+    expect(f.merges()).toBe(0)
+
+    await f.tick(30_000)
+    await f.tick(30_000)
+    expect(f.observeCount()).toBe(2)
+    expect(f.merges()).toBe(0)
+
+    f.observeFails()
+    await f.tick(30_000)
+    expect(f.observeCount()).toBe(3)
+    expect(f.mergeSHAs()).toEqual([sha])
+    expect(f.scheduler().error).toBeNull()
+  })
+
+  it("observes a local review change promptly after an explicit early poll", async () => {
+    const f = fixture()
+    f.policy.pollMs = 60_000
+    await f.tick(0)
+    f.status({ kind: "success" })
+    await f.tick(1_000)
+    await f.tick(1_000)
+    expect(f.observeCount()).toBe(2)
+
+    f.pull({ kind: "open", sha: nextSha })
+    f.scheduler().requestEarlyPoll()
+    await f.tick(1_000)
+    expect(f.observeCount()).toBe(3)
+    expect(f.job()).toMatchObject({ phase: "review", artifact: { sha: nextSha } })
+    await f.tick(1_000)
+    expect(f.observeCount()).toBe(3)
   })
 })
 

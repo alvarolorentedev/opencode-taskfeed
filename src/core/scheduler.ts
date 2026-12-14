@@ -74,20 +74,20 @@ export class Scheduler {
   private failures = 0
   private observation?: Observation
   private readonly working = new Set<string>()
-
   constructor(private readonly options: {
     store: SchedulerStore; project: string; source: TaskSource; workspace: WorkspacePort; delivery: Delivery;
     execution: (selection: Job["selection"]) => ExecutionProvider; id: () => string; clock: () => number;
-    policy: () => SchedulePolicy; report: (error: unknown) => string
+    policy: () => SchedulePolicy; report: (error: unknown) => string; wake?: () => void
   }) {}
 
   refresh() { this.nextPoll = 0 }
-
+  requestEarlyPoll() { if (this.failures === 0) this.nextPoll = 0 }
   private save(job: Job, patch: Partial<Job>, limit?: number): Job | undefined {
     const next = change(job, this.options.clock(), patch)
-    return this.options.store.save(job, next, limit) ? next : undefined
+    if (!this.options.store.save(job, next, limit)) return undefined
+    if (next.phase !== job.phase && next.phase !== "executing") { this.options.wake?.(); if (next.phase === "review") this.requestEarlyPoll() }
+    return next
   }
-
   private due(job: Job): boolean {
     return job.health?.kind !== "blocked" && (!job.retry || job.retry.due <= this.options.clock())
   }
