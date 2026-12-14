@@ -442,6 +442,75 @@ describe("GitHub command protocol and review context", () => {
     } finally { database.close(true) }
   })
 
+  it("fences a start comment skipped while a job existed so deletion cannot replay it", async () => {
+    const database = new ProjectDatabase("p", 1, ":memory:")
+    database.lease()
+    try {
+      const f = fixture(database)
+      const now = f.clock()
+      const base = createJob({
+        issue: { key: "github:700#2", repository, number: 2, title: "Task",
+          url: `https://github.com/${repository}/issues/2` },
+        authorization: { id: "local", actor: "owner", at: 1 }, priority: 1,
+      }, { id: "existing-job", project: "p", now, selection: { type: "agent", name: "build" }, publication: true })
+      const review = change(base, now + 1, { phase: "review", artifact: { number: 1,
+        url: `https://github.com/${repository}/pull/1`, sha, branch: "task/1", base: "main" } })
+      const done = change(review, now + 2, { phase: "done", outcome: "merged", mergeCommit: sha })
+      expect(database.insert(base)).toBe(true)
+      expect(database.save(base, review)).toBe(true)
+      expect(database.save(review, done)).toBe(true)
+
+      f.comment(140, "/taskfeed start\n\nSkipped while job exists.", "owner", 10, 2)
+      const whileExisting = await f.adapter.observe(database.jobs(), true)
+      expect(whileExisting.ready).toHaveLength(0)
+      expect(database.consumedReceipts().has("comment:140")).toBe(true)
+
+      expect(database.deleteJob({ jobID: "existing-job", expectedRevision: done.revision, now: f.clock() + 3 })).toEqual({ ok: true })
+      f.restart()
+      const afterDelete = await f.adapter.observe([], true)
+      expect(afterDelete.ready).toHaveLength(0)
+      expect(database.jobs()).toHaveLength(0)
+
+      f.comment(141, "/taskfeed start\n\nFresh authorized start.", "owner", 10, 2)
+      const fresh = await f.adapter.observe([], true)
+      expect(fresh.ready).toHaveLength(1)
+      expect(fresh.ready[0]?.authorization.id).toBe("comment:141")
+    } finally { database.close(true) }
+  })
+
+  it("fences an unobserved start comment created before deletion while admitting a later fresh start", async () => {
+    const database = new ProjectDatabase("p", 1, ":memory:")
+    database.lease()
+    try {
+      const f = fixture(database)
+      const now = f.clock()
+      const base = createJob({
+        issue: { key: "github:700#2", repository, number: 2, title: "Task",
+          url: `https://github.com/${repository}/issues/2` },
+        authorization: { id: "local", actor: "owner", at: 1 }, priority: 1,
+      }, { id: "existing-job", project: "p", now, selection: { type: "agent", name: "build" }, publication: true })
+      const review = change(base, now + 1, { phase: "review", artifact: { number: 1,
+        url: `https://github.com/${repository}/pull/1`, sha, branch: "task/1", base: "main" } })
+      const done = change(review, now + 2, { phase: "done", outcome: "merged", mergeCommit: sha })
+      expect(database.insert(base)).toBe(true)
+      expect(database.save(base, review)).toBe(true)
+      expect(database.save(review, done)).toBe(true)
+      expect((await f.adapter.observe(database.jobs(), true)).ready).toHaveLength(0)
+
+      f.historicalComment(142, "/taskfeed start\n\nUnobserved while job existed.", f.clock() + 1_000, "owner", 10, 2)
+      expect(database.deleteJob({ jobID: "existing-job", expectedRevision: done.revision, now: f.clock() + 2_000 })).toEqual({ ok: true })
+      f.restart()
+      const afterDelete = await f.adapter.observe([], true)
+      expect(afterDelete.ready).toHaveLength(0)
+      expect(database.jobs()).toHaveLength(0)
+
+      f.comment(143, "/taskfeed start\n\nFresh authorized start.", "owner", 10, 2)
+      const fresh = await f.adapter.observe([], true)
+      expect(fresh.ready).toHaveLength(1)
+      expect(fresh.ready[0]?.authorization.id).toBe("comment:143")
+    } finally { database.close(true) }
+  })
+
   it("retains a start comment until transient live authorization succeeds", async () => {
     const database = new ProjectDatabase("p", 1, ":memory:")
     database.lease()

@@ -650,9 +650,9 @@ export class Scheduler {
     }
     if (action === "retry" && job.phase === "review" && (job.feedback || job.conflict) && !job.cancellation &&
         ["execution_failed", "manual_orphan_recovery"].includes(job.health?.code ?? "")) {
-      return Boolean(this.save(job, { phase: "queued", request: undefined, handle: undefined, previous: undefined,
-        health: undefined, retry: undefined, retryEligibleAt: undefined,
-        operationStartedAt: command?.at ?? this.options.clock(), ...accepted }))
+      return Boolean(this.save(job, { phase: "queued", request: undefined, handle: undefined,
+        ...(job.health?.code === "manual_orphan_recovery" ? { previous: undefined } : {}), health: undefined,
+        retry: undefined, retryEligibleAt: undefined, operationStartedAt: command?.at ?? this.options.clock(), ...accepted }))
     }
     if (action === "retry" && job.phase === "review" && !job.pendingDelivery &&
         ["merge_rejected", "completion_stale", "pull_head_changed", "completion_rejected"].includes(job.health?.code ?? "")) {

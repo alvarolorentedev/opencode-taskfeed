@@ -231,6 +231,19 @@ export class ProjectDatabase implements SchedulerStore {
       .map((row) => String(row.receipt_id)))
   }
 
+  consumeReceipts(receipts: readonly string[], now = Date.now()) {
+    this.tx(() => {
+      const insert = this.db.prepare("INSERT OR IGNORE INTO consumed_receipts(project, receipt_id, deleted_at) VALUES (?, ?, ?)")
+      for (const receipt of receipts) insert.run(this.project, receipt, now)
+    })
+  }
+
+  issueDeletedAt(issueKey: string): number | undefined {
+    const row = this.db.prepare("SELECT max(deleted_at) AS deleted_at FROM job_tombstones WHERE project=? AND issue_key=?")
+      .get(this.project, issueKey)
+    return row?.deleted_at === null || row?.deleted_at === undefined ? undefined : Number(row.deleted_at)
+  }
+
   deleteJob(input: { jobID: string; expectedRevision?: number; now: number }):
     { ok: true } | { ok: false; code: "not_found" | "conflict" | "refused" | "unavailable"; message: string } {
     return this.tx(() => {

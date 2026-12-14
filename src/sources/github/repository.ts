@@ -2,6 +2,7 @@ import { z } from "zod"
 import type { LoadedConfig } from "../../config/load.js"
 import { Artifact, CompletionReceipt, IntakeSchema, Sha, type CommandReceipt, type CompletionReceipt as CompletionReceiptValue, type Feedback, type Intake, type Job } from "../../core/job.js"
 import { ActionError, type Delivery, type MergeResult, type Observation, type TaskSource } from "../../core/scheduler.js"
+import { ORPHAN_RECOVERY_CODE } from "../../core/controls.js"
 import { parseDependencyDeclaration } from "./dependencies.js"
 import { parsePriority } from "./priority.js"
 import { taskPrompt } from "./task-context.js"
@@ -73,7 +74,7 @@ function parseTaskfeedCommand(body: string): { action?: ParsedPRCommand["action"
 function reviewCommands(job: Job): string[] {
   if (job.pendingDelivery && job.health?.kind === "blocked") return ["/taskfeed retry", "/taskfeed cancel"]
   if (job.health?.code === "conflict_failed") return ["/taskfeed retry", "/taskfeed rework", "/taskfeed merge"]
-  if (job.health?.code === "execution_failed") return ["/taskfeed retry", "/taskfeed rework", "/taskfeed merge"]
+  if (job.health?.code === "execution_failed" || job.health?.code === ORPHAN_RECOVERY_CODE) return ["/taskfeed retry", "/taskfeed rework", "/taskfeed merge"]
   return ["/taskfeed rework", "/taskfeed merge"]
 }
 
@@ -100,7 +101,7 @@ export class GitHubRepository implements TaskSource, Delivery {
   constructor(private readonly state: LoadedConfig, private readonly client: GitHubClient,
     private readonly source: GitHubSource, private readonly publisher: () => GitHubPublisher,
     private readonly database?: Pick<ProjectDatabase, "readRemoteState" | "remoteState"> &
-      Partial<Pick<ProjectDatabase, "consumedReceipts">>) {
+      Partial<Pick<ProjectDatabase, "consumedReceipts" | "consumeReceipts" | "issueDeletedAt">>) {
     this.repository = state.repository
     this.base = repositoryPath(state.repository)
   }
@@ -116,6 +117,20 @@ export class GitHubRepository implements TaskSource, Delivery {
   private consumedReceipt(id: string, consumed = this.consumedReceipts()): boolean {
     return consumed.has(id) || consumed.has(id.replace(/^pr-comment:/u, "comment:")) ||
       consumed.has(id.replace(/^comment:/u, "pr-comment:"))
+  }
+
+  private fenceSkippedStart(comment: Comment, existing: Job | undefined, consumed: ReadonlySet<string>): boolean {
+    if (!existing) return false
+    const receipt = `comment:${comment.id}`
+    const retrying = existing.phase === "queued" && !existing.artifact && existing.health?.code === "command_rejected"
+    if (retrying && !existing.commandReceipts?.some((item) => item.id === receipt)) return false
+    if (!consumed.has(receipt)) this.database?.consumeReceipts?.([receipt])
+    return true
+  }
+
+  private fencedDeletedStart(comment: Comment, number: number): boolean {
+    const deletedAt = this.database?.issueDeletedAt?.(this.key(number))
+    return deletedAt !== undefined && Date.parse(comment.created_at) <= deletedAt
   }
 
   private key(number: number) {
@@ -136,15 +151,19 @@ export class GitHubRepository implements TaskSource, Delivery {
       const rows = commentObservation?.values ?? []
       const pendingCommentCommands = this.pendingCommentCommands = new Set<string>()
       this.activationCandidate = commentObservation ? this.activation(commentObservation.serverAt) : this.activationAt
+      const consumed = this.consumedReceipts()
       if (!discover) {
         const enqueueUsers = new Set(this.state.enqueueUsers.map((login) => login.toLowerCase()))
         for (const row of rows) {
           const parsed = parseTaskfeedCommand(row.body)
-          if (parsed.command?.action === "start" && row.user && enqueueUsers.has(row.user.login.toLowerCase()) &&
-              this.eligibleCommand(row, this.activationCandidate)) this.pendingCommentCommands.add(`comment:${row.id}`)
+          if (parsed.command?.action !== "start" || !row.user || !enqueueUsers.has(row.user.login.toLowerCase()) ||
+              !this.eligibleCommand(row, this.activationCandidate)) continue
+          const number = Number(row.issue_url.split("/").at(-1))
+          if (!Number.isSafeInteger(number) || this.consumedComment(row.id, consumed) ||
+              this.fencedDeletedStart(row, number) || this.fenceSkippedStart(row, tracked.get(number), consumed)) continue
+          this.pendingCommentCommands.add(`comment:${row.id}`)
         }
       }
-      const consumed = this.consumedReceipts()
       const ready = discover ? await this.discover(tracked, rows, this.activationCandidate, consumed) : []
       const issue = new Map<number, z.infer<typeof Issue>>()
       const missing = new Set<number>()
@@ -301,10 +320,9 @@ export class GitHubRepository implements TaskSource, Delivery {
       if (parsed.command?.action !== "start" || !comment.user || !enqueueUsers.has(comment.user.login.toLowerCase())) continue
       const number = Number(comment.issue_url.split("/").at(-1))
       const existing = tracked.get(number)
-      const retrying = existing?.phase === "queued" && !existing.artifact && existing.health?.code === "command_rejected"
       if (!Number.isSafeInteger(number) || !this.eligibleCommand(comment, activationAt) ||
-          this.consumedComment(comment.id, consumed) ||
-          existing && (!retrying || existing.commandReceipts?.some((receipt) => receipt.id === `comment:${comment.id}`))) continue
+          this.consumedComment(comment.id, consumed) || this.fencedDeletedStart(comment, number) ||
+          this.fenceSkippedStart(comment, existing, consumed)) continue
       const item = ListIssue.parse(await this.client.api(`${this.base}/issues/${number}`))
       if (item.pull_request || item.number !== number) continue
       starts.push(this.discovered(item, comment))

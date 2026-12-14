@@ -391,7 +391,8 @@ export class FlowgraphExecutor implements Executor {
       } else {
         try {
           const found = await this.sessions.getSession(sessionID)
-          if (found && (found.time?.idle === undefined || (found.time.busy !== undefined && found.time.busy > found.time.idle))) {
+          if (found && (found.time?.idle === undefined || (found.time.busy !== undefined && found.time.busy > found.time.idle) ||
+              (this.sessions.idleBackground?.(sessionID)?.length ?? 0) > 0)) {
             return { kind: "refused_active", message: `Native session ${sessionID} associated with ${input.requestID} may still be active.` }
           }
           if (found) {

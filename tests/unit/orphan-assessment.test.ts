@@ -197,6 +197,17 @@ describe("Flowgraph orphan assessment", () => {
     }).assessOrphan(flowInput)
     expect(active).toMatchObject({ kind: "refused_active" })
 
+    const root = await flowgraph({
+      listRuns: [],
+      sessions: {
+        async getSession(id) {
+          return id === "ses_root" ? { id, location: { directory }, time: { idle: 10 } } : undefined
+        },
+        idleBackground(id) { return id === "ses_root" ? ["background-task"] : undefined },
+      },
+    }).assessOrphan({ ...flowInput, rootSessionID: "ses_root" })
+    expect(root).toMatchObject({ kind: "refused_active" })
+
     const failing = await flowgraph({
       listRuns: [],
       sessions: { async findJobSessions() { throw new Error("session backend down") } },
