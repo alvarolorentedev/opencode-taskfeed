@@ -1,5 +1,10 @@
 import type { JobView } from "./contracts.js"
 
+export function retryBudget(job: Pick<JobView, "remainingAttempts">): string | undefined {
+  return job.remainingAttempts === undefined ? undefined
+    : `${job.remainingAttempts} automatic ${job.remainingAttempts === 1 ? "retry" : "retries"} left in this cycle`
+}
+
 export function blockerDetails(job: Pick<JobView, "blocker" | "capacity" | "status"> & { lastError?: string | null }, hasExecution: boolean): string[] {
   const blocker = job.blocker
   if (!blocker && job.status !== "blocked" && job.status !== "failed") return []

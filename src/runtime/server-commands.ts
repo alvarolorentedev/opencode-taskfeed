@@ -1,6 +1,6 @@
 import type { OpenCodePluginContext } from "../executors/native/bridge.js"
 import type { JobView, TaskfeedSnapshot } from "../ui/contracts.js"
-import { blockerDetails } from "../ui/job-text.js"
+import { blockerDetails, retryBudget } from "../ui/job-text.js"
 import { SERVER_STATUS_COMMAND } from "../commands.js"
 import { redact } from "../util/redact.js"
 import type { TaskfeedService } from "./service.js"
@@ -26,7 +26,8 @@ const jobActions = {
 
 export function jobStatus(job: JobView): string {
   return [
-    `#${job.task.issueNumber} ${job.status} (attempt ${job.attempts}) · priority ${job.priority}`,
+    `#${job.task.issueNumber} ${job.status} (execution ${job.attempts}) · priority ${job.priority}`,
+    retryBudget(job),
     ...blockerDetails(job, Boolean(job.sessionID || job.runID)),
     job.publication?.mergeCommitSHA && `Merged commit: ${job.publication.mergeCommitSHA}`,
     job.queueReason,

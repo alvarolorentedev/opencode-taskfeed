@@ -48,6 +48,7 @@ export const ProjectJobSchema = z
     priority: JobPrioritySchema,
     execution: ExecutionModeSchema,
     attempts: z.number().int().nonnegative(),
+    remainingAttempts: z.number().int().nonnegative().optional(),
     sessionID: z.string().nullable(),
     runID: z.string().nullable(),
     workspaceDirectory: z.string().nullable(),

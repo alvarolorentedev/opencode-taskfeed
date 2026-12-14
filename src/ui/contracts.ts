@@ -70,6 +70,7 @@ export const JobViewSchema = z.object({
   priority: JobPrioritySchema.default("normal"),
   revision: z.number().int().nonnegative(),
   attempts: z.number().int().nonnegative(),
+  remainingAttempts: z.number().int().nonnegative().optional(),
   execution: ExecutionModeSchema,
   branch: z.string().nullable(),
   commitSHA: z.string().nullable(),
