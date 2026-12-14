@@ -117,7 +117,7 @@ Publish state: accepted"
 
 Then do the same for `v2.2.4` at `74d0a7c` and, optionally, `v2.2.2` at `b7ae7fa`; align GitHub Latest with npm `latest` when convenient. No tag is created more than once and no existing release identity is moved or overwritten.
 
-Prove the reconciled baseline before enabling cutover with a throwaway clone. The tags stay local to the clone; no repository tag or release is touched. semantic-release 25.0.9 skips `prepare` in dry-run mode, so no version file is rewritten, but a clone keeps the proof independent of the working checkout:
+Prove the reconciled baseline before enabling cutover with a throwaway clone. The tags are pushed only to the throwaway bare origin at `$tmp/origin`; no repository tag or release is touched. semantic-release 25.0.9 skips `prepare` in dry-run mode, so no version file is rewritten, but a clone keeps the proof independent of the working checkout. A fresh clone has no `node_modules`, so install the locked dependencies before running the release scripts:
 
 ```sh
 tmp=$(mktemp -d)
@@ -125,6 +125,7 @@ git clone --bare --no-hardlinks . "$tmp/origin"
 git clone "$tmp/origin" "$tmp/clone"
 cd "$tmp/clone"
 git checkout -B main <head under review>
+bun install --frozen-lockfile
 git tag -a v2.2.4 74d0a7c8b096b8f17fa3a1e0aa162aa94b227291 -m 2.2.4
 git tag -a v2.2.5 f67d6c46a8f6cb5b37aec35b5aecc3f0613cef41 -m 2.2.5
 git push origin main --tags
