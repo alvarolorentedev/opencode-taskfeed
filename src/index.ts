@@ -64,6 +64,7 @@ export default Plugin.define({
           event.sessionID,
           event.background.map((item) => item.kind),
         )
+        current.sessionIdle(event.sessionID)
       } catch (error) {
         logger.warn("could not record native idle state", {
           error: error instanceof Error ? error.message : String(error),

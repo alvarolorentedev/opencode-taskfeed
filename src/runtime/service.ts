@@ -57,6 +57,8 @@ export class TaskfeedService {
   private scheduler?: Scheduler
   private timer?: ReturnType<typeof setInterval>
   private running?: Promise<void>
+  private pending = false
+  private refreshPending = false
   private latest = ""
   private stopping = false
   private nextConfig = 0
@@ -86,8 +88,7 @@ export class TaskfeedService {
     if (!this.ownerLocation) { this.locations.start(); return }
     this.db.lease()
     this.timer = setInterval(() => {
-      if (!this.stopping && this.db.lease()) void this.tick().catch((error) =>
-        this.options.logger.warn("Taskfeed scheduler update failed", { error: this.message(error) }))
+      if (!this.stopping && this.db.lease()) this.wakeQuietly()
     }, 1000)
     this.timer.unref?.()
   }
@@ -96,6 +97,8 @@ export class TaskfeedService {
     if (this.stopping) return
     this.stopping = true
     clearInterval(this.timer)
+    this.pending = false
+    this.refreshPending = false
     await this.running?.catch(() => undefined)
     await this.locations.stop()
     this.db.close(this.ownerLocation)
@@ -136,24 +139,61 @@ export class TaskfeedService {
         if (type === "workflow") return new Provider(this.flowgraph, undefined, this.locations)
         throw new ActionError("The recorded execution provider is unavailable")
       },
+      wake: () => this.wakeQuietly(),
     })
   }
 
-  private async tick() {
-    if (this.running) return await this.running
-    this.running = (async () => {
-      await this.configure()
-      await this.scheduler?.tick()
-      if (this.options.onChange) {
-        const snapshot = await this.snapshot()
-        const json = JSON.stringify(snapshot)
-        if (json !== this.latest) {
-          this.latest = json
-          await this.options.onChange(snapshot)
+  private requestWake() {
+    if (this.stopping) return Promise.resolve()
+    this.pending = true
+    if (!this.running) {
+      let resolve!: () => void
+      let reject!: (error: unknown) => void
+      this.running = new Promise<void>((done, fail) => { resolve = done; reject = fail })
+      Promise.resolve().then(() => this.drain(resolve, reject))
+    }
+    return this.running
+  }
+
+  private wakeQuietly() {
+    void this.requestWake().catch((error) =>
+      this.options.logger.warn("Taskfeed scheduler update failed", { error: this.message(error) }))
+  }
+
+  private async drain(resolve: () => void, reject: (error: unknown) => void) {
+    try {
+      while (!this.stopping && (this.pending || this.refreshPending)) {
+        const refresh = this.refreshPending
+        this.pending = false
+        this.refreshPending = false
+        if (refresh) { this.nextConfig = 0; await this.configure(); this.scheduler?.refresh() }
+        else await this.configure()
+        await this.scheduler?.tick()
+        if (this.stopping) break
+        if (this.options.onChange) {
+          const snapshot = await this.snapshot()
+          const json = JSON.stringify(snapshot)
+          if (json !== this.latest) {
+            this.latest = json
+            await this.options.onChange(snapshot)
+          }
         }
       }
-    })().finally(() => { this.running = undefined })
-    return await this.running
+      this.running = undefined
+      resolve()
+    } catch (error) {
+      this.running = undefined
+      reject(error)
+    }
+  }
+
+  private tick() { return this.requestWake() }
+
+  sessionIdle(sessionID: string) {
+    if (this.stopping || !this.ownerLocation || !this.db.lease()) return
+    if (!this.db.jobs().some((job) => job.phase === "executing" &&
+        (job.handle?.sessionID === sessionID || job.handle?.rootSessionID === sessionID))) return
+    this.wakeQuietly()
   }
 
   async snapshot(): Promise<TaskfeedSnapshot> {
@@ -196,10 +236,7 @@ export class TaskfeedService {
 
   async refreshNow() {
     await this.requireCommandOwner()
-    await this.running
-    this.nextConfig = 0
-    await this.configure()
-    this.scheduler?.refresh()
+    this.refreshPending = true
     await this.tick()
     return await this.snapshot()
   }
@@ -235,7 +272,12 @@ export class TaskfeedService {
       await this.backend.cleanup(job)
       accepted = this.db.save(job, change(job, Date.now(), { workspace: undefined }))
     }
-    if (accepted) await this.tick()
+    if (accepted) {
+      const current = this.db.get(job.id)
+      if (current && ((input.action === "cancel" && current.phase !== "done" && current.artifact) ||
+          (input.action === "retry" && current.phase === "review"))) this.scheduler?.requestEarlyPoll()
+      await this.tick()
+    }
     return { outcome: accepted ? "succeeded" : "refused", message: accepted ? "Request recorded" : "This action is unavailable in the current job state", snapshot: await this.snapshot() }
   }
 
