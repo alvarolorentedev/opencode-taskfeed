@@ -15,17 +15,8 @@ on:
       - "!**/*.md"
   workflow_dispatch:
     inputs:
-      bump:
-        description: SemVer component to increment
-        type: choice
-        options: [patch, minor, major]
-        default: patch
-      version:
-        description: Exact unpublished version for recovery (overrides bump)
-        type: string
-        required: false
-      source_sha:
-        description: Existing main commit to publish (defaults to the newest main)
+      recover:
+        description: Exact tagged version to recover instead of running semantic-release
         type: string
         required: false
 
@@ -43,31 +34,14 @@ jobs:
     runs-on: ubuntu-latest
     if: github.ref == 'refs/heads/main'
     environment: npm
-    env:
-      PACKAGE: "@alvarolorentedev/opencode-taskfeed"
     steps:
+      # The shared lock is held here. Always release the newest main so a
+      # queued merge is never silently left behind and the tag target is the
+      # checked-out source.
       - uses: actions/checkout@v6
         with:
-          ref: ${{ github.event_name == 'workflow_dispatch' && 'main' || github.sha }}
+          ref: main
           fetch-depth: 0
-
-      # The shared lock is held here. Automatic runs publish the newest main
-      # commit, so a queued merge is never silently left behind.
-      - name: Select source commit
-        env:
-          SOURCE_SHA: ${{ inputs.source_sha }}
-        run: |
-          set -euo pipefail
-          git fetch origin main --tags
-          target="${SOURCE_SHA:-origin/main}"
-          git merge-base --is-ancestor "$target" origin/main
-          git checkout --detach "$target"
-          echo "SOURCE_SHA=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
-
-      - name: Configure tagger identity
-        run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
 
       - uses: oven-sh/setup-bun@v2
         with:
@@ -81,118 +55,36 @@ jobs:
 
       - name: Ensure npm supports trusted publishing
         run: |
-          npm install -g npm@latest
+          npm install -g npm@11.21.3
           node --version
           npm --version
 
       - name: Install
         run: bun install --frozen-lockfile
 
-      - name: Allocate candidate version
-        id: plan
-        env:
-          BUMP: ${{ inputs.bump || 'patch' }}
-          VERSION: ${{ inputs.version }}
+      - name: Lint release commits
         run: |
           set -euo pipefail
-          PLAN="$(bun run scripts/release.ts plan-candidate "$BUMP" "$VERSION")"
-          echo "$PLAN"
-          echo "$PLAN" >> "$GITHUB_OUTPUT"
-
-      - name: Verify candidate identity
-        env:
-          VERSION: ${{ steps.plan.outputs.version }}
-        run: |
-          set -euo pipefail
-          TAG="v$VERSION"
-          if git rev-parse -q --verify "refs/tags/$TAG" >/dev/null; then
-            test "$(git rev-list -n 1 "$TAG")" = "$SOURCE_SHA" || {
-              echo "Tag $TAG points to $(git rev-list -n 1 "$TAG"), not $SOURCE_SHA."; exit 1; }
+          LAST_TAG="$(git describe --tags --abbrev=0 --match 'v[0-9]*' 2>/dev/null || true)"
+          if [ -n "$LAST_TAG" ]; then
+            bun run commitlint --from "$LAST_TAG" --to HEAD
           fi
-
-      - name: Apply candidate version
-        run: bun run scripts/release.ts apply-version "${{ steps.plan.outputs.version }}"
-
-      - name: Typecheck
-        run: bun run typecheck
-
-      - name: Tests
-        run: bun run test
-
-      - name: Build package
-        run: bun run build
-
-      - name: Pack candidate tarball
-        id: pack
-        run: |
-          set -euo pipefail
-          mkdir -p dist/release
-          PACK="$(npm pack --pack-destination dist/release --ignore-scripts --json)"
-          PACK_METADATA="$(printf '%s' "$PACK" | jq -ce --arg package "$PACKAGE" 'if type == "array" then .[0] elif type == "object" and has($package) then .[$package] else error("unsupported npm pack JSON shape") end')"
-          TARBALL="$(printf '%s' "$PACK_METADATA" | jq -er '.filename | strings | select(length > 0)')"
-          INTEGRITY="$(printf '%s' "$PACK_METADATA" | jq -er '.integrity | strings | select(length > 0)')"
-          test -n "$TARBALL" && test "$TARBALL" != "null"
-          test -n "$INTEGRITY" && test "$INTEGRITY" != "null"
-          echo "tarball=dist/release/$TARBALL" >> "$GITHUB_OUTPUT"
-          echo "integrity=$INTEGRITY" >> "$GITHUB_OUTPUT"
-
-      - name: Verify packed install
-        env:
-          TASKFEED_PACK_TARBALL: ${{ steps.pack.outputs.tarball }}
-        run: bun run verify:pack
 
       # No NODE_AUTH_TOKEN. npm exchanges the GitHub OIDC token for a
       # short-lived publish credential using the package's trusted publisher.
-      - name: Publish candidate to npm @next
-        run: bun run scripts/release.ts publish-candidate "${{ steps.pack.outputs.tarball }}" "$SOURCE_SHA" "${{ steps.pack.outputs.integrity }}"
-
-      - name: Tag and record the candidate
+      # The exec prepare hook syncs the version, checks, builds and packs;
+      # publish-candidate publishes that exact tarball and record-release
+      # completes the GitHub release metadata.
+      - name: Release
+        if: github.event_name != 'workflow_dispatch' || inputs.recover == ''
         env:
-          VERSION: ${{ steps.plan.outputs.version }}
-          PACKED_INTEGRITY: ${{ steps.pack.outputs.integrity }}
           GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          TAG="v$VERSION"
-          INTEGRITY="$(npm view "$PACKAGE@$VERSION" dist.integrity)"
-          test -n "$INTEGRITY" && test "$INTEGRITY" != "null"
-          test "$INTEGRITY" = "$PACKED_INTEGRITY" || {
-            echo "Registry integrity for $VERSION does not match the packed candidate."; exit 1; }
-          if git rev-parse -q --verify "refs/tags/$TAG" >/dev/null; then
-            test "$(git rev-list -n 1 "$TAG")" = "$SOURCE_SHA" || {
-              echo "Tag $TAG points to $(git rev-list -n 1 "$TAG"), not $SOURCE_SHA."; exit 1; }
-          else
-            git tag -a "$TAG" -m "Source commit: $SOURCE_SHA" -m "Registry integrity: $INTEGRITY" "$SOURCE_SHA"
-            git push origin "refs/tags/$TAG"
-          fi
-          NOTES="docs/releases/$TAG.md"
-          BODY="$RUNNER_TEMP/release-notes.md"
-          {
-            if [ -f "$NOTES" ]; then cat "$NOTES"; echo; fi
-            echo "Source commit: $SOURCE_SHA"
-            echo "Registry integrity: $INTEGRITY"
-          } > "$BODY"
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            # Complete metadata without changing an already promoted release.
-            gh release edit "$TAG" --notes-file "$BODY"
-          else
-            # A missing release is stable only when npm already serves this
-            # exact version from latest; registry errors fail closed.
-            STATUS="$(bun run scripts/release.ts release-status "$VERSION")"
-            if [ "$STATUS" = "stable=true" ]; then
-              gh release create "$TAG" --verify-tag --title "$TAG" --notes-file "$BODY"
-            else
-              gh release create "$TAG" --verify-tag --prerelease --title "$TAG" --notes-file "$BODY"
-            fi
-          fi
+        run: bun run release
 
-      - name: Release summary
-        run: |
-          set -euo pipefail
-          {
-            echo "### npm @next candidate"
-            echo "- Version: \`${{ steps.plan.outputs.version }}\`"
-            echo "- Source: \`$SOURCE_SHA\`"
-            echo "- Packed integrity: \`${{ steps.pack.outputs.integrity }}\`"
-            echo "- latest was not modified"
-          } >> "$GITHUB_STEP_SUMMARY"
+      # A failed publish leaves the tag and the draft release with the exact
+      # tarball behind; semantic-release will not select that version again.
+      - name: Recover a tagged release
+        if: github.event_name == 'workflow_dispatch' && inputs.recover != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bun run scripts/release.ts recover-candidate "${{ inputs.recover }}"
