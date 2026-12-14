@@ -44,6 +44,9 @@ export const ProjectJobSchema = z
   .object({
     project: ProjectRefSchema,
     jobID: z.string().min(1),
+    revision: z.number().int().nonnegative().optional(),
+    canRecoverOrphan: z.boolean().optional(),
+    canDelete: z.boolean().optional(),
     status: JobStatusSchema,
     priority: JobPrioritySchema,
     execution: ExecutionModeSchema,

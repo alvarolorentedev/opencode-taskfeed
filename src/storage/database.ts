@@ -5,6 +5,7 @@ import { randomUUID } from "node:crypto"
 import { DatabaseSync } from "node:sqlite"
 import { z } from "zod"
 import { JobRecord, type Job } from "../core/job.js"
+import { canDeleteJob, consumedReceiptIDs } from "../core/controls.js"
 import type { SchedulerStore } from "../core/scheduler.js"
 
 // Config owns scheduler.enabled; only runtime pause/resume and cutover are persisted here.
@@ -60,6 +61,14 @@ export class ProjectDatabase implements SchedulerStore {
       CREATE TABLE IF NOT EXISTS worker_calls (
         id TEXT PRIMARY KEY, project TEXT NOT NULL, directory TEXT NOT NULL, expires INTEGER NOT NULL,
         body TEXT NOT NULL, claimed INTEGER NOT NULL DEFAULT 0, result TEXT
+      );
+      CREATE TABLE IF NOT EXISTS job_tombstones (
+        project TEXT NOT NULL, job_id TEXT NOT NULL, issue_key TEXT NOT NULL, revision INTEGER NOT NULL,
+        deleted_at INTEGER NOT NULL, body TEXT NOT NULL, PRIMARY KEY(project, job_id)
+      );
+      CREATE TABLE IF NOT EXISTS consumed_receipts (
+        project TEXT NOT NULL, receipt_id TEXT NOT NULL, deleted_at INTEGER NOT NULL,
+        PRIMARY KEY(project, receipt_id)
       );
     `)
     this.migrateJobs()
@@ -187,9 +196,13 @@ export class ProjectDatabase implements SchedulerStore {
 
   insert(job: Job): boolean {
     const body = JSON.stringify(JobRecord.parse(job))
-    return this.tx(() => job.project === this.project && this.owns() &&
-      Number(this.db.prepare("INSERT INTO jobs VALUES (?, ?, ?, ?) ON CONFLICT(issue) DO NOTHING")
-        .run(job.id, this.project, job.issue.key, body).changes) === 1)
+    return this.tx(() => {
+      if (job.project !== this.project || !this.owns() || this.isTombstoned(job.id)) return false
+      const consumed = this.consumedReceipts()
+      if (consumedReceiptIDs(job).some((id) => consumed.has(id))) return false
+      return Number(this.db.prepare("INSERT INTO jobs VALUES (?, ?, ?, ?) ON CONFLICT(issue) DO NOTHING")
+        .run(job.id, this.project, job.issue.key, body).changes) === 1
+    })
   }
 
   save(before: Job, after: Job, limit?: number): boolean {
@@ -207,6 +220,52 @@ export class ProjectDatabase implements SchedulerStore {
 
   assertCurrent(job: Job): void {
     if (!this.owns() || this.get(job.id)?.revision !== job.revision) throw new Error("Taskfeed action no longer owns its job")
+  }
+
+  isTombstoned(jobID: string): boolean {
+    return Boolean(this.db.prepare("SELECT 1 FROM job_tombstones WHERE project=? AND job_id=?").get(this.project, jobID))
+  }
+
+  consumedReceipts(): ReadonlySet<string> {
+    return new Set(this.db.prepare("SELECT receipt_id FROM consumed_receipts WHERE project=?").all(this.project)
+      .map((row) => String(row.receipt_id)))
+  }
+
+  deleteJob(input: { jobID: string; expectedRevision?: number; now: number }):
+    { ok: true } | { ok: false; code: "not_found" | "conflict" | "refused" | "unavailable"; message: string } {
+    return this.tx(() => {
+      if (!this.owns()) return { ok: false, code: "unavailable", message: "The canonical Taskfeed scheduler is unavailable" }
+      const row = this.db.prepare("SELECT body FROM jobs WHERE project=? AND id=?").get(this.project, input.jobID)
+      if (!row) return { ok: false, code: "not_found", message: "Taskfeed job was not found" }
+      const job = JobRecord.parse(JSON.parse(String(row.body)))
+      if (input.expectedRevision !== undefined && job.revision !== input.expectedRevision) {
+        return { ok: false, code: "conflict", message: "The job changed; refresh before deleting it" }
+      }
+      if (!canDeleteJob(job)) {
+        return { ok: false, code: "refused", message: "Only settled jobs with no unresolved execution, publication, delivery or other in-flight operation can be deleted" }
+      }
+      const active = this.db.prepare(`SELECT count(*) AS count FROM worker_calls
+        WHERE project=? AND expires>? AND json_extract(body, '$.job')=?`).get(this.project, input.now, input.jobID)!
+      if (Number(active.count) > 0) {
+        return { ok: false, code: "refused", message: "A Flowgraph operation for this job is still in flight" }
+      }
+      const receipts = consumedReceiptIDs(job)
+      const tombstone = JSON.stringify({ jobID: job.id, project: this.project, issueKey: job.issue.key,
+        revision: job.revision, deletedAt: input.now, consumed: receipts })
+      const removed = this.db.prepare("DELETE FROM jobs WHERE project=? AND id=? AND json_extract(body, '$.revision')=?")
+        .run(this.project, job.id, job.revision)
+      if (Number(removed.changes) !== 1) {
+        return { ok: false, code: "conflict", message: "The job changed before deletion was applied" }
+      }
+      this.db.prepare("DELETE FROM worker_calls WHERE project=? AND json_extract(body, '$.job')=?").run(this.project, job.id)
+      this.db.prepare(`INSERT INTO job_tombstones(project, job_id, issue_key, revision, deleted_at, body)
+        VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(project, job_id) DO UPDATE SET
+        issue_key=excluded.issue_key, revision=excluded.revision, deleted_at=excluded.deleted_at, body=excluded.body`)
+        .run(this.project, job.id, job.issue.key, job.revision, input.now, tombstone)
+      const insertReceipt = this.db.prepare("INSERT OR IGNORE INTO consumed_receipts(project, receipt_id, deleted_at) VALUES (?, ?, ?)")
+      for (const receipt of receipts) insertReceipt.run(this.project, receipt, input.now)
+      return { ok: true as const }
+    })
   }
 
   capacity() {

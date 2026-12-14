@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest"
 import { TaskfeedConfigSchema } from "../../src/config/schema.js"
-import { CommandReceipt, createJob, type Job } from "../../src/core/job.js"
+import { change, CommandReceipt, createJob, type Job } from "../../src/core/job.js"
 import { Scheduler } from "../../src/core/scheduler.js"
 import { GitHubClient } from "../../src/sources/github/client.js"
 import { GitHubRepository } from "../../src/sources/github/repository.js"
@@ -381,6 +381,64 @@ describe("GitHub command protocol and review context", () => {
       expect(await scheduler.poll(policy)).toBe(true)
       expect(database.jobs().filter((item) => item.issue.number === 2)).toHaveLength(1)
       expect(f.commentRequests).toHaveLength(3)
+    } finally { database.close(true) }
+  })
+
+  it("does not replay consumed start or PR commands after permanent deletion and admits a fresh start", async () => {
+    const database = new ProjectDatabase("p", 1, ":memory:")
+    database.lease()
+    try {
+      const f = fixture(database)
+      const now = f.clock()
+      f.comment(90, "/taskfeed start\n\nOld start.", "owner", 10, 2)
+      f.comment(91, "/taskfeed rework\n\nOld rework.", "reviewer", 20, 1)
+      f.comment(92, "/taskfeed retry", "reviewer", 20, 1)
+      const base = createJob({
+        issue: { key: "github:700#2", repository, number: 2, title: "Task",
+          url: `https://github.com/${repository}/issues/2` },
+        authorization: { id: "comment:90", actor: "owner", at: now, command: { actorID: "10", bodyHash: "old" } }, priority: 1,
+      }, { id: "deleted-job", project: "p", now, selection: { type: "agent", name: "build" }, publication: true })
+      const review = change(base, now + 1, { phase: "review", artifact: { number: 1,
+        url: `https://github.com/${repository}/pull/1`, sha, branch: "task/1", base: "main" } })
+      const done = change(review, now + 2, { phase: "done", outcome: "merged", mergeCommit: sha,
+        feedback: { id: "pr-comment:91", source: "comment", actor: "reviewer", actorID: "20", at: now,
+          bodyHash: "old", sha, text: "Old rework" },
+        commandReceipts: [
+          { id: "comment:90", action: "start", actor: "owner", actorID: "10", at: now, bodyHash: "old" },
+          { id: "comment:92", action: "retry", actor: "reviewer", actorID: "20", at: now, bodyHash: "old" },
+        ] })
+      expect(database.insert(base)).toBe(true)
+      expect(database.save(base, review)).toBe(true)
+      expect(database.save(review, done)).toBe(true)
+      expect(database.deleteJob({ jobID: "deleted-job", expectedRevision: done.revision, now: now + 3 })).toEqual({ ok: true })
+
+      const active = { ...job(), operationStartedAt: now - 60_000, retryEligibleAt: now - 30_000 }
+      const observed = await f.adapter.observe([active], true)
+      expect(observed.ready).toHaveLength(0)
+      expect(observed.controls).toHaveLength(0)
+      expect(await f.adapter.feedback(active)).toBeUndefined()
+      expect(database.jobs()).toHaveLength(0)
+      await expect(f.adapter.authorize({
+        issue: { key: "github:700#2", repository, number: 2, title: "Task",
+          url: `https://github.com/${repository}/issues/2` },
+        authorization: { id: "comment:90", actor: "owner", at: now, command: { actorID: "10", bodyHash: "old" } },
+        priority: 1,
+      })).rejects.toThrow(/already consumed/u)
+
+      f.comment(93, "/taskfeed start\n\nFresh authorized start.", "owner", 10, 2)
+      const policy = { enabled: true, concurrency: 1, publication: true, deliveryMode: "manual" as const,
+        selection: { type: "agent", name: "build" }, attempts: 2, pollMs: 1 }
+      const scheduler = new Scheduler({ store: database, project: "p", source: f.adapter, delivery: f.adapter,
+        workspace: { prepare: async () => { throw new Error("poll must not prepare a workspace") },
+          candidate: async () => ({ sha, unchanged: false, dirty: false }) },
+        execution: () => ({ requestID: () => "unused", admit: async () => { throw new Error("poll must not execute") },
+          observe: async () => ({ kind: "active" }), cancel: async () => {} }),
+        id: () => "fresh-job", clock: f.clock, policy: () => policy, report: (error) => String(error) })
+      expect(await scheduler.poll(policy)).toBe(true)
+      const jobs = database.jobs()
+      expect(jobs).toHaveLength(1)
+      expect(jobs[0]).toMatchObject({ id: "fresh-job", project: "p", issue: { number: 2 },
+        authorization: { id: "comment:93" }, phase: "queued" })
     } finally { database.close(true) }
   })
 

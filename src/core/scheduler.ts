@@ -3,8 +3,7 @@ import { ActionError, PreAdmissionError } from "./ports.js"
 import type { Delivery, MergeResult } from "./ports.js"
 import { conflictPrompt, pullRevisionPatch, reviewJob, type PullObservation } from "./review.js"
 import { stableHash } from "../util/ids.js"
-export { ActionError } from "./ports.js"
-export type { Delivery, MergeResult }
+export { ActionError, type Delivery, type MergeResult } from "./ports.js"
 export type ExecutionStatus =
   | { kind: "unknown" | "active" | "waiting"; message?: string; handle?: Job["handle"]; deadlinePassed?: boolean }
   | { kind: "not_admitted"; message?: string }
@@ -649,8 +648,9 @@ export class Scheduler {
         handle: undefined, health: undefined, retry: undefined, retryEligibleAt: undefined,
         operationStartedAt: command?.at ?? this.options.clock(), archived: false, ...accepted }))
     }
-    if (action === "retry" && job.phase === "review" && job.feedback && job.health?.code === "execution_failed" && !job.cancellation) {
-      return Boolean(this.save(job, { phase: "queued", request: undefined, handle: undefined,
+    if (action === "retry" && job.phase === "review" && (job.feedback || job.conflict) && !job.cancellation &&
+        ["execution_failed", "manual_orphan_recovery"].includes(job.health?.code ?? "")) {
+      return Boolean(this.save(job, { phase: "queued", request: undefined, handle: undefined, previous: undefined,
         health: undefined, retry: undefined, retryEligibleAt: undefined,
         operationStartedAt: command?.at ?? this.options.clock(), ...accepted }))
     }

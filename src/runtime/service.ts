@@ -1,7 +1,9 @@
 import { realpath } from "node:fs/promises"
-import { type Job, JobId, Sha, change } from "../core/job.js"
+import { executionSelection, type Job, JobId, Sha, change } from "../core/job.js"
+import { ORPHAN_ATTESTATION_WARNING, canRecoverOrphan, retireOrphan } from "../core/controls.js"
+import type { OrphanAssessment } from "../core/ports.js"
 import { ActionError, Scheduler, type SchedulePolicy } from "../core/scheduler.js"
-import { TaskfeedSnapshotSchema, type MaintenanceReport, type TaskfeedOperation, type TaskfeedSnapshot } from "../ui/contracts.js"
+import { TaskfeedSnapshotSchema, type MaintenanceReport, type OrphanAssessmentView, type TaskfeedOperation, type TaskfeedSnapshot } from "../ui/contracts.js"
 import { loadConfig, type ConfigState } from "../config/load.js"
 import { FlowgraphExecutor } from "../executors/flowgraph/executor.js"
 import { FlowgraphLocation } from "../executors/flowgraph/location.js"
@@ -133,14 +135,16 @@ export class TaskfeedService {
     this.scheduler = new Scheduler({
       ...(this.backend ?? disabledBackend), store: this.db, project: this.db.project,
       id: uuid, clock: Date.now, policy: () => this.policy(), report: (error) => this.message(error),
-      execution: ({ type }) => {
-        if (type === "agent") return new Provider(this.native, this.native, undefined,
-          (this.config?.status === "valid" ? this.config.config.limits.execution_timeout_seconds : 14400) * 1000)
-        if (type === "workflow") return new Provider(this.flowgraph, undefined, this.locations)
-        throw new ActionError("The recorded execution provider is unavailable")
-      },
+      execution: (selection) => this.executionProvider(selection),
       wake: () => this.wakeQuietly(),
     })
+  }
+
+  private executionProvider(selection: Job["selection"]) {
+    if (selection.type === "agent") return new Provider(this.native, this.native, undefined,
+      (this.config?.status === "valid" ? this.config.config.limits.execution_timeout_seconds : 14400) * 1000)
+    if (selection.type === "workflow") return new Provider(this.flowgraph, undefined, this.locations)
+    throw new ActionError("The recorded execution provider is unavailable")
   }
 
   private requestWake() {
@@ -303,11 +307,112 @@ export class TaskfeedService {
     return await this.snapshot()
   }
 
-  async deleteJob(id: string) {
+  async archiveJob(id: string): Promise<TaskfeedOperation> {
     await this.requireCommandOwner()
     const job = this.requireJob(id)
-    if (job.phase !== "done" || !this.db.save(job, change(job, Date.now(), { archived: true }))) throw new Error("Only settled jobs can be archived")
-    return await this.snapshot()
+    const accepted = job.phase === "done" && this.db.save(job, change(job, Date.now(), { archived: true }))
+    if (accepted) await this.tick()
+    return { outcome: accepted ? "succeeded" : "refused", message: accepted ? "Job archived; local record and history were preserved" : "Only settled jobs can be archived", snapshot: await this.snapshot() }
+  }
+
+  async deleteJob(input: { jobID: string; expectedRevision?: number; confirm: boolean }): Promise<TaskfeedOperation> {
+    await this.requireCommandOwner()
+    if (input.confirm !== true) throw new ActionError("Permanent deletion requires explicit confirmation")
+    const jobID = JobId.parse(input.jobID)
+    const job = this.db.get(jobID)
+    if (!job) {
+      if (this.db.isTombstoned(jobID)) return { outcome: "succeeded", message: "Taskfeed job was already deleted", snapshot: await this.snapshot() }
+      throw new Error("Taskfeed job was not found")
+    }
+    const result = this.db.deleteJob({ jobID: job.id, expectedRevision: input.expectedRevision, now: Date.now() })
+    if (!result.ok) {
+      if (result.code === "not_found") {
+        return this.db.isTombstoned(job.id)
+          ? { outcome: "succeeded", message: "Taskfeed job was already deleted", snapshot: await this.snapshot() }
+          : { outcome: "refused", message: result.message, snapshot: await this.snapshot() }
+      }
+      return { outcome: "refused", message: result.message, snapshot: await this.snapshot() }
+    }
+    await this.tick()
+    return {
+      outcome: "succeeded",
+      message: `Taskfeed job ${job.id} for ${job.issue.repository}#${job.issue.number} was permanently deleted. GitHub issue/PR, branch, commits and worktree were not changed.`,
+      snapshot: await this.snapshot(),
+    }
+  }
+
+  private async orphanAssessment(job: Job): Promise<OrphanAssessment> {
+    if (!canRecoverOrphan(job)) {
+      return { kind: "refused_unavailable", message: "Only executing jobs with an ambiguous or unresolved execution reservation can use orphan recovery." }
+    }
+    try {
+      return await this.executionProvider(executionSelection(job)).assessOrphan(job)
+    } catch (error) {
+      return { kind: "refused_unavailable", message: this.message(error) }
+    }
+  }
+
+  async assessOrphan(input: { jobID: string }): Promise<OrphanAssessmentView> {
+    await this.requireCommandOwner()
+    const job = this.requireJob(input.jobID)
+    if (!canRecoverOrphan(job)) {
+      return { jobID: job.id, revision: job.revision, outcome: "ineligible",
+        message: "Only executing jobs with an ambiguous or unresolved execution reservation can use orphan recovery." }
+    }
+    const assessment = await this.orphanAssessment(job)
+    const evidence = "evidence" in assessment && assessment.evidence ? redact(assessment.evidence).slice(0, 4000) : undefined
+    return {
+      jobID: job.id, revision: job.revision,
+      outcome: assessment.kind,
+      message: redact(assessment.message).slice(0, 2000),
+      ...(evidence ? { evidence } : {}),
+      ...(assessment.kind === "attestation_required" ? { warning: ORPHAN_ATTESTATION_WARNING } : {}),
+    }
+  }
+
+  async recoverOrphan(input: { jobID: string; expectedRevision?: number; mode: "confirm" | "attest"; reason?: string }): Promise<TaskfeedOperation> {
+    await this.requireCommandOwner()
+    const job = this.requireJob(input.jobID)
+    const refuse = async (message: string): Promise<TaskfeedOperation> =>
+      ({ outcome: "refused", message, snapshot: await this.snapshot() })
+    if (!canRecoverOrphan(job)) {
+      return refuse("Only executing jobs with an ambiguous or unresolved execution reservation can use orphan recovery.")
+    }
+    if (input.expectedRevision !== undefined && job.revision !== input.expectedRevision) {
+      return refuse("The job changed; refresh and inspect the orphaned execution again before recovering it.")
+    }
+    const assessment = await this.orphanAssessment(job)
+    if (assessment.kind === "refused_active" || assessment.kind === "refused_unavailable") {
+      return refuse(redact(assessment.message).slice(0, 2000))
+    }
+    if (input.mode === "confirm" && assessment.kind !== "inactive") {
+      return refuse("Inspection could not conclusively confirm inactivity; use explicit operator attestation with a reason after reviewing the duplicate-execution warning.")
+    }
+    const reason = input.reason?.trim()
+    if (input.mode === "attest") {
+      if (assessment.kind !== "attestation_required") {
+        return refuse("Explicit attestation is only accepted when provider checks succeeded without an active execution and absence cannot be conclusively proven.")
+      }
+      if (!reason || reason.length > 1000) return refuse("Attestation requires a non-empty reason of at most 1000 characters.")
+    }
+    const evidence = redact(assessment.evidence).slice(0, 4000)
+    const safeReason = input.mode === "attest" ? redact(reason!).slice(0, 1000) : undefined
+    let after: Job
+    try {
+      after = retireOrphan(job, { now: Date.now(), mode: input.mode === "attest" ? "attested" : "confirmed", evidence,
+        ...(safeReason ? { reason: safeReason } : {}) })
+    } catch (error) {
+      return refuse(this.message(error))
+    }
+    if (!this.db.save(job, after)) {
+      return refuse("The job changed before orphan recovery was applied; refresh and inspect it again.")
+    }
+    await this.tick()
+    return {
+      outcome: "succeeded",
+      message: after.health?.message ?? "Orphaned attempt retired",
+      snapshot: await this.snapshot(),
+    }
   }
 
   async maintenance(): Promise<MaintenanceReport> {

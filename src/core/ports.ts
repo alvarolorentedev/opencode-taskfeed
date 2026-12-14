@@ -76,6 +76,12 @@ export interface ExecutionInspectionInput {
   readonly workspaceDirectory?: string
 }
 
+export type OrphanAssessment =
+  | { readonly kind: "inactive"; readonly message: string; readonly evidence: string }
+  | { readonly kind: "attestation_required"; readonly message: string; readonly evidence: string }
+  | { readonly kind: "refused_active"; readonly message: string; readonly evidence?: string }
+  | { readonly kind: "refused_unavailable"; readonly message: string }
+
 export interface Executor {
   readonly mode: ExecutionMode["type"]
   /** Creates and admits an execution. Returns only after admission. */
@@ -99,6 +105,7 @@ export interface Executor {
     workflowID?: string
     objective?: string
   }): Promise<ExecutionRecovery>
+  assessOrphan?(input: ExecutionInspectionInput & { requestID: string; promptMessageID?: string }): Promise<OrphanAssessment>
 }
 
 export type WorkspacePreparationCode =

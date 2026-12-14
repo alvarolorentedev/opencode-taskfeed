@@ -89,6 +89,8 @@ export const JobViewSchema = z.object({
   startedAt: z.number().int().nonnegative().nullable(),
   completedAt: z.number().int().nonnegative().nullable(),
   lastError: z.string().nullable(),
+  canRecoverOrphan: z.boolean().optional(),
+  canDelete: z.boolean().optional(),
 })
 export type JobView = z.infer<typeof JobViewSchema>
 
@@ -177,3 +179,16 @@ export const TaskfeedOperationSchema = z.object({
   snapshot: TaskfeedSnapshotSchema,
 })
 export type TaskfeedOperation = z.infer<typeof TaskfeedOperationSchema>
+
+export const OrphanAssessmentOutcomeSchema = z.enum([
+  "inactive", "attestation_required", "refused_active", "refused_unavailable", "ineligible",
+])
+export const OrphanAssessmentSchema = z.object({
+  jobID: z.string().min(1),
+  revision: z.number().int().nonnegative(),
+  outcome: OrphanAssessmentOutcomeSchema,
+  message: z.string().min(1),
+  evidence: z.string().optional(),
+  warning: z.string().optional(),
+}).strict()
+export type OrphanAssessmentView = z.infer<typeof OrphanAssessmentSchema>

@@ -1,6 +1,6 @@
 import { AdmissionRejected, type ExecutionProvider, type ExecutionStatus } from "../core/scheduler.js"
 import { executionSelection, type Job } from "../core/job.js"
-import { ExecutionAdmissionError, PreAdmissionError, type Executor } from "../core/ports.js"
+import { ExecutionAdmissionError, PreAdmissionError, type Executor, type OrphanAssessment } from "../core/ports.js"
 import { stableHash } from "../util/ids.js"
 import type { NativeExecutor } from "./native/executor.js"
 import type { FlowgraphLocation } from "./flowgraph/location.js"
@@ -86,5 +86,24 @@ export class Provider implements ExecutionProvider {
     const input = this.inspection(job)
     if (this.native) await this.native.cancel({ ...input, attempt: undefined })
     else await this.location!.run(job, () => this.executor.cancel(input))
+  }
+
+  async assessOrphan(job: Job): Promise<OrphanAssessment> {
+    if (!job.request?.id || !job.workspace) {
+      return { kind: "refused_unavailable", message: "The recorded execution request or worktree is missing, so provider inspection cannot prove inactivity." }
+    }
+    if (!this.executor.assessOrphan) {
+      return { kind: "refused_unavailable", message: "The configured execution provider cannot inspect orphaned executions." }
+    }
+    const { operation: _operation, ...handle } = job.handle ?? {}
+    const input = {
+      jobID: job.id, workspaceDirectory: job.workspace.directory, attempt: job.attempt,
+      requestID: job.request.id, promptMessageID: handle.promptMessageID, ...handle,
+    }
+    try {
+      return await this.executor.assessOrphan(input)
+    } catch (error) {
+      return { kind: "refused_unavailable", message: `Provider orphan inspection failed: ${error instanceof Error ? error.message : String(error)}` }
+    }
   }
 }

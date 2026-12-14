@@ -10,6 +10,9 @@ import { ProjectRefSchema } from "../project-contract.js"
 import { safeGitHubUrl } from "../ui/links.js"
 import { TASKFEED_LANES, groupJobsByLane, laneForStatus, terminalText, type TaskfeedLaneID } from "../ui/kanban.js"
 import { filterAggregateJobs, projectFilterValue, projectKey, type AggregateJob, type ProjectSummary } from "../ui/view-model.js"
+import { deleteJobAction, recoverOrphanAction, type TuiActionUi, type TuiActionResult } from "./actions.js"
+import { TaskfeedRpc } from "../rpc.js"
+import type { TaskfeedRpcClient } from "./commands.js"
 
 type DashboardItem =
   | { readonly kind: "project"; readonly key: string; readonly entry: ProjectCatalogEntry }
@@ -65,6 +68,7 @@ export function TaskfeedDashboardPage() {
   const [selectedKey, setSelectedKey] = createSignal<string | undefined>()
   const [working, setWorking] = createSignal(false)
   const [detailError, setDetailError] = createSignal<string | undefined>()
+  const [operation, setOperation] = createSignal<TuiActionResult | undefined>()
   const client = context.client
   const controller = new TaskfeedDashboardController({
     client,
@@ -210,6 +214,36 @@ export function TaskfeedDashboardPage() {
     await openSession(item.item.job)
   }
 
+  const actionUi = (): TuiActionUi => ({
+    confirm: async (options) => Boolean(await context.ui.dialog.confirm(options as never)),
+    prompt: (options) => context.ui.dialog.prompt(options as never),
+    alert: (options) => context.ui.dialog.alert(options as never),
+  })
+
+  const runSelectedJobAction = (perform: (job: ProjectJob, ui: TuiActionUi, directory: string, rpc: TaskfeedRpcClient) => Promise<TuiActionResult>) => {
+    const job = selectedJob()
+    if (!job || working()) return
+    setWorking(true)
+    setDetailError(undefined)
+    setOperation(undefined)
+    void (async () => {
+      try {
+        const result = await perform(job, actionUi(), job.project.canonical, context.client.rpc(TaskfeedRpc))
+        setOperation(result)
+      } catch (cause) {
+        setDetailError(cause instanceof Error ? cause.message : String(cause))
+      } finally {
+        setWorking(false)
+        await controller.refresh()
+      }
+    })()
+  }
+
+  const recoverSelectedOrphan = () => runSelectedJobAction((job, ui, directory, rpc) =>
+    recoverOrphanAction({ rpc, directory, job, ui }))
+  const deleteSelectedJob = () => runSelectedJobAction((job, ui, directory, rpc) =>
+    deleteJobAction({ rpc, directory, job, ui }))
+
   context.keymap.layer(() => ({
     mode: "global",
     enabled: () => onPage() && !working(),
@@ -222,6 +256,8 @@ export function TaskfeedDashboardPage() {
       { id: "taskfeed.dashboard.filter", title: "Cycle aggregate project filter", bind: "f", run: cycleProjectFilter },
       { id: "taskfeed.dashboard.open", title: "Open Taskfeed dashboard item", bind: "enter", run: () => void openSelected() },
       { id: "taskfeed.dashboard.refresh", title: "Refresh Taskfeed dashboard", bind: "r", run: () => void controller.refresh() },
+      { id: "taskfeed.dashboard.recover", title: "Recover ambiguous orphaned execution", bind: "o", run: recoverSelectedOrphan },
+      { id: "taskfeed.dashboard.delete", title: "Permanently delete settled job", bind: "d", run: deleteSelectedJob },
       { id: "taskfeed.dashboard.back", title: "Open current Taskfeed project", bind: "b", run: () => context.ui.router.navigate({ type: "plugin", name: TUI_COMMAND }) },
     ],
   }))
@@ -353,10 +389,17 @@ export function TaskfeedDashboardPage() {
       <Show when={detailError()}>
         <text fg={context.theme.text.feedback.warning.base}>{detailError()}</text>
       </Show>
-      <Show when={working()}>
-        <text fg={context.theme.text.feedback.info.base}>Verifying native session…</text>
+      <Show when={operation()}>
+        {(result) => (
+          <text fg={result().outcome === "succeeded" ? context.theme.text.feedback.success.base : context.theme.text.feedback.warning.base}>
+            {result().label}: {result().outcome}{result().message ? ` — ${terminalText(result().message ?? "")}` : ""}
+          </text>
+        )}
       </Show>
-      <text fg={context.theme.text.faint}>←/→ lane · ↑/↓ item · enter open project/session · f filter · r refresh · b current project</text>
+      <Show when={working()}>
+        <text fg={context.theme.text.feedback.info.base}>Taskfeed operation in progress…</text>
+      </Show>
+      <text fg={context.theme.text.faint}>←/→ lane · ↑/↓ item · enter open project/session · o recover orphan · d delete · f filter · r refresh · b current project</text>
     </box>
   )
 }

@@ -99,9 +99,23 @@ export class GitHubRepository implements TaskSource, Delivery {
 
   constructor(private readonly state: LoadedConfig, private readonly client: GitHubClient,
     private readonly source: GitHubSource, private readonly publisher: () => GitHubPublisher,
-    private readonly database?: Pick<ProjectDatabase, "readRemoteState" | "remoteState">) {
+    private readonly database?: Pick<ProjectDatabase, "readRemoteState" | "remoteState"> &
+      Partial<Pick<ProjectDatabase, "consumedReceipts">>) {
     this.repository = state.repository
     this.base = repositoryPath(state.repository)
+  }
+
+  private consumedReceipts(): ReadonlySet<string> {
+    return this.database?.consumedReceipts?.() ?? new Set<string>()
+  }
+
+  private consumedComment(commentID: number, consumed = this.consumedReceipts()): boolean {
+    return consumed.has(`comment:${commentID}`) || consumed.has(`pr-comment:${commentID}`)
+  }
+
+  private consumedReceipt(id: string, consumed = this.consumedReceipts()): boolean {
+    return consumed.has(id) || consumed.has(id.replace(/^pr-comment:/u, "comment:")) ||
+      consumed.has(id.replace(/^comment:/u, "pr-comment:"))
   }
 
   private key(number: number) {
@@ -130,7 +144,8 @@ export class GitHubRepository implements TaskSource, Delivery {
               this.eligibleCommand(row, this.activationCandidate)) this.pendingCommentCommands.add(`comment:${row.id}`)
         }
       }
-      const ready = discover ? await this.discover(tracked, rows, this.activationCandidate) : []
+      const consumed = this.consumedReceipts()
+      const ready = discover ? await this.discover(tracked, rows, this.activationCandidate, consumed) : []
       const issue = new Map<number, z.infer<typeof Issue>>()
       const missing = new Set<number>()
       const pulls = new Map<number, Pull>()
@@ -188,8 +203,8 @@ export class GitHubRepository implements TaskSource, Delivery {
           : pr.state === "CLOSED" ? { kind: "closed" as const } : { kind: "open" as const, sha: pr.headRefOid }
         return [[job.id, state]]
       }))
-      const controls = await this.controls(tracked, rows, this.activationCandidate)
-      await this.collectPRCommands(active, rows, this.activationCandidate)
+      const controls = await this.controls(tracked, rows, this.activationCandidate, consumed)
+      await this.collectPRCommands(active, rows, this.activationCandidate, consumed)
       const acknowledgeCommand = commentObservation ? (id: string) => {
         const commentID = id.replace(/^pr-comment:/u, `comment:`)
         pendingCommentCommands.delete(commentID)
@@ -277,7 +292,8 @@ export class GitHubRepository implements TaskSource, Delivery {
       actor: comment.user.login, at: Date.parse(comment.created_at), bodyHash: stableHash(comment.body, 64) })
   }
 
-  private async discover(tracked: ReadonlyMap<number, Job>, rows: readonly Comment[], activationAt?: number): Promise<Intake[]> {
+  private async discover(tracked: ReadonlyMap<number, Job>, rows: readonly Comment[], activationAt?: number,
+    consumed = this.consumedReceipts()): Promise<Intake[]> {
     const enqueueUsers = new Set(this.state.enqueueUsers.map((login) => login.toLowerCase()))
     const starts: Intake[] = []
     for (const comment of rows) {
@@ -287,6 +303,7 @@ export class GitHubRepository implements TaskSource, Delivery {
       const existing = tracked.get(number)
       const retrying = existing?.phase === "queued" && !existing.artifact && existing.health?.code === "command_rejected"
       if (!Number.isSafeInteger(number) || !this.eligibleCommand(comment, activationAt) ||
+          this.consumedComment(comment.id, consumed) ||
           existing && (!retrying || existing.commandReceipts?.some((receipt) => receipt.id === `comment:${comment.id}`))) continue
       const item = ListIssue.parse(await this.client.api(`${this.base}/issues/${number}`))
       if (item.pull_request || item.number !== number) continue
@@ -309,6 +326,9 @@ export class GitHubRepository implements TaskSource, Delivery {
 
   async authorize(intake: Intake): Promise<Intake> {
     try {
+      if (this.consumedReceipt(intake.authorization.id)) {
+        throw new ActionError("This command was already consumed by a deleted Taskfeed job")
+      }
       if (intake.authorization.command) {
         const id = Number(intake.authorization.id.slice("comment:".length))
         const live = await this.validateCommand(id, "start", {
@@ -383,7 +403,8 @@ export class GitHubRepository implements TaskSource, Delivery {
     return values.sort((a, b) => a.at - b.at || a.id.localeCompare(b.id))
   }
 
-  private async controls(tracked: ReadonlyMap<number, Job>, rows: readonly Comment[], activationAt?: number): Promise<Observation["controls"]> {
+  private async controls(tracked: ReadonlyMap<number, Job>, rows: readonly Comment[], activationAt?: number,
+    consumed = this.consumedReceipts()): Promise<Observation["controls"]> {
     this.prRejections = []
     const result: Observation["controls"][number][] = []
     const prs = new Map<number, Job>([...tracked.values()].flatMap((job) => job.artifact ? [[job.artifact.number, job] as const] : []))
@@ -403,8 +424,9 @@ export class GitHubRepository implements TaskSource, Delivery {
         : isIssue && enqueueUsers.has(row.user.login.toLowerCase())
       if (!authorized) continue
       const receipt = `comment:${row.id}`
-      if (job.commandReceipts?.some((item) => item.id === receipt) || job.controls.includes(receipt) ||
-          job.reviews.includes(`pr-comment:${row.id}`) || job.completionReceipts?.some((item) => item.id === receipt)) continue
+      if (this.consumedComment(row.id, consumed) || job.commandReceipts?.some((item) => item.id === receipt) ||
+          job.controls.includes(receipt) || job.reviews.includes(`pr-comment:${row.id}`) ||
+          job.completionReceipts?.some((item) => item.id === receipt)) continue
       this.pendingCommentCommands.add(receipt)
       if (parsed.error) {
         this.reject(job, receipt, parsed.error, this.commandReceipt(row, action,
@@ -428,7 +450,8 @@ export class GitHubRepository implements TaskSource, Delivery {
     }
   }
 
-  private async collectPRCommands(jobs: readonly Job[], rows: readonly Comment[], activationAt?: number) {
+  private async collectPRCommands(jobs: readonly Job[], rows: readonly Comment[], activationAt?: number,
+    consumed = this.consumedReceipts()) {
     this.prFeedback.clear()
     this.prCompletions.clear()
     const reviewers = new Set(this.state.config.delivery.reviewers.map((login) => login.toLowerCase()))
@@ -438,7 +461,7 @@ export class GitHubRepository implements TaskSource, Delivery {
       const job = byNumber.get(number)
       if (!job || !this.eligibleCommand(comment, activationAt)) continue
       const id = `pr-comment:${comment.id}`
-      if (job.reviews.includes(id) || job.feedback?.id === id ||
+      if (this.consumedComment(comment.id, consumed) || job.reviews.includes(id) || job.feedback?.id === id ||
           job.commandReceipts?.some((receipt) => receipt.id === `comment:${comment.id}`) ||
           job.completionReceipts?.some((receipt) => receipt.id === id)) continue
       if (!job.artifact || !comment.user || !reviewers.has(comment.user.login.toLowerCase()) ||
@@ -607,6 +630,7 @@ export class GitHubRepository implements TaskSource, Delivery {
   }
 
   async authorizeControl(job: Job, action: "retry" | "cancel", receipt: CommandReceipt): Promise<boolean> {
+    if (this.consumedReceipt(receipt.id)) return false
     const context = receipt.context
     if (receipt.action !== action || !context ||
         context.kind === "issue" && context.number !== job.issue.number ||
@@ -644,7 +668,7 @@ export class GitHubRepository implements TaskSource, Delivery {
   }
 
   async authorizeFeedback(job: Job): Promise<boolean> {
-    if (!job.artifact || !job.feedback) return false
+    if (!job.artifact || !job.feedback || this.consumedReceipt(job.feedback.id)) return false
     const reviewers = new Set(this.state.config.delivery.reviewers.map((login) => login.toLowerCase()))
     if (job.feedback.contributors?.some((login) => !reviewers.has(login.toLowerCase()))) return false
     return this.authorizePRComment(job, job.feedback.id, "rework", job.feedback)
@@ -655,6 +679,7 @@ export class GitHubRepository implements TaskSource, Delivery {
   }
 
   async authorizeCompletion(job: Job, receipt: CompletionReceiptValue): Promise<boolean> {
+    if (this.consumedReceipt(receipt.id)) return false
     return this.authorizePRComment(job, receipt.id, "merge", receipt)
   }
 

@@ -20,6 +20,7 @@ import { hasNativeProjectDiscovery } from "./client/projects.js"
 import { resolveSessionTarget } from "./client/session-target.js"
 import { ProjectRefSchema, type ProjectRef } from "./project-contract.js"
 import { TaskfeedDashboardPage } from "./tui/dashboard.js"
+import { archiveJobAction, deleteJobAction, recoverOrphanAction, type TuiActionUi, type TuiActionResult } from "./tui/actions.js"
 import { safeGitHubUrl } from "./ui/links.js"
 import { TASKFEED_LANES, groupJobsByLane, jobCardSummary, laneForJob, resolveKanbanSelection, terminalText, type TaskfeedLaneID } from "./ui/kanban.js"
 
@@ -35,17 +36,6 @@ function stateColor(theme: ReturnType<typeof usePlugin>["theme"], job: JobView) 
 }
 
 
-
-function jobRemovalDetails(job: JobView): string {
-  return [
-    `State: ${job.status} · execution ${job.attempts}`,
-    `GitHub issue: ${job.task.repository}#${job.task.issueNumber}`,
-    `Session/run: ${job.sessionID ?? job.runID ?? "none"}`,
-    `Worktree: ${job.workspaceDirectory ?? "none"}`,
-    `Branch: ${job.branch ?? "none"}`,
-    `Retained capacity: ${job.capacity ? `${job.capacity.state} (generation ${job.capacity.generation})` : "none"}`,
-  ].join("\n")
-}
 
 interface OperationState {
   readonly label: string
@@ -237,36 +227,26 @@ function TaskfeedPage(props: { data?: Record<string, unknown> }) {
     )
   }
 
-  const deleteJob = () => {
-    const job = selected()
-    if (!job || job.phase !== "done" || busy()) return
-    const label = `Archive #${job.task.issueNumber}`
+  const actionUi = (): TuiActionUi => ({
+    confirm: async (options) => Boolean(await context.ui.dialog.confirm(options as never)),
+    prompt: (options) => context.ui.dialog.prompt(options as never),
+    alert: (options) => context.ui.dialog.alert(options as never),
+  })
+
+  const runJobAction = (perform: (ui: TuiActionUi) => Promise<TuiActionResult>) => {
+    if (busy()) return
+    setBusy(true)
+    setModal(true)
     void (async () => {
-      setBusy(true)
-      setModal(true)
       try {
-        const confirmed = await context.ui.dialog.confirm({
-          title: "Archive Taskfeed job",
-          message: `${jobRemovalDetails(job)}\n\nArchive the settled job. Its admission history and external artifacts are preserved.`,
-          label: { confirm: "Archive job", cancel: "Cancel" },
-        })
-        if (!confirmed) {
-          setOperation(undefined)
-          return
-        }
-        const scope = board.scope()
-        if (!scope?.actionable()) {
-          setOperation({ label, outcome: "refused", message: "The selected project changed; refresh and try again." })
-          return
-        }
-        const next = await rpc().deleteJob({ jobID: job.jobID }, { location: { directory: scope.project.canonical } })
-        if (scope.apply(next)) applySnapshot(next)
-        setOperation({ label, outcome: "succeeded", message: `Job ${job.jobID} archived.` })
-        toast("Taskfeed job archived", "success")
+        const result = await perform(actionUi())
+        setOperation(result)
+        if (result.outcome === "succeeded") toast(result.label, "success")
+        else toast(`${result.label}: ${result.outcome}${result.message ? ` — ${result.message}` : ""}`, result.outcome === "pending" ? "warning" : "error")
         await reload()
       } catch (cause) {
         const message = cause instanceof Error ? cause.message : String(cause)
-        setOperation({ label, outcome: "failed", message })
+        setOperation({ label: "Taskfeed action", outcome: "failed", message })
         toast(message, "error")
         await reload()
       } finally {
@@ -274,6 +254,26 @@ function TaskfeedPage(props: { data?: Record<string, unknown> }) {
         setBusy(false)
       }
     })()
+  }
+
+  const currentDirectory = () => requestedProject()?.canonical ?? snapshot()?.project.canonical ?? currentLocation().directory
+
+  const recoverOrphan = () => {
+    const job = selected()
+    if (!job) return
+    runJobAction((ui) => recoverOrphanAction({ rpc: rpc(), directory: currentDirectory(), job, ui }))
+  }
+
+  const archiveJob = () => {
+    const job = selected()
+    if (!job || job.phase !== "done" || busy()) return
+    runJobAction((ui) => archiveJobAction({ rpc: rpc(), directory: currentDirectory(), job, ui }))
+  }
+
+  const deleteJob = () => {
+    const job = selected()
+    if (!job || busy()) return
+    runJobAction((ui) => deleteJobAction({ rpc: rpc(), directory: currentDirectory(), job, ui }))
   }
 
   const enqueue = () => {
@@ -373,7 +373,9 @@ function TaskfeedPage(props: { data?: Record<string, unknown> }) {
       { id: "taskfeed.pause", title: "Pause Taskfeed scheduling", bind: "p", run: togglePaused },
       { id: "taskfeed.cancel", title: "Cancel Taskfeed job", bind: "x", run: cancel },
       { id: "taskfeed.retry", title: "Retry Taskfeed job", bind: "t", run: retry },
-      { id: "taskfeed.delete", title: "Archive Taskfeed job record", bind: "z", run: deleteJob },
+      { id: "taskfeed.recover-orphan", title: "Recover ambiguous orphaned Taskfeed execution", bind: "o", run: recoverOrphan },
+      { id: "taskfeed.archive", title: "Archive Taskfeed job record", bind: "z", run: archiveJob },
+      { id: "taskfeed.delete", title: "Permanently delete settled Taskfeed job", bind: "d", run: deleteJob },
       { id: "taskfeed.enqueue", title: "Explicitly re-enqueue a ready GitHub issue", bind: "e", run: enqueue },
       { id: "taskfeed.cleanup", title: "Clean Taskfeed worktree", bind: "c", run: cleanup },
       { id: "taskfeed.refresh", title: "Refresh Taskfeed", bind: "r", run: () => void reload() },
@@ -569,7 +571,7 @@ function TaskfeedPage(props: { data?: Record<string, unknown> }) {
             </Show>
             <text> </text>
             <text fg={context.theme.text.faint}>
-              ←/→ lane · ↑/↓ card · Enter details · Esc back · s session · p pause · r refresh · x cancel · t retry · o orphan · z delete · e enqueue · c cleanup · w workflow
+              ←/→ lane · ↑/↓ card · Enter details · Esc back · s session · p pause · r refresh · x cancel · t retry · o recover orphan · z archive · d delete · e enqueue · c cleanup
             </text>
             <Show when={job() && !detailsOpen()}><text fg={context.theme.text.faint}>Selected #{job()?.task.issueNumber}. Press Enter to show card details.</text></Show>
             <Show when={busy()}>

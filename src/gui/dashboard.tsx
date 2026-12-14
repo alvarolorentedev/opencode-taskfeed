@@ -16,7 +16,7 @@ import { TaskfeedRpc } from "../rpc.js"
 import { safeGitHubUrl } from "../ui/links.js"
 import { filterAggregateJobs, projectFilterValue, type AggregateJob } from "../ui/view-model.js"
 import { TaskfeedDesktopActions, type TaskfeedActionUI } from "./actions.js"
-import { createProjectBoardActions } from "./project-actions.js"
+import { createAggregateJobActions, createProjectBoardActions } from "./project-actions.js"
 import { TASKFEED_LANES, groupJobsByLane, jobCardSummary, laneForJob, resolveKanbanSelection, type TaskfeedLaneID } from "../ui/kanban.js"
 
 export const GUI_CSS = `
@@ -246,6 +246,19 @@ export function TaskfeedDashboardSurface(props: {
 
   const actions = (): TaskfeedDesktopActions | undefined =>
     createProjectBoardActions({ board: projectBoard, ui: actionUI(), onSnapshot: applySnapshot })
+
+  const aggregateActions = (item: AggregateJob): TaskfeedDesktopActions | undefined => {
+    const server = currentServer()
+    if (!server?.connected) return undefined
+    const rpc = server.client.rpc(TaskfeedRpc)
+    return createAggregateJobActions({
+      rpc,
+      directory: item.job.project.canonical,
+      ui: actionUI(),
+      scopeCurrent: () => currentServer()?.connected === true && currentServer()?.client === server.client,
+      onSnapshot: () => setDashboardRefresh((value) => value + 1),
+    })
+  }
 
   const chooseProject = (entry: ProjectCatalogEntry, jobID?: string) => {
     const parsed = ProjectRefSchema.safeParse(entry.project)
@@ -528,6 +541,7 @@ export function TaskfeedDashboardSurface(props: {
                 item={item()}
                 working={working()}
                 disabled={!currentServer()?.connected}
+                actions={aggregateActions(item())}
                 onOpenProject={() => openAggregateProject(item())}
                 onOpenSession={() => void openSession({
                   project: item().job.project,
@@ -567,12 +581,14 @@ function AggregateJobDetails(props: {
   item: AggregateJob
   working: boolean
   disabled: boolean
+  actions?: TaskfeedDesktopActions
   onOpenProject: () => void
   onOpenSession: () => void
   onGitHub: (url: string | null | undefined) => void
 }) {
   const ctx = usePlugin()
   const job = () => props.item.job
+  const asJobView = () => job() as unknown as JobView
   return (
     <div class="tf-detail">
       <div class="tf-title">#{job().task.issueNumber} {job().task.title}</div>
@@ -594,6 +610,17 @@ function AggregateJobDetails(props: {
           <ctx.ui.Button size="small" variant="ghost" onClick={() => props.onGitHub(job().pullRequestURL)}>Pull request</ctx.ui.Button>
         </Show>
       </div>
+      <Show when={job().canRecoverOrphan === true || job().canDelete === true}>
+        <div class="tf-heading">Job controls</div>
+        <div class="tf-actions">
+          <Show when={job().canRecoverOrphan === true}>
+            <ctx.ui.Button size="small" disabled={props.disabled} onClick={() => void props.actions?.recoverOrphan(asJobView())}>Recover orphan</ctx.ui.Button>
+          </Show>
+          <Show when={job().canDelete === true}>
+            <ctx.ui.Button size="small" disabled={props.disabled} variant="danger" onClick={() => void props.actions?.deleteJob(asJobView())}>Delete job</ctx.ui.Button>
+          </Show>
+        </div>
+      </Show>
     </div>
   )
 }
@@ -631,7 +658,15 @@ function JobDetails(props: {
           <ctx.ui.Button size="small" disabled={props.disabled} onClick={() => void props.actions?.retry(job())}>Retry</ctx.ui.Button>
         </Show>
         <Show when={job().workspaceDirectory}><ctx.ui.Button size="small" disabled={props.disabled} onClick={() => void props.actions?.cleanupWorkspace(job())}>Clean worktree</ctx.ui.Button></Show>
-        <Show when={job().phase === "done"}><ctx.ui.Button size="small" disabled={props.disabled} variant="danger" onClick={() => void props.actions?.deleteJob(job())}>Archive job</ctx.ui.Button></Show>
+        <Show when={job().canRecoverOrphan === true}>
+          <ctx.ui.Button size="small" disabled={props.disabled} onClick={() => void props.actions?.recoverOrphan(job())}>Recover orphan</ctx.ui.Button>
+        </Show>
+        <Show when={job().phase === "done"}>
+          <ctx.ui.Button size="small" disabled={props.disabled} onClick={() => void props.actions?.archiveJob(job())}>Archive job</ctx.ui.Button>
+        </Show>
+        <Show when={job().canDelete === true}>
+          <ctx.ui.Button size="small" disabled={props.disabled} variant="danger" onClick={() => void props.actions?.deleteJob(job())}>Delete job</ctx.ui.Button>
+        </Show>
       </div>
     </div>
   )
