@@ -1621,6 +1621,102 @@ describe("portable scheduling", () => {
   })
 })
 
+describe("orphaned admitted execution recovery", () => {
+  it("retires a proven-absent attempt and retries without a duplicate launch", async () => {
+    const f = fixture()
+    await f.tick()
+    const first = f.job()
+    expect(first).toMatchObject({ phase: "executing", attempt: 1 })
+    f.status({ kind: "not_admitted", message: "Flowgraph recorded no run for request start-1 in a complete 0-run inventory." })
+    f.restart()
+    await f.tick()
+    const retired = f.job()
+    expect(retired).toMatchObject({ phase: "queued", retry: { failures: 1 }, health: { kind: "backoff", code: "retry_scheduled" } })
+    expect(retired.request).toBeUndefined()
+    expect(retired.handle).toBeUndefined()
+    expect(retired.operationGeneration).toBe(first.operationGeneration + 1)
+    expect(retired.workspace).toEqual(first.workspace)
+    expect(f.db.capacity().used).toBe(0)
+    expect(f.admitted()).toBe(1)
+
+    await f.tick()
+    expect(f.job()).toMatchObject({ phase: "executing", attempt: 2, workspace: first.workspace })
+    expect(f.admitted()).toBe(2)
+  })
+
+  it("preserves the published PR and authorized rework when the rework attempt is proven absent", async () => {
+    const f = fixture()
+    f.policy.attempts = 1
+    await f.tick()
+    f.status({ kind: "success" })
+    await f.tick()
+    const published = f.job()
+    expect(published).toMatchObject({ phase: "review", artifact: { sha } })
+    f.feedback("rework-after-restart")
+    await f.tick()
+    await f.tick()
+    expect(f.job()).toMatchObject({ phase: "executing", attempt: 2, feedback: { id: "rework-after-restart" } })
+    const rework = f.job()
+    f.status({ kind: "not_admitted", message: "Flowgraph recorded no run for request start-2 in a complete 3-run inventory." })
+    f.restart()
+    await f.tick()
+    const retired = f.job()
+    expect(retired).toMatchObject({ phase: "review", artifact: { sha }, feedback: { id: "rework-after-restart" },
+      health: { kind: "blocked", code: "execution_failed" } })
+    expect(retired.health?.message).toContain("complete 3-run inventory")
+    expect(retired.request).toBeUndefined()
+    expect(retired.handle).toBeUndefined()
+    expect(retired.workspace).toEqual(published.workspace)
+    expect(retired.operationGeneration).toBe(rework.operationGeneration + 1)
+    expect(retired.retryEligibleAt).toBeDefined()
+    expect(f.db.capacity().used).toBe(0)
+    expect(f.admitted()).toBe(2)
+
+    expect(f.scheduler().control(retired, "retry")).toBe(true)
+    await f.tick()
+    expect(f.job()).toMatchObject({ phase: "executing", attempt: 3, artifact: { sha }, workspace: published.workspace })
+    expect(f.admitted()).toBe(3)
+  })
+
+  it("retains capacity and explains a retry refusal while execution is unconfirmed", async () => {
+    const f = fixture()
+    f.policy.attempts = 1
+    await f.tick()
+    const message = "Flowgraph returned a full 200-run page without a run for request start-1, so its inventory is truncated and absence is unproven."
+    f.status({ kind: "unknown", message })
+    f.restart()
+    await f.tick()
+    const executing = f.job()
+    expect(executing).toMatchObject({ phase: "executing", reserved: true, health: { kind: "unknown", code: "unknown", message } })
+    expect(f.db.capacity()).toMatchObject({ used: 1, ambiguous: 1 })
+    expect(f.scheduler().control(executing, "retry")).toBe(false)
+
+    const refusal: CommandReceipt = { id: "comment:retry-orphan", action: "retry", actor: "reviewer", actorID: "20",
+      at: executing.operationStartedAt! + 5_000, bodyHash: "body", generation: executing.operationGeneration }
+    f.control({ jobID: executing.id, action: "retry", id: refusal.id, receipt: refusal })
+    await f.poll()
+    expect(f.job().health?.message).toContain("reserved and re-observes until the provider confirms it inactive")
+    expect(f.job()).toMatchObject({ phase: "executing", request: { id: "start-1" } })
+    expect(f.job().commandReceipts).toContainEqual(refusal)
+    expect(f.admitted()).toBe(1)
+
+    await f.tick()
+    await f.tick()
+    expect(f.admitted()).toBe(1)
+    expect(f.db.capacity().used).toBe(1)
+
+    f.status({ kind: "not_admitted", message: "Flowgraph recorded no run for request start-1 in a complete 2-run inventory." })
+    await f.tick()
+    expect(f.job()).toMatchObject({ phase: "done", outcome: "failed", health: { code: "execution_failed" } })
+    expect(f.job().retryEligibleAt).toBeDefined()
+    expect(f.db.capacity().used).toBe(0)
+    expect(f.scheduler().control(f.job(), "retry")).toBe(true)
+    await f.tick()
+    expect(f.job()).toMatchObject({ phase: "executing", attempt: 2 })
+    expect(f.admitted()).toBe(2)
+  })
+})
+
 describe("SQLite ownership", () => {
   it("atomically reserves across projects and rejects a former scheduler after takeover", () => {
     const root = mkdtempSync(path.join(tmpdir(), "taskfeed-db-"))

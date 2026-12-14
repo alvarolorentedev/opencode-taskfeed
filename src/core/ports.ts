@@ -63,7 +63,8 @@ export interface ExecutionHandle {
 
 export type ExecutionRecovery =
   | { readonly kind: "found"; readonly handle: ExecutionHandle }
-  | { readonly kind: "not_admitted" }
+  /** The provider proved that no execution exists for the exact request. */
+  | { readonly kind: "not_admitted"; readonly message?: string }
   | { readonly kind: "unknown"; readonly message: string; readonly handle?: ExecutionHandle }
 
 export interface ExecutionInspectionInput {
