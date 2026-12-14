@@ -181,26 +181,10 @@ function run(command: string, args: string[], options: { forward?: boolean; env?
   }
 }
 
-function github(args: string[]): RegistryResult {
-  return run("gh", args)
-}
-
-function npm(args: string[], options: { forward?: boolean } = {}): RegistryResult {
-  return run("npm", args, options)
-}
-
-function lookup(args: string[]): { state: RegistryState; value: string } {
-  const result = npm(args)
-  return { state: registryState(result), value: result.stdout.trim() }
-}
-
 function distTags(): { next: string; latest: string } {
-  const result = npm(["view", PACKAGE_NAME, "dist-tags", "--json"])
-  if (result.code !== 0) {
-    if (registryState(result) === "missing") return { next: "", latest: "" }
-    fail(`npm dist-tags lookup failed for ${PACKAGE_NAME}.`)
-  }
-  const tags = JSON.parse(result.stdout) as { next?: string; latest?: string }
+  const result = run("npm", ["view", PACKAGE_NAME, "dist-tags", "--json"])
+  if (result.code !== 0 && registryState(result) !== "missing") fail(`npm dist-tags lookup failed for ${PACKAGE_NAME}.`)
+  const tags = result.code === 0 ? (JSON.parse(result.stdout) as { next?: string; latest?: string }) : {}
   return { next: tags.next ?? "", latest: tags.latest ?? "" }
 }
 
@@ -223,7 +207,7 @@ function singleTarball(): string {
 }
 
 function releaseBody(tag: string): string | undefined {
-  const view = github(["release", "view", tag, "--json", "body", "--jq", ".body"])
+  const view = run("gh", ["release", "view", tag, "--json", "body", "--jq", ".body"])
   return view.code === 0 ? view.stdout.trimEnd() : undefined
 }
 
@@ -240,18 +224,15 @@ function persistCandidate(metadata: CandidateMetadata): void {
   mkdirSync(RELEASE_DIR, { recursive: true })
   const file = path.join(RELEASE_DIR, "release-notes.md")
   writeFileSync(file, notes)
-  const edit = github(["release", "edit", tag, "--notes-file", file])
+  const edit = run("gh", ["release", "edit", tag, "--notes-file", file])
   if (edit.code !== 0) fail(`cannot record metadata on ${tag}: ${edit.stderr.trim()}`)
 }
 
 function publishedVersion(version: string): PublishedCandidate {
-  const state = lookup(["view", `${PACKAGE_NAME}@${version}`, "version"]).state
-  if (state !== "found") return { state, gitHead: "", integrity: "" }
-  return {
-    state,
-    gitHead: lookup(["view", `${PACKAGE_NAME}@${version}`, "gitHead"]).value,
-    integrity: lookup(["view", `${PACKAGE_NAME}@${version}`, "dist.integrity"]).value,
-  }
+  const result = run("npm", ["view", `${PACKAGE_NAME}@${version}`, "gitHead", "dist.integrity", "--json"])
+  if (result.code !== 0) return { state: registryState(result), gitHead: "", integrity: "" }
+  const value = JSON.parse(result.stdout) as { gitHead?: string; "dist.integrity"?: string }
+  return { state: "found", gitHead: value.gitHead ?? "", integrity: value["dist.integrity"] ?? "" }
 }
 
 function awaitPublished(version: string): PublishedCandidate {
@@ -292,7 +273,7 @@ function publishCandidate(version: string, source = sourceSha()): void {
   // never be resumed by publishing again.
   persistCandidate({ version, source, integrity, publishState: "attempted" })
 
-  const published = npm(["publish", tarball, "--tag", "next", "--provenance", "--access", "public"], { forward: true })
+  const published = run("npm", ["publish", tarball, "--tag", "next", "--provenance", "--access", "public"], { forward: true })
   const accepted = published.code === 0
   if (!accepted) console.error(`npm publish exited ${published.code}; checking whether the registry accepted it.`)
   const evidence = sanitizeNpmOutput(`${published.stdout}\n${published.stderr}`)
@@ -356,7 +337,7 @@ function recordedTarball(version: string): string {
   if (existsSync(RELEASE_DIR) && readdirSync(RELEASE_DIR).some((name) => name.endsWith(".tgz") && !name.startsWith("._"))) {
     return singleTarball()
   }
-  const download = github(["release", "download", `v${version}`, "--pattern", "*.tgz", "--dir", RELEASE_DIR])
+  const download = run("gh", ["release", "download", `v${version}`, "--pattern", "*.tgz", "--dir", RELEASE_DIR])
   if (download.code !== 0) fail(`cannot download the tested tarball of v${version}: ${download.stderr.trim()}`)
   return singleTarball()
 }
@@ -389,11 +370,9 @@ function recordRelease(version: string): void {
   const metadata = { version, ...recorded, publishState: recorded.publishState ?? ("accepted" as const) }
   persistCandidate(metadata)
   const tagSource = remoteRef(`refs/tags/${tag}`)
-  if (tagSource !== metadata.source) {
-    fail(`tag ${tag} does not point at the tested source ${metadata.source}; refusing to publish it.`)
-  }
+  if (tagSource !== metadata.source) fail(`tag ${tag} does not point at the tested source ${metadata.source}; refusing to publish it.`)
   const promoted = distTags().latest === metadata.version
-  const channel = github([
+  const channel = run("gh", [
     "release",
     "edit",
     tag,
@@ -434,7 +413,7 @@ function baselineCheck(): void {
     console.log("baseline: no published candidate")
     return
   }
-  const gitHead = lookup(["view", `${PACKAGE_NAME}@${highest}`, "gitHead"]).value
+  const gitHead = run("npm", ["view", `${PACKAGE_NAME}@${highest}`, "gitHead"]).stdout.trim()
   const tagSource = remoteRef(`refs/tags/v${highest}`)
   const reachable = Boolean(tagSource) && run("git", ["merge-base", "--is-ancestor", tagSource, "HEAD"]).code === 0
   const failure = baselineFailure({ version: highest, gitHead, tagSource, reachable })

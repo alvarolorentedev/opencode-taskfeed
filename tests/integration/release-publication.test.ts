@@ -53,8 +53,12 @@ if (args[0] === "view") {
     process.stderr.write("npm error code E404\\nnpm error 404 Not Found\\n")
     process.exit(1)
   }
-  const values = { version: process.env.FAKE_VERSION, gitHead: process.env.FAKE_SOURCE, "dist.integrity": integrity }
-  process.stdout.write(values[field] + "\\n")
+  if (args.includes("--json")) {
+    process.stdout.write(JSON.stringify({ gitHead: process.env.FAKE_SOURCE, "dist.integrity": integrity }) + "\\n")
+  } else {
+    const values = { version: process.env.FAKE_VERSION, gitHead: process.env.FAKE_SOURCE, "dist.integrity": integrity }
+    process.stdout.write(values[field] + "\\n")
+  }
   process.exit(0)
 }
 process.exit(0)

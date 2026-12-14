@@ -91,7 +91,7 @@ describe("release configuration", () => {
   it("records the tested candidate before publishing so an interrupted publish stays recoverable", () => {
     const script = readFileSync(path.join(root, "scripts/release.ts"), "utf8")
     expect(script.indexOf('publishState: "attempted"')).toBeGreaterThan(script.indexOf('"verify:pack"'))
-    expect(script.indexOf('publishState: "attempted"')).toBeLessThan(script.indexOf("const published = npm(["))
+    expect(script.indexOf('publishState: "attempted"')).toBeLessThan(script.indexOf('"publish", tarball'))
     expect(script).toContain("Publish state:")
     expect(script).toContain("recover-candidate")
     expect(script).toContain("baseline-check")
