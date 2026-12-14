@@ -79,6 +79,7 @@ export function registryState(result: RegistryResult): RegistryState {
 export function candidateMatch(published: PublishedCandidate, source: string, integrity: string): "publish" | "existing" | "error" {
   if (published.state === "error") return "error"
   if (published.state === "missing") return "publish"
+  if (!source || !published.gitHead || !integrity || !published.integrity) return "error"
   return published.gitHead === source && published.integrity === integrity ? "existing" : "error"
 }
 

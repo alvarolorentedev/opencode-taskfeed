@@ -81,6 +81,7 @@ describe("registry safety", () => {
     expect(candidateMatch({ state: "error", gitHead: "", integrity: "" }, "abc", "sha512-abc")).toBe("error")
     expect(candidateMatch(published, "abc", "sha512-abc")).toBe("existing")
     expect(candidateMatch({ ...published, gitHead: "def" }, "abc", "sha512-abc")).toBe("error")
+    expect(candidateMatch({ ...published, gitHead: "" }, "abc", "sha512-abc")).toBe("error")
     expect(candidateMatch({ ...published, integrity: "sha512-def" }, "abc", "sha512-abc")).toBe("error")
   })
 })
