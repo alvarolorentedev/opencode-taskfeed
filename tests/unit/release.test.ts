@@ -6,18 +6,16 @@ import { describe, expect, it } from "vitest"
 import {
   assertConsistentVersions,
   baselineFailure,
-  candidateDecision,
+  candidateMatch,
   mergeReleaseMetadata,
   parseReleaseNotes,
   parseRemoteRef,
   promotionDecision,
   promotionIdentityDecision,
-  publicationOutcome,
   publishRejected,
-  readPackageVersion,
-  readRuntimeVersion,
   recoveryDecision,
   registryState,
+  sanitizeNpmOutput,
   syncVersion,
   tarballIntegrity,
 } from "../../scripts/release.js"
@@ -35,11 +33,11 @@ describe("version identity", () => {
       writeFileSync(path.join(directory, "src", "version.ts"), 'export const PLUGIN_VERSION = "1.0.0"\n')
       const source = "0123456789abcdef0123456789abcdef01234567"
       syncVersion("1.0.1", source, directory)
-      expect(readPackageVersion(directory)).toBe("1.0.1")
-      expect(readRuntimeVersion(directory)).toBe("1.0.1")
       expect(assertConsistentVersions(directory)).toBe("1.0.1")
-      const manifest = JSON.parse(readFileSync(path.join(directory, "package.json"), "utf8")) as { gitHead?: string }
+      const manifest = JSON.parse(readFileSync(path.join(directory, "package.json"), "utf8")) as { version?: string; gitHead?: string }
+      expect(manifest.version).toBe("1.0.1")
       expect(manifest.gitHead).toBe(source)
+      expect(readFileSync(path.join(directory, "src", "version.ts"), "utf8")).toContain('PLUGIN_VERSION = "1.0.1"')
     } finally {
       rmSync(directory, { recursive: true, force: true })
     }
@@ -78,111 +76,72 @@ describe("registry safety", () => {
   })
 
   it("publishes only unpublished versions and reuses an identical published version", () => {
-    const published = {
-      versionLookup: "found" as const,
-      source: "abc",
-      gitHead: "abc",
-      integrity: "sha512-abc",
-      publishedIntegrity: "sha512-abc",
-    }
-    expect(candidateDecision({ versionLookup: "missing", source: "abc" })).toBe("publish")
-    expect(candidateDecision({ versionLookup: "error", source: "abc" })).toBe("error")
-    expect(candidateDecision(published)).toBe("existing")
-    expect(candidateDecision({ ...published, gitHead: "def" })).toBe("error")
-    expect(candidateDecision({ ...published, publishedIntegrity: "sha512-def" })).toBe("error")
-    expect(candidateDecision({ ...published, integrity: "" })).toBe("error")
-  })
-
-  it("treats accepted-but-invisible publishes as pending without a republish", () => {
-    expect(publicationOutcome({ versionLookup: "missing", accepted: true })).toBe("pending")
-    expect(publicationOutcome({ versionLookup: "missing", accepted: false })).toBe("error")
-    expect(
-      publicationOutcome({
-        versionLookup: "found",
-        accepted: false,
-        source: "abc",
-        gitHead: "abc",
-        integrity: "sha512-abc",
-        publishedIntegrity: "sha512-abc",
-      }),
-    ).toBe("verified")
-  })
-
-  it("verifies an already published version and rejects mismatched bytes", () => {
-    const input = {
-      versionLookup: "found" as const,
-      accepted: true,
-      source: "abc",
-      gitHead: "abc",
-      integrity: "sha512-abc",
-      publishedIntegrity: "sha512-abc",
-    }
-    expect(publicationOutcome(input)).toBe("verified")
-    expect(publicationOutcome({ ...input, publishedIntegrity: "sha512-def" })).toBe("error")
-    expect(publicationOutcome({ ...input, versionLookup: "error" })).toBe("pending")
+    const published = { state: "found" as const, gitHead: "abc", integrity: "sha512-abc" }
+    expect(candidateMatch({ state: "missing", gitHead: "", integrity: "" }, "abc", "sha512-abc")).toBe("publish")
+    expect(candidateMatch({ state: "error", gitHead: "", integrity: "" }, "abc", "sha512-abc")).toBe("error")
+    expect(candidateMatch(published, "abc", "sha512-abc")).toBe("existing")
+    expect(candidateMatch({ ...published, gitHead: "def" }, "abc", "sha512-abc")).toBe("error")
+    expect(candidateMatch({ ...published, integrity: "sha512-def" }, "abc", "sha512-abc")).toBe("error")
   })
 })
 
 describe("interrupted publication", () => {
-  const recorded = {
-    source: "abc123",
-    integrity: "sha512-abc",
-    recordedSource: "abc123",
-    recordedIntegrity: "sha512-abc",
-  }
+  const missing = { state: "missing" as const, gitHead: "", integrity: "" }
+  const recorded = { source: "abc123", integrity: "sha512-abc" }
 
   it("resumes only when no publish was accepted", () => {
-    expect(recoveryDecision({ ...recorded, versionLookup: "missing" })).toBe("resume")
-    expect(recoveryDecision({ ...recorded, recordedState: "not-attempted", versionLookup: "missing" })).toBe("resume")
-    expect(recoveryDecision({ ...recorded, recordedState: "rejected", versionLookup: "missing" })).toBe("resume")
+    expect(recoveryDecision({ published: missing, ...recorded })).toBe("resume")
+    for (const publishState of ["not-attempted", "rejected"] as const) {
+      expect(recoveryDecision({ published: missing, ...recorded, recorded: { ...recorded, publishState } })).toBe("resume")
+    }
   })
 
   it("treats accepted and ambiguous attempts as pending without a republish", () => {
-    expect(recoveryDecision({ ...recorded, recordedState: "accepted", versionLookup: "missing" })).toBe("pending")
-    expect(recoveryDecision({ ...recorded, recordedState: "attempted", versionLookup: "missing" })).toBe("pending")
+    for (const publishState of ["accepted", "attempted"] as const) {
+      expect(recoveryDecision({ published: missing, ...recorded, recorded: { ...recorded, publishState } })).toBe("pending")
+    }
   })
 
   it("never republishes a version npm already accepted", () => {
-    expect(
-      recoveryDecision({
-        ...recorded,
-        recordedState: "accepted",
-        versionLookup: "found",
-        gitHead: "abc123",
-        publishedIntegrity: "sha512-abc",
-      }),
-    ).toBe("published")
-    expect(
-      recoveryDecision({ ...recorded, versionLookup: "found", gitHead: "abc123", publishedIntegrity: "sha512-def" }),
-    ).toBe("invalid")
-    expect(recoveryDecision({ ...recorded, versionLookup: "found", gitHead: "def456", publishedIntegrity: "sha512-abc" })).toBe(
-      "invalid",
-    )
+    const published = { state: "found" as const, gitHead: "abc123", integrity: "sha512-abc" }
+    const state = { ...recorded, publishState: "accepted" as const }
+    expect(recoveryDecision({ published, ...recorded, recorded: state })).toBe("published")
+    expect(recoveryDecision({ published: { ...published, integrity: "sha512-def" }, ...recorded, recorded: state })).toBe("invalid")
+    expect(recoveryDecision({ published: { ...published, gitHead: "def456" }, ...recorded, recorded: state })).toBe("invalid")
   })
 
   it("refuses to recover from a different recorded candidate or tarball", () => {
-    expect(recoveryDecision({ ...recorded, recordedSource: "def456", versionLookup: "missing" })).toBe("invalid")
-    expect(recoveryDecision({ ...recorded, recordedIntegrity: "sha512-def", versionLookup: "missing" })).toBe("invalid")
-    expect(recoveryDecision({ ...recorded, integrity: "", versionLookup: "missing" })).toBe("invalid")
-    expect(recoveryDecision({ ...recorded, versionLookup: "error" })).toBe("invalid")
+    expect(recoveryDecision({ published: missing, ...recorded, recorded: { ...recorded, source: "def456" } })).toBe("invalid")
+    expect(recoveryDecision({ published: missing, ...recorded, recorded: { ...recorded, integrity: "sha512-def" } })).toBe("invalid")
+    expect(recoveryDecision({ published: missing, ...recorded, integrity: "" })).toBe("invalid")
+    expect(recoveryDecision({ published: { state: "error", gitHead: "", integrity: "" }, ...recorded })).toBe("invalid")
   })
 
   it("keeps an accepted publish on verification while npm metadata is delayed", () => {
-    const lookups = [
-      { versionLookup: "missing" as const, gitHead: "", publishedIntegrity: "" },
-      { versionLookup: "missing" as const, gitHead: "", publishedIntegrity: "" },
-      { versionLookup: "found" as const, gitHead: "abc123", publishedIntegrity: "sha512-abc" },
+    const published = [
+      { state: "missing" as const, gitHead: "", integrity: "" },
+      { state: "missing" as const, gitHead: "", integrity: "" },
+      { state: "found" as const, gitHead: "abc123", integrity: "sha512-abc" },
     ]
-    const decisions = lookups.map((lookup) => recoveryDecision({ ...recorded, recordedState: "accepted", ...lookup }))
+    const decisions = published.map((lookup) =>
+      recoveryDecision({ published: lookup, ...recorded, recorded: { ...recorded, publishState: "accepted" } }),
+    )
     expect(decisions).toEqual(["pending", "pending", "published"])
     expect(decisions).not.toContain("resume")
   })
 
-  it("only resumes a rejected publish for errors that could not accept it", () => {
+  it("only resumes a rejected publish for pre-acceptance errors", () => {
     expect(publishRejected("npm error code E401")).toBe(true)
     expect(publishRejected("npm error code EOTP")).toBe(true)
     expect(publishRejected("npm error code E403\ncannot publish over previously published version")).toBe(false)
     expect(publishRejected("npm error network request to https://registry.npmjs.org failed")).toBe(false)
+  })
+
+  it("redacts credentials from preserved npm failure evidence", () => {
+    expect(sanitizeNpmOutput("npm error code E401\n_authToken=secret-value")).toBe(
+      "npm error code E401\n_authToken=<redacted>",
+    )
+    expect(publishRejected(sanitizeNpmOutput("npm error code E401"))).toBe(true)
   })
 })
 
