@@ -273,8 +273,10 @@ function publishCandidate(version: string, source = sourceSha()): void {
   // never be resumed by publishing again.
   persistCandidate({ version, source, integrity, publishState: "attempted" })
 
-  const published = run("npm", ["publish", tarball, "--tag", "next", "--provenance", "--access", "public"], { forward: true })
+  const published = run("npm", ["publish", tarball, "--tag", "next", "--provenance", "--access", "public"])
   const accepted = published.code === 0
+  process.stdout.write(sanitizeNpmOutput(published.stdout))
+  process.stderr.write(sanitizeNpmOutput(published.stderr))
   if (!accepted) console.error(`npm publish exited ${published.code}; checking whether the registry accepted it.`)
   const evidence = sanitizeNpmOutput(`${published.stdout}\n${published.stderr}`)
 
@@ -316,12 +318,8 @@ function recoverCandidate(version: string): void {
   const decide = (published: PublishedCandidate) => recoveryDecision({ published, source, integrity, recorded })
   let decision = decide(publishedVersion(version))
   if (decision === "pending") decision = decide(awaitPublished(version))
-  if (decision === "invalid") {
-    fail(`${version} does not match tag v${version}, its tested tarball or the recorded candidate; refusing to recover.`)
-  }
-  if (decision === "pending") {
-    fail(`${PACKAGE_NAME}@${version} was accepted by npm but is not visible yet; pending=${version}, not republished.`)
-  }
+  if (decision === "invalid") fail(`${version} does not match tag v${version}, its tested tarball or the recorded candidate; refusing to recover.`)
+  if (decision === "pending") fail(`${PACKAGE_NAME}@${version} was accepted by npm but is not visible yet; pending=${version}, not republished.`)
   if (decision === "resume") {
     syncVersion(version, source)
     publishCandidate(version, source)
