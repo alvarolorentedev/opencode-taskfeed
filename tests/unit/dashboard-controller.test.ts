@@ -495,6 +495,62 @@ describe("Taskfeed dashboard data controller", () => {
     test.controller.dispose()
   })
 
+  it("drains a change queued during a failed full refresh instead of stranding it", async () => {
+    const test = setup()
+    test.controller.start()
+    await vi.waitFor(() => expect(test.states.at(-1)?.loading).toBe(false))
+    expect(test.getOverview).toHaveBeenCalledTimes(2)
+
+    // The next catalog read is gated and then fails after a change's debounce has already run.
+    const list = vi.mocked(test.client.project.list)
+    let rejectCatalog!: (error: Error) => void
+    list.mockImplementationOnce(() => new Promise<never>((_resolve, reject) => { rejectCatalog = reject }))
+    const failed = test.controller.refresh()
+    await vi.waitFor(() => expect(list).toHaveBeenCalledTimes(2))
+
+    test.emit("/repo/a")
+    await new Promise((resolve) => setTimeout(resolve, PROJECT_EVENT_DEBOUNCE_MS + 100))
+    // The failed read still owns the store, so the debounced reload is parked.
+    expect(test.getOverview).toHaveBeenCalledTimes(2)
+
+    rejectCatalog(new Error("registry unavailable"))
+    await failed
+    await vi.waitFor(() => expect(test.getOverview).toHaveBeenCalledTimes(3))
+    await new Promise((resolve) => setTimeout(resolve, 100))
+
+    // Exactly one follow-up for the queued change: no second event, no rescan, no polling.
+    expect(test.getOverview).toHaveBeenCalledTimes(3)
+    expect(test.getGlobalCapacity).toHaveBeenCalledTimes(2)
+    expect(list).toHaveBeenCalledTimes(2)
+    const latest = test.states.at(-1)!
+    expect(latest.error).toBe("registry unavailable")
+    expect(latest.loading).toBe(false)
+    expect(latest.model.projects.find((item) => item.entry.project.id === "a")?.counts.queued).toBe(1)
+    test.controller.dispose()
+  })
+
+  it("retries a pending change once when the initial catalog read fails", async () => {
+    const test = setup()
+    const list = vi.mocked(test.client.project.list)
+    let rejectCatalog!: (error: Error) => void
+    list.mockImplementationOnce(() => new Promise<never>((_resolve, reject) => { rejectCatalog = reject }))
+
+    test.controller.start()
+    await vi.waitFor(() => expect(list).toHaveBeenCalledTimes(1))
+    test.emit("/repo/a/.worktrees/task")
+    await new Promise((resolve) => setTimeout(resolve, PROJECT_EVENT_DEBOUNCE_MS + 100))
+    expect(test.getOverview).not.toHaveBeenCalled()
+
+    rejectCatalog(new Error("registry unavailable"))
+    await vi.waitFor(() => expect(test.getOverview).toHaveBeenCalledTimes(2))
+
+    // The queued change rescans once without another event and clears the failed read.
+    expect(list).toHaveBeenCalledTimes(2)
+    expect(test.getOverview).toHaveBeenCalledTimes(2)
+    expect(test.states.at(-1)).toMatchObject({ error: null, loading: false, model: { queued: 1, running: 1 } })
+    test.controller.dispose()
+  })
+
   it("keeps a healthy project readable when one incremental read fails", async () => {
     const test = setup()
     test.controller.start()

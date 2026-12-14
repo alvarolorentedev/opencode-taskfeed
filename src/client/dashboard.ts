@@ -194,7 +194,11 @@ export class TaskfeedDashboardController {
       if (this.disposed || controller.signal.aborted || generation !== this.generation) return
       this.catalogError = locationIssue(error)
       this.loading = false
+      // A change received while this failed read owned the store is still dirty. Release ownership first,
+      // then drain it so the requested refresh happens once instead of waiting for another event.
+      if (this.full === controller) this.full = undefined
       this.publish()
+      if (this.dirty.size > 0 || this.needsFullRefresh) await this.reload(true)
     } finally {
       if (this.full === controller) this.full = undefined
     }
