@@ -8,7 +8,7 @@ import { loadConfig } from "../../src/config/load.js"
 import { projectKeyFor } from "../../src/runtime/project-catalog.js"
 import { TaskfeedService } from "../../src/runtime/service.js"
 import { ProjectDatabase, stateDirectory } from "../../src/storage/database.js"
-import { NodeCommandRunner } from "../../src/util/process.js"
+import { ExecaCommandRunner } from "../../src/util/process.js"
 import { MemoryKV, MemoryLogger } from "../helpers/memory.js"
 
 const roots: string[] = []
@@ -71,7 +71,7 @@ async function fixture(input: { enabled: boolean; paused?: boolean; legacyEnable
 }
 
 async function effective(service: TaskfeedService, canonical: string) {
-  const config = await loadConfig({ canonicalDirectory: canonical, runner: new NodeCommandRunner() })
+  const config = await loadConfig({ canonicalDirectory: canonical, runner: new ExecaCommandRunner() })
   return (service as unknown as { policy: (value: typeof config) => { enabled: boolean } }).policy(config).enabled
 }
 

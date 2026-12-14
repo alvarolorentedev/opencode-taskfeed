@@ -6,7 +6,7 @@ import { GitHubClient } from "../../src/sources/github/client.js"
 import { GitHubRepository } from "../../src/sources/github/repository.js"
 import { GitHubSource } from "../../src/sources/github/source.js"
 import { ProjectDatabase } from "../../src/storage/database.js"
-import { NodeCommandRunner } from "../../src/util/process.js"
+import { ExecaCommandRunner } from "../../src/util/process.js"
 import { stableHash } from "../../src/util/ids.js"
 
 const repository = "example/fixture"
@@ -118,7 +118,7 @@ function fixture(database?: ProjectDatabase, repository = "example/fixture") {
     return new Response(JSON.stringify(data), { status,
       headers: { "content-type": "application/json", date: new Date(now).toUTCString(), ...(link === undefined ? {} : { link }) } })
   }
-  const client = new GitHubClient({ runner: new NodeCommandRunner(), cwd: "/tmp", repository, token: "test-token",
+  const client = new GitHubClient({ runner: new ExecaCommandRunner(), cwd: "/tmp", repository, token: "test-token",
     fetch: (input, init) => fetcher(input, init) })
   const config = TaskfeedConfigSchema.parse({ version: 4, source: { repository, enqueue_users: ["owner"] },
     execution: { type: "agent", name: "build" }, publication: { enabled: true }, delivery: { reviewers: ["reviewer"] } })

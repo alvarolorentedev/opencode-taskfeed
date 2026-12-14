@@ -9,6 +9,7 @@ Use the canonical Taskfeed board or existing OpenCode server controls to inspect
 - **Archive and clean worktree** remain local trusted operator controls. Cleanup only removes a verified clean worktree after a settled outcome.
 - Automatic mode never retries a definitive repository or permission rejection. The reviewer can rework or post a new `/taskfeed merge` after addressing the provider response.
 - A failed rework does not discard unpublished changes or remove the existing PR. After provider inactivity and publication settlement, a reviewer may retry that rework, request different corrections, or explicitly `/taskfeed merge` the current published revision.
+- A transient workspace Git failure, such as a timed-out fetch or status read before an agent starts, uses the existing bounded retry and backoff instead of waiting for a manual retry. The job diagnostic names the Git subcommand, timeout and redacted stderr; permanent failures remain blocked. GitHub/network failures keep their own classification.
 
 ### Recovering an externally updated PR worktree
 

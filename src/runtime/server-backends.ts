@@ -11,7 +11,22 @@ import { GitHubPublisher } from "../workspaces/publication.js"
 import { NativeWorkspaceProvider } from "../workspaces/native.js"
 import type { OpenCodePluginContext } from "../executors/native/bridge.js"
 import type { Logger } from "../util/logger.js"
-import type { CommandRunner } from "../util/process.js"
+import { CommandFailure, isTransientCommandFailure, type CommandRunner } from "../util/process.js"
+
+/** Routes transient Git failures through the scheduler's existing bounded backoff. */
+export function workspaceFailure(error: unknown): unknown {
+  if (error instanceof WorkspacePreparationError) return new ActionError(error.message, error.transient)
+  if (error instanceof CommandFailure) return new ActionError(error.message, isTransientCommandFailure(error))
+  return error
+}
+
+async function attempt<T>(operation: () => Promise<T>): Promise<T> {
+  try {
+    return await operation()
+  } catch (error) {
+    throw workspaceFailure(error)
+  }
+}
 
 export async function serverBackends(state: LoadedConfig, ctx: OpenCodePluginContext, runner: CommandRunner, logger: Logger, database: ProjectDatabase) {
   const { config, canonicalDirectory, repository } = state
@@ -30,38 +45,27 @@ export async function serverBackends(state: LoadedConfig, ctx: OpenCodePluginCon
   const workspace: WorkspacePort = {
     async prepare(job, savePlan) {
       if (job.issue.repository !== repository) throw new ActionError("The configured repository changed")
-      try {
-        return await git.prepare({ jobID: job.id, issueNumber: job.issue.number, title: job.issue.title,
-          baseBranch: config.workspace.base_branch, plan: job.plan,
-          onPlan: async (plan) => savePlan(plan),
-        })
-      } catch (error) {
-        if (error instanceof WorkspacePreparationError) throw new ActionError(error.message, error.transient)
-        throw error
-      }
+      return await attempt(async () => await git.prepare({ jobID: job.id, issueNumber: job.issue.number, title: job.issue.title,
+        baseBranch: config.workspace.base_branch, plan: job.plan,
+        onPlan: async (plan) => savePlan(plan),
+      }))
     },
     async candidate(job) {
-      const current = await git.state(job.workspace!)
-      if (!current.exists || !current.headSHA) throw new ActionError("The recorded worktree is unavailable")
-      const base = job.artifact?.sha ?? job.workspace!.baseSHA
-      return { sha: current.headSHA, unchanged: current.headSHA === base || await git.sameTree(base, current.headSHA), dirty: !current.clean }
+      return await attempt(async () => {
+        const current = await git.state(job.workspace!)
+        if (!current.exists || !current.headSHA) throw new ActionError("The recorded worktree is unavailable")
+        const base = job.artifact?.sha ?? job.workspace!.baseSHA
+        return { sha: current.headSHA, unchanged: current.headSHA === base || await git.sameTree(base, current.headSHA), dirty: !current.clean }
+      })
     },
     async syncRevision(job) {
-      try { await git.syncRevision(job) }
-      catch (error) {
-        if (error instanceof WorkspacePreparationError) throw new ActionError(error.message, error.transient)
-        throw error
-      }
+      await attempt(async () => await git.syncRevision(job))
     },
     async prepareConflict(job, saveTarget) {
-      try { await git.prepareConflict(job, saveTarget) }
-      catch (error) {
-        if (error instanceof WorkspacePreparationError) throw new ActionError(error.message, error.transient)
-        throw error
-      }
+      await attempt(async () => await git.prepareConflict(job, saveTarget))
     },
     async validateConflict(job, candidate) {
-      await git.validateConflict(job, candidate)
+      await attempt(async () => await git.validateConflict(job, candidate))
     },
     async canReplaceConflict(job) {
       return await git.canReplaceConflict(job)
@@ -70,11 +74,11 @@ export async function serverBackends(state: LoadedConfig, ctx: OpenCodePluginCon
   return {
     source: repositoryAdapter, delivery: repositoryAdapter, workspace,
     async cleanup(job: Job) {
-      const current = await git.state(job.workspace!)
+      const current = await attempt(async () => await git.state(job.workspace!))
       if (current.headSHA !== job.workspace!.baseSHA && (!job.mergeCommit || current.headSHA !== job.artifact?.sha)) {
         throw new ActionError("Preserve the current worktree commit before cleanup")
       }
-      await git.cleanup(job.workspace!)
+      await attempt(async () => await git.cleanup(job.workspace!))
     },
     status: () => source.remoteStatus(),
   }

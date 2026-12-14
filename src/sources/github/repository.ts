@@ -7,7 +7,7 @@ import { parsePriority } from "./priority.js"
 import { taskPrompt } from "./task-context.js"
 import { stableHash } from "../../util/ids.js"
 import { GitHubClient, GitHubError, repositoryPath } from "./client.js"
-import { CommandFailure } from "../../util/process.js"
+import { CommandFailure, isTransientCommandFailure } from "../../util/process.js"
 import type { GitHubSource } from "./source.js"
 import type { GitHubPublisher } from "../../workspaces/publication.js"
 import type { ProjectDatabase } from "../../storage/database.js"
@@ -785,10 +785,7 @@ export class GitHubRepository implements TaskSource, Delivery {
     try { return Artifact.parse(await this.publisher().publish(job, guard)) }
     catch (error) {
       if (error instanceof GitHubError) throw githubFailure(error)
-      if (error instanceof CommandFailure && /timed out|timeout|connection reset|could not resolve host|temporary failure|remote end hung up|early EOF|HTTP (?:408|429|50[0234])/iu.test(error.message)) {
-        throw new ActionError(error.message, true)
-      }
-      if (error instanceof CommandFailure) throw new ActionError(error.message)
+      if (error instanceof CommandFailure) throw new ActionError(error.message, isTransientCommandFailure(error))
       throw githubFailure(error)
     }
   }

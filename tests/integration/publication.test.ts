@@ -6,7 +6,7 @@ import { promisify } from "node:util"
 import { afterEach, describe, expect, it } from "vitest"
 import { JobRecord, type Job } from "../../src/core/job.js"
 import { GitHubPublisher } from "../../src/workspaces/publication.js"
-import { NodeCommandRunner, type CommandRunner } from "../../src/util/process.js"
+import { ExecaCommandRunner, type CommandRunner } from "../../src/util/process.js"
 import { MemoryLogger } from "../helpers/memory.js"
 import type { GitHubClient } from "../../src/sources/github/client.js"
 import type { Workspace } from "../../src/core/types.js"
@@ -78,7 +78,7 @@ async function fixture() {
   const runner: CommandRunner = {
     async run(command, args, options) {
       if (command === "git" && args[0] === "push") pushes.push([...args])
-      const result = await new NodeCommandRunner().run(command, args, options)
+      const result = await new ExecaCommandRunner().run(command, args, options)
       return command === "git" && args[0] === "remote" && args[1] === "get-url"
         ? { ...result, stdout: "https://github.com/owner/repo.git\n" } : result
     },
@@ -164,7 +164,7 @@ describe("GitHub publication", () => {
     const runner: CommandRunner = {
       async run(command, args, options) {
         if (command === "git" && args[0] === "push") return { command, args, exitCode: 1, stdout: "", stderr: "remote: protected branch hook rejected the push" }
-        const result = await new NodeCommandRunner().run(command, args, options)
+        const result = await new ExecaCommandRunner().run(command, args, options)
         return command === "git" && args[0] === "remote" && args[1] === "get-url"
           ? { ...result, stdout: "https://github.com/owner/repo.git\n" } : result
       },
