@@ -256,6 +256,9 @@ describe("release baseline", () => {
       /v2\.2\.5 points at 74d0a7c/u,
     )
     expect(baselineFailure({ version: "2.2.5", gitHead: "f67d6c4", tagSource: "f67d6c4" })).toBeUndefined()
+    expect(baselineFailure({ version: "2.2.5", gitHead: "f67d6c4", tagSource: "f67d6c4", reachable: false })).toMatch(
+      /not on the release branch/u,
+    )
     expect(baselineFailure({ version: "2.2.5" })).toMatch(/without a gitHead/u)
   })
 })

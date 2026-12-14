@@ -407,7 +407,12 @@ function recordRelease(version: string): void {
 
 // Fail-closed baseline: semantic-release selects from Git tags, so a version
 // npm already serves must have a tag pointing at the published source.
-export function baselineFailure(input: { version: string; gitHead?: string; tagSource?: string }): string | undefined {
+export function baselineFailure(input: {
+  version: string
+  gitHead?: string
+  tagSource?: string
+  reachable?: boolean
+}): string | undefined {
   if (!semver.valid(input.version)) return `npm serves an invalid version: ${input.version}`
   if (!input.gitHead) return `npm serves ${input.version} without a gitHead; cannot reconcile the release baseline.`
   if (!input.tagSource) {
@@ -415,6 +420,9 @@ export function baselineFailure(input: { version: string; gitHead?: string; tagS
   }
   if (input.tagSource !== input.gitHead) {
     return `tag v${input.version} points at ${input.tagSource}, not the published source ${input.gitHead}; reconcile the release metadata before automatic releases.`
+  }
+  if (input.reachable === false) {
+    return `tag v${input.version} points at ${input.tagSource}, which is not on the release branch; merge or reconcile it before automatic releases.`
   }
   return undefined
 }
@@ -428,7 +436,8 @@ function baselineCheck(): void {
   }
   const gitHead = lookup(["view", `${PACKAGE_NAME}@${highest}`, "gitHead"]).value
   const tagSource = remoteRef(`refs/tags/v${highest}`)
-  const failure = baselineFailure({ version: highest, gitHead, tagSource })
+  const reachable = Boolean(tagSource) && run("git", ["merge-base", "--is-ancestor", tagSource, "HEAD"]).code === 0
+  const failure = baselineFailure({ version: highest, gitHead, tagSource, reachable })
   if (failure) fail(failure)
   console.log(`baseline: ${highest} is tagged at ${tagSource}`)
 }
