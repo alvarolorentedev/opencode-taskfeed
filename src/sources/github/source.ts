@@ -30,7 +30,7 @@ export class GitHubSource {
     const issue = await this.issue(summary.repository, summary.number, summary.url)
     return {
       repository: this.repository, number: issue.number, title: issue.title, url: issue.html_url,
-      body: (issue.body ?? "").slice(0, 32000),
+      body: issue.body ?? "",
     }
   }
 

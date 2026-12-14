@@ -25,7 +25,7 @@ const Issue = z.object({
   closedByPullRequestsReferences: z.object({ nodes: z.array(z.object({ state: z.string() })), pageInfo: z.object({ hasNextPage: z.boolean() }) }),
 })
 const Review = z.object({
-  id: z.string().min(1), state: z.string(), body: z.string().max(100_000), submittedAt: DateTime.nullable(),
+  id: z.string().min(1), state: z.string(), body: z.string(), submittedAt: DateTime.nullable(),
   commit: z.object({ oid: Sha }).nullable(), author: z.object({ login: z.string() }).nullable(),
 })
 type Review = z.infer<typeof Review>
@@ -62,9 +62,6 @@ function parseTaskfeedCommand(body: string): { action?: ParsedPRCommand["action"
   if (!action) return {}
   if (first !== `/taskfeed ${action}`) return { action, error: `Use /taskfeed ${action} as the exact first line of the comment.` }
   const text = lines.slice(1).join("\n").trim()
-  if ((action === "start" || action === "rework") && Buffer.byteLength(text) > 8000) {
-    return { action, error: "Command instructions exceed 8,000 bytes. Shorten them and post a new comment." }
-  }
   if (action !== "start" && action !== "rework" && text) return { action, error: `Use /taskfeed ${action} as the entire comment.` }
   if (action === "start" || action === "rework") return { action, command: { action, text } }
   return { action, command: { action } }
@@ -338,9 +335,29 @@ export class GitHubRepository implements TaskSource, Delivery {
     try {
       const context = await this.source.loadContext({ repository: job.issue.repository, number: job.issue.number, url: job.issue.url })
       const instructions = job.feedback?.instructions ?? await this.startInstructions(job)
-      const feedback = job.feedback?.text
+      const feedback = await this.feedbackForPrompt(job)
       return taskPrompt({ ...context, enqueuedBy: job.authorization.actor, enqueuedAt: job.authorization.at }, { instructions, feedback })
     } catch (error) { throw githubFailure(error) }
+  }
+
+  private async feedbackForPrompt(job: Job): Promise<string | undefined> {
+    const feedback = job.feedback
+    if (!feedback) return undefined
+    // Older snapshots truncated feedback text to exactly 8,000 characters, and
+    // pre-command records lacked instructions. Reload authoritative review
+    // context inside the original authorization window instead of treating a
+    // possibly truncated snapshot as complete.
+    const historical = feedback.instructions === undefined || feedback.text.length === 8000
+    if (!historical) return feedback.text
+    const artifact = job.artifact && feedback.sha === job.artifact.sha ? job.artifact : undefined
+    const openedAt = feedback.windowOpenedAt ?? job.reviewWindow?.openedAt ??
+      (job.reviewContext && job.reviewContext.sha === artifact?.sha ? job.reviewContext.openedAt : undefined)
+    if (!artifact || openedAt === undefined) return feedback.text
+    const refreshed = await this.reviewsForCommand({ artifact, windowOpenedAt: openedAt, commandAt: feedback.at })
+    if (!refreshed.text && feedback.text.trim()) {
+      throw new ActionError("The stored review feedback for this historical job may have been truncated, and Taskfeed could not reload complete authorized feedback from the original review window. Restore or repost the authorized review feedback, then retry this job.")
+    }
+    return refreshed.text
   }
 
   private async startInstructions(job: Job): Promise<string | undefined> {
@@ -356,10 +373,10 @@ export class GitHubRepository implements TaskSource, Delivery {
     return command.text
   }
 
-  private async reviewComments(reviewID: string, openedAt: number, commandAt: number, reviewers: ReadonlySet<string>, remaining: number) {
+  private async reviewComments(reviewID: string, openedAt: number, commandAt: number, reviewers: ReadonlySet<string>) {
     const values: Array<{ id: string; at: number; actor: string; text: string }> = []
     let after: string | null = null
-    while (remaining > 0) {
+    for (;;) {
       const parsed = z.object({ data: z.object({ node: z.object({ comments: z.object({
         nodes: z.array(ReviewInlineComment), pageInfo: z.object({ hasNextPage: z.boolean(), endCursor: z.string().nullable() }),
       }) }).nullable() }) }).parse(await this.client.api("graphql", { method: "POST", body: { query:
@@ -373,10 +390,9 @@ export class GitHubRepository implements TaskSource, Delivery {
         const actor = comment.author?.login ?? ""
         if (at > openedAt && this.beforeBoundary(at, commandAt) && comment.body.trim() && reviewers.has(actor.toLowerCase())) {
           values.push({ id: comment.id, at, actor, text: `${comment.path}: ${comment.body.trim()}` })
-          if (values.reduce((size, item) => size + item.text.length, 0) >= remaining) break
         }
       }
-      if (!page.pageInfo.hasNextPage || values.reduce((size, item) => size + item.text.length, 0) >= remaining) break
+      if (!page.pageInfo.hasNextPage) break
       if (!page.pageInfo.endCursor || page.pageInfo.endCursor === after) throw new ActionError("GitHub review comment pagination did not advance", true)
       after = page.pageInfo.endCursor
     }
@@ -475,7 +491,8 @@ export class GitHubRepository implements TaskSource, Delivery {
       }
       if (command.action === "rework") {
         const context = command.text ? { text: "", contributors: [] as string[] }
-          : await this.reviewsForCommand(job, Date.parse(live.created_at))
+          : await this.reviewsForCommand({ artifact: job.artifact, windowOpenedAt: job.reviewWindow.openedAt,
+              commandAt: Date.parse(live.created_at) })
         if (!command.text && !context.text) {
           this.reject(job, `comment:${comment.id}`, "No authorized review feedback was available for this rework. Add corrections below /taskfeed rework, or submit an authorized native review, then repeat the command.",
             this.commandReceipt(live, command.action, job.reviewWindow.id, { kind: "pr", number }), true)
@@ -501,12 +518,13 @@ export class GitHubRepository implements TaskSource, Delivery {
       ...(windowID ? { windowID } : {}), ...(context ? { context } : {}) }
   }
 
-  private async reviewsForCommand(job: Job, commandAt: number): Promise<{ text: string; contributors: string[] }> {
-    if (!job.reviewWindow || !job.artifact) return { text: "", contributors: [] }
+  private async reviewsForCommand(input: {
+    artifact: { number: number; sha: string }; windowOpenedAt: number; commandAt: number
+  }): Promise<{ text: string; contributors: string[] }> {
     const reviewers = new Set(this.state.config.delivery.reviewers.map((login) => login.toLowerCase()))
-    const reviews = (await this.reviewRecords(job.artifact.number)).filter((review) =>
-      review.submittedAt && Date.parse(review.submittedAt) > job.reviewWindow!.openedAt &&
-      this.beforeBoundary(Date.parse(review.submittedAt), commandAt) && review.commit?.oid === job.artifact!.sha &&
+    const reviews = (await this.reviewRecords(input.artifact.number)).filter((review) =>
+      review.submittedAt && Date.parse(review.submittedAt) > input.windowOpenedAt &&
+      this.beforeBoundary(Date.parse(review.submittedAt), input.commandAt) && review.commit?.oid === input.artifact.sha &&
       ["CHANGES_REQUESTED", "COMMENTED", "APPROVED"].includes(review.state) &&
       review.author && reviewers.has(review.author.login.toLowerCase()))
       .sort((a, b) => Date.parse(a.submittedAt!) - Date.parse(b.submittedAt!) || a.id.localeCompare(b.id))
@@ -514,24 +532,20 @@ export class GitHubRepository implements TaskSource, Delivery {
     const contributors = new Set<string>()
     const seen = new Set<string>()
     const append = (id: string, text: string, actor: string) => {
-      if (!text.trim() || seen.has(id) || values.join("\n\n").length >= 8000) return
+      if (!text.trim() || seen.has(id)) return
       seen.add(id)
       contributors.add(actor)
-      const remaining = Math.max(0, 8000 - values.join("\n\n").length - (values.length ? 2 : 0))
-      if (remaining) values.push(text.slice(0, remaining))
+      values.push(text)
     }
     for (const review of reviews) {
       const author = review.author!.login
       if (["CHANGES_REQUESTED", "COMMENTED"].includes(review.state) && review.body.trim()) {
         append(review.id, `${author} (${review.state}): ${review.body.trim()}`, author)
       }
-      const remaining = Math.max(0, 8000 - values.join("\n\n").length)
-      if (!remaining) break
-      const comments = await this.reviewComments(review.id, job.reviewWindow!.openedAt, commandAt, reviewers, remaining)
+      const comments = await this.reviewComments(review.id, input.windowOpenedAt, input.commandAt, reviewers)
       for (const comment of comments) append(comment.id, `${comment.actor}: ${comment.text}`, comment.actor)
-      if (values.join("\n\n").length >= 8000) break
     }
-    return { text: values.join("\n\n").slice(0, 8000), contributors: [...contributors].sort((a, b) => a.localeCompare(b)) }
+    return { text: values.join("\n\n"), contributors: [...contributors].sort((a, b) => a.localeCompare(b)) }
   }
 
   private async query(issues: readonly number[], prs: readonly number[]) {

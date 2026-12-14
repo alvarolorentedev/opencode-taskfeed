@@ -55,7 +55,7 @@ export class FlowgraphLocation {
       const result = this.db.response(call.id)
       if (result) {
         if ("output" in result) return result.output
-        if (result.rejected) throw new PreAdmissionError(result.error)
+        if (result.rejected) throw new PreAdmissionError(result.error, { transient: result.transient === true })
         throw new Error(result.error)
       }
       await wait(100)
@@ -96,9 +96,11 @@ export class FlowgraphLocation {
       dispatched = true
       result = { output: rpc.output.parse(await this.local[call.method](input)) }
     } catch (error) {
+      const rejected = call.method === "startRun" && (!dispatched || (isRpcError(error) && PRE_ADMISSION_START_ERRORS.has(error.type)))
       result = {
         error: redact(error instanceof Error ? error.message : String(error)),
-        rejected: call.method === "startRun" && (!dispatched || (isRpcError(error) && PRE_ADMISSION_START_ERRORS.has(error.type))),
+        rejected,
+        ...(rejected && isRpcError(error) && error.type === "project_busy" ? { transient: true } : {}),
       }
     }
     this.db.answer(call, result)
