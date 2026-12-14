@@ -77,7 +77,7 @@ export function jobCardSummary(job: JobView): string {
   if (job.waiting) return job.waiting.message
   if (job.queueReason) return job.queueReason
   if (job.status === "starting" || job.status === "running") {
-    return `Attempt ${job.attempts}`
+    return `Execution ${job.attempts}`
   }
   return job.status
 }

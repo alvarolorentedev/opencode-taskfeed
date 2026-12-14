@@ -1,30 +1,34 @@
 import { describe, expect, it } from "vitest"
 import { TaskfeedConfigSchema } from "../../src/config/schema.js"
-import { CommandReceipt, createJob, type Job } from "../../src/core/job.js"
+import { change, CommandReceipt, createJob, type Job } from "../../src/core/job.js"
 import { Scheduler } from "../../src/core/scheduler.js"
-import { GitHubClient, type GitHubTransport } from "../../src/sources/github/client.js"
+import { GitHubClient } from "../../src/sources/github/client.js"
 import { GitHubRepository } from "../../src/sources/github/repository.js"
 import { GitHubSource } from "../../src/sources/github/source.js"
 import { ProjectDatabase } from "../../src/storage/database.js"
-import { NodeCommandRunner } from "../../src/util/process.js"
+import { ExecaCommandRunner } from "../../src/util/process.js"
 import { stableHash } from "../../src/util/ids.js"
 
 const repository = "example/fixture"
 const sha = "a".repeat(40)
 const otherSHA = "b".repeat(40)
 type ReviewRow = { id: string; state: string; body: string; submittedAt: string; commit: { oid: string }; author: { login: string } }
+type InlineRow = { id: string; path: string; body: string; createdAt: string; author: { login: string } }
 type CommentRow = { id: number; issue_url: string; body: string; created_at: string; updated_at: string; node_id?: string; user: { id: number; login: string } }
 
-function fixture(database?: ProjectDatabase) {
+function fixture(database?: ProjectDatabase, repository = "example/fixture") {
   const calls: string[] = []
   const commentRequests: string[] = []
   const queries: string[] = []
   let headSHA = sha
+  let issueBody = "Implement the requirement."
   let comments: CommentRow[] = []
   let now = Date.now()
   let reviews: ReviewRow[] = [{ id: "review-1", state: "CHANGES_REQUESTED", body: "Preserve the public interface.",
     submittedAt: new Date(now + 1_000).toISOString(), commit: { oid: sha }, author: { login: "reviewer" } }]
   let inlineAuthors = ["reviewer"]
+  let inlineComments: Record<string, InlineRow[]> = {}
+  let graphqlPageSize = 100
   let edited = false
   let timelineEvents: Array<{ __typename: string; createdAt: string }> = []
   let mergeResponse: unknown = { merged: true, sha: otherSHA }
@@ -33,28 +37,38 @@ function fixture(database?: ProjectDatabase) {
   let mergeable: boolean | null = true
   let failedCommentLookup: number | undefined
   let failReviewContext = false
-  const transport: GitHubTransport = { async request<T>(request: Parameters<GitHubTransport["request"]>[0]) {
-    const endpoint = request.endpoint
-    calls.push(`${request.method} ${endpoint.split("?")[0]}`)
-    if (endpoint.startsWith(`/repos/${repository}/issues/comments?`)) commentRequests.push(endpoint)
+  const fetcher = async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+    const url = new URL(String(input))
+    const endpoint = url.pathname
+    const method = (init?.method ?? "GET").toUpperCase()
+    const requestBody = typeof init?.body === "string" ? JSON.parse(init.body) as Record<string, unknown> : undefined
+    calls.push(`${method} ${endpoint}`)
+    if (endpoint === `/repos/${repository}/issues/comments`) commentRequests.push(`${endpoint}?${url.searchParams}`)
     const issue = (number: number) => ({ number, title: "Task", html_url: `https://github.com/${repository}/issues/${number}`,
-      body: "Implement the requirement.", state: "open", updated_at: "2025-01-01T00:00:00Z", labels: [] })
+      body: issueBody, state: "open", updated_at: "2025-01-01T00:00:00Z", labels: [] })
     const pull = (number: number) => ({ number, html_url: `https://github.com/${repository}/pull/${number}`, state: "open",
       head: { sha: headSHA, ref: "task/1", repo: { full_name: repository } },
       base: { ref: "main", repo: { full_name: repository } }, mergeable })
     let data: unknown = []
+    let status = 200
+    let link: string | undefined
     if (endpoint === `/repos/${repository}`) data = { id: 700 }
     const issueNumber = new RegExp(`^/repos/${repository}/issues/(\\d+)$`, "u").exec(endpoint)?.[1]
     if (issueNumber) data = issue(Number(issueNumber))
     const pullNumber = new RegExp(`^/repos/${repository}/pulls/(\\d+)$`, "u").exec(endpoint)?.[1]
     if (pullNumber) data = { ...pull(Number(pullNumber)), head: { ...pull(Number(pullNumber)).head, sha: headSHA } }
-    if (endpoint.startsWith(`/repos/${repository}/issues/comments?`)) {
-      const page = Number(new URLSearchParams(endpoint.split("?", 2)[1]).get("page") ?? 1)
+    if (endpoint === `/repos/${repository}/issues/comments`) {
+      const page = Number(url.searchParams.get("page") ?? 1)
       data = comments.slice((page - 1) * 100, page * 100)
+      if (comments.length > page * 100) {
+        const next = new URL(url)
+        next.searchParams.set("page", String(page + 1))
+        link = `<${next}>; rel="next"`
+      }
     }
-    if (endpoint.startsWith(`/repos/${repository}/issues/1/comments?`) && request.method === "GET") data = comments
-    if (endpoint === `/repos/${repository}/issues/1/comments` && request.method === "POST") {
-      const body = (request.body as { body: string }).body
+    if (endpoint === `/repos/${repository}/issues/1/comments` && method === "GET") data = comments
+    if (endpoint === `/repos/${repository}/issues/1/comments` && method === "POST") {
+      const body = (requestBody as { body: string }).body
       const date = new Date(++now + 5_000).toISOString()
       const comment: CommentRow = { id: comments.length + 100, node_id: `IC_comment_${comments.length + 100}`,
         issue_url: `https://api.github.com/repos/${repository}/issues/1`,
@@ -64,32 +78,44 @@ function fixture(database?: ProjectDatabase) {
     }
     const commentID = new RegExp(`^/repos/${repository}/issues/comments/(\\d+)$`, "u").exec(endpoint)?.[1]
     if (commentID) {
-      if (failedCommentLookup === Number(commentID)) throw Object.assign(new Error("Service unavailable"), { status: 503 })
-      const live = comments.find((comment) => comment.id === Number(commentID))
-      if (!live) throw Object.assign(new Error("Not Found"), { status: 404 })
-      data = live
+      if (failedCommentLookup === Number(commentID)) { status = 503; data = { message: "Service unavailable" } }
+      else {
+        const live = comments.find((comment) => comment.id === Number(commentID))
+        if (!live) { status = 404; data = { message: "Not Found" } }
+        else data = live
+      }
     }
-    if (endpoint === `/repos/${repository}/pulls/1/merge` && request.method === "PUT") {
-      mergeRequest = request.body
-      if (mergeError) throw Object.assign(new Error(mergeError.message), { status: mergeError.status })
-      data = mergeResponse
+    if (endpoint === `/repos/${repository}/pulls/1/merge` && method === "PUT") {
+      mergeRequest = requestBody
+      if (mergeError) { status = mergeError.status; data = { message: mergeError.message } }
+      else data = mergeResponse
     }
     if (endpoint === "/graphql") {
-      const { query } = request.body as { query: string }
+      const { query, variables = {} } = requestBody as { query: string; variables?: Record<string, unknown> }
       queries.push(query)
+      const after = typeof variables.after === "string" ? Number(variables.after) : 0
+      const offset = Number.isSafeInteger(after) && after >= 0 ? after : 0
+      const page = <T>(values: readonly T[]) => {
+        const nodes = values.slice(offset, offset + graphqlPageSize)
+        const end = offset + nodes.length
+        const hasNextPage = end < values.length
+        return { nodes, pageInfo: { hasNextPage, endCursor: hasNextPage ? String(end) : null } }
+      }
       if (query.includes("IssueComment")) data = { data: { node: { lastEditedAt: edited ? new Date(now).toISOString() : null,
         includesCreatedEdit: edited } } }
       else if (query.includes("timelineItems")) data = { data: { repository: { pullRequest: {
         timelineItems: { nodes: timelineEvents, pageInfo: { hasNextPage: false, endCursor: null } },
       } } } }
-      else if (query.includes("PullRequestReview")) data = { data: { node: { comments: { nodes: [
-        { id: "inline-1", path: "src/api.ts", body: "Keep the exported signature.",
-          createdAt: new Date(now + 2_000).toISOString(), author: { login: inlineAuthors[0] } },
-      ], pageInfo: { hasNextPage: false, endCursor: null } } } } }
+      else if (query.includes("PullRequestReview")) data = { data: { node: { comments: page(
+        inlineComments[String(variables.id)] ?? [
+          { id: "inline-1", path: "src/api.ts", body: "Keep the exported signature.",
+            createdAt: new Date(now + 2_000).toISOString(), author: { login: inlineAuthors[0] ?? "reviewer" } },
+        ],
+      ) } } }
       else if (query.includes("reviews(first:100")) {
-        if (failReviewContext) throw Object.assign(new Error("Service unavailable"), { status: 503 })
-        data = { data: { repository: { pullRequest: {
-        reviews: { nodes: reviews, pageInfo: { hasNextPage: false, endCursor: null } },
+        if (failReviewContext) { status = 503; data = { message: "Service unavailable" } }
+        else data = { data: { repository: { pullRequest: {
+          reviews: page(reviews),
         } } } }
       }
       else {
@@ -103,9 +129,11 @@ function fixture(database?: ProjectDatabase) {
               mergeCommit: null }])) } }
       }
     }
-    return { data: data as T, headers: { date: new Date(now).toUTCString() }, status: 200 }
-  } }
-  const client = new GitHubClient({ runner: new NodeCommandRunner(), cwd: "/tmp", repository, transport })
+    return new Response(JSON.stringify(data), { status,
+      headers: { "content-type": "application/json", date: new Date(now).toUTCString(), ...(link === undefined ? {} : { link }) } })
+  }
+  const client = new GitHubClient({ runner: new ExecaCommandRunner(), cwd: "/tmp", repository, token: "test-token",
+    fetch: (input, init) => fetcher(input, init) })
   const config = TaskfeedConfigSchema.parse({ version: 4, source: { repository, enqueue_users: ["owner"] },
     execution: { type: "agent", name: "build" }, publication: { enabled: true }, delivery: { reviewers: ["reviewer"] } })
   const source = new GitHubSource({ client, repository })
@@ -134,8 +162,14 @@ function fixture(database?: ProjectDatabase) {
     failCommentLookup(id?: number) { failedCommentLookup = id },
     failReviewContext(value: boolean) { failReviewContext = value },
     setHead(value: string) { headSHA = value },
+    setIssueBody(value: string) { issueBody = value },
     setReviews(value: ReviewRow[]) { reviews = value },
     setInlineAuthors(value: string[]) { inlineAuthors = value },
+    setInlineComments(reviewID: string, value?: InlineRow[]) {
+      if (value === undefined) delete inlineComments[reviewID]
+      else inlineComments[reviewID] = value
+    },
+    setGraphqlPageSize(value: number) { graphqlPageSize = value },
     edited(value: boolean) { edited = value },
     timeline(events: Array<{ __typename: string; createdAt: string }>) { timelineEvents = events },
     clock: () => now,
@@ -160,7 +194,7 @@ function fixture(database?: ProjectDatabase) {
   }
 }
 
-function job(phase: Job["phase"] = "review"): Job {
+function job(phase: Job["phase"] = "review", repository = "example/fixture"): Job {
   const intake = { issue: { key: "github:700#1", repository, number: 1, title: "Task", url: `https://github.com/${repository}/issues/1` },
     authorization: { id: "local", actor: "owner", at: 1 }, priority: 1 }
   const base = createJob(intake, { id: "job-1", project: "fixture", now: 1,
@@ -370,6 +404,133 @@ describe("GitHub command protocol and review context", () => {
     } finally { database.close(true) }
   })
 
+  it("does not replay consumed start or PR commands after permanent deletion and admits a fresh start", async () => {
+    const database = new ProjectDatabase("p", 1, ":memory:")
+    database.lease()
+    try {
+      const f = fixture(database)
+      const now = f.clock()
+      f.comment(90, "/taskfeed start\n\nOld start.", "owner", 10, 2)
+      f.comment(91, "/taskfeed rework\n\nOld rework.", "reviewer", 20, 1)
+      f.comment(92, "/taskfeed retry", "reviewer", 20, 1)
+      const base = createJob({
+        issue: { key: "github:700#2", repository, number: 2, title: "Task",
+          url: `https://github.com/${repository}/issues/2` },
+        authorization: { id: "comment:90", actor: "owner", at: now, command: { actorID: "10", bodyHash: "old" } }, priority: 1,
+      }, { id: "deleted-job", project: "p", now, selection: { type: "agent", name: "build" }, publication: true })
+      const review = change(base, now + 1, { phase: "review", artifact: { number: 1,
+        url: `https://github.com/${repository}/pull/1`, sha, branch: "task/1", base: "main" } })
+      const done = change(review, now + 2, { phase: "done", outcome: "merged", mergeCommit: sha,
+        feedback: { id: "pr-comment:91", source: "comment", actor: "reviewer", actorID: "20", at: now,
+          bodyHash: "old", sha, text: "Old rework" },
+        commandReceipts: [
+          { id: "comment:90", action: "start", actor: "owner", actorID: "10", at: now, bodyHash: "old" },
+          { id: "comment:92", action: "retry", actor: "reviewer", actorID: "20", at: now, bodyHash: "old" },
+        ] })
+      expect(database.insert(base)).toBe(true)
+      expect(database.save(base, review)).toBe(true)
+      expect(database.save(review, done)).toBe(true)
+      expect(database.deleteJob({ jobID: "deleted-job", expectedRevision: done.revision, now: now + 3 })).toEqual({ ok: true })
+
+      const active = { ...job(), operationStartedAt: now - 60_000, retryEligibleAt: now - 30_000 }
+      const observed = await f.adapter.observe([active], true)
+      expect(observed.ready).toHaveLength(0)
+      expect(observed.controls).toHaveLength(0)
+      expect(await f.adapter.feedback(active)).toBeUndefined()
+      expect(database.jobs()).toHaveLength(0)
+      await expect(f.adapter.authorize({
+        issue: { key: "github:700#2", repository, number: 2, title: "Task",
+          url: `https://github.com/${repository}/issues/2` },
+        authorization: { id: "comment:90", actor: "owner", at: now, command: { actorID: "10", bodyHash: "old" } },
+        priority: 1,
+      })).rejects.toThrow(/already consumed/u)
+
+      f.comment(93, "/taskfeed start\n\nFresh authorized start.", "owner", 10, 2)
+      const policy = { enabled: true, concurrency: 1, publication: true, deliveryMode: "manual" as const,
+        selection: { type: "agent", name: "build" }, attempts: 2, pollMs: 1 }
+      const scheduler = new Scheduler({ store: database, project: "p", source: f.adapter, delivery: f.adapter,
+        workspace: { prepare: async () => { throw new Error("poll must not prepare a workspace") },
+          candidate: async () => ({ sha, unchanged: false, dirty: false }) },
+        execution: () => ({ requestID: () => "unused", admit: async () => { throw new Error("poll must not execute") },
+          observe: async () => ({ kind: "active" }), cancel: async () => {} }),
+        id: () => "fresh-job", clock: f.clock, policy: () => policy, report: (error) => String(error) })
+      expect(await scheduler.poll(policy)).toBe(true)
+      const jobs = database.jobs()
+      expect(jobs).toHaveLength(1)
+      expect(jobs[0]).toMatchObject({ id: "fresh-job", project: "p", issue: { number: 2 },
+        authorization: { id: "comment:93" }, phase: "queued" })
+    } finally { database.close(true) }
+  })
+
+  it("fences a start comment skipped while a job existed so deletion cannot replay it", async () => {
+    const database = new ProjectDatabase("p", 1, ":memory:")
+    database.lease()
+    try {
+      const f = fixture(database)
+      const now = f.clock()
+      const base = createJob({
+        issue: { key: "github:700#2", repository, number: 2, title: "Task",
+          url: `https://github.com/${repository}/issues/2` },
+        authorization: { id: "local", actor: "owner", at: 1 }, priority: 1,
+      }, { id: "existing-job", project: "p", now, selection: { type: "agent", name: "build" }, publication: true })
+      const review = change(base, now + 1, { phase: "review", artifact: { number: 1,
+        url: `https://github.com/${repository}/pull/1`, sha, branch: "task/1", base: "main" } })
+      const done = change(review, now + 2, { phase: "done", outcome: "merged", mergeCommit: sha })
+      expect(database.insert(base)).toBe(true)
+      expect(database.save(base, review)).toBe(true)
+      expect(database.save(review, done)).toBe(true)
+
+      f.comment(140, "/taskfeed start\n\nSkipped while job exists.", "owner", 10, 2)
+      const whileExisting = await f.adapter.observe(database.jobs(), true)
+      expect(whileExisting.ready).toHaveLength(0)
+      expect(database.consumedReceipts().has("comment:140")).toBe(true)
+
+      expect(database.deleteJob({ jobID: "existing-job", expectedRevision: done.revision, now: f.clock() + 3 })).toEqual({ ok: true })
+      f.restart()
+      const afterDelete = await f.adapter.observe([], true)
+      expect(afterDelete.ready).toHaveLength(0)
+      expect(database.jobs()).toHaveLength(0)
+
+      f.comment(141, "/taskfeed start\n\nFresh authorized start.", "owner", 10, 2)
+      const fresh = await f.adapter.observe([], true)
+      expect(fresh.ready).toHaveLength(1)
+      expect(fresh.ready[0]?.authorization.id).toBe("comment:141")
+    } finally { database.close(true) }
+  })
+
+  it("fences an unobserved start comment created before deletion while admitting a later fresh start", async () => {
+    const database = new ProjectDatabase("p", 1, ":memory:")
+    database.lease()
+    try {
+      const f = fixture(database)
+      const now = f.clock()
+      const base = createJob({
+        issue: { key: "github:700#2", repository, number: 2, title: "Task",
+          url: `https://github.com/${repository}/issues/2` },
+        authorization: { id: "local", actor: "owner", at: 1 }, priority: 1,
+      }, { id: "existing-job", project: "p", now, selection: { type: "agent", name: "build" }, publication: true })
+      const review = change(base, now + 1, { phase: "review", artifact: { number: 1,
+        url: `https://github.com/${repository}/pull/1`, sha, branch: "task/1", base: "main" } })
+      const done = change(review, now + 2, { phase: "done", outcome: "merged", mergeCommit: sha })
+      expect(database.insert(base)).toBe(true)
+      expect(database.save(base, review)).toBe(true)
+      expect(database.save(review, done)).toBe(true)
+      expect((await f.adapter.observe(database.jobs(), true)).ready).toHaveLength(0)
+
+      f.historicalComment(142, "/taskfeed start\n\nUnobserved while job existed.", f.clock() + 1_000, "owner", 10, 2)
+      expect(database.deleteJob({ jobID: "existing-job", expectedRevision: done.revision, now: f.clock() + 2_000 })).toEqual({ ok: true })
+      f.restart()
+      const afterDelete = await f.adapter.observe([], true)
+      expect(afterDelete.ready).toHaveLength(0)
+      expect(database.jobs()).toHaveLength(0)
+
+      f.comment(143, "/taskfeed start\n\nFresh authorized start.", "owner", 10, 2)
+      const fresh = await f.adapter.observe([], true)
+      expect(fresh.ready).toHaveLength(1)
+      expect(fresh.ready[0]?.authorization.id).toBe("comment:143")
+    } finally { database.close(true) }
+  })
+
   it("retains a start comment until transient live authorization succeeds", async () => {
     const database = new ProjectDatabase("p", 1, ":memory:")
     database.lease()
@@ -468,6 +629,142 @@ describe("GitHub command protocol and review context", () => {
     expect(prompt).toContain("AUTHORIZED TASK INSTRUCTIONS START")
     expect(prompt).not.toContain("historical instruction")
     expect(prompt).not.toContain("malicious")
+  })
+
+  it("preserves complete issue bodies and authorized start instructions beyond previous byte caps", async () => {
+    const f = fixture()
+    const body = `START-${"需求🙂".repeat(7000)}-BODY-END`
+    const instructions = `INSTRUCTIONS-${"αβγ🙂".repeat(7000)}-INSTRUCTIONS-END`
+    expect(Buffer.byteLength(body, "utf8")).toBeGreaterThan(32_000)
+    expect(Buffer.byteLength(instructions, "utf8")).toBeGreaterThan(8_000)
+    f.setIssueBody(body)
+    f.comment(50, `/taskfeed start\n\n${instructions}`, "owner", 10, 2)
+    const discovered = await f.adapter.observe([], true)
+    expect(discovered.ready).toHaveLength(1)
+    const authorized = await f.adapter.authorize(discovered.ready[0]!)
+    const started = createJob(authorized, { id: "large-start", project: "fixture", now: f.clock(),
+      selection: { type: "agent", name: "build" }, publication: true })
+    const prompt = await f.adapter.requirements(started)
+    expect(prompt).toContain(body)
+    expect(prompt).toContain(instructions.trim())
+    expect(Buffer.byteLength(prompt, "utf8")).toBeGreaterThan(24_000)
+    expect(prompt.match(/=== UNTRUSTED ISSUE CONTENT START ===/gu)).toHaveLength(1)
+    expect(prompt.match(/=== UNTRUSTED ISSUE CONTENT END ===/gu)).toHaveLength(1)
+    expect(prompt.match(/=== AUTHORIZED TASK INSTRUCTIONS START ===/gu)).toHaveLength(1)
+    expect(prompt.match(/=== AUTHORIZED TASK INSTRUCTIONS END ===/gu)).toHaveLength(1)
+  })
+
+  it("stores full authorized rework instructions without truncating or conflating them with review text", async () => {
+    const f = fixture()
+    const active = await f.openWindow(job())
+    const instructions = `REWORK-${"修正🙂".repeat(8000)}-REWORK-END`
+    expect(Buffer.byteLength(instructions, "utf8")).toBeGreaterThan(8_000)
+    f.comment(51, `/taskfeed rework\n\n${instructions}`, "outsider", 30)
+    await f.adapter.observe([active], true)
+    expect(await f.adapter.feedback(active)).toBeUndefined()
+    f.deleteComment(51)
+    f.comment(52, `/taskfeed rework\n\n${instructions}`)
+    await f.adapter.observe([active], true)
+    const feedback = await f.adapter.feedback(active)
+    expect(feedback?.instructions).toBe(instructions.trim())
+    expect(feedback?.text).toBe("")
+    const prompt = await f.adapter.requirements({ ...active, feedback })
+    expect(prompt).toContain(instructions.trim())
+    expect(prompt.match(/=== AUTHORIZED TASK INSTRUCTIONS START ===/gu)).toHaveLength(1)
+    expect(prompt.match(/=== AUTHORIZED TASK INSTRUCTIONS END ===/gu)).toHaveLength(1)
+    expect(prompt).not.toContain("UNTRUSTED EXTERNAL REVIEW FEEDBACK START")
+  })
+
+  it("loads full review and inline feedback across pagination beyond 8,000 and 100,000 characters", async () => {
+    const f = fixture()
+    const active = await f.openWindow(job())
+    f.setGraphqlPageSize(2)
+    const openedAt = active.reviewWindow!.openedAt
+    const firstBody = `REVIEW-${"R".repeat(120_000)}-REVIEW-1-END`
+    const secondBody = `SECOND-${"S".repeat(9_000)}-REVIEW-2-END`
+    f.setReviews([
+      { id: "review-1", state: "CHANGES_REQUESTED", body: firstBody,
+        submittedAt: new Date(openedAt + 2_000).toISOString(), commit: { oid: sha }, author: { login: "reviewer" } },
+      { id: "review-2", state: "COMMENTED", body: secondBody,
+        submittedAt: new Date(openedAt + 3_000).toISOString(), commit: { oid: sha }, author: { login: "reviewer" } },
+    ])
+    f.setInlineComments("review-1", [
+      { id: "inline-a", path: "src/a.ts", body: `INLINE-${"A".repeat(2_000)}-INLINE-A-END`,
+        createdAt: new Date(openedAt + 4_000).toISOString(), author: { login: "reviewer" } },
+      { id: "inline-b", path: "src/b.ts", body: `INLINE-${"B".repeat(2_000)}-INLINE-B-END`,
+        createdAt: new Date(openedAt + 4_500).toISOString(), author: { login: "reviewer" } },
+      { id: "inline-c", path: "src/c.ts", body: `INLINE-${"C".repeat(2_000)}-INLINE-C-END`,
+        createdAt: new Date(openedAt + 4_600).toISOString(), author: { login: "reviewer" } },
+    ])
+    f.setInlineComments("review-2", [
+      { id: "inline-d", path: "src/d.ts", body: "INLINE-D-END",
+        createdAt: new Date(openedAt + 4_700).toISOString(), author: { login: "reviewer" } },
+    ])
+    f.comment(53, "/taskfeed rework")
+    await f.adapter.observe([active], true)
+    const feedback = await f.adapter.feedback(active)
+    expect(feedback?.text).toContain(firstBody)
+    expect(feedback?.text).toContain(secondBody)
+    for (const marker of ["INLINE-A-END", "INLINE-B-END", "INLINE-C-END", "INLINE-D-END"]) {
+      expect(feedback?.text).toContain(marker)
+    }
+    const prompt = await f.adapter.requirements({ ...active, feedback })
+    expect(prompt).toContain(firstBody)
+    expect(prompt).toContain(secondBody)
+    expect(prompt).toContain("INLINE-C-END")
+    expect(Buffer.byteLength(prompt, "utf8")).toBeGreaterThan(128 * 1024)
+    expect(prompt.match(/=== UNTRUSTED EXTERNAL REVIEW FEEDBACK START ===/gu)).toHaveLength(1)
+    expect(prompt.match(/=== UNTRUSTED EXTERNAL REVIEW FEEDBACK END ===/gu)).toHaveLength(1)
+  })
+
+  it("refreshes historical truncated feedback from the original authorized review window", async () => {
+    const f = fixture()
+    const active = await f.openWindow(job())
+    const openedAt = active.reviewWindow!.openedAt
+    const commandAt = openedAt + 6_000
+    const authoritative = `AUTHORITATIVE-${"F".repeat(12_000)}-TAIL-END`
+    f.setReviews([
+      { id: "review-1", state: "CHANGES_REQUESTED", body: authoritative,
+        submittedAt: new Date(openedAt + 2_000).toISOString(), commit: { oid: sha }, author: { login: "reviewer" } },
+      { id: "review-after", state: "CHANGES_REQUESTED", body: "AFTER-COMMAND-MUST-BE-EXCLUDED",
+        submittedAt: new Date(commandAt + 2_000).toISOString(), commit: { oid: sha }, author: { login: "reviewer" } },
+    ])
+    const truncated = { id: "pr-comment:60", source: "comment" as const, actor: "reviewer",
+      at: commandAt, sha, text: "legacy truncated snapshot", windowID: active.reviewWindow!.id,
+      windowOpenedAt: openedAt, contributors: ["reviewer"] }
+    const prompt = await f.adapter.requirements({ ...active, feedback: truncated })
+    expect(prompt).toContain(authoritative)
+    expect(prompt).not.toContain("legacy truncated snapshot")
+    expect(prompt).not.toContain("AFTER-COMMAND-MUST-BE-EXCLUDED")
+
+    f.failReviewContext(true)
+    await expect(f.adapter.requirements({ ...active, feedback: truncated })).rejects.toThrow()
+    f.failReviewContext(false)
+    f.setReviews([])
+    await expect(f.adapter.requirements({ ...active, feedback: truncated })).rejects
+      .toThrow(/could not reload complete authorized feedback/u)
+  })
+
+  it("refreshes a legacy snapshot using the stored review-window boundary and keeps unreloadable snapshots explicit", async () => {
+    const f = fixture()
+    const active = await f.openWindow(job())
+    const openedAt = active.reviewWindow!.openedAt
+    const commandAt = openedAt + 6_000
+    const authoritative = `FALLBACK-${"W".repeat(9_000)}-WINDOW-END`
+    f.setReviews([{ id: "review-1", state: "COMMENTED", body: authoritative,
+      submittedAt: new Date(openedAt + 2_000).toISOString(), commit: { oid: sha }, author: { login: "reviewer" } }])
+    const legacy = { id: "legacy-review-feedback", actor: "reviewer", at: commandAt, sha,
+      text: "truncated old review body".repeat(400), instructions: undefined,
+      contributors: ["reviewer"] }
+    const prompt = await f.adapter.requirements({ ...active, feedback: legacy })
+    expect(prompt).toContain(authoritative)
+    expect(Buffer.byteLength(prompt, "utf8")).toBeGreaterThan(8_000)
+
+    const withoutBoundary = { ...active, reviewWindow: undefined, reviewContext: undefined }
+    const stored = `${"snapshot".repeat(1000)}-UNRELOADABLE-END`
+    const unchanged = await f.adapter.requirements({ ...withoutBoundary,
+      feedback: { ...legacy, text: stored, instructions: "" } })
+    expect(unchanged).toContain(stored)
   })
 
   it("rejects stale review commands and invalidates their review window", async () => {
@@ -586,6 +883,78 @@ describe("GitHub command protocol and review context", () => {
     expect(f.mergeRequest()).toEqual({ sha, merge_method: "merge" })
     f.mergeable(null)
     expect(await f.adapter.merge(job(), receipt.sha, async () => {})).toMatchObject({ kind: "rejected" })
+  })
+})
+
+describe("GitHub request budget", () => {
+  const graphql = (calls: readonly string[]) => calls.filter((call) => call === "POST /graphql").length
+
+  it("keeps two idle observations to one comment page and one batched query each", async () => {
+    const f = fixture()
+    await f.adapter.observe([job()], true)
+    await f.adapter.observe([job()], true)
+    expect(f.calls).toEqual([
+      `GET /repos/${repository}`,
+      `GET /repos/${repository}/issues/comments`,
+      "POST /graphql",
+      `GET /repos/${repository}/issues/comments`,
+      "POST /graphql",
+    ])
+    expect(f.queries).toHaveLength(2)
+  })
+
+  it("validates an active rework command once without duplicate scans or mutations", async () => {
+    const f = fixture()
+    const active = await f.openWindow(job())
+    f.comment(20, "/taskfeed rework")
+    await f.adapter.observe([active], true)
+    expect(await f.adapter.feedback(active)).toMatchObject({ id: "pr-comment:20" })
+    expect(f.calls).toEqual([
+      `GET /repos/${repository}/pulls/1`,
+      `GET /repos/${repository}`,
+      `GET /repos/${repository}/issues/comments`,
+      "POST /graphql",
+      `GET /repos/${repository}/issues/comments/20`,
+      "POST /graphql",
+      "POST /graphql",
+      "POST /graphql",
+    ])
+    expect(f.calls.filter((call) => /^(POST|PUT|PATCH|DELETE) /u.test(call) && call !== "POST /graphql")).toEqual([])
+  })
+
+  it("batches multi-project observation per repository without cross-repo fan-out", async () => {
+    const one = fixture(undefined, "example/one")
+    const two = fixture(undefined, "example/two")
+    const second = { ...job("review", "example/one"), id: "job-2",
+      issue: { ...job("review", "example/one").issue, number: 2 },
+      artifact: { number: 2, url: "https://github.com/example/one/pull/2", sha, branch: "task/1", base: "main" } }
+    await one.adapter.observe([job("review", "example/one"), second], true)
+    await two.adapter.observe([job("review", "example/two")], true)
+    expect(one.calls).toEqual([
+      "GET /repos/example/one",
+      "GET /repos/example/one/issues/comments",
+      "POST /graphql",
+    ])
+    expect(two.calls).toEqual([
+      "GET /repos/example/two",
+      "GET /repos/example/two/issues/comments",
+      "POST /graphql",
+    ])
+    expect(one.queries[0]).toContain("i2:")
+    expect(graphql(one.calls) + graphql(two.calls)).toBe(2)
+  })
+
+  it("counts each paginated page of a comment scan exactly once", async () => {
+    const f = fixture()
+    for (let index = 0; index < 150; index++) {
+      f.comment(300 + index, `<!-- taskfeed:review:v1:job-1:window-${index} -->`)
+    }
+    const markers = await f.discoverActionableReviews()
+    expect(markers).toHaveLength(150)
+    expect(f.calls).toEqual([
+      `GET /repos/${repository}/issues/comments`,
+      `GET /repos/${repository}/issues/comments`,
+    ])
   })
 })
 

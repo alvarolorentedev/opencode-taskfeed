@@ -8,6 +8,7 @@ import {
   type ExecutionInspectionInput,
   type ExecutionRecovery,
   type Executor,
+  type OrphanAssessment,
 } from "../../core/ports.js"
 import type {
   ExecutionObservation,
@@ -20,6 +21,12 @@ import { stableHash } from "../../util/ids.js"
 import { FlowgraphRpc, type FlowgraphRpcDefinition, type FlowgraphRunDetail, type FlowgraphStep } from "./rpc.js"
 
 export type FlowgraphClient = RpcClient<FlowgraphRpcDefinition>
+
+// listRuns is the only public inventory. It returns this location's currently
+// stored runs up to the limit and exposes neither a requestID lookup nor a
+// tombstone, so no page length can prove that a run was never admitted or that
+// its harness execution stopped. Only affirmative evidence may retire a request.
+const INVENTORY_LIMIT = 200
 
 export class FlowgraphUnavailableError extends Error {
   constructor(message: string, cause?: string) {
@@ -37,7 +44,8 @@ export class FlowgraphIsolationError extends Error {
 
 export interface FlowgraphExecutorOptions {
   readonly client: FlowgraphClient
-  readonly sessions: Pick<NativeBridge, "getSession" | "ensureLocation">
+  readonly sessions: Pick<NativeBridge, "getSession" | "ensureLocation"> &
+    Partial<Pick<NativeBridge, "findJobSessions" | "permissions" | "idleBackground">>
   readonly logger: Logger
   readonly canonicalDirectory?: string
   readonly verifyCancellation?: (input: ExecutionInspectionInput) => Promise<void>
@@ -46,7 +54,9 @@ export interface FlowgraphExecutorOptions {
 
 export const PRE_ADMISSION_START_ERRORS = new Set([
   "invalid_input",
+  "invalid_state",
   "invalid_workflow",
+  "not_found",
   "unsafe_path",
   "too_many_runs",
   "project_busy",
@@ -82,7 +92,7 @@ function runInactive(detail: FlowgraphRunDetail): boolean {
 export class FlowgraphExecutor implements Executor {
   readonly mode = "workflow" as const
   private readonly client: FlowgraphClient
-  private readonly sessions: Pick<NativeBridge, "getSession" | "ensureLocation">
+  private readonly sessions: FlowgraphExecutorOptions["sessions"]
   private readonly logger: Logger
   private readonly verificationTimeoutMs: number
 
@@ -109,6 +119,19 @@ export class FlowgraphExecutor implements Executor {
     } catch (error) {
       if (error instanceof PreAdmissionError) throw error
       throw new PreAdmissionError(`Flowgraph pre-admission check failed: ${errorText(error)}`, { cause: error })
+    }
+
+    const limit = await this.advertisedObjectiveLimit(input.workspace.directory)
+    if (limit !== undefined) {
+      const bytes = Buffer.byteLength(input.prompt, "utf8")
+      if (bytes > limit) {
+        throw new PreAdmissionError(
+          `Flowgraph advertises a maximum objective of ${limit} bytes, but this task's assembled objective is ${bytes} bytes. ` +
+          "Taskfeed will not truncate or rewrite task requirements, authorized instructions, or review feedback. " +
+          "Upgrade Flowgraph to a release without an application-level objective limit (companion Flowgraph issue #25), " +
+          "or reduce the source task content, then retry this job.",
+        )
+      }
     }
 
     let started: { runID: string; status: string; revision: number }
@@ -235,10 +258,17 @@ export class FlowgraphExecutor implements Executor {
     objective?: string
   }): Promise<ExecutionRecovery> {
     const directory = input.workspace.directory
-    const result = await this.client.listRuns({ limit: 200 }, this.observationLocation(directory))
+    const context = `request ${input.requestID} (job ${input.jobID}, attempt ${input.attempt}) in ${directory}`
+    let result: Awaited<ReturnType<FlowgraphClient["listRuns"]>>
+    try {
+      result = await this.client.listRuns({ limit: INVENTORY_LIMIT }, this.observationLocation(directory))
+    } catch (error) {
+      return { kind: "unknown", message: `Flowgraph could not list its runs for ${context}: ${errorText(error)}. Taskfeed keeps the execution reservation and re-observes instead of launching a second execution.` }
+    }
+    const truncated = result.runs.length >= INVENTORY_LIMIT
     // Older Flowgraph releases omit requestID from list summaries. Resolve the
-    // candidates that could still belong to this request before concluding that
-    // a complete inventory has no match.
+    // candidates that could still belong to this request before treating the
+    // page as having no match.
     const candidates = result.runs.filter((run) => run.requestID === undefined || run.requestID === input.requestID)
     const detailed: FlowgraphRunDetail[] = []
     try {
@@ -246,19 +276,31 @@ export class FlowgraphExecutor implements Executor {
         detailed.push(await this.detail(candidate.runID, directory))
       }
     } catch (error) {
-      return { kind: "unknown", message: `The Flowgraph run inventory could not be verified: ${errorText(error)}` }
+      return { kind: "unknown", message: `Flowgraph could not verify its run inventory for ${context}: ${errorText(error)}. Taskfeed keeps the execution reservation and re-observes instead of launching a second execution.` }
     }
     const matching = detailed.filter((detail) => detail.run.requestID === input.requestID)
     if (matching.some((detail) => detail.run.project && detail.run.project.directory !== directory)) {
-      return { kind: "unknown", message: "A Flowgraph run matches the admitted request in a different worktree; admission cannot be safely adopted" }
+      return { kind: "unknown", message: `A Flowgraph run for ${context} belongs to a different worktree, so Taskfeed can neither adopt it nor prove the assigned worktree idle. The execution reservation is kept; inspect that run before restarting this work.` }
     }
     const runs = matching.filter((detail) => !detail.run.project || detail.run.project.directory === directory)
-    if (runs.length > 1) return { kind: "unknown", message: "Multiple Flowgraph runs match the admitted request" }
+    if (runs.length > 1) {
+      return { kind: "unknown", message: `Flowgraph reports ${runs.length} runs for ${context}. The execution reservation is kept; resolve the duplicate Flowgraph runs before retrying this work.` }
+    }
     const detail = runs[0]
-    if (!detail) return { kind: "unknown", message: "No Flowgraph run matches the admitted request" }
+    if (!detail) {
+      // A short page is not proof of non-admission: listRuns scans the currently
+      // stored run records, so a record lost across a restart looks identical to
+      // a request that was never admitted, and a stopped harness execution looks
+      // identical to one still running. Keep the attempt reserved until Flowgraph
+      // or the harness affirms absence or inactivity.
+      const inventory = truncated
+        ? `a truncated ${result.runs.length}-run page`
+        : `a ${result.runs.length}-run inventory`
+      return { kind: "unknown", message: `Flowgraph returned ${inventory} without a run for ${context}. listRuns only scans its currently stored run records, so a missing entry proves neither that the request was never admitted nor that its harness execution stopped. Taskfeed keeps the execution reservation and re-observes; it will not launch a second execution until Flowgraph or the harness affirmatively settles this attempt.` }
+    }
     const verification = await this.verifyRun(detail, { jobID: input.jobID, attempt: input.attempt, workspaceDirectory: directory })
     if (verification !== "verified") {
-      return { kind: "unknown", message: "The matching Flowgraph run has no verified sessions in the assigned worktree" }
+      return { kind: "unknown", message: `The Flowgraph run for ${context} has no verified sessions in the assigned worktree. Taskfeed keeps the execution reservation and re-observes; it will not launch a second execution.` }
     }
     return {
       kind: "found",
@@ -267,6 +309,134 @@ export class FlowgraphExecutor implements Executor {
         runRevision: detail.run.revision,
         ...(detail.run.runSessionID ? { rootSessionID: detail.run.runSessionID } : {}),
       },
+    }
+  }
+
+  async assessOrphan(input: ExecutionInspectionInput & { requestID: string; promptMessageID?: string }): Promise<OrphanAssessment> {
+    const directory = input.workspaceDirectory
+    if (!directory) return { kind: "refused_unavailable", message: "The recorded worktree is missing, so Flowgraph inspection cannot prove inactivity." }
+    const context = `request ${input.requestID} (job ${input.jobID}, attempt ${input.attempt}) in ${directory}`
+    let listed: Awaited<ReturnType<FlowgraphClient["listRuns"]>>
+    try {
+      listed = await this.client.listRuns({ limit: INVENTORY_LIMIT }, this.observationLocation(directory))
+    } catch (error) {
+      return { kind: "refused_unavailable", message: `Flowgraph could not list its runs for ${context}: ${errorText(error)}` }
+    }
+    const truncated = listed.runs.length >= INVENTORY_LIMIT
+    const candidates = listed.runs.filter((run) => run.requestID === undefined || run.requestID === input.requestID)
+    const detailed: FlowgraphRunDetail[] = []
+    try {
+      for (const candidate of candidates) detailed.push(await this.detail(candidate.runID, directory))
+      if (input.runID && !listed.runs.some((run) => run.runID === input.runID)) {
+        try { detailed.push(await this.detail(input.runID, directory)) }
+        catch (error) {
+          if (!(error instanceof FlowgraphUnavailableError && error.cause === "not_found")) throw error
+        }
+      }
+    } catch (error) {
+      return { kind: "refused_unavailable", message: `Flowgraph could not verify its run inventory for ${context}: ${errorText(error)}` }
+    }
+    const matching = detailed.filter((detail) =>
+      detail.run.requestID === input.requestID || (detail.run.requestID === undefined && input.runID !== undefined && detail.run.runID === input.runID))
+    if (matching.some((detail) => detail.run.project && detail.run.project.directory !== directory ||
+        (this.options.canonicalDirectory && detail.run.project && detail.run.project.canonical !== this.options.canonicalDirectory))) {
+      return { kind: "refused_unavailable", message: `A Flowgraph run for ${context} belongs to a different worktree, so ownership cannot be verified.` }
+    }
+    if (matching.length > 1) {
+      return { kind: "refused_active", message: `Flowgraph reports ${matching.length} runs for ${context}. Resolve the duplicate runs before orphan recovery.`,
+        evidence: matching.map((detail) => detail.run.runID).join(", ").slice(0, 400) }
+    }
+    const detail = matching[0]
+    if (detail) {
+      const active = ["running", "pausing", "paused", "blocked"].includes(detail.run.status) ||
+        Boolean(detail.currentStep) || Boolean(detail.currentSteps?.length) || Boolean(detail.pendingPermissions?.length) ||
+        !runQuiescent(detail) || (["completed", "failed", "cancelled"].includes(detail.run.status) && !runInactive(detail))
+      if (active) {
+        return { kind: "refused_active", message: `Flowgraph run ${detail.run.runID} for ${context} is still active, waiting or has not confirmed native cleanup.`,
+          evidence: `run ${detail.run.runID} status ${detail.run.status}` }
+      }
+      return { kind: "refused_active", message: `A matching Flowgraph run ${detail.run.runID} is recorded for ${context}; let Taskfeed reconcile its outcome instead of retiring the attempt.`,
+        evidence: `run ${detail.run.runID} status ${detail.run.status}` }
+    }
+    const sessionCheck = await this.assessAssociatedSessions(input, directory)
+    if (sessionCheck.kind !== "clear") return sessionCheck
+    const inventory = truncated ? `a truncated ${listed.runs.length}-run page` : `a ${listed.runs.length}-run inventory`
+    return { kind: "attestation_required",
+      message: `Flowgraph returned ${inventory} without a run for ${context}. A missing inventory entry proves neither non-admission nor that the harness execution stopped; explicit operator attestation is required.`,
+      evidence: `${inventory}; ${sessionCheck.evidence}` }
+  }
+
+  private async assessAssociatedSessions(
+    input: ExecutionInspectionInput & { requestID: string },
+    directory: string,
+  ): Promise<{ kind: "clear"; evidence: string } | Extract<OrphanAssessment, { kind: "refused_active" | "refused_unavailable" }>> {
+    const sessions = this.sessions.findJobSessions
+    let matching: Array<{ id: string; time?: { busy?: number; idle?: number } }> = []
+    if (sessions) {
+      try {
+        const rows = await sessions.call(this.sessions, directory, input.jobID)
+        matching = rows.filter((session) => {
+          const metadata = session.metadata?.taskfeed as { jobID?: string; attempt?: number } | undefined
+          return session.location?.directory === directory && metadata?.jobID === input.jobID && metadata.attempt === input.attempt
+        })
+      } catch (error) {
+        return { kind: "refused_unavailable", message: `OpenCode session inventory could not be inspected for ${input.requestID}: ${errorText(error)}` }
+      }
+    }
+    const sessionIDs = new Set(matching.map((session) => session.id))
+    if (input.rootSessionID) sessionIDs.add(input.rootSessionID)
+    for (const sessionID of sessionIDs) {
+      const session = matching.find((item) => item.id === sessionID)
+      if (session) {
+        if (session.time?.idle === undefined || (session.time.busy !== undefined && session.time.busy > session.time.idle) ||
+            (this.sessions.idleBackground?.(session.id)?.length ?? 0) > 0) {
+          return { kind: "refused_active", message: `Native session ${session.id} associated with ${input.requestID} may still be active.`,
+            evidence: `session ${session.id} active in ${directory}` }
+        }
+        if (!this.sessions.permissions) {
+          return { kind: "refused_unavailable", message: `OpenCode permissions could not be inspected for session ${session.id}.` }
+        }
+        try {
+          if ((await this.sessions.permissions(session.id)).length > 0) {
+            return { kind: "refused_active", message: `Native session ${session.id} associated with ${input.requestID} is waiting for permission.` }
+          }
+        } catch (error) {
+          return { kind: "refused_unavailable", message: `OpenCode permissions could not be inspected for session ${session.id}: ${errorText(error)}` }
+        }
+      } else {
+        try {
+          const found = await this.sessions.getSession(sessionID)
+          if (found && (found.time?.idle === undefined || (found.time.busy !== undefined && found.time.busy > found.time.idle) ||
+              (this.sessions.idleBackground?.(sessionID)?.length ?? 0) > 0)) {
+            return { kind: "refused_active", message: `Native session ${sessionID} associated with ${input.requestID} may still be active.` }
+          }
+          if (found) {
+            if (!this.sessions.permissions) {
+              return { kind: "refused_unavailable", message: `OpenCode permissions could not be inspected for session ${sessionID}.` }
+            }
+            if ((await this.sessions.permissions(sessionID)).length > 0) {
+              return { kind: "refused_active", message: `Native session ${sessionID} associated with ${input.requestID} is waiting for permission.` }
+            }
+          }
+        } catch (error) {
+          return { kind: "refused_unavailable", message: `OpenCode could not inspect associated session ${sessionID}: ${errorText(error)}` }
+        }
+      }
+    }
+    return { kind: "clear", evidence: `checked ${sessionIDs.size} associated harness session(s)` }
+  }
+
+  private async advertisedObjectiveLimit(directory: string): Promise<number | undefined> {
+    try {
+      const capabilities = await this.client.capabilities({}, callOptions(directory))
+      const parsed = FlowgraphRpc.methods.capabilities.output.safeParse(capabilities)
+      if (!parsed.success) return undefined
+      const limit = parsed.data.limits?.maxObjectiveBytes
+      return typeof limit === "number" && Number.isFinite(limit) && limit > 0 ? limit : undefined
+    } catch {
+      // Capability discovery is advisory: absent, unavailable, or malformed
+      // output imposes no fallback cap and leaves the decision to startRun.
+      return undefined
     }
   }
 

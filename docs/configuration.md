@@ -45,7 +45,7 @@ Optional settings for repository selection, workspaces, branch naming, and nativ
 | `workspace.remote`, `workspace.base_branch` | `origin` and the remote's default branch. The fetched base is pinned before worktree creation. |
 | `workspace.local_only` | `false`. Local-only workspaces require publication to be disabled. |
 | `workspace.branch_prefix` | `taskfeed/`. Task branches are owned by their recorded jobs. |
-| `limits.max_attempts` | 2. Bounded automatic retries for retryable execution or publication failures. Explicit review requests do not count against this limit. |
+| `limits.max_attempts` | 2. Execution attempts allowed within one authorized cycle (the initial implementation or one authorized rework/conflict resolution), including the first attempt. Automatic retries are bounded within that cycle; a later authorized cycle starts a fresh budget. Plain comments, duplicate commands, restarts and adoption of an existing execution do not consume it. |
 | `limits.execution_timeout_seconds` | 14,400 for native runs. Flowgraph deadlines are provider-owned. |
 | `publication.enabled` | `false`. Enables publication for newly admitted work and gates pending publication. |
 | `delivery.mode` | `manual`. `manual` requires `/taskfeed merge`; `automatic` authorizes delivery after each successfully verified Taskfeed publication. Missing values default to `manual`; legacy `autonomous` is normalized to `automatic`. |

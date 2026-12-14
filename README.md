@@ -31,13 +31,19 @@ The remote commands are `/taskfeed start` on an issue and `/taskfeed rework`, `/
 
 Open Taskfeed from the OpenCode command palette or use `/taskfeed` in the TUI. A session opens its current project. **All projects** opens the aggregate dashboard where the host supports discovery. Issue commands remain available to authorized enqueue accounts; associated PR commands use `delivery.reviewers`.
 
+Local operator controls never require a GitHub comment: `/taskfeed-recover-orphan <issue-number>` inspects an ambiguous orphaned execution and prints `/taskfeed-recover-orphan --confirm <job-id>` or `/taskfeed-recover-orphan --attest <job-id> <reason>`; `/taskfeed-delete <issue-number>` inspects a settled job and prints `/taskfeed-delete --confirm <job-id>`. The same **Recover orphan** and **Delete job** controls appear in Desktop/Mobile job details and in the TUI (`o` recover orphan, `d` delete, `z` archive). Recover orphan retires only the selected attempt, releases only its capacity reservation, preserves the worktree, branch, commits, candidate, PR and authorized rework, and leaves **Retry** available to start a fresh attempt. Delete permanently removes only the settled local job and its disposable records; it never deletes or closes GitHub issues/PRs, removes branches, cleans worktrees, discards commits or resets the database. Archive and Clean worktree remain separate controls. No manual SQLite edits are required.
+
 - [Configuration](docs/configuration.md)
 - [User guide](docs/user-guide.md)
 - [Operations and command migration](docs/operations.md)
 - [Integrations and external supervisor discovery](docs/integrations.md)
 - [Architecture](docs/architecture.md)
 - [Publication security](docs/security.md)
-- [Development and verification](docs/development.md)
+- [Development, releases and verification](docs/development.md)
 - [Rewrite comparison](docs/reliability-report.md)
+
+## Releases
+
+Taskfeed follows SemVer 2.0.0 and Conventional Commits. Stable releases are promoted from tested `@next` candidates; `fix:` is a patch, `feat:` is a minor, and a breaking change is a major release. Use `@next` for the newest tested candidate, `@latest` for the stable channel, or an exact version such as `@2.2.3` for reproducible installs. See [Development, releases and verification](docs/development.md).
 
 Apache-2.0. See [LICENSE](LICENSE).

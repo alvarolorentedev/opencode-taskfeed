@@ -3,11 +3,10 @@ import { ActionError, PreAdmissionError } from "./ports.js"
 import type { Delivery, MergeResult } from "./ports.js"
 import { conflictPrompt, pullRevisionPatch, reviewJob, type PullObservation } from "./review.js"
 import { stableHash } from "../util/ids.js"
-export { ActionError } from "./ports.js"
-export type { Delivery, MergeResult }
+export { ActionError, type Delivery, type MergeResult } from "./ports.js"
 export type ExecutionStatus =
   | { kind: "unknown" | "active" | "waiting"; message?: string; handle?: Job["handle"]; deadlinePassed?: boolean }
-  | { kind: "not_admitted" }
+  | { kind: "not_admitted"; message?: string }
   | { kind: "success"; summary?: string; handle?: Job["handle"] }
   | { kind: "failure" | "cancelled"; message?: string; retryable?: boolean }
 export interface Observation {
@@ -74,20 +73,20 @@ export class Scheduler {
   private failures = 0
   private observation?: Observation
   private readonly working = new Set<string>()
-
   constructor(private readonly options: {
     store: SchedulerStore; project: string; source: TaskSource; workspace: WorkspacePort; delivery: Delivery;
     execution: (selection: Job["selection"]) => ExecutionProvider; id: () => string; clock: () => number;
-    policy: () => SchedulePolicy; report: (error: unknown) => string
+    policy: () => SchedulePolicy; report: (error: unknown) => string; wake?: () => void
   }) {}
 
   refresh() { this.nextPoll = 0 }
-
+  requestEarlyPoll() { if (this.failures === 0) this.nextPoll = 0 }
   private save(job: Job, patch: Partial<Job>, limit?: number): Job | undefined {
     const next = change(job, this.options.clock(), patch)
-    return this.options.store.save(job, next, limit) ? next : undefined
+    if (!this.options.store.save(job, next, limit)) return undefined
+    if (next.phase !== job.phase && next.phase !== "executing") { this.options.wake?.(); if (next.phase === "review") this.requestEarlyPoll() }
+    return next
   }
-
   private due(job: Job): boolean {
     return job.health?.kind !== "blocked" && (!job.retry || job.retry.due <= this.options.clock())
   }
@@ -553,7 +552,7 @@ export class Scheduler {
         else if (job.artifact) this.cancelledPR(job)
         else this.save(job, { phase: "done", outcome: "cancelled", health: undefined, retry: undefined })
       } else if (status.kind === "not_admitted" || status.kind === "failure") {
-        this.executionFailed(job, new ActionError(status.kind === "failure" ? status.message ?? "Execution failed" : "Execution was not admitted", status.kind === "not_admitted" || status.retryable))
+        this.executionFailed(job, new ActionError(status.message ?? (status.kind === "not_admitted" ? "Execution was not admitted" : "Execution failed"), status.kind === "not_admitted" || status.retryable), status.kind === "not_admitted")
       } else if (status.kind === "success") {
         if (job.conflict) {
           try {
@@ -587,26 +586,27 @@ export class Scheduler {
       } else if (error instanceof AdmissionRejected && schedulingPaused && !job.request?.dispatched) {
         if (job.cancellation && job.artifact) this.cancelledPR(job)
         else if (job.cancellation) this.save(job, { phase: "done", outcome: "cancelled", request: undefined, handle: undefined })
-        else this.save(job, { phase: "queued", request: undefined, handle: undefined, health: undefined, retry: undefined })
+        else this.save(job, { phase: "queued", request: undefined, handle: undefined, health: undefined })
       } else if (error instanceof AdmissionRejected) this.executionFailed(job, error)
       else this.wait(job, "unknown", "execution_unconfirmed", this.options.report(error))
     }
   }
 
-  private executionFailed(job: Job, error: ActionError) {
+  private executionFailed(job: Job, error: ActionError, retired = false) {
     const failures = (job.retry?.failures ?? 0) + 1
     const exhausted = !error.retryable || failures >= this.options.policy().attempts
+    const fence = retired ? { operationGeneration: job.operationGeneration + 1, operationStartedAt: this.options.clock() } : {}
     if (exhausted && job.artifact) {
-      this.save(job, { phase: "review", request: undefined, handle: undefined,
+      this.save(job, { ...fence, phase: "review", request: undefined, handle: undefined,
         conflict: job.conflict ? { ...job.conflict, failed: true } : undefined,
         retryEligibleAt: this.options.clock(), reviewWindow: undefined, reviewNotice: undefined,
         health: { kind: "blocked", code: job.conflict ? "conflict_failed" : "execution_failed",
           message: job.conflict ? `${error.message} Conflict work remains in the assigned worktree. Retry conflict resolution or inspect the worktree before replacing it with ordinary rework.` : error.message }, retry: undefined })
     } else if (exhausted && !job.artifact) {
-      this.save(job, { phase: "done", outcome: "failed", retryEligibleAt: this.options.clock(),
+      this.save(job, { ...fence, phase: "done", outcome: "failed", request: undefined, handle: undefined, retryEligibleAt: this.options.clock(),
         health: { kind: "blocked", code: "execution_failed", message: error.message }, retry: undefined })
     } else {
-      this.failure(job, error, { phase: "queued", request: undefined, handle: undefined })
+      this.failure(job, error, { ...fence, phase: "queued", request: undefined, handle: undefined })
     }
   }
 
@@ -632,8 +632,9 @@ export class Scheduler {
         Boolean(job.pendingDelivery || job.conflict && !job.conflict.failed)
         : job.phase !== "executing" && !job.cancellation &&
           (job.phase !== "done" || !job.artifact && ["failed", "cancelled"].includes(job.outcome ?? ""))
-      if (boundary === undefined || command.at <= boundary || Math.floor(command.at / 1000) <= Math.floor(boundary / 1000) || !current) {
-        this.rejectCommand(job, `This ${action} command no longer applies to the current Taskfeed operation. Post a new command after the current status is shown.`, command)
+      if (boundary === undefined || command.at <= boundary || Math.floor(command.at / 1000) <= Math.floor(boundary / 1000) || !current ||
+          action === "retry" && job.phase === "executing") {
+        this.rejectCommand(job, action === "retry" && job.phase === "executing" ? `Taskfeed keeps execution ${job.handle?.runID ?? job.handle?.sessionID ?? "of this attempt"} reserved and re-observes until the provider confirms it inactive, so no second execution is launched; Retry unlocks once this attempt is inactive, absent or terminal. Current status: ${job.health?.message ?? "pending provider observation"}` : `This ${action} command no longer applies to the current Taskfeed operation. Post a new command after the current status is shown.`, command)
         return false
       }
     }
@@ -647,10 +648,11 @@ export class Scheduler {
         handle: undefined, health: undefined, retry: undefined, retryEligibleAt: undefined,
         operationStartedAt: command?.at ?? this.options.clock(), archived: false, ...accepted }))
     }
-    if (action === "retry" && job.phase === "review" && job.feedback && job.health?.code === "execution_failed" && !job.cancellation) {
+    if (action === "retry" && job.phase === "review" && (job.feedback || job.conflict) && !job.cancellation &&
+        ["execution_failed", "manual_orphan_recovery"].includes(job.health?.code ?? "")) {
       return Boolean(this.save(job, { phase: "queued", request: undefined, handle: undefined,
-        health: undefined, retry: undefined, retryEligibleAt: undefined,
-        operationStartedAt: command?.at ?? this.options.clock(), ...accepted }))
+        ...(job.health?.code === "manual_orphan_recovery" ? { previous: undefined } : {}), health: undefined,
+        retry: undefined, retryEligibleAt: undefined, operationStartedAt: command?.at ?? this.options.clock(), ...accepted }))
     }
     if (action === "retry" && job.phase === "review" && !job.pendingDelivery &&
         ["merge_rejected", "completion_stale", "pull_head_changed", "completion_rejected"].includes(job.health?.code ?? "")) {

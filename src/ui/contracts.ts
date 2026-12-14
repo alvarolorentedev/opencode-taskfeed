@@ -70,6 +70,7 @@ export const JobViewSchema = z.object({
   priority: JobPrioritySchema.default("normal"),
   revision: z.number().int().nonnegative(),
   attempts: z.number().int().nonnegative(),
+  remainingAttempts: z.number().int().nonnegative().optional(),
   execution: ExecutionModeSchema,
   branch: z.string().nullable(),
   commitSHA: z.string().nullable(),
@@ -88,6 +89,8 @@ export const JobViewSchema = z.object({
   startedAt: z.number().int().nonnegative().nullable(),
   completedAt: z.number().int().nonnegative().nullable(),
   lastError: z.string().nullable(),
+  canRecoverOrphan: z.boolean().optional(),
+  canDelete: z.boolean().optional(),
 })
 export type JobView = z.infer<typeof JobViewSchema>
 
@@ -114,10 +117,7 @@ const RemoteResourceStatusSchema = z.object({
 }).strict()
 
 const RemoteOperationCountsSchema = z.object({
-  cliInvocations: z.number().int().nonnegative(),
   knownRequests: z.number().int().nonnegative(),
-  estimatedRequests: z.number().int().nonnegative(),
-  unmeasuredApiInvocations: z.number().int().nonnegative(),
 }).strict()
 
 export const RemoteSourceStatusSchema = z.object({
@@ -126,10 +126,6 @@ export const RemoteSourceStatusSchema = z.object({
   reason: z.enum(["rate_limit", "transient"]).optional(),
   diagnostics: z.object({
     host: z.string(),
-    cliInvocations: z.number().int().nonnegative(),
-    knownApiRequests: z.number().int().nonnegative(),
-    estimatedApiRequests: z.number().int().nonnegative(),
-    unmeasuredApiInvocations: z.number().int().nonnegative(),
     resources: z.record(z.string(), RemoteResourceStatusSchema),
     repositories: z.record(z.string(), z.record(z.string(), RemoteOperationCountsSchema)),
     recentFailures: z.array(z.object({
@@ -183,3 +179,16 @@ export const TaskfeedOperationSchema = z.object({
   snapshot: TaskfeedSnapshotSchema,
 })
 export type TaskfeedOperation = z.infer<typeof TaskfeedOperationSchema>
+
+export const OrphanAssessmentOutcomeSchema = z.enum([
+  "inactive", "attestation_required", "refused_active", "refused_unavailable", "ineligible",
+])
+export const OrphanAssessmentSchema = z.object({
+  jobID: z.string().min(1),
+  revision: z.number().int().nonnegative(),
+  outcome: OrphanAssessmentOutcomeSchema,
+  message: z.string().min(1),
+  evidence: z.string().optional(),
+  warning: z.string().optional(),
+}).strict()
+export type OrphanAssessmentView = z.infer<typeof OrphanAssessmentSchema>

@@ -4,7 +4,6 @@ import {
   ProjectOverviewSchema,
   type GlobalCapacity,
   type ProjectOverview,
-  type ProjectRef,
 } from "../project-contract.js"
 import type { TaskfeedRpcDefinition } from "../rpc.js"
 import { withRequestTimeout } from "./request.js"
@@ -23,14 +22,6 @@ export async function loadProjectOverviewAt(input: {
     ),
   )
   return ProjectOverviewSchema.parse(value)
-}
-
-export async function loadProjectOverview(input: {
-  rpc: RpcClient<TaskfeedRpcDefinition>
-  project: ProjectRef
-  signal: AbortSignal
-}): Promise<ProjectOverview> {
-  return await loadProjectOverviewAt({ rpc: input.rpc, directory: input.project.canonical, signal: input.signal })
 }
 
 export async function loadGlobalCapacity(input: {

@@ -2,12 +2,13 @@ import { z } from "zod"
 import type { LoadedConfig } from "../../config/load.js"
 import { Artifact, CompletionReceipt, IntakeSchema, Sha, type CommandReceipt, type CompletionReceipt as CompletionReceiptValue, type Feedback, type Intake, type Job } from "../../core/job.js"
 import { ActionError, type Delivery, type MergeResult, type Observation, type TaskSource } from "../../core/scheduler.js"
+import { ORPHAN_RECOVERY_CODE } from "../../core/controls.js"
 import { parseDependencyDeclaration } from "./dependencies.js"
 import { parsePriority } from "./priority.js"
 import { taskPrompt } from "./task-context.js"
 import { stableHash } from "../../util/ids.js"
 import { GitHubClient, GitHubError, repositoryPath } from "./client.js"
-import { CommandFailure } from "../../util/process.js"
+import { CommandFailure, isTransientCommandFailure } from "../../util/process.js"
 import type { GitHubSource } from "./source.js"
 import type { GitHubPublisher } from "../../workspaces/publication.js"
 import type { ProjectDatabase } from "../../storage/database.js"
@@ -25,7 +26,7 @@ const Issue = z.object({
   closedByPullRequestsReferences: z.object({ nodes: z.array(z.object({ state: z.string() })), pageInfo: z.object({ hasNextPage: z.boolean() }) }),
 })
 const Review = z.object({
-  id: z.string().min(1), state: z.string(), body: z.string().max(100_000), submittedAt: DateTime.nullable(),
+  id: z.string().min(1), state: z.string(), body: z.string(), submittedAt: DateTime.nullable(),
   commit: z.object({ oid: Sha }).nullable(), author: z.object({ login: z.string() }).nullable(),
 })
 type Review = z.infer<typeof Review>
@@ -62,9 +63,6 @@ function parseTaskfeedCommand(body: string): { action?: ParsedPRCommand["action"
   if (!action) return {}
   if (first !== `/taskfeed ${action}`) return { action, error: `Use /taskfeed ${action} as the exact first line of the comment.` }
   const text = lines.slice(1).join("\n").trim()
-  if ((action === "start" || action === "rework") && Buffer.byteLength(text) > 8000) {
-    return { action, error: "Command instructions exceed 8,000 bytes. Shorten them and post a new comment." }
-  }
   if (action !== "start" && action !== "rework" && text) return { action, error: `Use /taskfeed ${action} as the entire comment.` }
   if (action === "start" || action === "rework") return { action, command: { action, text } }
   return { action, command: { action } }
@@ -73,7 +71,7 @@ function parseTaskfeedCommand(body: string): { action?: ParsedPRCommand["action"
 function reviewCommands(job: Job): string[] {
   if (job.pendingDelivery && job.health?.kind === "blocked") return ["/taskfeed retry", "/taskfeed cancel"]
   if (job.health?.code === "conflict_failed") return ["/taskfeed retry", "/taskfeed rework", "/taskfeed merge"]
-  if (job.health?.code === "execution_failed") return ["/taskfeed retry", "/taskfeed rework", "/taskfeed merge"]
+  if (job.health?.code === "execution_failed" || job.health?.code === ORPHAN_RECOVERY_CODE) return ["/taskfeed retry", "/taskfeed rework", "/taskfeed merge"]
   return ["/taskfeed rework", "/taskfeed merge"]
 }
 
@@ -99,9 +97,37 @@ export class GitHubRepository implements TaskSource, Delivery {
 
   constructor(private readonly state: LoadedConfig, private readonly client: GitHubClient,
     private readonly source: GitHubSource, private readonly publisher: () => GitHubPublisher,
-    private readonly database?: Pick<ProjectDatabase, "readRemoteState" | "remoteState">) {
+    private readonly database?: Pick<ProjectDatabase, "readRemoteState" | "remoteState"> &
+      Partial<Pick<ProjectDatabase, "consumedReceipts" | "consumeReceipts" | "issueDeletedAt">>) {
     this.repository = state.repository
     this.base = repositoryPath(state.repository)
+  }
+
+  private consumedReceipts(): ReadonlySet<string> {
+    return this.database?.consumedReceipts?.() ?? new Set<string>()
+  }
+
+  private consumedComment(commentID: number, consumed = this.consumedReceipts()): boolean {
+    return consumed.has(`comment:${commentID}`) || consumed.has(`pr-comment:${commentID}`)
+  }
+
+  private consumedReceipt(id: string, consumed = this.consumedReceipts()): boolean {
+    return consumed.has(id) || consumed.has(id.replace(/^pr-comment:/u, "comment:")) ||
+      consumed.has(id.replace(/^comment:/u, "pr-comment:"))
+  }
+
+  private fenceSkippedStart(comment: Comment, existing: Job | undefined, consumed: ReadonlySet<string>): boolean {
+    if (!existing) return false
+    const receipt = `comment:${comment.id}`
+    const retrying = existing.phase === "queued" && !existing.artifact && existing.health?.code === "command_rejected"
+    if (retrying && !existing.commandReceipts?.some((item) => item.id === receipt)) return false
+    if (!consumed.has(receipt)) this.database?.consumeReceipts?.([receipt])
+    return true
+  }
+
+  private fencedDeletedStart(comment: Comment, number: number): boolean {
+    const deletedAt = this.database?.issueDeletedAt?.(this.key(number))
+    return deletedAt !== undefined && Date.parse(comment.created_at) <= deletedAt
   }
 
   private key(number: number) {
@@ -122,15 +148,20 @@ export class GitHubRepository implements TaskSource, Delivery {
       const rows = commentObservation?.values ?? []
       const pendingCommentCommands = this.pendingCommentCommands = new Set<string>()
       this.activationCandidate = commentObservation ? this.activation(commentObservation.serverAt) : this.activationAt
+      const consumed = this.consumedReceipts()
       if (!discover) {
         const enqueueUsers = new Set(this.state.enqueueUsers.map((login) => login.toLowerCase()))
         for (const row of rows) {
           const parsed = parseTaskfeedCommand(row.body)
-          if (parsed.command?.action === "start" && row.user && enqueueUsers.has(row.user.login.toLowerCase()) &&
-              this.eligibleCommand(row, this.activationCandidate)) this.pendingCommentCommands.add(`comment:${row.id}`)
+          if (parsed.command?.action !== "start" || !row.user || !enqueueUsers.has(row.user.login.toLowerCase()) ||
+              !this.eligibleCommand(row, this.activationCandidate)) continue
+          const number = Number(row.issue_url.split("/").at(-1))
+          if (!Number.isSafeInteger(number) || this.consumedComment(row.id, consumed) ||
+              this.fencedDeletedStart(row, number) || this.fenceSkippedStart(row, tracked.get(number), consumed)) continue
+          this.pendingCommentCommands.add(`comment:${row.id}`)
         }
       }
-      const ready = discover ? await this.discover(tracked, rows, this.activationCandidate) : []
+      const ready = discover ? await this.discover(tracked, rows, this.activationCandidate, consumed) : []
       const issue = new Map<number, z.infer<typeof Issue>>()
       const missing = new Set<number>()
       const pulls = new Map<number, Pull>()
@@ -188,8 +219,8 @@ export class GitHubRepository implements TaskSource, Delivery {
           : pr.state === "CLOSED" ? { kind: "closed" as const } : { kind: "open" as const, sha: pr.headRefOid }
         return [[job.id, state]]
       }))
-      const controls = await this.controls(tracked, rows, this.activationCandidate)
-      await this.collectPRCommands(active, rows, this.activationCandidate)
+      const controls = await this.controls(tracked, rows, this.activationCandidate, consumed)
+      await this.collectPRCommands(active, rows, this.activationCandidate, consumed)
       const acknowledgeCommand = commentObservation ? (id: string) => {
         const commentID = id.replace(/^pr-comment:/u, `comment:`)
         pendingCommentCommands.delete(commentID)
@@ -277,7 +308,8 @@ export class GitHubRepository implements TaskSource, Delivery {
       actor: comment.user.login, at: Date.parse(comment.created_at), bodyHash: stableHash(comment.body, 64) })
   }
 
-  private async discover(tracked: ReadonlyMap<number, Job>, rows: readonly Comment[], activationAt?: number): Promise<Intake[]> {
+  private async discover(tracked: ReadonlyMap<number, Job>, rows: readonly Comment[], activationAt?: number,
+    consumed = this.consumedReceipts()): Promise<Intake[]> {
     const enqueueUsers = new Set(this.state.enqueueUsers.map((login) => login.toLowerCase()))
     const starts: Intake[] = []
     for (const comment of rows) {
@@ -285,9 +317,9 @@ export class GitHubRepository implements TaskSource, Delivery {
       if (parsed.command?.action !== "start" || !comment.user || !enqueueUsers.has(comment.user.login.toLowerCase())) continue
       const number = Number(comment.issue_url.split("/").at(-1))
       const existing = tracked.get(number)
-      const retrying = existing?.phase === "queued" && !existing.artifact && existing.health?.code === "command_rejected"
       if (!Number.isSafeInteger(number) || !this.eligibleCommand(comment, activationAt) ||
-          existing && (!retrying || existing.commandReceipts?.some((receipt) => receipt.id === `comment:${comment.id}`))) continue
+          this.consumedComment(comment.id, consumed) || this.fencedDeletedStart(comment, number) ||
+          this.fenceSkippedStart(comment, existing, consumed)) continue
       const item = ListIssue.parse(await this.client.api(`${this.base}/issues/${number}`))
       if (item.pull_request || item.number !== number) continue
       starts.push(this.discovered(item, comment))
@@ -309,6 +341,9 @@ export class GitHubRepository implements TaskSource, Delivery {
 
   async authorize(intake: Intake): Promise<Intake> {
     try {
+      if (this.consumedReceipt(intake.authorization.id)) {
+        throw new ActionError("This command was already consumed by a deleted Taskfeed job")
+      }
       if (intake.authorization.command) {
         const id = Number(intake.authorization.id.slice("comment:".length))
         const live = await this.validateCommand(id, "start", {
@@ -338,9 +373,29 @@ export class GitHubRepository implements TaskSource, Delivery {
     try {
       const context = await this.source.loadContext({ repository: job.issue.repository, number: job.issue.number, url: job.issue.url })
       const instructions = job.feedback?.instructions ?? await this.startInstructions(job)
-      const feedback = job.feedback?.text
+      const feedback = await this.feedbackForPrompt(job)
       return taskPrompt({ ...context, enqueuedBy: job.authorization.actor, enqueuedAt: job.authorization.at }, { instructions, feedback })
     } catch (error) { throw githubFailure(error) }
+  }
+
+  private async feedbackForPrompt(job: Job): Promise<string | undefined> {
+    const feedback = job.feedback
+    if (!feedback) return undefined
+    // Older snapshots truncated feedback text to exactly 8,000 characters, and
+    // pre-command records lacked instructions. Reload authoritative review
+    // context inside the original authorization window instead of treating a
+    // possibly truncated snapshot as complete.
+    const historical = feedback.instructions === undefined || feedback.text.length === 8000
+    if (!historical) return feedback.text
+    const artifact = job.artifact && feedback.sha === job.artifact.sha ? job.artifact : undefined
+    const openedAt = feedback.windowOpenedAt ?? job.reviewWindow?.openedAt ??
+      (job.reviewContext && job.reviewContext.sha === artifact?.sha ? job.reviewContext.openedAt : undefined)
+    if (!artifact || openedAt === undefined) return feedback.text
+    const refreshed = await this.reviewsForCommand({ artifact, windowOpenedAt: openedAt, commandAt: feedback.at })
+    if (!refreshed.text && feedback.text.trim()) {
+      throw new ActionError("The stored review feedback for this historical job may have been truncated, and Taskfeed could not reload complete authorized feedback from the original review window. Restore or repost the authorized review feedback, then retry this job.")
+    }
+    return refreshed.text
   }
 
   private async startInstructions(job: Job): Promise<string | undefined> {
@@ -356,10 +411,10 @@ export class GitHubRepository implements TaskSource, Delivery {
     return command.text
   }
 
-  private async reviewComments(reviewID: string, openedAt: number, commandAt: number, reviewers: ReadonlySet<string>, remaining: number) {
+  private async reviewComments(reviewID: string, openedAt: number, commandAt: number, reviewers: ReadonlySet<string>) {
     const values: Array<{ id: string; at: number; actor: string; text: string }> = []
     let after: string | null = null
-    while (remaining > 0) {
+    for (;;) {
       const parsed = z.object({ data: z.object({ node: z.object({ comments: z.object({
         nodes: z.array(ReviewInlineComment), pageInfo: z.object({ hasNextPage: z.boolean(), endCursor: z.string().nullable() }),
       }) }).nullable() }) }).parse(await this.client.api("graphql", { method: "POST", body: { query:
@@ -373,17 +428,17 @@ export class GitHubRepository implements TaskSource, Delivery {
         const actor = comment.author?.login ?? ""
         if (at > openedAt && this.beforeBoundary(at, commandAt) && comment.body.trim() && reviewers.has(actor.toLowerCase())) {
           values.push({ id: comment.id, at, actor, text: `${comment.path}: ${comment.body.trim()}` })
-          if (values.reduce((size, item) => size + item.text.length, 0) >= remaining) break
         }
       }
-      if (!page.pageInfo.hasNextPage || values.reduce((size, item) => size + item.text.length, 0) >= remaining) break
+      if (!page.pageInfo.hasNextPage) break
       if (!page.pageInfo.endCursor || page.pageInfo.endCursor === after) throw new ActionError("GitHub review comment pagination did not advance", true)
       after = page.pageInfo.endCursor
     }
     return values.sort((a, b) => a.at - b.at || a.id.localeCompare(b.id))
   }
 
-  private async controls(tracked: ReadonlyMap<number, Job>, rows: readonly Comment[], activationAt?: number): Promise<Observation["controls"]> {
+  private async controls(tracked: ReadonlyMap<number, Job>, rows: readonly Comment[], activationAt?: number,
+    consumed = this.consumedReceipts()): Promise<Observation["controls"]> {
     this.prRejections = []
     const result: Observation["controls"][number][] = []
     const prs = new Map<number, Job>([...tracked.values()].flatMap((job) => job.artifact ? [[job.artifact.number, job] as const] : []))
@@ -403,8 +458,9 @@ export class GitHubRepository implements TaskSource, Delivery {
         : isIssue && enqueueUsers.has(row.user.login.toLowerCase())
       if (!authorized) continue
       const receipt = `comment:${row.id}`
-      if (job.commandReceipts?.some((item) => item.id === receipt) || job.controls.includes(receipt) ||
-          job.reviews.includes(`pr-comment:${row.id}`) || job.completionReceipts?.some((item) => item.id === receipt)) continue
+      if (this.consumedComment(row.id, consumed) || job.commandReceipts?.some((item) => item.id === receipt) ||
+          job.controls.includes(receipt) || job.reviews.includes(`pr-comment:${row.id}`) ||
+          job.completionReceipts?.some((item) => item.id === receipt)) continue
       this.pendingCommentCommands.add(receipt)
       if (parsed.error) {
         this.reject(job, receipt, parsed.error, this.commandReceipt(row, action,
@@ -428,7 +484,8 @@ export class GitHubRepository implements TaskSource, Delivery {
     }
   }
 
-  private async collectPRCommands(jobs: readonly Job[], rows: readonly Comment[], activationAt?: number) {
+  private async collectPRCommands(jobs: readonly Job[], rows: readonly Comment[], activationAt?: number,
+    consumed = this.consumedReceipts()) {
     this.prFeedback.clear()
     this.prCompletions.clear()
     const reviewers = new Set(this.state.config.delivery.reviewers.map((login) => login.toLowerCase()))
@@ -438,7 +495,7 @@ export class GitHubRepository implements TaskSource, Delivery {
       const job = byNumber.get(number)
       if (!job || !this.eligibleCommand(comment, activationAt)) continue
       const id = `pr-comment:${comment.id}`
-      if (job.reviews.includes(id) || job.feedback?.id === id ||
+      if (this.consumedComment(comment.id, consumed) || job.reviews.includes(id) || job.feedback?.id === id ||
           job.commandReceipts?.some((receipt) => receipt.id === `comment:${comment.id}`) ||
           job.completionReceipts?.some((receipt) => receipt.id === id)) continue
       if (!job.artifact || !comment.user || !reviewers.has(comment.user.login.toLowerCase()) ||
@@ -475,7 +532,8 @@ export class GitHubRepository implements TaskSource, Delivery {
       }
       if (command.action === "rework") {
         const context = command.text ? { text: "", contributors: [] as string[] }
-          : await this.reviewsForCommand(job, Date.parse(live.created_at))
+          : await this.reviewsForCommand({ artifact: job.artifact, windowOpenedAt: job.reviewWindow.openedAt,
+              commandAt: Date.parse(live.created_at) })
         if (!command.text && !context.text) {
           this.reject(job, `comment:${comment.id}`, "No authorized review feedback was available for this rework. Add corrections below /taskfeed rework, or submit an authorized native review, then repeat the command.",
             this.commandReceipt(live, command.action, job.reviewWindow.id, { kind: "pr", number }), true)
@@ -501,12 +559,13 @@ export class GitHubRepository implements TaskSource, Delivery {
       ...(windowID ? { windowID } : {}), ...(context ? { context } : {}) }
   }
 
-  private async reviewsForCommand(job: Job, commandAt: number): Promise<{ text: string; contributors: string[] }> {
-    if (!job.reviewWindow || !job.artifact) return { text: "", contributors: [] }
+  private async reviewsForCommand(input: {
+    artifact: { number: number; sha: string }; windowOpenedAt: number; commandAt: number
+  }): Promise<{ text: string; contributors: string[] }> {
     const reviewers = new Set(this.state.config.delivery.reviewers.map((login) => login.toLowerCase()))
-    const reviews = (await this.reviewRecords(job.artifact.number)).filter((review) =>
-      review.submittedAt && Date.parse(review.submittedAt) > job.reviewWindow!.openedAt &&
-      this.beforeBoundary(Date.parse(review.submittedAt), commandAt) && review.commit?.oid === job.artifact!.sha &&
+    const reviews = (await this.reviewRecords(input.artifact.number)).filter((review) =>
+      review.submittedAt && Date.parse(review.submittedAt) > input.windowOpenedAt &&
+      this.beforeBoundary(Date.parse(review.submittedAt), input.commandAt) && review.commit?.oid === input.artifact.sha &&
       ["CHANGES_REQUESTED", "COMMENTED", "APPROVED"].includes(review.state) &&
       review.author && reviewers.has(review.author.login.toLowerCase()))
       .sort((a, b) => Date.parse(a.submittedAt!) - Date.parse(b.submittedAt!) || a.id.localeCompare(b.id))
@@ -514,24 +573,20 @@ export class GitHubRepository implements TaskSource, Delivery {
     const contributors = new Set<string>()
     const seen = new Set<string>()
     const append = (id: string, text: string, actor: string) => {
-      if (!text.trim() || seen.has(id) || values.join("\n\n").length >= 8000) return
+      if (!text.trim() || seen.has(id)) return
       seen.add(id)
       contributors.add(actor)
-      const remaining = Math.max(0, 8000 - values.join("\n\n").length - (values.length ? 2 : 0))
-      if (remaining) values.push(text.slice(0, remaining))
+      values.push(text)
     }
     for (const review of reviews) {
       const author = review.author!.login
       if (["CHANGES_REQUESTED", "COMMENTED"].includes(review.state) && review.body.trim()) {
         append(review.id, `${author} (${review.state}): ${review.body.trim()}`, author)
       }
-      const remaining = Math.max(0, 8000 - values.join("\n\n").length)
-      if (!remaining) break
-      const comments = await this.reviewComments(review.id, job.reviewWindow!.openedAt, commandAt, reviewers, remaining)
+      const comments = await this.reviewComments(review.id, input.windowOpenedAt, input.commandAt, reviewers)
       for (const comment of comments) append(comment.id, `${comment.actor}: ${comment.text}`, comment.actor)
-      if (values.join("\n\n").length >= 8000) break
     }
-    return { text: values.join("\n\n").slice(0, 8000), contributors: [...contributors].sort((a, b) => a.localeCompare(b)) }
+    return { text: values.join("\n\n"), contributors: [...contributors].sort((a, b) => a.localeCompare(b)) }
   }
 
   private async query(issues: readonly number[], prs: readonly number[]) {
@@ -607,6 +662,7 @@ export class GitHubRepository implements TaskSource, Delivery {
   }
 
   async authorizeControl(job: Job, action: "retry" | "cancel", receipt: CommandReceipt): Promise<boolean> {
+    if (this.consumedReceipt(receipt.id)) return false
     const context = receipt.context
     if (receipt.action !== action || !context ||
         context.kind === "issue" && context.number !== job.issue.number ||
@@ -644,7 +700,7 @@ export class GitHubRepository implements TaskSource, Delivery {
   }
 
   async authorizeFeedback(job: Job): Promise<boolean> {
-    if (!job.artifact || !job.feedback) return false
+    if (!job.artifact || !job.feedback || this.consumedReceipt(job.feedback.id)) return false
     const reviewers = new Set(this.state.config.delivery.reviewers.map((login) => login.toLowerCase()))
     if (job.feedback.contributors?.some((login) => !reviewers.has(login.toLowerCase()))) return false
     return this.authorizePRComment(job, job.feedback.id, "rework", job.feedback)
@@ -655,6 +711,7 @@ export class GitHubRepository implements TaskSource, Delivery {
   }
 
   async authorizeCompletion(job: Job, receipt: CompletionReceiptValue): Promise<boolean> {
+    if (this.consumedReceipt(receipt.id)) return false
     return this.authorizePRComment(job, receipt.id, "merge", receipt)
   }
 
@@ -785,10 +842,7 @@ export class GitHubRepository implements TaskSource, Delivery {
     try { return Artifact.parse(await this.publisher().publish(job, guard)) }
     catch (error) {
       if (error instanceof GitHubError) throw githubFailure(error)
-      if (error instanceof CommandFailure && /timed out|timeout|connection reset|could not resolve host|temporary failure|remote end hung up|early EOF|HTTP (?:408|429|50[0234])/iu.test(error.message)) {
-        throw new ActionError(error.message, true)
-      }
-      if (error instanceof CommandFailure) throw new ActionError(error.message)
+      if (error instanceof CommandFailure) throw new ActionError(error.message, isTransientCommandFailure(error))
       throw githubFailure(error)
     }
   }

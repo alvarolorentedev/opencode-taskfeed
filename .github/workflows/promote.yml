@@ -43,9 +43,12 @@ jobs:
 
       - name: Ensure npm supports OIDC dist-tag operations
         run: |
-          npm install -g npm@latest
+          npm install -g npm@11.21.3
           node --version
           npm --version
+
+      - name: Install
+        run: bun install --frozen-lockfile
 
       - name: Require the release tag on main
         run: |
@@ -74,25 +77,13 @@ jobs:
         if: steps.check.outputs.decision == 'promote'
         run: npm dist-tag add "$PACKAGE@$VERSION" latest
 
+      - name: Verify registry tags
+        run: bun run scripts/release.ts verify-promotion "$VERSION" "${{ steps.check.outputs.next }}"
+
       - name: Mark the GitHub release stable
         env:
           GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          TAG="v$VERSION"
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release edit "$TAG" --prerelease=false
-          else
-            NOTES="docs/releases/$TAG.md"
-            if [ -f "$NOTES" ]; then
-              gh release create "$TAG" --verify-tag --title "$TAG" --notes-file "$NOTES"
-            else
-              gh release create "$TAG" --verify-tag --title "$TAG" --generate-notes
-            fi
-          fi
-
-      - name: Verify registry tags
-        run: bun run scripts/release.ts verify-promotion "$VERSION" "${{ steps.check.outputs.next }}"
+        run: gh release edit "v$VERSION" --draft=false --prerelease=false
 
       - name: Promotion summary
         run: |

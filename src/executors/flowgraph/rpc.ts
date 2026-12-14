@@ -82,6 +82,9 @@ export const FlowgraphRpc = Rpc.define({
         .object({
           plugin: z.object({ name: z.string(), version: z.string() }).passthrough(),
           rpc: z.object({ id: z.literal("flowgraph"), version: z.literal(1) }).passthrough(),
+          limits: z.object({
+            maxObjectiveBytes: z.number().positive().nullable().optional(),
+          }).passthrough().nullable().optional(),
         })
         .passthrough(),
     },

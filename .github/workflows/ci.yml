@@ -17,6 +17,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
 
       - uses: oven-sh/setup-bun@v2
         with:
@@ -28,6 +30,10 @@ jobs:
 
       - name: Install
         run: bun install --frozen-lockfile
+
+      - name: Lint commits
+        if: github.event_name == 'pull_request'
+        run: bun run commitlint --from "${{ github.event.pull_request.base.sha }}" --to "${{ github.event.pull_request.head.sha }}"
 
       - name: Typecheck
         run: bun run typecheck

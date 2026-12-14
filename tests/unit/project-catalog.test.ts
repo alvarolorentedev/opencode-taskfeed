@@ -5,7 +5,7 @@ import { DatabaseSync } from "node:sqlite"
 import { afterEach, describe, expect, it } from "vitest"
 import { ProjectCatalog, projectKeyFor } from "../../src/runtime/project-catalog.js"
 import { ProjectDatabase } from "../../src/storage/database.js"
-import { NodeCommandRunner } from "../../src/util/process.js"
+import { ExecaCommandRunner } from "../../src/util/process.js"
 
 const roots: string[] = []
 const previousState = process.env.XDG_STATE_HOME
@@ -47,7 +47,7 @@ function seedLegacySettings(projectID: string, canonical: string, body: Record<s
 function inspect(directory: string) {
   return new ProjectCatalog({
     listWorktrees: async () => [{ directory }],
-    runner: new NodeCommandRunner(),
+    runner: new ExecaCommandRunner(),
     globalLimit: 1,
   }).inspect({ id: directory, canonical: directory })
 }

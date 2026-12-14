@@ -27,8 +27,8 @@ export const Artifact = z.object({
   branch: z.string().min(1), base: z.string().min(1),
 })
 export type Artifact = z.infer<typeof Artifact>
-export const Feedback = Receipt.extend({ source: z.literal("comment").optional(), sha: Sha, text: z.string().max(8000),
-  instructions: z.string().max(8000).optional(), actorID: z.string().optional(), bodyHash: z.string().optional(),
+export const Feedback = Receipt.extend({ source: z.literal("comment").optional(), sha: Sha, text: z.string(),
+  instructions: z.string().optional(), actorID: z.string().optional(), bodyHash: z.string().optional(),
   windowID: z.string().optional(), windowOpenedAt: Time.optional(), contributors: z.array(z.string()).optional() })
 export type Feedback = z.infer<typeof Feedback>
 export const CompletionReceipt = Receipt.extend({ sha: Sha, actorID: z.string().optional(), bodyHash: z.string().optional(), windowID: z.string().optional() })
@@ -45,15 +45,24 @@ export const Health = z.object({
   kind: z.enum(["waiting", "blocked", "backoff", "unknown"]), code: z.string(), message: z.string(),
 })
 export type Health = z.infer<typeof Health>
+export const OrphanRecovery = z.object({
+  attempt: Time, requestID: z.string().min(1).max(512), handle: Handle.optional(),
+  mode: z.enum(["confirmed", "attested"]), evidence: z.string().min(1).max(4000),
+  reason: z.string().min(1).max(1000).optional(), at: Time,
+})
+export type OrphanRecovery = z.infer<typeof OrphanRecovery>
 const StoredJob = IntakeSchema.extend({
   id: JobId, project: z.string().min(1), phase: Phase, revision: Time,
-  created: Time, updated: Time, attempt: Time, operationGeneration: Time.default(0),
+  created: Time, updated: Time,
+  // Monotonic execution identity and capacity generation, never the retry budget.
+  attempt: Time, operationGeneration: Time.default(0),
   operationStartedAt: Time.optional(), retryEligibleAt: Time.optional(),
   selection: ProviderSelection, publication: z.boolean(),
   reserved: z.boolean(), started: Time.optional(), cancellation: z.boolean().optional(),
   plan: WorkspacePlanSchema.optional(), workspace: WorkspaceSchema.optional(),
   request: z.object({ id: z.string(), prompt: z.string(), dispatched: z.boolean() }).optional(),
   handle: Handle.optional(), previous: Handle.optional(),
+  recoveries: z.array(OrphanRecovery).max(10).optional(),
   feedback: Feedback.optional(), reviews: z.array(z.string()), controls: z.array(z.string()),
   commandReceipts: z.array(CommandReceipt).optional(),
   completionReceipts: z.array(CompletionReceipt).optional(),

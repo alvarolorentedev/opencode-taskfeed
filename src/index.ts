@@ -45,7 +45,10 @@ export default Plugin.define({
       cancel: async (input) => await current.requestControl({ action: "cancel", jobID: input.jobID }),
       retry: async (input) => await current.requestControl({ action: "retry", jobID: input.jobID }),
       adoptCandidate: async (input) => await current.adoptCandidate(input),
-      deleteJob: async (input) => await current.deleteJob(input.jobID),
+      archiveJob: async (input) => await current.archiveJob(input.jobID),
+      deleteJob: async (input) => await current.deleteJob(input),
+      assessOrphan: async (input) => await current.assessOrphan(input),
+      recoverOrphan: async (input) => await current.recoverOrphan(input),
       maintenance: async () => await current.maintenance(),
       reEnqueue: async (input) => await current.reEnqueue(input.issueNumber),
       cleanupWorkspace: async (input) =>
@@ -64,6 +67,7 @@ export default Plugin.define({
           event.sessionID,
           event.background.map((item) => item.kind),
         )
+        current.sessionIdle(event.sessionID)
       } catch (error) {
         logger.warn("could not record native idle state", {
           error: error instanceof Error ? error.message : String(error),

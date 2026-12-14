@@ -1,4 +1,5 @@
 import type { Job } from "./job.js"
+import { ORPHAN_RECOVERY_CODE } from "./controls.js"
 import { ActionError, type Delivery, type MergeResult } from "./ports.js"
 import { stableHash } from "../util/ids.js"
 
@@ -107,11 +108,12 @@ export async function reviewJob(job: Job, pull: PullObservation | undefined, opt
     return
   }
 
-  // A confirmed conflict is already authorized for its dedicated execution.
+  // A confirmed conflict is already authorized for its dedicated execution, which
+  // starts a fresh retry budget. Execution identity stays monotonic.
   if (job.conflict && !job.conflict.failed) {
     if (options.due(job)) save(options, job, { phase: "queued", candidate: undefined, request: undefined, handle: undefined,
       reviewWindow: undefined, reviewNotice: undefined, operationGeneration: job.operationGeneration + 1,
-      operationStartedAt: options.clock(), retryEligibleAt: undefined, cancellation: undefined })
+      operationStartedAt: options.clock(), retryEligibleAt: undefined, cancellation: undefined, retry: undefined })
     return
   }
 
@@ -310,6 +312,9 @@ function reviewOutcome(job: Job): string {
     "automatic_delivery_rejected", "automatic_conflict_exhausted", "delivery_mode_changed", "uncommitted_work"].includes(job.health?.code ?? "")) return job.health!.message
   if (job.health?.code === "execution_failed" || job.health?.code === "conflict_failed") {
     return `The latest ${job.conflict ? "conflict resolution" : "rework"} attempt failed after the execution provider became inactive. The previously published PR revision remains available for review and delivery. ${job.health.message}`
+  }
+  if (job.health?.code === ORPHAN_RECOVERY_CODE) {
+    return `The latest execution attempt was retired by explicit operator orphan recovery. No new execution was started; the previously published PR revision remains available for review and delivery. Use Retry to start a fresh attempt. ${job.health.message}`
   }
   if (["rework_unchanged", "conflict_published"].includes(job.health?.code ?? "")) return job.health!.message
   if (job.reviews.some((id) => id.startsWith("pr-comment:") || id.startsWith("PRR_"))) {

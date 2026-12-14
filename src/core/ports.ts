@@ -63,7 +63,8 @@ export interface ExecutionHandle {
 
 export type ExecutionRecovery =
   | { readonly kind: "found"; readonly handle: ExecutionHandle }
-  | { readonly kind: "not_admitted" }
+  /** The provider proved that no execution exists for the exact request. */
+  | { readonly kind: "not_admitted"; readonly message?: string }
   | { readonly kind: "unknown"; readonly message: string; readonly handle?: ExecutionHandle }
 
 export interface ExecutionInspectionInput {
@@ -74,6 +75,12 @@ export interface ExecutionInspectionInput {
   readonly runID?: string
   readonly workspaceDirectory?: string
 }
+
+export type OrphanAssessment =
+  | { readonly kind: "inactive"; readonly message: string; readonly evidence: string }
+  | { readonly kind: "attestation_required"; readonly message: string; readonly evidence: string }
+  | { readonly kind: "refused_active"; readonly message: string; readonly evidence?: string }
+  | { readonly kind: "refused_unavailable"; readonly message: string }
 
 export interface Executor {
   readonly mode: ExecutionMode["type"]
@@ -98,6 +105,7 @@ export interface Executor {
     workflowID?: string
     objective?: string
   }): Promise<ExecutionRecovery>
+  assessOrphan?(input: ExecutionInspectionInput & { requestID: string; promptMessageID?: string }): Promise<OrphanAssessment>
 }
 
 export type WorkspacePreparationCode =

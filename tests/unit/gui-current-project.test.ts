@@ -329,14 +329,12 @@ function boardHost(read: () => Promise<TaskfeedSnapshot>) {
 
 function boardController(input: {
   server: () => { connected: boolean; client: OpenCodeClient } | undefined
-  autoResolve?: boolean
   onState: (state: ProjectBoardState) => void
   onSnapshot: (snapshot: TaskfeedSnapshot) => void
 }) {
   return new ProjectBoardController({
     server: input.server,
     anchorDirectory: () => "/repo/.worktrees/issue-33",
-    autoResolve: input.autoResolve ?? false,
     showAll: () => false,
     onState: input.onState,
     onSnapshot: input.onSnapshot,
@@ -398,8 +396,35 @@ describe("current project board freshness", () => {
     controller.dispose()
   })
 
-  it("ignores a deferred response from a prior session when the project switches", async () => {
+  it("keeps the board readable but read-only while the server is disconnected", async () => {
     const projectA = { id: "project-1", canonical: "/repo" }
+    const host = boardHost(async () => snapshot({ ...projectA, jobs: [jobView("job-1", 33)] }))
+    let connected = true
+    const server = () => ({ connected, client: host.client })
+    const states: ProjectBoardState[] = []
+    const controller = boardController({
+      server,
+      onState: (state) => states.push(state),
+      onSnapshot: () => {},
+    })
+    await controller.load(projectA)
+
+    connected = false
+    controller.disconnected()
+    const offline = states.at(-1)!
+    expect(offline.snapshot?.jobs.map((job) => job.jobID)).toEqual(["job-1"])
+    expect(offline.stale).toBe(true)
+    expect(offline.error).toContain("disconnected")
+    expect(projectBoardMutable(offline, { connected: false, client: host.client })).toBe(false)
+
+    connected = true
+    await controller.load(projectA)
+    expect(states.at(-1)?.stale).toBe(false)
+    expect(projectBoardMutable(states.at(-1)!, { connected: true, client: host.client })).toBe(true)
+    controller.dispose()
+  })
+
+  it("ignores a deferred response from a prior session when the project switches", async () => {    const projectA = { id: "project-1", canonical: "/repo" }
     const projectB = { id: "project-2", canonical: "/repo-b" }
     let resolveOld!: (value: TaskfeedSnapshot) => void
     const oldRead = new Promise<TaskfeedSnapshot>((resolve) => { resolveOld = resolve })
@@ -409,7 +434,6 @@ describe("current project board freshness", () => {
     const states: ProjectBoardState[] = []
     const controller = boardController({
       server: () => server,
-      autoResolve: true,
       onState: (state) => states.push(state),
       onSnapshot: () => {},
     })

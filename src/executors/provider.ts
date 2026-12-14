@@ -1,6 +1,6 @@
 import { AdmissionRejected, type ExecutionProvider, type ExecutionStatus } from "../core/scheduler.js"
 import { executionSelection, type Job } from "../core/job.js"
-import { ExecutionAdmissionError, PreAdmissionError, type Executor } from "../core/ports.js"
+import { ExecutionAdmissionError, PreAdmissionError, type Executor, type OrphanAssessment } from "../core/ports.js"
 import { stableHash } from "../util/ids.js"
 import type { NativeExecutor } from "./native/executor.js"
 import type { FlowgraphLocation } from "./flowgraph/location.js"
@@ -43,17 +43,28 @@ export class Provider implements ExecutionProvider {
 
   async observe(job: Job): Promise<ExecutionStatus> {
     let handle = job.handle
-    if (!handle?.sessionID && !handle?.runID) {
+    const recover = async (): Promise<ExecutionStatus | undefined> => {
       const recovered = await this.executor.recover({
         jobID: job.id, requestID: job.request!.id, attempt: job.attempt, workspace: job.workspace!,
         objective: job.conflict ? "conflict" : undefined,
       })
-      if (recovered.kind === "not_admitted") return recovered
+      if (recovered.kind === "not_admitted") return { kind: "not_admitted", message: recovered.message }
       if (recovered.kind === "unknown") return { kind: "unknown", message: recovered.message }
       handle = recovered.handle
+      return undefined
     }
-    const input = this.inspection({ ...job, handle })
-    const observed = await this.executor.inspect(input)
+    if (!handle?.sessionID && !handle?.runID) {
+      const status = await recover()
+      if (status) return status
+    }
+    let observed = await this.executor.inspect(this.inspection({ ...job, handle }))
+    // A persisted run that Flowgraph no longer has is re-established from the
+    // exact request ID instead of being reported as permanently unverifiable.
+    if (observed.state === "blocked" && observed.error?.code === "run_missing") {
+      const status = await recover()
+      if (status) return status
+      observed = await this.executor.inspect(this.inspection({ ...job, handle }))
+    }
     const { state, error } = observed
     if (observed.admitted === false) return { kind: "unknown", handle, message: "The deterministic prompt has not been confirmed" }
     if (observed.rootSessionID) handle = { ...handle, rootSessionID: observed.rootSessionID }
@@ -75,5 +86,24 @@ export class Provider implements ExecutionProvider {
     const input = this.inspection(job)
     if (this.native) await this.native.cancel({ ...input, attempt: undefined })
     else await this.location!.run(job, () => this.executor.cancel(input))
+  }
+
+  async assessOrphan(job: Job): Promise<OrphanAssessment> {
+    if (!job.request?.id || !job.workspace) {
+      return { kind: "refused_unavailable", message: "The recorded execution request or worktree is missing, so provider inspection cannot prove inactivity." }
+    }
+    if (!this.executor.assessOrphan) {
+      return { kind: "refused_unavailable", message: "The configured execution provider cannot inspect orphaned executions." }
+    }
+    const { operation: _operation, ...handle } = job.handle ?? {}
+    const input = {
+      jobID: job.id, workspaceDirectory: job.workspace.directory, attempt: job.attempt,
+      requestID: job.request.id, promptMessageID: handle.promptMessageID, ...handle,
+    }
+    try {
+      return await this.executor.assessOrphan(input)
+    } catch (error) {
+      return { kind: "refused_unavailable", message: `Provider orphan inspection failed: ${error instanceof Error ? error.message : String(error)}` }
+    }
   }
 }

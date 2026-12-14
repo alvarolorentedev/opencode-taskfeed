@@ -1009,7 +1009,6 @@ describe.skipIf(!enabled)("real OpenCode runtime", () => {
         const board = new ProjectBoardController({
           server: () => ({ connected: true, client: remoteClient }),
           anchorDirectory: () => directory,
-          autoResolve: true,
           showAll: () => false,
           onState: (state) => states.push(state),
           onSnapshot: () => {},

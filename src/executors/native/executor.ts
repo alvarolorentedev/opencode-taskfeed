@@ -5,6 +5,7 @@ import {
   type ExecutionInspectionInput,
   type ExecutionRecovery,
   type Executor,
+  type OrphanAssessment,
 } from "../../core/ports.js"
 import type {
   ExecutionObservation,
@@ -274,6 +275,90 @@ export class NativeExecutor implements Executor {
       return { kind: "unknown", message: "The exact admitted request was not found in the matching native session" }
     }
     return { kind: "found", handle: { sessionID: session.id, promptMessageID: admitted.id } }
+  }
+
+  async assessOrphan(input: ExecutionInspectionInput & { requestID: string; promptMessageID?: string }): Promise<OrphanAssessment> {
+    const directory = input.workspaceDirectory
+    if (!directory) return { kind: "refused_unavailable", message: "The recorded worktree is missing, so provider inspection cannot prove inactivity." }
+    let sessions: readonly NativeSession[]
+    try {
+      sessions = await this.bridge.findJobSessions(directory, input.jobID)
+    } catch (error) {
+      return { kind: "refused_unavailable", message: `OpenCode session inventory could not be inspected: ${errorText(error)}` }
+    }
+    const matching = sessions.filter((session) => {
+      const metadata = session.metadata?.taskfeed as { jobID?: string; attempt?: number } | undefined
+      return session.location?.directory === directory && metadata?.jobID === input.jobID && metadata.attempt === input.attempt
+    })
+    let exact: NativeSession | undefined
+    if (input.sessionID) {
+      try {
+        exact = await this.bridge.getSession(input.sessionID)
+      } catch (error) {
+        return { kind: "refused_unavailable", message: `OpenCode could not inspect native session ${input.sessionID}: ${errorText(error)}` }
+      }
+      if (exact && (exact.location?.directory !== directory || !this.ownsSession(exact, { ...input, attempt: input.attempt }))) {
+        return { kind: "refused_unavailable", message: `Native session ${input.sessionID} does not match the recorded job, attempt and worktree identity.` }
+      }
+    }
+    const checked = new Map<string, NativeSession>()
+    for (const session of matching) checked.set(session.id, session)
+    if (exact) checked.set(exact.id, exact)
+    for (const session of checked.values()) {
+      const state = await this.nativeSessionState(session)
+      if (state === "unavailable") {
+        return { kind: "refused_unavailable", message: `OpenCode could not inspect pending work for native session ${session.id}.` }
+      }
+      if (state === "active") {
+        return { kind: "refused_active", message: `Native session ${session.id} may still be active or waiting for permission. Stop it before orphan recovery.`,
+          evidence: `session ${session.id} is active in ${directory}` }
+      }
+    }
+    const evidenceSessions = `checked ${checked.size} matching job/attempt session(s) in ${directory}`
+    if (exact) {
+      let messages: readonly NativeMessage[]
+      try {
+        messages = await this.bridge.messages(exact.id)
+      } catch (error) {
+        return { kind: "refused_unavailable", message: `OpenCode could not inspect native session ${exact.id} messages: ${errorText(error)}` }
+      }
+      const admitted = messages.some((message) => message.id === input.requestID || message.id === input.promptMessageID)
+      if (admitted && ["succeeded", "failed", "interrupted"].includes(exact.outcome ?? "")) {
+        return { kind: "refused_active", message: `Native session ${exact.id} is present with a settled outcome; let Taskfeed reconcile it instead of retiring it.`,
+          evidence: `${evidenceSessions}; session outcome ${exact.outcome}` }
+      }
+      return { kind: "attestation_required",
+        message: `Native session ${exact.id} still exists but is idle; absence of the execution cannot be conclusively proven. Explicit operator attestation is required.`,
+        evidence: `${evidenceSessions}; session ${exact.id} found idle` }
+    }
+    if (matching.length > 0) {
+      return { kind: "attestation_required",
+        message: `OpenCode could not confirm the recorded native session handle, and ${matching.length} matching job/attempt session(s) remain stored. Explicit operator attestation is required.`,
+        evidence: `${evidenceSessions}; matching sessions: ${matching.map((session) => session.id).join(", ").slice(0, 300)}` }
+    }
+    if (input.sessionID) {
+      return { kind: "inactive",
+        message: `OpenCode reported native session ${input.sessionID} as not found and no matching job/attempt session is active. Confirm to retire this attempt.`,
+        evidence: `getSession(${input.sessionID}) not found; ${evidenceSessions}` }
+    }
+    return { kind: "attestation_required",
+      message: "No exact native session handle was recorded; checks found no active matching session, but absence cannot be conclusively settled. Explicit operator attestation is required.",
+      evidence: evidenceSessions }
+  }
+
+  private async nativeSessionState(session: NativeSession): Promise<"active" | "inactive" | "unavailable"> {
+    if (session.time?.idle === undefined) return "active"
+    if (session.time.busy !== undefined && session.time.busy > session.time.idle) return "active"
+    const background = this.bridge.idleBackground?.(session.id)
+    if (background && background.length > 0) return "active"
+    if (typeof this.bridge.permissions === "function") {
+      try {
+        if ((await this.bridge.permissions(session.id)).length > 0) return "active"
+      } catch {
+        return "unavailable"
+      }
+    }
+    return "inactive"
   }
 
   private matchingSessions(

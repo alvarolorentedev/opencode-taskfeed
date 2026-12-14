@@ -10,7 +10,7 @@ import { GitHubRepository } from "../../src/sources/github/repository.js"
 import { TaskfeedConfigSchema } from "../../src/config/schema.js"
 import { change, createJob, type Job } from "../../src/core/job.js"
 import { GitHubPublisher } from "../../src/workspaces/publication.js"
-import { NodeCommandRunner } from "../../src/util/process.js"
+import { ExecaCommandRunner } from "../../src/util/process.js"
 import { MemoryLogger } from "../helpers/memory.js"
 
 const repository = process.env.TASKFEED_TEST_REPOSITORY ?? ""
@@ -54,7 +54,7 @@ describe.skipIf(!enabled)("GitHub playground", () => {
       issue = Number(new URL(issueURL).pathname.split("/").at(-1))
       gh("issue", "comment", String(issue), "--repo", repository, "--body", "/taskfeed start\n\nImplement the disposable Taskfeed publication check.")
 
-      const runner = new NodeCommandRunner()
+      const runner = new ExecaCommandRunner()
       const logger = new MemoryLogger()
       const client = new GitHubClient({ runner, cwd: clone, repository, logger, token })
       const reviewToken = process.env.TASKFEED_GITHUB_REVIEW_TOKEN
