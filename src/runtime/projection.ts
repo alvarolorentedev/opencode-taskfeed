@@ -1,4 +1,5 @@
 import { executionSelection, type Job } from "../core/job.js"
+import { canDeleteJob, canRecoverOrphan } from "../core/controls.js"
 import type { JobView } from "../ui/contracts.js"
 import { redact } from "../util/redact.js"
 
@@ -39,5 +40,6 @@ export function projectJob(job: Job, retryLimit?: number): JobView {
       code: job.pendingDelivery?.origin === "automatic" ? "automatic_delivery" : health.code, message: message!, since: job.updated } : null,
     createdAt: job.created, updatedAt: job.updated, startedAt: job.started ?? null,
     completedAt: phase === "done" ? job.updated : null, lastError: status === "blocked" || status === "failed" ? message ?? null : null,
+    canRecoverOrphan: canRecoverOrphan(job), canDelete: canDeleteJob(job),
   }
 }

@@ -28,6 +28,9 @@ export function projectOverview(snapshot: TaskfeedSnapshot): ProjectOverview {
       ProjectJobSchema.parse({
         project,
         jobID: job.jobID,
+        revision: job.revision,
+        canRecoverOrphan: job.canRecoverOrphan,
+        canDelete: job.canDelete,
         status: job.status,
         priority: job.priority,
         execution: job.execution,

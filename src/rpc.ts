@@ -2,6 +2,7 @@ import { Rpc } from "@opencode/plugin/rpc"
 import { z } from "zod"
 import {
   MaintenanceReportSchema,
+  OrphanAssessmentSchema,
   TaskfeedOperationSchema,
   TaskfeedSnapshotSchema,
 } from "./ui/contracts.js"
@@ -75,10 +76,27 @@ export const TaskfeedRpc = Rpc.define({
       output: TaskfeedSnapshotSchema,
       errors: { unavailable: DeclaredError },
     },
-    deleteJob: {
+    archiveJob: {
       input: z.object({ jobID: z.string().min(1) }).strict(),
-      output: TaskfeedSnapshotSchema,
+      output: TaskfeedOperationSchema,
       errors: { not_found: DeclaredError, unavailable: DeclaredError },
+    },
+    deleteJob: {
+      input: z.object({ jobID: z.string().min(1), expectedRevision: z.number().int().nonnegative(),
+        confirm: z.literal(true) }).strict(),
+      output: TaskfeedOperationSchema,
+      errors: { not_found: DeclaredError, unavailable: DeclaredError, invalid_input: DeclaredError },
+    },
+    assessOrphan: {
+      input: z.object({ jobID: z.string().min(1) }).strict(),
+      output: OrphanAssessmentSchema,
+      errors: { not_found: DeclaredError, unavailable: DeclaredError },
+    },
+    recoverOrphan: {
+      input: z.object({ jobID: z.string().min(1), expectedRevision: z.number().int().nonnegative(),
+        mode: z.enum(["confirm", "attest"]), reason: z.string().min(1).max(1000).optional() }).strict(),
+      output: TaskfeedOperationSchema,
+      errors: { not_found: DeclaredError, unavailable: DeclaredError, invalid_input: DeclaredError },
     },
     maintenance: {
       input: Empty,

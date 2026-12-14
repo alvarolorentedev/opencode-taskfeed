@@ -4,6 +4,8 @@ import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import path from "node:path"
 import { change, createJob, type Artifact, type CommandReceipt, type CompletionReceipt, type Intake, type Job } from "../../src/core/job.js"
+import { ORPHAN_RECOVERY_CODE, retireOrphan } from "../../src/core/controls.js"
+import { Provider } from "../../src/executors/provider.js"
 import { Scheduler, ActionError, type ExecutionStatus, type Observation, type SchedulePolicy } from "../../src/core/scheduler.js"
 import { conflictPrompt } from "../../src/core/review.js"
 import { ProjectDatabase } from "../../src/storage/database.js"
@@ -1316,6 +1318,104 @@ describe("portable scheduling", () => {
     expect(f.merges()).toBe(1)
   })
 
+  it("notifies manual orphan recovery accurately and keeps the published PR and rework for Retry", async () => {
+    const f = fixture()
+    f.policy.attempts = 1
+    await f.tick()
+    f.status({ kind: "success" })
+    await f.tick()
+    const published = f.job()
+    const firstWindow = published.reviewWindow?.id
+    f.feedback("rework-orphan-notice")
+    await f.tick()
+    await f.tick()
+    const rework = f.job()
+    const ambiguous = change(rework, f.now() + 1, { health: { kind: "unknown", code: "unknown", message: "run missing" } })
+    expect(f.db.save(rework, ambiguous)).toBe(true)
+    const retired = retireOrphan(ambiguous, { now: f.now() + 2, mode: "attested", evidence: "0-run inventory", reason: "operator verified host" })
+    expect(f.db.save(ambiguous, retired)).toBe(true)
+
+    await f.tick()
+    const recovered = f.job()
+    expect(recovered).toMatchObject({ phase: "review", artifact: { sha }, feedback: { id: "rework-orphan-notice" },
+      health: { kind: "blocked", code: ORPHAN_RECOVERY_CODE } })
+    expect(recovered.reviewWindow?.id).not.toBe(firstWindow)
+    const notice = f.notices().at(-1)
+    expect(notice?.outcome).toContain("retired by explicit operator orphan recovery")
+    expect(notice?.outcome).not.toContain("Taskfeed published")
+    expect(notice?.outcome).toContain("Retry")
+    expect(f.merges()).toBe(0)
+
+    expect(f.scheduler().control(recovered, "retry")).toBe(true)
+    const retry = f.job()
+    expect(retry).toMatchObject({ phase: "queued", artifact: { sha }, feedback: { id: "rework-orphan-notice" } })
+    expect(retry.previous).toBeUndefined()
+    expect(retry.request).toBeUndefined()
+    expect(retry.handle).toBeUndefined()
+    await f.tick()
+    expect(f.job()).toMatchObject({ phase: "executing", attempt: 3, artifact: { sha },
+      feedback: { id: "rework-orphan-notice" }, request: { id: "start-3" } })
+  })
+
+  it("continues the prior native session after failed rework retry and starts fresh after orphan recovery", async () => {
+    const f = fixture()
+    f.policy.attempts = 2
+    await f.tick()
+    f.status({ kind: "success" })
+    await f.tick()
+    const review = f.job()
+    expect(review).toMatchObject({ phase: "review", artifact: { sha } })
+    const failed = change(review, f.now(), {
+      feedback: { id: "rework-failed", actor: "reviewer", at: f.now(), sha, text: "Fix" },
+      previous: { sessionID: "ses-prior" }, retryEligibleAt: f.now(),
+      health: { kind: "blocked", code: "execution_failed", message: "Rework failed" },
+    })
+    expect(f.db.save(review, failed)).toBe(true)
+    expect(f.scheduler().control(failed, "retry")).toBe(true)
+    const continued = f.job()
+    expect(continued).toMatchObject({ phase: "queued", previous: { sessionID: "ses-prior" },
+      feedback: { id: "rework-failed" } })
+    const calls: string[] = []
+    const native = {
+      async continue(input: { sessionID?: string; requestID: string }) {
+        calls.push(`continue:${input.sessionID}`)
+        return { sessionID: input.sessionID, promptMessageID: input.requestID }
+      },
+      async start() { calls.push("start"); return { sessionID: "ses-fresh" } },
+    }
+    await new Provider({} as never, native as never).admit(
+      { ...continued, request: { id: "start-2", prompt: "Fix", dispatched: false } }, async () => {}, () => {})
+    expect(calls).toEqual(["continue:ses-prior"])
+
+    const g = fixture()
+    g.policy.attempts = 1
+    await g.tick()
+    g.status({ kind: "success" })
+    await g.tick()
+    g.feedback("rework-orphan")
+    await g.tick()
+    await g.tick()
+    const rework = g.job()
+    const orphan = change(rework, g.now() + 1, { health: { kind: "unknown", code: "unknown", message: "run missing" } })
+    expect(g.db.save(rework, orphan)).toBe(true)
+    const recovered = retireOrphan(orphan, { now: g.now() + 2, mode: "attested", evidence: "0-run inventory", reason: "host stopped" })
+    expect(g.db.save(orphan, recovered)).toBe(true)
+    const legacy = change(recovered, g.now() + 3, { previous: { sessionID: "ses-retired" } })
+    expect(g.db.save(recovered, legacy)).toBe(true)
+    expect(g.scheduler().control(legacy, "retry")).toBe(true)
+    const fresh = g.job()
+    expect(fresh).toMatchObject({ phase: "queued", artifact: { sha }, feedback: { id: "rework-orphan" } })
+    expect(fresh.previous).toBeUndefined()
+    const freshCalls: string[] = []
+    const freshNative = {
+      async continue() { freshCalls.push("continue"); return { sessionID: "ses-wrong" } },
+      async start() { freshCalls.push("start"); return { sessionID: "ses-fresh" } },
+    }
+    await new Provider({} as never, freshNative as never).admit(
+      { ...fresh, request: { id: "start-3", prompt: "Fix", dispatched: false } }, async () => {}, () => {})
+    expect(freshCalls).toEqual(["start"])
+  })
+
   it("preserves uncertain merge outcome when a later attempt is rate limited", async () => {
     const f = fixture()
     await f.tick()
@@ -1936,6 +2036,40 @@ describe("orphaned admitted execution recovery", () => {
     expect(f.job()).toMatchObject({ phase: "executing", artifact: { sha } })
     expect(f.db.capacity().used).toBe(1)
     expect(f.admitted()).toBe(2)
+  })
+
+  it("retries an operator-retired review attempt with fresh execution while preserving PR and rework", async () => {
+    const f = fixture()
+    f.policy.attempts = 1
+    await f.tick()
+    f.status({ kind: "success" })
+    await f.tick()
+    const published = f.job()
+    expect(published).toMatchObject({ phase: "review", artifact: { sha } })
+    f.feedback("rework-orphan")
+    await f.tick()
+    await f.tick()
+    const rework = f.job()
+    expect(rework).toMatchObject({ phase: "executing", attempt: 2, artifact: { sha }, feedback: { id: "rework-orphan" } })
+    const ambiguous = change(rework, f.now() + 1, { health: { kind: "unknown", code: "unknown", message: "run missing" } })
+    expect(f.db.save(rework, ambiguous)).toBe(true)
+    const retired = retireOrphan(ambiguous, { now: f.now() + 2, mode: "attested", evidence: "0-run inventory", reason: "operator verified host" })
+    expect(f.db.save(ambiguous, retired)).toBe(true)
+    expect(f.db.capacity().used).toBe(0)
+    expect(retired.health?.code).toBe(ORPHAN_RECOVERY_CODE)
+    expect(retired.previous).toBeUndefined()
+
+    expect(f.scheduler().control(f.job(), "retry")).toBe(true)
+    expect(f.job()).toMatchObject({ phase: "queued", artifact: { sha }, feedback: { id: "rework-orphan" } })
+    expect(f.job().request).toBeUndefined()
+    expect(f.job().handle).toBeUndefined()
+    expect(f.job().health).toBeUndefined()
+    f.status({ kind: "active" })
+    await f.tick()
+    const fresh = f.job()
+    expect(fresh).toMatchObject({ phase: "executing", attempt: 3, artifact: { sha }, feedback: { id: "rework-orphan" },
+      request: { id: "start-3" }, handle: { runID: "run-3" }, workspace: published.workspace })
+    expect(f.admitted()).toBe(3)
   })
 
   it("retains capacity and explains a retry refusal while execution is unconfirmed", async () => {

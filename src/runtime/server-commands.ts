@@ -1,4 +1,5 @@
 import type { OpenCodePluginContext } from "../executors/native/bridge.js"
+import { JobId } from "../core/job.js"
 import type { JobView, TaskfeedSnapshot } from "../ui/contracts.js"
 import { blockerDetails, retryBudget } from "../ui/job-text.js"
 import { SERVER_STATUS_COMMAND } from "../commands.js"
@@ -16,6 +17,8 @@ const commands = {
   "taskfeed-retry": "Retry a Taskfeed job by GitHub issue number",
   "taskfeed-cancel": "Cancel a Taskfeed job by GitHub issue number",
   "taskfeed-enqueue": "Enqueue an authorized GitHub issue by number",
+  "taskfeed-recover-orphan": "Inspect and explicitly recover an ambiguous orphaned execution by issue number",
+  "taskfeed-delete": "Permanently delete a settled local Taskfeed job by issue number",
 } as const
 
 type Name = keyof typeof commands
@@ -79,8 +82,96 @@ function projectStatus(snapshot: TaskfeedSnapshot): string {
   ].filter(Boolean).join("\n")
 }
 
-async function execute(service: TaskfeedService, name: Name, text: string): Promise<string> {
+const RECOVER_USAGE = "Usage /taskfeed-recover-orphan <issue-number> | /taskfeed-recover-orphan --confirm <job-id> | /taskfeed-recover-orphan --attest <job-id> <reason>"
+const DELETE_USAGE = "Usage /taskfeed-delete <issue-number> | /taskfeed-delete --confirm <job-id>"
+
+function orphanJob(service: TaskfeedService, snapshot: TaskfeedSnapshot, jobID: string): JobView | undefined {
+  return snapshot.jobs.find((job) => job.jobID === jobID)
+}
+
+async function recoverOrphanCommand(service: TaskfeedService, argument: string): Promise<string> {
+  const confirmMatch = /^--confirm (\S+)$/u.exec(argument)
+  const attestMatch = /^--attest (\S+) ([\s\S]+)$/u.exec(argument)
+  if (argument.startsWith("--")) {
+    const jobID = confirmMatch?.[1] ?? attestMatch?.[1]
+    const parsedID = jobID ? JobId.safeParse(jobID) : undefined
+    if (!parsedID?.success || (!confirmMatch && !attestMatch)) return RECOVER_USAGE
+    const reason = attestMatch?.[2]?.trim()
+    if (attestMatch && !reason) return RECOVER_USAGE
+    await service.requireCommandOwner()
+    const operation = await service.recoverOrphan({
+      jobID: parsedID.data, mode: attestMatch ? "attest" : "confirm",
+      ...(reason ? { reason } : {}),
+    })
+    const after = operation.snapshot.jobs.find((item) => item.jobID === parsedID.data)
+    return [`Taskfeed ${operation.outcome}. ${operation.message ?? "Request recorded"}`.trim(),
+      after ? jobStatus(after) : undefined].filter(Boolean).join("\n")
+  }
+  const issue = /^[1-9]\d*$/u.test(argument) ? Number(argument) : undefined
+  if (!issue || !Number.isSafeInteger(issue)) return RECOVER_USAGE
+  const snapshot = await service.snapshotStrict()
+  if (!snapshot.config.repository) return snapshot.config.error ?? "Taskfeed has no configured repository"
+  const jobs = snapshot.jobs.filter((job) => job.task.repository === snapshot.config.repository && job.task.issueNumber === issue)
+  if (jobs.length > 1) return `Taskfeed refused. Issue #${issue} matches multiple jobs.`
+  const job = jobs[0]
+  if (!job) return `Taskfeed has no job for #${issue} in ${snapshot.config.repository}`
+  if (!job.canRecoverOrphan) {
+    return `Taskfeed refused. Only executing jobs with an ambiguous or unresolved execution reservation can use orphan recovery. ${jobStatus(job)}`
+  }
+  const assessment = await service.assessOrphan({ jobID: job.jobID })
+  const next = assessment.outcome === "inactive"
+    ? `No change applied. To retire this attempt, run /taskfeed-recover-orphan --confirm ${job.jobID}`
+    : assessment.outcome === "attestation_required"
+      ? `No change applied. Explicit attestation requires a non-empty reason. Run /taskfeed-recover-orphan --attest ${job.jobID} <reason>`
+      : "No change applied."
+  return [
+    `Taskfeed orphan recovery preflight for ${snapshot.config.repository}#${issue} job ${job.jobID} (revision ${job.revision}).`,
+    jobStatus(job),
+    `Assessment: ${assessment.outcome}. ${assessment.message}`,
+    assessment.evidence ? `Evidence: ${assessment.evidence}` : undefined,
+    assessment.warning,
+    next,
+  ].filter(Boolean).join("\n")
+}
+
+async function deleteJobCommand(service: TaskfeedService, argument: string): Promise<string> {
+  const confirmMatch = /^--confirm (\S+)$/u.exec(argument)
+  if (argument.startsWith("--")) {
+    const parsedID = confirmMatch?.[1] ? JobId.safeParse(confirmMatch[1]) : undefined
+    if (!parsedID?.success) return DELETE_USAGE
+    await service.requireCommandOwner()
+    const snapshot = await service.snapshotStrict()
+    const job = orphanJob(service, snapshot, parsedID.data)
+    const operation = await service.deleteJob({
+      jobID: parsedID.data, confirm: true,
+      ...(job ? { expectedRevision: job.revision } : {}),
+    })
+    return `Taskfeed ${operation.outcome}. ${operation.message ?? "Request recorded"}`
+  }
+  const issue = /^[1-9]\d*$/u.test(argument) ? Number(argument) : undefined
+  if (!issue || !Number.isSafeInteger(issue)) return DELETE_USAGE
+  const snapshot = await service.snapshotStrict()
+  if (!snapshot.config.repository) return snapshot.config.error ?? "Taskfeed has no configured repository"
+  const jobs = snapshot.jobs.filter((job) => job.task.repository === snapshot.config.repository && job.task.issueNumber === issue)
+  if (jobs.length > 1) return `Taskfeed refused. Issue #${issue} matches multiple jobs.`
+  const job = jobs[0]
+  if (!job) return `Taskfeed has no job for #${issue} in ${snapshot.config.repository}`
+  if (!job.canDelete) {
+    return `Taskfeed refused. Only settled jobs with no unresolved execution, publication, delivery or other in-flight operation can be deleted. ${jobStatus(job)}`
+  }
+  return [
+    `Taskfeed permanent delete preflight for ${snapshot.config.repository}#${issue}.`,
+    `Job: ${job.jobID} · revision ${job.revision} · ${jobStatus(job)}`,
+    "Permanent deletion removes only this local Taskfeed job and its disposable operational records. GitHub issues/PRs, branches, commits and worktrees are never changed or removed.",
+    "Archive remains a separate local history control.",
+    `No change applied. To permanently delete this job, run /taskfeed-delete --confirm ${job.jobID}`,
+  ].join("\n")
+}
+
+export async function executeServerCommand(service: TaskfeedService, name: string, text: string): Promise<string> {
   const argument = text.trim()
+  if (name === "taskfeed-recover-orphan") return await recoverOrphanCommand(service, argument)
+  if (name === "taskfeed-delete") return await deleteJobCommand(service, argument)
   const adoption = name === "taskfeed-adopt-candidate" ? /^([1-9]\d*) ([0-9a-f]{40}) ([0-9a-f]{40})$/u.exec(argument) : undefined
   if (name === "taskfeed-adopt-candidate" && !adoption) {
     return "Usage /taskfeed-adopt-candidate <issue-number> <saved-sha> <replacement-sha>"
@@ -147,7 +238,7 @@ export async function registerServerCommands(ctx: OpenCodePluginContext, service
         execute: async ({ prompt, sessionID, delivery }) => {
           let result: string
           try {
-            result = await execute(service, name as Name, prompt.text ?? "")
+            result = await executeServerCommand(service, name, prompt.text ?? "")
           } catch (error) {
             result = `Taskfeed failed. ${error instanceof Error ? error.message : String(error)}`
           }

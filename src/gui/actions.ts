@@ -5,7 +5,7 @@ import type {
   SelectOptions,
   ToastOptions,
 } from "@opencode/plugin/gui"
-import type { TaskfeedOperation, TaskfeedSnapshot } from "../ui/contracts.js"
+import type { OrphanAssessmentView, TaskfeedOperation, TaskfeedSnapshot } from "../ui/contracts.js"
 import type { TaskfeedRpcClient } from "../client/projects.js"
 import type { JobView } from "../ui/contracts.js"
 
@@ -119,14 +119,103 @@ export class TaskfeedDesktopActions {
     )
   }
 
-  async deleteJob(job: JobView): Promise<void> {
+  async archiveJob(job: JobView): Promise<void> {
     if (!(await this.ui.confirm({
       title: "Archive Taskfeed job",
-      description: `Archive the settled Taskfeed job for #${job.task.issueNumber}? The worktree, branch and commits are kept.`,
+      description: `Archive the settled Taskfeed job for #${job.task.issueNumber}? The local record and admission history are preserved. The worktree, branch and commits are kept.`,
       confirm: "Archive job",
+    }))) return
+    await this.apply("Archive job", () => this.rpc().archiveJob({ jobID: job.jobID }, this.location()))
+  }
+
+  async deleteJob(job: JobView): Promise<void> {
+    if (job.canDelete !== true) {
+      this.ui.toast({
+        title: "Delete job refused",
+        description: "Only settled jobs with no unresolved execution, publication, delivery or other in-flight operation can be deleted.",
+        variant: "error",
+      })
+      return
+    }
+    if (!(await this.ui.confirm({
+      title: "Delete Taskfeed job permanently",
+      description: `Permanently delete local Taskfeed job ${job.jobID} for ${job.task.repository}#${job.task.issueNumber} (${job.status})?\n\nThis removes only the local Taskfeed job and disposable operational records. GitHub issues/PRs, branches, commits and worktrees are NOT changed or removed. This cannot be undone.`,
+      confirm: "Delete job permanently",
       danger: true,
     }))) return
-    await this.apply("Archive job", () => this.rpc().deleteJob({ jobID: job.jobID }, this.location()))
+    await this.apply("Delete job", () => this.rpc().deleteJob({
+      jobID: job.jobID, expectedRevision: job.revision, confirm: true,
+    }, this.location()))
+  }
+
+  private async refreshAfterRefusal(): Promise<void> {
+    try {
+      const snapshot = await this.rpc().refresh({}, this.location())
+      if (this.scopeCurrent()) this.onSnapshot(snapshot)
+    } catch {
+      // The refusal message is already shown; a failed refresh must not hide it.
+    }
+  }
+
+  async recoverOrphan(job: JobView): Promise<void> {
+    if (job.canRecoverOrphan !== true) {
+      this.ui.toast({
+        title: "Recover orphan refused",
+        description: "Only executing jobs with an ambiguous or unresolved execution reservation can use orphan recovery.",
+        variant: "error",
+      })
+      return
+    }
+    let assessment: OrphanAssessmentView
+    try {
+      if (!this.scopeCurrent()) return
+      assessment = await this.rpc().assessOrphan({ jobID: job.jobID }, this.location())
+      if (!this.scopeCurrent()) return
+    } catch (error) {
+      if (!this.scopeCurrent()) return
+      this.ui.toast({ title: "Recover orphan refused", description: errorMessage(error), variant: "error" })
+      await this.refreshAfterRefusal()
+      return
+    }
+    if (assessment.outcome === "inactive") {
+      if (!(await this.ui.confirm({
+        title: "Recover orphaned execution",
+        description: `Retire attempt ${job.attempts} for #${job.task.issueNumber}?\n\n${assessment.message}\n\nEvidence: ${assessment.evidence ?? "none"}\n\nThe worktree, branch, commits, candidate, PR and authorized rework are preserved. No new execution starts until Retry is used.`,
+        confirm: "Recover orphan",
+        danger: true,
+      }))) return
+      await this.apply("Recover orphan", () => this.rpc().recoverOrphan({
+        jobID: job.jobID, expectedRevision: assessment.revision, mode: "confirm",
+      }, this.location()))
+      return
+    }
+    if (assessment.outcome === "attestation_required") {
+      const warning = assessment.warning ?? "Retiring this attempt assumes the old execution has stopped and risks duplicate execution if it is still running."
+      const value = await this.ui.prompt({
+        title: "Attest orphaned execution stopped",
+        description: `${assessment.message}\n\nEvidence: ${assessment.evidence ?? "none"}\n\n${warning}\n\nRecord why you attest that the old execution has stopped.`,
+        placeholder: "Attestation reason",
+        submit: "Continue",
+      })
+      const reason = value?.trim()
+      if (!reason) {
+        this.ui.toast({ title: "Recover orphan", description: "Attestation requires a non-empty reason.", variant: "error" })
+        await this.refreshAfterRefusal()
+        return
+      }
+      if (!(await this.ui.confirm({
+        title: "Confirm duplicate-execution warning",
+        description: `${warning}\n\nJob ${job.jobID} (${job.task.repository}#${job.task.issueNumber}), attempt ${job.attempts}.\nReason: ${reason}`,
+        confirm: "Attest and recover",
+        danger: true,
+      }))) return
+      await this.apply("Recover orphan", () => this.rpc().recoverOrphan({
+        jobID: job.jobID, expectedRevision: assessment.revision, mode: "attest", reason,
+      }, this.location()))
+      return
+    }
+    this.ui.toast({ title: "Recover orphan refused", description: assessment.message, variant: "error" })
+    await this.refreshAfterRefusal()
   }
 
   async enqueue(): Promise<void> {

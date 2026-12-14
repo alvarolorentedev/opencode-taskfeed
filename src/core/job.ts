@@ -45,6 +45,12 @@ export const Health = z.object({
   kind: z.enum(["waiting", "blocked", "backoff", "unknown"]), code: z.string(), message: z.string(),
 })
 export type Health = z.infer<typeof Health>
+export const OrphanRecovery = z.object({
+  attempt: Time, requestID: z.string().min(1).max(512), handle: Handle.optional(),
+  mode: z.enum(["confirmed", "attested"]), evidence: z.string().min(1).max(4000),
+  reason: z.string().min(1).max(1000).optional(), at: Time,
+})
+export type OrphanRecovery = z.infer<typeof OrphanRecovery>
 const StoredJob = IntakeSchema.extend({
   id: JobId, project: z.string().min(1), phase: Phase, revision: Time,
   created: Time, updated: Time,
@@ -56,6 +62,7 @@ const StoredJob = IntakeSchema.extend({
   plan: WorkspacePlanSchema.optional(), workspace: WorkspaceSchema.optional(),
   request: z.object({ id: z.string(), prompt: z.string(), dispatched: z.boolean() }).optional(),
   handle: Handle.optional(), previous: Handle.optional(),
+  recoveries: z.array(OrphanRecovery).max(10).optional(),
   feedback: Feedback.optional(), reviews: z.array(z.string()), controls: z.array(z.string()),
   commandReceipts: z.array(CommandReceipt).optional(),
   completionReceipts: z.array(CompletionReceipt).optional(),
