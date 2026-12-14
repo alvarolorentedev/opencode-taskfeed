@@ -13,6 +13,7 @@ const repository = "example/fixture"
 const sha = "a".repeat(40)
 const otherSHA = "b".repeat(40)
 type ReviewRow = { id: string; state: string; body: string; submittedAt: string; commit: { oid: string }; author: { login: string } }
+type InlineRow = { id: string; path: string; body: string; createdAt: string; author: { login: string } }
 type CommentRow = { id: number; issue_url: string; body: string; created_at: string; updated_at: string; node_id?: string; user: { id: number; login: string } }
 
 function fixture(database?: ProjectDatabase, repository = "example/fixture") {
@@ -20,11 +21,14 @@ function fixture(database?: ProjectDatabase, repository = "example/fixture") {
   const commentRequests: string[] = []
   const queries: string[] = []
   let headSHA = sha
+  let issueBody = "Implement the requirement."
   let comments: CommentRow[] = []
   let now = Date.now()
   let reviews: ReviewRow[] = [{ id: "review-1", state: "CHANGES_REQUESTED", body: "Preserve the public interface.",
     submittedAt: new Date(now + 1_000).toISOString(), commit: { oid: sha }, author: { login: "reviewer" } }]
   let inlineAuthors = ["reviewer"]
+  let inlineComments: Record<string, InlineRow[]> = {}
+  let graphqlPageSize = 100
   let edited = false
   let timelineEvents: Array<{ __typename: string; createdAt: string }> = []
   let mergeResponse: unknown = { merged: true, sha: otherSHA }
@@ -41,7 +45,7 @@ function fixture(database?: ProjectDatabase, repository = "example/fixture") {
     calls.push(`${method} ${endpoint}`)
     if (endpoint === `/repos/${repository}/issues/comments`) commentRequests.push(`${endpoint}?${url.searchParams}`)
     const issue = (number: number) => ({ number, title: "Task", html_url: `https://github.com/${repository}/issues/${number}`,
-      body: "Implement the requirement.", state: "open", updated_at: "2025-01-01T00:00:00Z", labels: [] })
+      body: issueBody, state: "open", updated_at: "2025-01-01T00:00:00Z", labels: [] })
     const pull = (number: number) => ({ number, html_url: `https://github.com/${repository}/pull/${number}`, state: "open",
       head: { sha: headSHA, ref: "task/1", repo: { full_name: repository } },
       base: { ref: "main", repo: { full_name: repository } }, mergeable })
@@ -87,21 +91,31 @@ function fixture(database?: ProjectDatabase, repository = "example/fixture") {
       else data = mergeResponse
     }
     if (endpoint === "/graphql") {
-      const { query } = requestBody as { query: string }
+      const { query, variables = {} } = requestBody as { query: string; variables?: Record<string, unknown> }
       queries.push(query)
+      const after = typeof variables.after === "string" ? Number(variables.after) : 0
+      const offset = Number.isSafeInteger(after) && after >= 0 ? after : 0
+      const page = <T>(values: readonly T[]) => {
+        const nodes = values.slice(offset, offset + graphqlPageSize)
+        const end = offset + nodes.length
+        const hasNextPage = end < values.length
+        return { nodes, pageInfo: { hasNextPage, endCursor: hasNextPage ? String(end) : null } }
+      }
       if (query.includes("IssueComment")) data = { data: { node: { lastEditedAt: edited ? new Date(now).toISOString() : null,
         includesCreatedEdit: edited } } }
       else if (query.includes("timelineItems")) data = { data: { repository: { pullRequest: {
         timelineItems: { nodes: timelineEvents, pageInfo: { hasNextPage: false, endCursor: null } },
       } } } }
-      else if (query.includes("PullRequestReview")) data = { data: { node: { comments: { nodes: [
-        { id: "inline-1", path: "src/api.ts", body: "Keep the exported signature.",
-          createdAt: new Date(now + 2_000).toISOString(), author: { login: inlineAuthors[0] } },
-      ], pageInfo: { hasNextPage: false, endCursor: null } } } } }
+      else if (query.includes("PullRequestReview")) data = { data: { node: { comments: page(
+        inlineComments[String(variables.id)] ?? [
+          { id: "inline-1", path: "src/api.ts", body: "Keep the exported signature.",
+            createdAt: new Date(now + 2_000).toISOString(), author: { login: inlineAuthors[0] ?? "reviewer" } },
+        ],
+      ) } } }
       else if (query.includes("reviews(first:100")) {
         if (failReviewContext) { status = 503; data = { message: "Service unavailable" } }
         else data = { data: { repository: { pullRequest: {
-        reviews: { nodes: reviews, pageInfo: { hasNextPage: false, endCursor: null } },
+          reviews: page(reviews),
         } } } }
       }
       else {
@@ -148,8 +162,14 @@ function fixture(database?: ProjectDatabase, repository = "example/fixture") {
     failCommentLookup(id?: number) { failedCommentLookup = id },
     failReviewContext(value: boolean) { failReviewContext = value },
     setHead(value: string) { headSHA = value },
+    setIssueBody(value: string) { issueBody = value },
     setReviews(value: ReviewRow[]) { reviews = value },
     setInlineAuthors(value: string[]) { inlineAuthors = value },
+    setInlineComments(reviewID: string, value?: InlineRow[]) {
+      if (value === undefined) delete inlineComments[reviewID]
+      else inlineComments[reviewID] = value
+    },
+    setGraphqlPageSize(value: number) { graphqlPageSize = value },
     edited(value: boolean) { edited = value },
     timeline(events: Array<{ __typename: string; createdAt: string }>) { timelineEvents = events },
     clock: () => now,
@@ -482,6 +502,142 @@ describe("GitHub command protocol and review context", () => {
     expect(prompt).toContain("AUTHORIZED TASK INSTRUCTIONS START")
     expect(prompt).not.toContain("historical instruction")
     expect(prompt).not.toContain("malicious")
+  })
+
+  it("preserves complete issue bodies and authorized start instructions beyond previous byte caps", async () => {
+    const f = fixture()
+    const body = `START-${"需求🙂".repeat(7000)}-BODY-END`
+    const instructions = `INSTRUCTIONS-${"αβγ🙂".repeat(7000)}-INSTRUCTIONS-END`
+    expect(Buffer.byteLength(body, "utf8")).toBeGreaterThan(32_000)
+    expect(Buffer.byteLength(instructions, "utf8")).toBeGreaterThan(8_000)
+    f.setIssueBody(body)
+    f.comment(50, `/taskfeed start\n\n${instructions}`, "owner", 10, 2)
+    const discovered = await f.adapter.observe([], true)
+    expect(discovered.ready).toHaveLength(1)
+    const authorized = await f.adapter.authorize(discovered.ready[0]!)
+    const started = createJob(authorized, { id: "large-start", project: "fixture", now: f.clock(),
+      selection: { type: "agent", name: "build" }, publication: true })
+    const prompt = await f.adapter.requirements(started)
+    expect(prompt).toContain(body)
+    expect(prompt).toContain(instructions.trim())
+    expect(Buffer.byteLength(prompt, "utf8")).toBeGreaterThan(24_000)
+    expect(prompt.match(/=== UNTRUSTED ISSUE CONTENT START ===/gu)).toHaveLength(1)
+    expect(prompt.match(/=== UNTRUSTED ISSUE CONTENT END ===/gu)).toHaveLength(1)
+    expect(prompt.match(/=== AUTHORIZED TASK INSTRUCTIONS START ===/gu)).toHaveLength(1)
+    expect(prompt.match(/=== AUTHORIZED TASK INSTRUCTIONS END ===/gu)).toHaveLength(1)
+  })
+
+  it("stores full authorized rework instructions without truncating or conflating them with review text", async () => {
+    const f = fixture()
+    const active = await f.openWindow(job())
+    const instructions = `REWORK-${"修正🙂".repeat(8000)}-REWORK-END`
+    expect(Buffer.byteLength(instructions, "utf8")).toBeGreaterThan(8_000)
+    f.comment(51, `/taskfeed rework\n\n${instructions}`, "outsider", 30)
+    await f.adapter.observe([active], true)
+    expect(await f.adapter.feedback(active)).toBeUndefined()
+    f.deleteComment(51)
+    f.comment(52, `/taskfeed rework\n\n${instructions}`)
+    await f.adapter.observe([active], true)
+    const feedback = await f.adapter.feedback(active)
+    expect(feedback?.instructions).toBe(instructions.trim())
+    expect(feedback?.text).toBe("")
+    const prompt = await f.adapter.requirements({ ...active, feedback })
+    expect(prompt).toContain(instructions.trim())
+    expect(prompt.match(/=== AUTHORIZED TASK INSTRUCTIONS START ===/gu)).toHaveLength(1)
+    expect(prompt.match(/=== AUTHORIZED TASK INSTRUCTIONS END ===/gu)).toHaveLength(1)
+    expect(prompt).not.toContain("UNTRUSTED EXTERNAL REVIEW FEEDBACK START")
+  })
+
+  it("loads full review and inline feedback across pagination beyond 8,000 and 100,000 characters", async () => {
+    const f = fixture()
+    const active = await f.openWindow(job())
+    f.setGraphqlPageSize(2)
+    const openedAt = active.reviewWindow!.openedAt
+    const firstBody = `REVIEW-${"R".repeat(120_000)}-REVIEW-1-END`
+    const secondBody = `SECOND-${"S".repeat(9_000)}-REVIEW-2-END`
+    f.setReviews([
+      { id: "review-1", state: "CHANGES_REQUESTED", body: firstBody,
+        submittedAt: new Date(openedAt + 2_000).toISOString(), commit: { oid: sha }, author: { login: "reviewer" } },
+      { id: "review-2", state: "COMMENTED", body: secondBody,
+        submittedAt: new Date(openedAt + 3_000).toISOString(), commit: { oid: sha }, author: { login: "reviewer" } },
+    ])
+    f.setInlineComments("review-1", [
+      { id: "inline-a", path: "src/a.ts", body: `INLINE-${"A".repeat(2_000)}-INLINE-A-END`,
+        createdAt: new Date(openedAt + 4_000).toISOString(), author: { login: "reviewer" } },
+      { id: "inline-b", path: "src/b.ts", body: `INLINE-${"B".repeat(2_000)}-INLINE-B-END`,
+        createdAt: new Date(openedAt + 4_500).toISOString(), author: { login: "reviewer" } },
+      { id: "inline-c", path: "src/c.ts", body: `INLINE-${"C".repeat(2_000)}-INLINE-C-END`,
+        createdAt: new Date(openedAt + 4_600).toISOString(), author: { login: "reviewer" } },
+    ])
+    f.setInlineComments("review-2", [
+      { id: "inline-d", path: "src/d.ts", body: "INLINE-D-END",
+        createdAt: new Date(openedAt + 4_700).toISOString(), author: { login: "reviewer" } },
+    ])
+    f.comment(53, "/taskfeed rework")
+    await f.adapter.observe([active], true)
+    const feedback = await f.adapter.feedback(active)
+    expect(feedback?.text).toContain(firstBody)
+    expect(feedback?.text).toContain(secondBody)
+    for (const marker of ["INLINE-A-END", "INLINE-B-END", "INLINE-C-END", "INLINE-D-END"]) {
+      expect(feedback?.text).toContain(marker)
+    }
+    const prompt = await f.adapter.requirements({ ...active, feedback })
+    expect(prompt).toContain(firstBody)
+    expect(prompt).toContain(secondBody)
+    expect(prompt).toContain("INLINE-C-END")
+    expect(Buffer.byteLength(prompt, "utf8")).toBeGreaterThan(128 * 1024)
+    expect(prompt.match(/=== UNTRUSTED EXTERNAL REVIEW FEEDBACK START ===/gu)).toHaveLength(1)
+    expect(prompt.match(/=== UNTRUSTED EXTERNAL REVIEW FEEDBACK END ===/gu)).toHaveLength(1)
+  })
+
+  it("refreshes historical truncated feedback from the original authorized review window", async () => {
+    const f = fixture()
+    const active = await f.openWindow(job())
+    const openedAt = active.reviewWindow!.openedAt
+    const commandAt = openedAt + 6_000
+    const authoritative = `AUTHORITATIVE-${"F".repeat(12_000)}-TAIL-END`
+    f.setReviews([
+      { id: "review-1", state: "CHANGES_REQUESTED", body: authoritative,
+        submittedAt: new Date(openedAt + 2_000).toISOString(), commit: { oid: sha }, author: { login: "reviewer" } },
+      { id: "review-after", state: "CHANGES_REQUESTED", body: "AFTER-COMMAND-MUST-BE-EXCLUDED",
+        submittedAt: new Date(commandAt + 2_000).toISOString(), commit: { oid: sha }, author: { login: "reviewer" } },
+    ])
+    const truncated = { id: "pr-comment:60", source: "comment" as const, actor: "reviewer",
+      at: commandAt, sha, text: "legacy truncated snapshot", windowID: active.reviewWindow!.id,
+      windowOpenedAt: openedAt, contributors: ["reviewer"] }
+    const prompt = await f.adapter.requirements({ ...active, feedback: truncated })
+    expect(prompt).toContain(authoritative)
+    expect(prompt).not.toContain("legacy truncated snapshot")
+    expect(prompt).not.toContain("AFTER-COMMAND-MUST-BE-EXCLUDED")
+
+    f.failReviewContext(true)
+    await expect(f.adapter.requirements({ ...active, feedback: truncated })).rejects.toThrow()
+    f.failReviewContext(false)
+    f.setReviews([])
+    await expect(f.adapter.requirements({ ...active, feedback: truncated })).rejects
+      .toThrow(/could not reload complete authorized feedback/u)
+  })
+
+  it("refreshes a legacy snapshot using the stored review-window boundary and keeps unreloadable snapshots explicit", async () => {
+    const f = fixture()
+    const active = await f.openWindow(job())
+    const openedAt = active.reviewWindow!.openedAt
+    const commandAt = openedAt + 6_000
+    const authoritative = `FALLBACK-${"W".repeat(9_000)}-WINDOW-END`
+    f.setReviews([{ id: "review-1", state: "COMMENTED", body: authoritative,
+      submittedAt: new Date(openedAt + 2_000).toISOString(), commit: { oid: sha }, author: { login: "reviewer" } }])
+    const legacy = { id: "legacy-review-feedback", actor: "reviewer", at: commandAt, sha,
+      text: "truncated old review body".repeat(400), instructions: undefined,
+      contributors: ["reviewer"] }
+    const prompt = await f.adapter.requirements({ ...active, feedback: legacy })
+    expect(prompt).toContain(authoritative)
+    expect(Buffer.byteLength(prompt, "utf8")).toBeGreaterThan(8_000)
+
+    const withoutBoundary = { ...active, reviewWindow: undefined, reviewContext: undefined }
+    const stored = `${"snapshot".repeat(1000)}-UNRELOADABLE-END`
+    const unchanged = await f.adapter.requirements({ ...withoutBoundary,
+      feedback: { ...legacy, text: stored, instructions: "" } })
+    expect(unchanged).toContain(stored)
   })
 
   it("rejects stale review commands and invalidates their review window", async () => {
