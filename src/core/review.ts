@@ -107,11 +107,12 @@ export async function reviewJob(job: Job, pull: PullObservation | undefined, opt
     return
   }
 
-  // A confirmed conflict is already authorized for its dedicated execution.
+  // A confirmed conflict is already authorized for its dedicated execution, which
+  // starts a fresh retry budget. Execution identity stays monotonic.
   if (job.conflict && !job.conflict.failed) {
     if (options.due(job)) save(options, job, { phase: "queued", candidate: undefined, request: undefined, handle: undefined,
       reviewWindow: undefined, reviewNotice: undefined, operationGeneration: job.operationGeneration + 1,
-      operationStartedAt: options.clock(), retryEligibleAt: undefined, cancellation: undefined })
+      operationStartedAt: options.clock(), retryEligibleAt: undefined, cancellation: undefined, retry: undefined })
     return
   }
 

@@ -47,7 +47,9 @@ export const Health = z.object({
 export type Health = z.infer<typeof Health>
 const StoredJob = IntakeSchema.extend({
   id: JobId, project: z.string().min(1), phase: Phase, revision: Time,
-  created: Time, updated: Time, attempt: Time, operationGeneration: Time.default(0),
+  created: Time, updated: Time,
+  // Monotonic execution identity and capacity generation, never the retry budget.
+  attempt: Time, operationGeneration: Time.default(0),
   operationStartedAt: Time.optional(), retryEligibleAt: Time.optional(),
   selection: ProviderSelection, publication: z.boolean(),
   reserved: z.boolean(), started: Time.optional(), cancellation: z.boolean().optional(),

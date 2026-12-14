@@ -1044,6 +1044,168 @@ describe("portable scheduling", () => {
     expect(f.job()).toMatchObject({ phase: "executing", feedback: { id: "review-retry" } })
   })
 
+  it("bounds automatic retries within an authorized cycle and resets them for the next one", async () => {
+    const f = fixture()
+    f.policy.attempts = 3
+    await f.tick()
+    f.status({ kind: "success" })
+    await f.tick()
+
+    // One cycle spends two of its three attempts on confirmed failures and succeeds on the third.
+    f.feedback("rework-cycle-a")
+    await f.tick()
+    await f.tick()
+    f.status({ kind: "failure", message: "first failure", retryable: true })
+    await f.tick()
+    expect(f.job()).toMatchObject({ phase: "queued", retry: { failures: 1 }, feedback: { id: "rework-cycle-a" } })
+    await f.tick()
+    f.status({ kind: "failure", message: "second failure", retryable: true })
+    await f.tick()
+    expect(f.job()).toMatchObject({ phase: "queued", retry: { failures: 2 }, feedback: { id: "rework-cycle-a" } })
+    await f.tick()
+    f.status({ kind: "success" })
+    await f.tick()
+    expect(f.job()).toMatchObject({ phase: "review" })
+    expect(f.job().retry).toBeUndefined()
+
+    // A later authorized cycle starts from the full budget, not what the earlier cycle spent.
+    f.feedback("rework-cycle-b")
+    await f.tick()
+    await f.tick()
+    expect(f.job()).toMatchObject({ phase: "executing", feedback: { id: "rework-cycle-b" } })
+    f.status({ kind: "failure", message: "cycle b failure one", retryable: true })
+    await f.tick()
+    expect(f.job()).toMatchObject({ phase: "queued", retry: { failures: 1 }, feedback: { id: "rework-cycle-b" } })
+    await f.tick()
+    f.status({ kind: "failure", message: "cycle b failure two", retryable: true })
+    await f.tick()
+    expect(f.job()).toMatchObject({ phase: "queued", retry: { failures: 2 }, feedback: { id: "rework-cycle-b" } })
+    await f.tick()
+    f.status({ kind: "failure", message: "cycle b failure three", retryable: true })
+    await f.tick()
+    expect(f.job()).toMatchObject({ phase: "review", health: { kind: "blocked", code: "execution_failed" } })
+    expect(f.job().retry).toBeUndefined()
+
+    // A genuinely new authorized rework gets another fresh budget.
+    f.feedback("rework-cycle-c")
+    await f.tick()
+    expect(f.job()).toMatchObject({ phase: "queued", feedback: { id: "rework-cycle-c" } })
+    expect(f.job().retry).toBeUndefined()
+    await f.tick()
+    expect(f.job()).toMatchObject({ phase: "executing", feedback: { id: "rework-cycle-c" } })
+  })
+
+  it("keeps duplicate commands, plain comments and adopted executions out of the execution sequence", async () => {
+    const f = fixture()
+    await f.tick()
+    f.status({ kind: "success" })
+    await f.tick()
+    f.feedback("rework-once")
+    await f.tick()
+    expect(f.job()).toMatchObject({ phase: "queued", feedback: { id: "rework-once" } })
+    f.feedback("rework-once")
+    await f.tick()
+    expect(f.job()).toMatchObject({ phase: "executing", attempt: 2 })
+    const request = f.job().request!.id
+    f.status({ kind: "active" })
+    f.feedback("rework-once")
+    await f.tick()
+    f.restart()
+    await f.tick()
+    expect(f.job()).toMatchObject({ phase: "executing", attempt: 2, request: { id: request } })
+    expect(f.admitted()).toBe(2)
+    expect(f.job().retry).toBeUndefined()
+
+    f.status({ kind: "success" })
+    await f.tick()
+    expect(f.job().phase).toBe("review")
+    const reviewed = f.job().attempt
+    f.restart()
+    await f.tick()
+    await f.tick()
+    expect(f.job()).toMatchObject({ phase: "review", attempt: reviewed })
+    expect(f.admitted()).toBe(2)
+  })
+
+  it("gives workflow execution identities unique request fencing across cycles", async () => {
+    const f = fixture()
+    f.policy.attempts = 3
+    f.policy.selection = { type: "workflow", name: "development" }
+    await f.tick()
+    f.status({ kind: "success" })
+    await f.tick()
+    const requestIDs = new Set<string>()
+    for (let cycle = 1; cycle <= 3; cycle++) {
+      f.feedback(`workflow-rework-${cycle}`)
+      await f.tick()
+      await f.tick()
+      expect(f.job()).toMatchObject({ phase: "executing", feedback: { id: `workflow-rework-${cycle}` } })
+      requestIDs.add(f.job().request!.id)
+      f.status({ kind: "success" })
+      await f.tick()
+      expect(f.job()).toMatchObject({ phase: "review" })
+    }
+    expect(f.admitted()).toBe(4)
+    expect(f.admittedSelections()).toEqual(Array.from({ length: 4 }, () => ({ type: "workflow", name: "development" })))
+    expect(requestIDs.size).toBe(3)
+  })
+
+  it("gives a manually retried conflict execution its own fresh cycle budget", async () => {
+    const f = fixture()
+    f.policy.attempts = 2
+    await f.tick()
+    f.status({ kind: "success" })
+    await f.tick()
+    f.complete()
+    f.mergeResult({ kind: "conflict", message: "Target branch conflicts" })
+    await f.tick()
+    await f.tick()
+    await f.tick()
+    expect(f.job()).toMatchObject({ phase: "executing", conflict: { agent: "build" } })
+    f.status({ kind: "failure", message: "Conflict resolution failed", retryable: true })
+    await f.tick()
+    expect(f.job()).toMatchObject({ phase: "queued", retry: { failures: 1 } })
+    await f.tick()
+    f.status({ kind: "failure", message: "Conflict resolution failed again", retryable: true })
+    await f.tick()
+    expect(f.job()).toMatchObject({ phase: "review", health: { code: "conflict_failed" } })
+    expect(f.job().automaticConflicts).toBe(0)
+    expect(f.scheduler().control(f.job(), "retry")).toBe(true)
+    const retried = f.job().attempt
+    await f.tick()
+    await f.tick()
+    expect(f.job()).toMatchObject({ phase: "executing", conflict: { agent: "build" } })
+    expect(f.job().retry).toBeUndefined()
+    expect(f.job().attempt).toBe(retried + 1)
+    f.status({ kind: "failure", message: "Fresh conflict attempt failed", retryable: true })
+    await f.tick()
+    expect(f.job()).toMatchObject({ phase: "queued", retry: { failures: 1 }, conflict: { agent: "build" } })
+  })
+
+  it("clears a carried retry budget when a confirmed conflict starts its dedicated execution", async () => {
+    const f = fixture()
+    f.policy.attempts = 2
+    await f.tick()
+    f.status({ kind: "success" })
+    await f.tick()
+    const published = f.job()
+    const receipt = { id: "pr-comment:conflict", sha, actor: "reviewer", at: f.now() }
+    const conflicted = change(published, f.now(), {
+      completionReceipts: [...(published.completionReceipts ?? []), receipt],
+      conflict: { deliveryID: receipt.id, agent: "build", automatic: false, counted: false },
+      retry: { failures: 2, due: f.now() },
+    })
+    expect(f.db.save(published, conflicted)).toBe(true)
+    await f.tick()
+    expect(f.job()).toMatchObject({ phase: "queued", conflict: { agent: "build" } })
+    expect(f.job().retry).toBeUndefined()
+    await f.tick()
+    expect(f.job()).toMatchObject({ phase: "executing", conflict: { agent: "build" } })
+    f.status({ kind: "failure", message: "Conflict resolution failed", retryable: true })
+    await f.tick()
+    expect(f.job()).toMatchObject({ phase: "queued", retry: { failures: 1 } })
+  })
+
   it("opens a new actionable review window after unchanged rework", async () => {
     const f = fixture()
     await f.tick()
@@ -1533,26 +1695,33 @@ describe("portable scheduling", () => {
 
   it("has no artificial limit on distinct explicit review requests", async () => {
     const f = fixture()
+    f.policy.attempts = 3
+    f.policy.selection = { type: "agent", name: "build" }
     await f.tick()
     f.status({ kind: "success" })
     await f.tick()
     await f.tick()
     await f.tick()
-    for (let index = 1; index <= 5; index++) {
+    const requestIDs = new Set<string>()
+    for (let index = 1; index <= 10; index++) {
       const currentSHA = index === 1 ? sha : nextSha
       f.feedback(`review-${index}`)
       await f.tick()
       expect(f.job()).toMatchObject({ phase: "queued", feedback: { id: `review-${index}` } })
+      expect(f.job().retry).toBeUndefined()
       await f.tick()
       expect(f.job()).toMatchObject({ phase: "executing", feedback: { id: `review-${index}` } })
+      requestIDs.add(f.job().request!.id)
       f.status({ kind: "success" })
       f.candidate({ sha: currentSHA, unchanged: false, dirty: false })
       await f.tick()
       expect(f.job()).toMatchObject({ phase: "review", artifact: { sha: currentSHA } })
       await f.tick()
     }
-    expect(f.authorizedCount()).toBe(5)
-    expect(f.admitted()).toBe(6)
+    expect(f.authorizedCount()).toBe(10)
+    expect(f.admitted()).toBe(11)
+    expect(f.job().attempt).toBe(11)
+    expect(requestIDs.size).toBe(10)
   })
 
   it("deduplicates a review that is no longer authorized at the execution boundary", async () => {

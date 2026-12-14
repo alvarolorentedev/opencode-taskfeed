@@ -323,7 +323,7 @@ export function TaskfeedDashboardPage() {
           <box flexDirection="column">
             <text fg={context.theme.text.base}>#{item().task.issueNumber} {terminalText(item().task.title)}</text>
             <text fg={context.theme.text.muted}>
-              {terminalText(item().project.canonical)} · {item().status} · priority {item().priority} · attempt {item().attempts} ·{" "}
+              {terminalText(item().project.canonical)} · {item().status} · priority {item().priority} · execution {item().attempts} ·{" "}
               {item().execution.type} {terminalText(item().execution.name)} · session {terminalText(item().sessionID ?? "none")}
             </text>
 

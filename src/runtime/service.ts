@@ -159,7 +159,7 @@ export class TaskfeedService {
   async snapshot(): Promise<TaskfeedSnapshot> {
     const config = this.config ?? await loadConfig({ canonicalDirectory: this.canonical, runner: this.runner })
     const settings = this.db.settings()
-    const { concurrency, pollMs } = this.policy(config)
+    const { concurrency, pollMs, attempts } = this.policy(config)
     const capacity = this.db.capacity()
     const scheduler = this.scheduler
     const snapshot: TaskfeedSnapshot = {
@@ -177,7 +177,7 @@ export class TaskfeedService {
         capacityAvailable: true, pollIntervalSeconds: pollMs / 1000,
         lastPollAt: scheduler?.lastPoll ?? null, lastSuccessfulPollAt: scheduler?.lastSuccess ?? null, lastError: scheduler?.error ?? null,
         remote: await this.backend?.status() },
-      jobs: this.db.jobs().filter((job) => !job.archived).map(projectJob),
+      jobs: this.db.jobs().filter((job) => !job.archived).map((job) => projectJob(job, attempts)),
     }
     return TaskfeedSnapshotSchema.parse(JSON.parse(JSON.stringify(snapshot)))
   }

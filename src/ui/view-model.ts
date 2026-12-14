@@ -93,7 +93,7 @@ export function aggregateJobSummary(job: ProjectJob): string {
   }
   if (job.status === "blocked") return job.blocker ?? "Blocked"
   if (job.status === "failed") return job.lastError ?? "Failed"
-  if (job.status === "starting" || job.status === "running") return `Attempt ${job.attempts}`
+  if (job.status === "starting" || job.status === "running") return `Execution ${job.attempts}`
   if (job.queueReason) return job.queueReason
   if (job.status === "discovered" || job.status === "queued") return "Waiting for slot"
   return job.status

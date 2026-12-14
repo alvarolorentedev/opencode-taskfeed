@@ -577,7 +577,7 @@ function AggregateJobDetails(props: {
     <div class="tf-detail">
       <div class="tf-title">#{job().task.issueNumber} {job().task.title}</div>
       <div class="tf-muted">{props.item.projectName} · {job().task.repository} · {job().project.canonical}</div>
-      <div class="tf-muted">{job().status} · priority {job().priority} · attempt {job().attempts} · execution {job().execution.type} {job().execution.name}</div>
+      <div class="tf-muted">{job().status} · priority {job().priority} · execution {job().attempts} · {job().execution.type} {job().execution.name}</div>
       <Show when={job().queueReason}><div class="tf-muted">{job().queueReason}</div></Show>
       <Show when={job().workspaceDirectory}><div class="tf-muted">Worktree: {job().workspaceDirectory}</div></Show>
       <Show when={job().blocker}><div class="tf-warning">{job().blocker}</div></Show>
@@ -611,7 +611,7 @@ function JobDetails(props: {
   return (
     <div class="tf-detail">
       <div class="tf-title">#{job().task.issueNumber} {job().task.title}</div>
-      <div class="tf-muted">{job().status} · revision {job().revision} · attempt {job().attempts} · priority {job().priority}</div>
+      <div class="tf-muted">{job().status} · revision {job().revision} · execution {job().attempts} · priority {job().priority}</div>
       <Show when={job().branch}><div class="tf-muted">Branch: {job().branch}</div></Show>
       <Show when={job().commitSHA}><div class="tf-muted">Commit: {job().commitSHA}</div></Show>
       <Show when={job().workspaceDirectory}><div class="tf-muted">Worktree: {job().workspaceDirectory}</div></Show>

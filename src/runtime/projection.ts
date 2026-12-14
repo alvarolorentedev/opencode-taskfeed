@@ -2,7 +2,7 @@ import { executionSelection, type Job } from "../core/job.js"
 import type { JobView } from "../ui/contracts.js"
 import { redact } from "../util/redact.js"
 
-export function projectJob(job: Job): JobView {
+export function projectJob(job: Job, retryLimit?: number): JobView {
   const phase = job.phase
   const health = job.health
   const status: JobView["status"] =
@@ -19,6 +19,7 @@ export function projectJob(job: Job): JobView {
   const message = health ? redact(health.message).slice(0, 1000) : undefined
   return {
     jobID: job.id, status, phase, outcome: job.outcome, summary: job.summary ? redact(job.summary).slice(0, 1000) : undefined, attempts: job.attempt, revision: job.revision, execution,
+    remainingAttempts: retryLimit !== undefined && job.retry ? Math.max(0, retryLimit - job.retry.failures) : undefined,
     priority: (["high", "normal", "low"] as const)[job.priority]!,
     task: {
       source: "github", repository: job.issue.repository, issueNumber: job.issue.number, title: job.issue.title, issueURL: job.issue.url,

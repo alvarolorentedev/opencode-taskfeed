@@ -32,6 +32,7 @@ export function projectOverview(snapshot: TaskfeedSnapshot): ProjectOverview {
         priority: job.priority,
         execution: job.execution,
         attempts: job.attempts,
+        remainingAttempts: job.remainingAttempts,
         sessionID: job.sessionID,
         runID: job.runID,
         workspaceDirectory: job.workspaceDirectory,

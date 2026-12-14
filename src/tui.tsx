@@ -38,7 +38,7 @@ function stateColor(theme: ReturnType<typeof usePlugin>["theme"], job: JobView) 
 
 function jobRemovalDetails(job: JobView): string {
   return [
-    `State: ${job.status} · attempt ${job.attempts}`,
+    `State: ${job.status} · execution ${job.attempts}`,
     `GitHub issue: ${job.task.repository}#${job.task.issueNumber}`,
     `Session/run: ${job.sessionID ?? job.runID ?? "none"}`,
     `Worktree: ${job.workspaceDirectory ?? "none"}`,
@@ -518,7 +518,7 @@ function TaskfeedPage(props: { data?: Record<string, unknown> }) {
                     #{item().task.issueNumber} {terminalText(item().task.title)}
                   </text>
                   <text fg={context.theme.text.muted}>
-                    {item().status} · revision {item().revision} · attempt {item().attempts} · feedback{" "}
+                    {item().status} · revision {item().revision} · execution {item().attempts} · feedback{" "}
                     priority {item().priority}
                   </text>
                   <Show when={item().branch}>
