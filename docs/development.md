@@ -39,8 +39,8 @@ Scopes are optional and describe the affected area, for example `fix(registry):`
 
 - semantic-release selects the version from the commits since the highest stable tag. `scripts/release.ts sync-version` writes that version and the source commit into `package.json` and `src/version.ts`; the prepare hook then runs `bun run check` and `bun run build`, so validation and the artifact use the selected version. The npm plugin packs the package once and `scripts/release.ts publish-candidate` runs `verify:pack` against that exact tarball, publishes it with `--tag next --provenance`, and refuses to republish an already published version unless its source and integrity match.
 - npm may accept a publish before its metadata is readable. An accepted publish is not retried. The candidate release record distinguishes `pending` (accepted, not yet visible) from a verified publish and from a failed one; the pending path never prints `next=` as if the registry had confirmed it.
-- semantic-release creates and pushes `v<version>` at the tested source before the publish plugins run. The GitHub plugin runs before the publish hook and creates a draft release with generated notes and the verified tarball asset, so the exact tested bytes survive a failed publish. `scripts/release.ts record-release` aborts unless the remote tag still points at that source, adds `Source commit:`, `Registry integrity:` and `Publish state:` to the notes, and publishes the draft as a prerelease that is never GitHub Latest.
-- `scripts/release.ts baseline-check` runs as the semantic-release verify condition. It fails closed when npm `latest` or `next` names a version whose Git tag is missing or points at a different source, so automatic releases cannot reuse a published version or invent a tag identity.
+- semantic-release creates and pushes `v<version>` at the tested source before the publish plugins run. The GitHub plugin runs before the publish hook and creates a draft release with generated notes and the verified tarball asset, so the exact tested bytes survive a failed publish. `scripts/release.ts record-release` refuses to continue unless the notes already record `Source commit:` and `Registry integrity:` and the remote tag still points at that source; it updates `Publish state:` and publishes the draft as a prerelease that is never GitHub Latest.
+- `scripts/release.ts baseline-check` runs as the semantic-release verify condition. It resolves the tag to its commit (annotated and lightweight tags compare like npm `gitHead`) and fails closed when npm `latest` or `next` names a version whose Git tag is missing or points at a different source, so automatic releases cannot reuse a published version or invent a tag identity.
 - `@semantic-release/git` is intentionally absent: releases never commit a version bump to `main` or bypass branch protection.
 
 `.github/workflows/promote.yml` is dispatched manually from trusted `main` with an exact version. It verifies the release tag is on `main`, the release notes contain a source commit and registry integrity, the tag and npm `gitHead` agree with that source, npm serves that exact version with the recorded integrity, and the version is not a downgrade. It then runs `npm dist-tag add @alvarolorentedev/opencode-taskfeed@VERSION latest` without rebuilding or republishing, verifies `next` is unchanged, and marks the GitHub release stable. Promotion is idempotent: an equal `latest` is a no-op, so a partially completed run can be repeated.
@@ -57,7 +57,7 @@ Dispatch `release.yml` on `main` with `recover` set to the exact version to resu
 
 Without those facts, verify them manually:
 
-1. `git rev-parse v<version>` matches the `Source commit:` recorded on the GitHub release.
+1. `git rev-list -n 1 v<version>` (or `git rev-parse 'v<version>^{}'`) matches the `Source commit:` recorded on the GitHub release.
 2. `npm view @alvarolorentedev/opencode-taskfeed@<version> gitHead dist.integrity` matches that source and the recorded `Registry integrity:`.
 3. A missing version right after an accepted publish is pending availability, not a failure. A confirmed `E404` after that is a failed publication.
 4. If the version is published and verified, complete the release manually: add the `Source commit:`, `Registry integrity:` and `Publish state: accepted` lines to the release notes, then `gh release edit v<version> --draft=false --prerelease --latest=false` (or `--prerelease=false` only if that exact version is already npm `latest`).
@@ -97,7 +97,7 @@ Verified read-only on 2026-12-14 against the registry, `origin/main` and GitHub 
 - Git tags are `v2.2.0`, `v2.2.1` and `v2.2.3`. GitHub releases exist for those three; `v2.2.1` is a prerelease and GitHub Latest still points at `v2.2.0`.
 - `2.2.2` is published from `b7ae7fa04a731c283390a0a7e17021713a376a46` with integrity `sha512-5TVper1KnajjI20SX/1y0meWMutGPOPWbDN/Kbd0G7UZCcjsGBb0ePiFtMKxIr9d+Y98zweM0AQCwY4sQbxmRw==` but has no tag or release.
 
-A read-only semantic-release dry run of the current committed history selects `2.2.4`, which is already published from a different source. `bun run scripts/release.ts baseline-check` fails closed (`npm serves 2.2.5 ... but v2.2.5 is missing`) and automatic releases must stay blocked. semantic-release's verify condition runs that check before it can tag or publish. The legacy release workflow on `main` can publish another untagged candidate on every merge, so pause merges during reconciliation and re-run the check immediately before enabling cutover.
+The two published candidates above have no tag, so the baseline is not ready. The same defect shows up in both checks: `bun run scripts/release.ts baseline-check` fails closed with `npm serves 2.2.5 from f67d6c46... but v2.2.5 is missing`, and because no `v2.2.4` tag exists, a dry run on the same history selects `2.2.4`, which npm already published from a different source. One run cannot both select `2.2.4` and pass the check: `baseline-check` is the `verifyConditions` hook, so a run against the unreconciled baseline aborts before semantic-release creates a tag or publishes. The legacy release workflow on `main` can publish another untagged candidate on every merge, so pause merges during reconciliation and re-run the check immediately before enabling cutover.
 
 Required metadata-only reconciliation by a maintainer, with no rebuild and no republish. Backfill the highest published version first; repeat for any lower published version that lacks metadata:
 
@@ -117,7 +117,26 @@ Publish state: accepted"
 
 Then do the same for `v2.2.4` at `74d0a7c` and, optionally, `v2.2.2` at `b7ae7fa`; align GitHub Latest with npm `latest` when convenient. No tag is created more than once and no existing release identity is moved or overwritten.
 
-Prove the reconciled baseline before enabling cutover. In a throwaway clone at this commit with local `v2.2.4` and `v2.2.5` tags at their published sources, the dry run selects `2.2.6`, npm has no `2.2.6`, and `baseline-check` passes. Until that is true, leave this pull request unmerged or the automatic release blocked: merging now would make semantic-release select the published `2.2.4` from a different source and fail after pushing a conflicting tag. This repository does not create, move or overwrite release tags or releases as part of implementation.
+Prove the reconciled baseline before enabling cutover with a throwaway clone. The tags stay local to the clone; no repository tag or release is touched. semantic-release 25.0.9 skips `prepare` in dry-run mode, so no version file is rewritten, but a clone keeps the proof independent of the working checkout:
+
+```sh
+tmp=$(mktemp -d)
+git clone --bare --no-hardlinks . "$tmp/origin"
+git clone "$tmp/origin" "$tmp/clone"
+cd "$tmp/clone"
+git checkout -B main <head under review>
+git tag -a v2.2.4 74d0a7c8b096b8f17fa3a1e0aa162aa94b227291 -m 2.2.4
+git tag -a v2.2.5 f67d6c46a8f6cb5b37aec35b5aecc3f0613cef41 -m 2.2.5
+git push origin main --tags
+bun run scripts/release.ts baseline-check
+# baseline: 2.2.5 is tagged at f67d6c46a8f6cb5b37aec35b5aecc3f0613cef41
+GH_TOKEN="$(gh auth token)" bun run release --dry-run
+# ... The next release version is 2.2.6
+npm view @alvarolorentedev/opencode-taskfeed@2.2.6 version
+# npm error 404 ... => 2.2.6 is unused
+```
+
+If `baseline-check` still fails, the tags are missing or point elsewhere in the clone's `origin`; do not enable cutover, and merging the pull request only leaves the automatic workflow failing closed before it tags or publishes. This repository does not create, move or overwrite release tags or releases as part of implementation.
 
 ### Flowgraph reference
 

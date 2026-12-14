@@ -1,12 +1,15 @@
+import { execFileSync } from "node:child_process"
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
 import os from "node:os"
 import path from "node:path"
 import { describe, expect, it } from "vitest"
 import {
   assertConsistentVersions,
+  baselineFailure,
   candidateDecision,
   mergeReleaseMetadata,
   parseReleaseNotes,
+  parseRemoteRef,
   promotionDecision,
   promotionIdentityDecision,
   publicationOutcome,
@@ -249,5 +252,51 @@ describe("promotion", () => {
     const accepted = mergeReleaseMetadata(attempted, { ...metadata, publishState: "accepted" })
     expect(accepted.match(/^Publish state:/gmu)).toHaveLength(1)
     expect(parseReleaseNotes(accepted)?.publishState).toBe("accepted")
+  })
+})
+
+describe("release baseline", () => {
+  it("resolves annotated and lightweight tags to the tagged commit", () => {
+    const directory = mkdtempSync(path.join(os.tmpdir(), "taskfeed-baseline-"))
+    const origin = path.join(directory, "origin.git")
+    const repo = path.join(directory, "repo")
+    const git = (...args: string[]): string => execFileSync("git", args, { encoding: "utf8" }).trim()
+    try {
+      git("init", "--bare", origin)
+      git("init", repo)
+      git("-C", repo, "config", "user.email", "release@example.com")
+      git("-C", repo, "config", "user.name", "Release Test")
+      git("-C", repo, "commit", "--allow-empty", "-m", "one")
+      const annotatedCommit = git("-C", repo, "rev-parse", "HEAD")
+      git("-C", repo, "tag", "-a", "v1.0.0", "-m", "1.0.0")
+      git("-C", repo, "commit", "--allow-empty", "-m", "two")
+      const lightweightCommit = git("-C", repo, "rev-parse", "HEAD")
+      git("-C", repo, "tag", "v1.0.1")
+      git("-C", repo, "push", origin, "--tags")
+      const output = git(
+        "-C",
+        repo,
+        "ls-remote",
+        origin,
+        "refs/tags/v1.0.0",
+        "refs/tags/v1.0.0^{}",
+        "refs/tags/v1.0.1",
+        "refs/tags/v1.0.1^{}",
+      )
+      expect(parseRemoteRef(output, "refs/tags/v1.0.0")).toBe(annotatedCommit)
+      expect(parseRemoteRef(output, "refs/tags/v1.0.1")).toBe(lightweightCommit)
+      expect(parseRemoteRef(output, "refs/tags/v9.9.9")).toBe("")
+    } finally {
+      rmSync(directory, { recursive: true, force: true })
+    }
+  })
+
+  it("fails closed when npm serves a version whose tag is missing or elsewhere", () => {
+    expect(baselineFailure({ version: "2.2.5", gitHead: "f67d6c4" })).toMatch(/v2\.2\.5 is missing/u)
+    expect(baselineFailure({ version: "2.2.5", gitHead: "f67d6c4", tagSource: "74d0a7c" })).toMatch(
+      /v2\.2\.5 points at 74d0a7c/u,
+    )
+    expect(baselineFailure({ version: "2.2.5", gitHead: "f67d6c4", tagSource: "f67d6c4" })).toBeUndefined()
+    expect(baselineFailure({ version: "2.2.5" })).toMatch(/without a gitHead/u)
   })
 })

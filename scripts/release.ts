@@ -415,9 +415,21 @@ function recordedTarball(version: string): string {
   return singleTarball()
 }
 
+// Annotated tags are tag objects; resolve the commit a tag points at so tag
+// identity compares with npm's gitHead for both annotated and lightweight tags.
+export function parseRemoteRef(stdout: string, ref: string): string {
+  const entries = new Map<string, string>()
+  for (const line of stdout.split("\n")) {
+    const [sha, name] = line.trim().split(/\s+/u)
+    if (sha && name) entries.set(name, sha)
+  }
+  return entries.get(`${ref}^{}`) ?? entries.get(ref) ?? ""
+}
+
 function remoteRef(ref: string): string {
-  const result = run("git", ["ls-remote", "origin", ref])
-  return result.code === 0 ? (result.stdout.trim().split(/\s+/u)[0] ?? "") : ""
+  const peeled = `${ref}^{}`
+  const result = run("git", ["ls-remote", "origin", ref, peeled])
+  return result.code === 0 ? parseRemoteRef(result.stdout, ref) : ""
 }
 
 // npm publishing follows semantic-release's own tag push, so the release must
@@ -447,8 +459,20 @@ function recordRelease(version: string): void {
   if (promoted) console.log(`release: ${tag} is already latest; left it stable`)
 }
 
-// semantic-release selects from Git tags. If npm already serves a version that
-// has no matching tag, the next dry run would reuse that published version.
+// Fail-closed baseline: semantic-release selects from Git tags, so a version
+// npm already serves must have a tag pointing at the published source.
+export function baselineFailure(input: { version: string; gitHead?: string; tagSource?: string }): string | undefined {
+  if (!semver.valid(input.version)) return `npm serves an invalid version: ${input.version}`
+  if (!input.gitHead) return `npm serves ${input.version} without a gitHead; cannot reconcile the release baseline.`
+  if (!input.tagSource) {
+    return `npm serves ${input.version} from ${input.gitHead} but v${input.version} is missing; reconcile the tag and release metadata before automatic releases.`
+  }
+  if (input.tagSource !== input.gitHead) {
+    return `tag v${input.version} points at ${input.tagSource}, not the published source ${input.gitHead}; reconcile the release metadata before automatic releases.`
+  }
+  return undefined
+}
+
 function baselineCheck(): void {
   const published = (["latest", "next"] as const)
     .map((channel) => {
@@ -463,17 +487,11 @@ function baselineCheck(): void {
     console.log("baseline: no published candidate")
     return
   }
-  if (!semver.valid(highest)) fail(`npm serves an invalid version: ${highest}`)
   const gitHead = lookup(["view", `${PACKAGE_NAME}@${highest}`, "gitHead"]).value
-  if (!gitHead) fail(`npm serves ${highest} without a gitHead; cannot reconcile the release baseline.`)
-  const tag = remoteRef(`refs/tags/v${highest}`)
-  if (!tag) {
-    fail(`npm serves ${highest} from ${gitHead} but v${highest} is missing; reconcile the tag and release metadata before automatic releases.`)
-  }
-  if (tag !== gitHead) {
-    fail(`tag v${highest} points at ${tag}, not the published source ${gitHead}; reconcile the release metadata before automatic releases.`)
-  }
-  console.log(`baseline: ${highest} is tagged at ${gitHead}`)
+  const tagSource = remoteRef(`refs/tags/v${highest}`)
+  const failure = baselineFailure({ version: highest, gitHead, tagSource })
+  if (failure) fail(failure)
+  console.log(`baseline: ${highest} is tagged at ${tagSource}`)
 }
 
 function promoteCheck(version: string): void {
