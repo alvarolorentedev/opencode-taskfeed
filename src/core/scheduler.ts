@@ -587,7 +587,7 @@ export class Scheduler {
       } else if (error instanceof AdmissionRejected && schedulingPaused && !job.request?.dispatched) {
         if (job.cancellation && job.artifact) this.cancelledPR(job)
         else if (job.cancellation) this.save(job, { phase: "done", outcome: "cancelled", request: undefined, handle: undefined })
-        else this.save(job, { phase: "queued", request: undefined, handle: undefined, health: undefined, retry: undefined })
+        else this.save(job, { phase: "queued", request: undefined, handle: undefined, health: undefined })
       } else if (error instanceof AdmissionRejected) this.executionFailed(job, error)
       else this.wait(job, "unknown", "execution_unconfirmed", this.options.report(error))
     }

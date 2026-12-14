@@ -27,6 +27,7 @@ function fixture(database?: ProjectDatabase) {
   const admittedJobs: string[] = []
   let authorizeCount = 0
   let admissionError: Error | undefined
+  let beforeAdmit: (() => void) | undefined
   let status: ExecutionStatus = { kind: "active" }
   let publishFails = 0
   let publishCount = 0
@@ -107,6 +108,9 @@ function fixture(database?: ProjectDatabase) {
       return ({
       requestID: (job) => `start-${job.attempt}`,
       admit: async (job, verify, save) => {
+        const hook = beforeAdmit
+        beforeAdmit = undefined
+        hook?.()
         await verify()
         admittedSelections.push(selection)
         admitCount++
@@ -167,6 +171,7 @@ function fixture(database?: ProjectDatabase) {
     pull: (value: typeof observedPull) => { observedPull = value },
     waitForDependency: (message: string) => { dependencyWait = message },
     admissionFails: (error: Error) => { admissionError = error },
+    beforeAdmit: (hook: () => void) => { beforeAdmit = hook },
     admitted: () => admitCount,
     admittedJobs: () => admittedJobs,
     authorizedCount: () => authorizeCount,
@@ -1093,6 +1098,47 @@ describe("portable scheduling", () => {
     expect(f.job().retry).toBeUndefined()
     await f.tick()
     expect(f.job()).toMatchObject({ phase: "executing", feedback: { id: "rework-cycle-c" } })
+  })
+
+  it("preserves the spent retry budget when scheduling pauses before dispatch", async () => {
+    const f = fixture()
+    f.policy.attempts = 3
+    await f.tick()
+    f.status({ kind: "success" })
+    await f.tick()
+    f.feedback("rework-pause")
+    await f.tick()
+    await f.tick()
+    expect(f.job()).toMatchObject({ phase: "executing", attempt: 2, feedback: { id: "rework-pause" } })
+    f.status({ kind: "failure", message: "first failure", retryable: true })
+    await f.tick()
+    expect(f.job()).toMatchObject({ phase: "queued", retry: { failures: 1 }, feedback: { id: "rework-pause" } })
+    await f.tick()
+    f.status({ kind: "failure", message: "second failure", retryable: true })
+    await f.tick()
+    expect(f.job()).toMatchObject({ phase: "queued", retry: { failures: 2 }, feedback: { id: "rework-pause" } })
+    expect(f.admitted()).toBe(3)
+
+    // Pause after reservation but before dispatch; the reservation is released without resetting the cycle budget.
+    f.beforeAdmit(() => { f.policy.enabled = false })
+    await f.tick()
+    expect(f.job()).toMatchObject({ phase: "queued", attempt: 4, retry: { failures: 2 }, feedback: { id: "rework-pause" } })
+    expect(f.job().request).toBeUndefined()
+    expect(f.job().handle).toBeUndefined()
+    expect(f.admitted()).toBe(3)
+
+    f.policy.enabled = true
+    f.restart()
+    await f.tick()
+    expect(f.job()).toMatchObject({ phase: "executing", attempt: 5, retry: { failures: 2 }, feedback: { id: "rework-pause" },
+      request: { id: "start-5", dispatched: true } })
+    expect(f.admitted()).toBe(4)
+    expect(f.admittedSelections()).toHaveLength(4)
+
+    f.status({ kind: "failure", message: "third failure", retryable: true })
+    await f.tick()
+    expect(f.job()).toMatchObject({ phase: "review", health: { kind: "blocked", code: "execution_failed" } })
+    expect(f.job().retry).toBeUndefined()
   })
 
   it("keeps duplicate commands, plain comments and adopted executions out of the execution sequence", async () => {

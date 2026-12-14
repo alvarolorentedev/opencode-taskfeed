@@ -19,7 +19,7 @@ export function projectJob(job: Job, retryLimit?: number): JobView {
   const message = health ? redact(health.message).slice(0, 1000) : undefined
   return {
     jobID: job.id, status, phase, outcome: job.outcome, summary: job.summary ? redact(job.summary).slice(0, 1000) : undefined, attempts: job.attempt, revision: job.revision, execution,
-    remainingAttempts: retryLimit !== undefined && job.retry ? Math.max(0, retryLimit - job.retry.failures) : undefined,
+    remainingAttempts: retryLimit !== undefined && phase === "queued" && job.retry && !job.cancellation ? Math.max(0, retryLimit - job.retry.failures) : undefined,
     priority: (["high", "normal", "low"] as const)[job.priority]!,
     task: {
       source: "github", repository: job.issue.repository, issueNumber: job.issue.number, title: job.issue.title, issueURL: job.issue.url,
