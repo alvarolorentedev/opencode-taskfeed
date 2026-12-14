@@ -372,7 +372,7 @@ export class NativeWorkspaceProvider implements WorkspaceProvider {
     try {
       return await this.options.runner.run("git", args, {
         cwd: this.options.canonicalDirectory,
-        timeoutMs: 30_000,
+        timeoutMs: 120_000,
         env: { GIT_TERMINAL_PROMPT: "0" },
       })
     } catch (error) {
@@ -415,6 +415,7 @@ export class NativeWorkspaceProvider implements WorkspaceProvider {
       timeoutMs: 10_000,
     })
     const branch = result.stdout.trim()
+    if (result.truncated) throw new CommandFailure(result)
     if (result.exitCode === 0 && branch && branch !== "HEAD") return assertSafeRef(branch, "local checkout branch")
     throw new WorkspacePreparationError(
       "default_branch_unresolved",
@@ -526,6 +527,7 @@ export class NativeWorkspaceProvider implements WorkspaceProvider {
       cwd: this.options.canonicalDirectory,
       timeoutMs: 10_000,
     })
+    if (result.truncated) throw new CommandFailure(result)
     if (result.exitCode !== 0) {
       throw new WorkspacePreparationError(
         "base_mismatch",
@@ -540,6 +542,7 @@ export class NativeWorkspaceProvider implements WorkspaceProvider {
       cwd,
       timeoutMs: 10_000,
     })
+    if (result.truncated) throw new CommandFailure(result)
     if (result.exitCode === 0) return
     if (result.exitCode === 1) {
       throw new WorkspacePreparationError(
@@ -553,6 +556,7 @@ export class NativeWorkspaceProvider implements WorkspaceProvider {
 
   private async revParse(cwd: string, ref: string, optional = false): Promise<string> {
     const result = await this.options.runner.run("git", ["rev-parse", "--verify", ref], { cwd, timeoutMs: 10_000 })
+    if (result.truncated) throw new CommandFailure(result)
     if (result.exitCode === 0) return result.stdout.trim()
     if (optional) return ""
     throw new CommandFailure(result)
@@ -575,6 +579,7 @@ export class NativeWorkspaceProvider implements WorkspaceProvider {
       cwd: this.options.canonicalDirectory,
       timeoutMs: 10_000,
     })
+    if (result.truncated) throw new CommandFailure(result)
     return result.exitCode === 0
   }
 
@@ -627,7 +632,7 @@ export class NativeWorkspaceProvider implements WorkspaceProvider {
 }
 
 function assertSafeRef(value: string, label: string): string {
-  if (!SAFE_REF.test(value) || value.startsWith("/") || value.endsWith("/") || value.includes("..")) {
+  if (!SAFE_REF.test(value) || value.startsWith("-") || value.startsWith("/") || value.endsWith("/") || value.includes("..")) {
     throw new WorkspacePreparationError("base_branch_missing", `Invalid ${label}: ${value}`, false)
   }
   return value

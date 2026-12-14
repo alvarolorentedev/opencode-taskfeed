@@ -45,6 +45,8 @@ function fixture(database?: ProjectDatabase) {
   let candidateResult = { sha, unchanged: false, dirty: false }
   let candidateError: Error | undefined
   let candidateCount = 0
+  let prepareError: Error | undefined
+  let prepareFailures = 0
   const syncedRevisions: string[] = []
   let candidateCapacity: number | undefined
   let dependencyWait: string | undefined
@@ -81,8 +83,14 @@ function fixture(database?: ProjectDatabase) {
       requirements: async () => { requirementsCount++; return "Implementation requirements" },
     },
     workspace: {
-      prepare: async () => ({ directory: "/isolated", branch: artifact.branch, baseBranch: artifact.base,
-        baseSHA: "b".repeat(40), strategy: "test", createdAt: 0 }),
+      prepare: async () => {
+        if (prepareFailures > 0) {
+          prepareFailures--
+          throw prepareError
+        }
+        return { directory: "/isolated", branch: artifact.branch, baseBranch: artifact.base,
+          baseSHA: "b".repeat(40), strategy: "test", createdAt: 0 }
+      },
       syncRevision: async (job) => { if (job.artifact) syncedRevisions.push(job.artifact.sha) },
       prepareConflict: async (_job, saveTarget) => { saveTarget("d".repeat(40)) },
       validateConflict: async () => {},
@@ -149,6 +157,7 @@ function fixture(database?: ProjectDatabase) {
     failPublication: (times = 1, retryable = false) => { publishFails = times; publishRetryable = retryable },
     candidate: (value: typeof candidateResult) => { candidateResult = value; candidateError = undefined },
     candidateFails: (error: Error) => { candidateError = error },
+    prepareFails: (error: Error, times = 1) => { prepareError = error; prepareFailures = times },
     publication: (value: boolean) => { policy.publication = value },
     deliveryMode: (value: "manual" | "automatic") => { policy.deliveryMode = value },
     noticeFailure: (value: boolean) => { noticeFailure = value },
@@ -512,6 +521,33 @@ describe("portable scheduling", () => {
     await f.tick()
     expect(f.job()).toMatchObject({ phase: "review", artifact: { sha } })
     expect(f.admitted()).toBe(1)
+  })
+
+  it("backs off a transient workspace Git timeout instead of blocking before an agent starts", async () => {
+    const f = fixture()
+    f.prepareFails(new ActionError("git status --porcelain=v1 exited with 124: command timed out after 20000ms", true))
+    await f.tick()
+    expect(f.job()).toMatchObject({ phase: "queued", health: { kind: "backoff", code: "retry_scheduled" },
+      retry: { failures: 1 } })
+    expect(f.admitted()).toBe(0)
+
+    await f.tick()
+    expect(f.admitted()).toBe(1)
+    expect(f.job()).toMatchObject({ phase: "executing" })
+    expect(f.job().health).toBeUndefined()
+  })
+
+  it("exhausts a transient workspace Git timeout with an actionable diagnostic", async () => {
+    const f = fixture()
+    f.policy.attempts = 1
+    const message = "git status --porcelain=v1 --untracked-files=all exited with 124: command timed out after 20000ms"
+    f.prepareFails(new ActionError(message, true))
+    await f.tick()
+    expect(f.admitted()).toBe(0)
+    expect(f.job()).toMatchObject({ phase: "queued", health: { kind: "blocked", code: "action_failed" } })
+    expect(f.job().retry).toBeUndefined()
+    expect(f.job().health?.message).toContain("git status --porcelain=v1")
+    expect(f.job().health?.message).toContain("124")
   })
 
   it("completes publication-disabled work locally without inspecting Git", async () => {

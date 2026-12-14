@@ -8,7 +8,7 @@ import { NativeWorkspaceProvider, type NativeWorktreeApi } from "../../src/works
 import { WorkspacePreparationError } from "../../src/core/ports.js"
 import type { Job } from "../../src/core/job.js"
 import type { WorkspacePlan } from "../../src/core/types.js"
-import { CommandFailure, NodeCommandRunner, type CommandRunner, type CommandResult } from "../../src/util/process.js"
+import { CommandFailure, ExecaCommandRunner, type CommandRunner, type CommandResult } from "../../src/util/process.js"
 import { MemoryLogger } from "../helpers/memory.js"
 
 const exec = promisify(execFile)
@@ -61,7 +61,7 @@ async function fixture(options: FixtureOptions = {}) {
     await git(repo, "push", "-q", "-u", remoteName, "main")
     await git(repo, "remote", "set-head", remoteName, "main")
   }
-  const runner = options.runner ?? new NodeCommandRunner()
+  const runner = options.runner ?? new ExecaCommandRunner()
   const worktrees = makeWorktrees(repo, trees, options)
   const provider = makeProvider(
     repo,
@@ -366,8 +366,19 @@ describe("native worktree isolation", () => {
     expect(await git(workspace.directory, "rev-parse", "HEAD")).toBe(develop)
   })
 
-  it("refuses a missing configured remote and a missing base branch without creating anything", async () => {
-    const missingRemote = await fixture({ providerRemote: "missing" })
+  it.each(["--upload-pack=evil", "-h", "main..HEAD", "refs/heads/main; touch pwned", "main/"])(
+    "rejects a hostile configured base branch %s before touching Git",
+    async (baseBranch) => {
+      const { prepare, plans } = await fixture()
+      const error = await rejection(prepare({
+        jobID: "job-hostile-ref", issueNumber: 31, title: "Hostile ref", baseBranch,
+      }))
+      expect(error.code).toBe("base_branch_missing")
+      expect(plans).toHaveLength(0)
+    },
+  )
+
+  it("refuses a missing configured remote and a missing base branch without creating anything", async () => {    const missingRemote = await fixture({ providerRemote: "missing" })
     const remoteError = await rejection(missingRemote.prepare({
       jobID: "job-missing-remote", issueNumber: 14, title: "Missing remote",
     }))
@@ -384,7 +395,7 @@ describe("native worktree isolation", () => {
   })
 
   it.each(["ls-remote", "fetch"])("retries a rejected %s timeout before worktree creation", async (operation) => {
-    const real = new NodeCommandRunner()
+    const real = new ExecaCommandRunner()
     let timeout = true
     const runner: CommandRunner = {
       async run(command, args, options) {
@@ -406,7 +417,7 @@ describe("native worktree isolation", () => {
   it("does not use stale refs when fetching fails, and succeeds on retry", async () => {
     let failed = false
     class FailFetchOnce implements CommandRunner {
-      private readonly inner = new NodeCommandRunner()
+      private readonly inner = new ExecaCommandRunner()
       async run(command: string, args: readonly string[], options?: Parameters<CommandRunner["run"]>[2]): Promise<CommandResult> {
         if (!failed && command === "git" && args[0] === "fetch") {
           failed = true

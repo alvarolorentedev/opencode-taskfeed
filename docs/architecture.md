@@ -18,6 +18,8 @@ OpenCode owns agent permissions, tools, models, and project configuration. Flowg
 
 A Git worktree isolates a checkout and branch. It is not an operating-system sandbox: code running through OpenCode has the permissions of the OpenCode process. OpenCode loads configuration at the selected location. Where repository-controlled configuration is not trusted to change permissions or add executable plugins, enforce that through OpenCode's managed policies. Taskfeed does not hash or enforce provider configuration.
 
+Taskfeed runs Git without a shell through Execa, with operation-specific hard timeouts and bounded output. A timed-out or transiently unreachable workspace Git operation is reported with its subcommand and redacted stderr and enters the existing bounded retry and backoff instead of blocking before an agent starts. Permanent Git failures remain blocked. Side-effecting operations are re-observed from the worktree, branch and remote before any retry.
+
 ## Publication
 
 Publication starts after successful execution. Taskfeed obtains the committed HEAD from the assigned worktree and persists that candidate before publication. It verifies that the directory is the recorded worktree, the checked-out branch is the assigned branch, and the canonical Git remote points to the configured GitHub repository.
