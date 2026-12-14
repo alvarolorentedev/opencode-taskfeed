@@ -119,7 +119,7 @@ Then do the same for `v2.2.4` at `74d0a7c` and, optionally, `v2.2.2` at `b7ae7fa
 
 Prove the reconciled baseline before enabling cutover with a throwaway clone. The tags are pushed only to the throwaway bare origin at `$tmp/origin`; no repository tag or release is touched. Route the GitHub transport URL at that origin so semantic-release's branch-up-to-date check is local; the GitHub plugin still reads the real repository through `GH_TOKEN`. semantic-release 25.0.9 skips `prepare` in dry-run mode, so no version file is rewritten, but a clone keeps the proof independent of the working checkout. A fresh clone has no `node_modules`, so install the locked dependencies before running the release scripts.
 
-Actual read-only proof run on 2026-12-14 against `b5af747` (the commit before the documentation update that records it):
+Actual read-only proof run on 2026-12-14 against `c555b80` (the commit before the documentation update that records it):
 
 ```sh
 tmp=$(mktemp -d)
