@@ -74,6 +74,8 @@ export class TaskfeedDashboardController {
   private batch?: { readonly controller: AbortController; readonly keys: readonly string[] }
   private readonly dirty = new Set<string>()
   private needsFullRefresh = false
+  /** A change event's debounce callback is still due; a full refresh may drain its keys first. */
+  private changeQueued = false
   private live?: ProjectLive
   private scope: "all" | "current" = "all"
   private disposed = false
@@ -104,6 +106,7 @@ export class TaskfeedDashboardController {
         // Worktree events carry the worktree directory, and reduced hosts have no registry;
         // refresh the aggregate instead of dropping the change.
         else this.needsFullRefresh = true
+        this.changeQueued = true
         onChange()
       }),
     })
@@ -178,6 +181,14 @@ export class TaskfeedDashboardController {
       await this.collect(read, directory, controller.signal, generation)
       if (this.disposed || generation !== this.generation) return
       this.loading = false
+      // Changes received while this full read ran stay dirty. Release ownership first, then drain them
+      // so their newer project and capacity reads publish instead of this older full snapshot.
+      if (this.full === controller) this.full = undefined
+      if (this.dirty.size > 0 || this.needsFullRefresh) {
+        // Drain without consuming the change notification its live debounce callback still owns.
+        await this.reload(true)
+        return
+      }
       this.publish()
     } catch (error) {
       if (this.disposed || controller.signal.aborted || generation !== this.generation) return
@@ -200,9 +211,19 @@ export class TaskfeedDashboardController {
   }
 
   /** Re-read only the projects reported by coalesced change events, or rescan when one is not registered. */
-  private async reload(): Promise<void> {
+  private async reload(draining = false): Promise<void> {
     if (this.disposed) return
+    // A full refresh owns every key until it drains: starting a batch now would let a newer read be
+    // overwritten by that older snapshot, so leave the change dirty for the full refresh to drain.
+    if (this.full) {
+      if (!draining) this.changeQueued = false
+      return
+    }
+    const queued = this.changeQueued
+    if (!draining) this.changeQueued = false
     if (this.needsFullRefresh || this.dirty.size === 0) {
+      // The full refresh already drained this change before its debounced callback arrived.
+      if (queued && !this.needsFullRefresh && this.dirty.size === 0 && !draining) return
       await this.refresh()
       return
     }

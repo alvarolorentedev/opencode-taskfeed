@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from "vitest"
 import type { OpenCodeClient } from "@opencode/client/promise"
 import { TaskfeedDashboardController, type DashboardState } from "../../src/client/dashboard.js"
 import { readSyncedProjectList } from "../../src/client/projects.js"
+import { PROJECT_EVENT_DEBOUNCE_MS } from "../../src/client/project-live.js"
 import type { ProjectJob, ProjectOverview } from "../../src/project-contract.js"
 
 function job(id: string, canonical: string): ProjectJob {
@@ -127,6 +128,34 @@ function setup(input: { failLocation?: string; extraProject?: { id: string; name
     onState: (state) => states.push(state),
   })
   return { controller, client, getOverview, getGlobalCapacity, projects, states, emit: (directory: string) => changed?.({ location: { directory } }) }
+}
+
+/** A full refresh whose first project-a read is gated; later a reads return newer data. */
+function gatedFullRefresh() {
+  const test = setup()
+  const original = test.getOverview.getMockImplementation()!
+  const fresh = overview("a", "/repo/a")
+  fresh.counts.queued = 2
+  let aReads = 0
+  let gated = false
+  let release!: () => void
+  const gate = new Promise<void>((resolve) => { release = resolve })
+  test.getOverview.mockImplementation(async (input, options) => {
+    if (options.location.directory !== "/repo/a") return original(input, options)
+    aReads++
+    if (aReads === 1) {
+      gated = true
+      await gate
+      return original(input, options)
+    }
+    return fresh
+  })
+  let capacityReads = 0
+  test.getGlobalCapacity.mockImplementation(async () => {
+    capacityReads++
+    return capacityReads === 1 ? { limit: 2, used: 1, ambiguous: 0 } : { limit: 2, used: 2, ambiguous: 0 }
+  })
+  return { test, isGated: () => gated, release }
 }
 
 describe("Taskfeed dashboard data controller", () => {
@@ -415,6 +444,54 @@ describe("Taskfeed dashboard data controller", () => {
       expect(test.states.at(-1)?.model.projects.find((item) => item.entry.project.id === "b")?.overview?.project.id)
         .toBe("b"))
     expect(test.states.at(-1)?.loading).toBe(false)
+    test.controller.dispose()
+  })
+
+  it("drains a change received during a full refresh instead of letting the older snapshot overwrite it", async () => {
+    const { test, isGated, release } = gatedFullRefresh()
+
+    test.controller.start()
+    await vi.waitFor(() => expect(isGated()).toBe(true))
+
+    // The change arrives while the full read is still gated, and its project and capacity values are newer.
+    test.emit("/repo/a")
+    await new Promise((resolve) => setTimeout(resolve, 350))
+    // The full refresh still owns the store: no incremental read may start ahead of it.
+    expect(test.getOverview).toHaveBeenCalledTimes(2)
+    expect(test.getGlobalCapacity).toHaveBeenCalledOnce()
+    expect(test.client.project.list).toHaveBeenCalledOnce()
+
+    release()
+    await vi.waitFor(() => expect(test.getOverview).toHaveBeenCalledTimes(3))
+    await vi.waitFor(() => expect(test.states.at(-1)?.loading).toBe(false))
+
+    const latest = test.states.at(-1)!
+    expect(latest.model.capacity).toEqual({ limit: 2, used: 2, ambiguous: 0 })
+    expect(latest.model.queued).toBe(2)
+    expect(latest.model.projects.find((item) => item.entry.project.id === "a")?.counts.queued).toBe(2)
+    expect(latest.model.projects.find((item) => item.entry.project.id === "b")?.overview?.project.id).toBe("b")
+    expect(test.getGlobalCapacity).toHaveBeenCalledTimes(2)
+    expect(test.client.project.list).toHaveBeenCalledOnce()
+    // The older full snapshot was never published.
+    expect(test.states.filter((state) => !state.loading).every((state) => state.model.capacity?.used === 2)).toBe(true)
+    test.controller.dispose()
+  })
+
+  it("does not rescan when a change drained by a full refresh debounces late", async () => {
+    const { test, isGated, release } = gatedFullRefresh()
+
+    test.controller.start()
+    await vi.waitFor(() => expect(isGated()).toBe(true))
+    test.emit("/repo/a")
+    release()
+    await vi.waitFor(() => expect(test.states.at(-1)?.loading).toBe(false))
+    await new Promise((resolve) => setTimeout(resolve, PROJECT_EVENT_DEBOUNCE_MS + 150))
+
+    // The full refresh drained the event; its late debounce must not rescan the registry.
+    expect(test.getOverview).toHaveBeenCalledTimes(3)
+    expect(test.getGlobalCapacity).toHaveBeenCalledTimes(2)
+    expect(test.client.project.list).toHaveBeenCalledOnce()
+    expect(test.states.at(-1)?.model.queued).toBe(2)
     test.controller.dispose()
   })
 
