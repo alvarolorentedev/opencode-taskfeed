@@ -7,6 +7,7 @@ import { z } from "zod"
 import { type Job, JobDocumentSchema, StoredJob } from "../core/job.js"
 import { LegacyJobSchema, migrateLegacyJob } from "./legacy-job.js"
 import { canDeleteJob, consumedReceiptIDs } from "../core/controls.js"
+import { SupersededClaimError } from "../core/ports.js"
 import type { SchedulerStore } from "../core/scheduler.js"
 
 // Config owns scheduler.enabled; only runtime pause/resume and cutover are persisted here.
@@ -250,7 +251,9 @@ export class ProjectDatabase implements SchedulerStore {
   }
 
   assertCurrent(job: Job): void {
-    if (!this.owns() || this.get(job.id)?.revision !== job.revision) throw new Error("Taskfeed action no longer owns its job")
+    if (!this.owns() || this.get(job.id)?.revision !== job.revision) {
+      throw new SupersededClaimError("Taskfeed action no longer owns its job")
+    }
   }
 
   isTombstoned(jobID: string): boolean {

@@ -1,6 +1,6 @@
 import type { Job, JobEventInput, ReviewNoticeFacts } from "./job.js"
 import { ORPHAN_RECOVERY_CODE } from "./controls.js"
-import { ActionError, type Delivery, type MergeResult } from "./ports.js"
+import { ActionError, SupersededClaimError, type Delivery, type MergeResult } from "./ports.js"
 import { stableHash } from "../util/ids.js"
 
 export type PullObservation =
@@ -140,6 +140,7 @@ async function actionableReview(job: Job, options: {
       job = save(options, job, { type: "REVIEW_WINDOW_OPENED",
         reviewWindow: { id, openedAt }, reviewContext: { sha: job.artifact.sha, openedAt } })
     } catch (error) {
+      if (error instanceof SupersededClaimError) throw error
       options.wait(job, "waiting", "review_window_unavailable", `Taskfeed could not establish a fresh review window: ${options.report(error)}. It will retry without restarting execution or publication.`)
       return undefined
     }
@@ -274,7 +275,7 @@ async function deliver(job: Job, pull: PullObservation | undefined, options: {
 
 function save(options: { emit: Emit }, job: Job, event: JobEventInput): Job {
   const next = options.emit(job, event)
-  if (!next) throw new Error("Taskfeed claim was superseded")
+  if (!next) throw new SupersededClaimError()
   return next
 }
 
@@ -314,7 +315,8 @@ async function notifyReview(job: Job, options: { delivery: Delivery; emit: Emit;
         return save(options, job, { type: "REVIEW_NOTICE_UPDATED", notice: { ...noticeFacts(notice), commentID } })
       }
       job = save(options, job, { type: "REVIEW_NOTICE_UPDATED", notice: { ...noticeFacts(notice), misses: notice.misses + 1 } })
-    } catch {
+    } catch (error) {
+      if (error instanceof SupersededClaimError) throw error
       job = save(options, job, { type: "REVIEW_NOTICE_UPDATED", notice: { ...noticeFacts(notice), misses: notice.misses + 1 } })
     }
     return job
@@ -326,6 +328,7 @@ async function notifyReview(job: Job, options: { delivery: Delivery; emit: Emit;
     const commentID = await options.delivery.notifyReview(job, notice.marker, notice.outcome)
     return save(options, job, { type: "REVIEW_NOTICE_UPDATED", notice: { ...pending, commentID } })
   } catch (error) {
+    if (error instanceof SupersededClaimError) throw error
     return save(options, job, { type: "REVIEW_NOTICE_PENDING", health: { kind: "waiting", code: "review_notice_pending",
       message: `The review notification is not confirmed yet: ${options.report(error)}. The PR remains available and notification reconciliation will continue.` } })
   }

@@ -11,6 +11,14 @@ export class ActionError extends Error {
   constructor(message: string, readonly retryable = false, readonly retryAt?: number) { super(message) }
 }
 
+/** A save or verification observed a newer revision/ownership; this is not an operation failure. */
+export class SupersededClaimError extends Error {
+  constructor(message = "Taskfeed claim was superseded") {
+    super(message)
+    this.name = "SupersededClaimError"
+  }
+}
+
 export interface Delivery {
   publish(job: Job, verify: () => Promise<void>): Promise<Artifact>
   feedback(job: Job): Promise<Feedback | undefined>

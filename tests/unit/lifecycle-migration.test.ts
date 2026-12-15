@@ -3,6 +3,7 @@ import { tmpdir } from "node:os"
 import path from "node:path"
 import { DatabaseSync } from "node:sqlite"
 import { describe, expect, it } from "vitest"
+import { applyJobEvent } from "../../src/core/job.js"
 import { ProjectDatabase } from "../../src/storage/database.js"
 
 const sha = "a".repeat(40)
@@ -70,6 +71,11 @@ function seedStore(filename: string) {
       phase: "review", artifact: { ...artifact, number: 7 }, completionReceipts: [receipt],
       conflict: { deliveryID: receipt.id, agent: "build", automatic: false, counted: false, failed: false },
     })],
+    ["review-conflict-failed", legacy("review-conflict-failed", 9, {
+      phase: "review", artifact: { ...artifact, number: 9 }, completionReceipts: [receipt],
+      conflict: { deliveryID: receipt.id, agent: "build", automatic: false, counted: false, failed: true },
+      health: { kind: "waiting", code: "review_window_unavailable", message: "Temporary review window outage" },
+    })],
     ["done-merged", legacy("done-merged", 7, {
       phase: "done", artifact: { ...artifact, number: 8 }, candidate: sha,
       outcome: "merged", mergeCommit: merged, completed: undefined,
@@ -127,6 +133,15 @@ describe("legacy store conversion to the authoritative machine snapshot", () => 
         expect(database.get("review-conflict")).toMatchObject({
           conflict: { deliveryID: "pr-comment:30", agent: "build", automatic: false, counted: false, failed: false },
         })
+        const conflictFailed = database.get("review-conflict-failed")!
+        expect(conflictFailed).toMatchObject({
+          phase: "review", conflict: { failed: true },
+          health: { kind: "waiting", code: "review_window_unavailable" },
+        })
+        const afterWait = applyJobEvent(conflictFailed, {
+          type: "WAIT", health: { kind: "waiting", code: "review_window_unavailable", message: "still unavailable" },
+        }, 50)
+        expect(afterWait?.conflict?.failed).toBe(true)
         expect(database.get("done-merged")).toMatchObject({
           phase: "done", outcome: "merged", mergeCommit: merged, artifact: { number: 8 },
           controls: ["comment:71"], completionReceipts: [{ id: "pr-comment:71" }],

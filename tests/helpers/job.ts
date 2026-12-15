@@ -55,8 +55,8 @@ export function fixtureChange(job: Job, now: number, patch: FixturePatch): Job {
   if (patchConflict !== undefined) {
     if (patchConflict === null) context.conflict = undefined
     else {
-      const { failed: _failed, ...conflictFacts } = patchConflict
-      context.conflict = conflictFacts
+      const { failed: conflictFailed, ...conflictFacts } = patchConflict
+      context.conflict = conflictFailed === undefined ? conflictFacts : { ...conflictFacts, failed: conflictFailed }
     }
   }
   if (patchConflict === null) context.conflict = undefined

@@ -38,6 +38,9 @@ function fixture(database?: ProjectDatabase) {
   let noticeFailure = false
   let feedbackError: Error | undefined
   let feedbackCount = 0
+  let beforeFeedback: (() => void) | undefined
+  let conflictReplaceable = true
+  let duringMerge: (() => void) | undefined
   let requirementsCount = 0
   let observeCount = 0
   let observeError: Error | undefined
@@ -106,7 +109,7 @@ function fixture(database?: ProjectDatabase) {
       syncRevision: async (job) => { if (job.artifact) syncedRevisions.push(job.artifact.sha) },
       prepareConflict: async (_job, saveTarget) => { saveTarget("d".repeat(40)) },
       validateConflict: async () => {},
-      canReplaceConflict: async () => true,
+      canReplaceConflict: async () => conflictReplaceable,
       candidate: async () => {
         candidateCount++
         candidateCapacity = db.capacity().used
@@ -143,6 +146,9 @@ function fixture(database?: ProjectDatabase) {
       },
       feedback: async (job) => {
         feedbackCount++
+        const hook = beforeFeedback
+        beforeFeedback = undefined
+        hook?.()
         if (feedbackError) throw feedbackError
         const id = feedback.find((item) => !job.reviews.includes(item))
         return id ? { id, actor: "reviewer", at: now, sha: job.artifact!.sha, text: "Rework" } : undefined
@@ -150,7 +156,15 @@ function fixture(database?: ProjectDatabase) {
       authorizeFeedback: async (job) => { authorizeCount++; return authorized && Boolean(job.feedback) },
       completion: async (job) => completion && !job.completionReceipts?.some((item) => item.id === completion!.id) ? completion : undefined,
       authorizeCompletion: async (_job, receipt) => completionAuthorized && receipt.id === completion?.id,
-      merge: async (_job, sha, verify) => { await verify(); mergeCount++; mergeSHAs.push(sha); return mergeResult },
+      merge: async (_job, sha, verify) => {
+        await verify()
+        mergeCount++
+        mergeSHAs.push(sha)
+        const hook = duringMerge
+        duringMerge = undefined
+        hook?.()
+        return mergeResult
+      },
       openReviewWindow: async () => now,
       notifyReview: async (job, marker, outcome) => {
         if (noticeFailure) throw new Error("Comment API unavailable")
@@ -195,6 +209,9 @@ function fixture(database?: ProjectDatabase) {
     capacityAtCandidate: () => candidateCapacity,
     feedbackChecks: () => feedbackCount,
     feedbackFails: (error: Error) => { feedbackError = error },
+    beforeFeedback: (hook: () => void) => { beforeFeedback = hook },
+    conflictReplaceable: (value: boolean) => { conflictReplaceable = value },
+    duringMerge: (hook: () => void) => { duringMerge = hook },
     complete: (id = "pr-comment:complete-1", shaValue = sha) => { completion = { id, sha: shaValue, actor: "reviewer", at: now + 1 } },
     authorizeCompletion: (value: boolean) => { completionAuthorized = value },
     mergeResult: (value: import("../../src/core/scheduler.js").MergeResult) => { mergeResult = value },
@@ -2215,6 +2232,83 @@ describe("event-driven scheduler wakeups", () => {
     expect(f.job()).toMatchObject({ phase: "review", artifact: { sha: nextSha } })
     await f.tick(1_000)
     expect(f.observeCount()).toBe(3)
+  })
+
+  it("does not auto-restart failed conflict resolution after a transient health wait or bypass canReplaceConflict", async () => {
+    const f = fixture()
+    await f.tick()
+    f.status({ kind: "success" })
+    await f.tick()
+    const current = f.job()
+    const failed = change(current, f.now(), {
+      conflict: { deliveryID: "pr-comment:30", agent: "build", automatic: true, failed: true },
+      health: { kind: "blocked", code: "conflict_failed", message: "Conflict resolution failed" },
+      retryEligibleAt: f.now(),
+    })
+    expect(f.db.save(current, failed)).toBe(true)
+    const waited = change(failed, f.now() + 1, {
+      health: { kind: "waiting", code: "review_window_unavailable", message: "Temporary review window outage" },
+    })
+    expect(f.db.save(failed, waited)).toBe(true)
+    expect(f.job().conflict?.failed).toBe(true)
+
+    f.conflictReplaceable(false)
+    f.feedback("conflict-rework-not-safe")
+    const admitted = f.admitted()
+    await f.tick()
+    await f.tick()
+    expect(f.job()).toMatchObject({
+      phase: "review", conflict: { failed: true },
+      health: { kind: "blocked", code: "conflict_unresolved" },
+    })
+    expect(f.admitted()).toBe(admitted)
+  })
+
+  it("ignores a stale review feedback claim instead of recording action_failed", async () => {
+    const f = fixture()
+    await f.tick()
+    f.status({ kind: "success" })
+    await f.tick()
+    const review = f.job()
+    expect(review.phase).toBe("review")
+    f.feedback("stale-review-feedback")
+    f.beforeFeedback(() => {
+      const current = f.db.get("job")!
+      const concurrent = change(current, f.now(), {
+        health: { kind: "waiting", code: "concurrent_review_update", message: "newer review state" },
+      })
+      expect(f.db.save(current, concurrent)).toBe(true)
+    })
+    await f.tick()
+    expect(f.job()).toMatchObject({
+      phase: "review", health: { kind: "waiting", code: "concurrent_review_update" },
+    })
+    expect(f.job().feedback).toBeUndefined()
+    expect(f.admitted()).toBe(1)
+  })
+
+  it("ignores a stale merge result claim instead of overwriting the concurrent job state", async () => {
+    const f = fixture()
+    await f.tick()
+    f.status({ kind: "success" })
+    await f.tick()
+    expect(f.job().phase).toBe("review")
+    f.complete("stale-merge-completion", sha)
+    f.mergeResult({ kind: "merged" })
+    f.duringMerge(() => {
+      const current = f.db.get("job")!
+      expect(current.pendingDelivery?.status).toBe("uncertain")
+      const concurrent = change(current, f.now(), {
+        health: { kind: "waiting", code: "concurrent_merge_observation", message: "newer merge state" },
+      })
+      expect(f.db.save(current, concurrent)).toBe(true)
+    })
+    await f.tick()
+    expect(f.job()).toMatchObject({
+      phase: "review", health: { kind: "waiting", code: "concurrent_merge_observation" },
+      pendingDelivery: { status: "uncertain" },
+    })
+    expect(f.merges()).toBe(1)
   })
 })
 

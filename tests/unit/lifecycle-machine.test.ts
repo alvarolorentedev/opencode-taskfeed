@@ -3,8 +3,11 @@ import { tmpdir } from "node:os"
 import path from "node:path"
 import { afterEach, describe, expect, it } from "vitest"
 import {
-  applyJobEvent, createJob, JobDocumentSchema, restoreJob, type Artifact, type Intake, type Job, type JobEventInput,
+  applyJobEvent, createJob, JobDocumentSchema, JobRecord, restoreJob, selectCancellation, selectDispatched,
+  selectOutcome, selectPendingDeliveryStatus, selectPhase, type Artifact, type Intake, type Job,
+  type JobEventInput, type JobStateValue,
 } from "../../src/core/job.js"
+import { fixtureChange } from "../helpers/job.js"
 import { ProjectDatabase } from "../../src/storage/database.js"
 
 const sha = "a".repeat(40)
@@ -138,6 +141,176 @@ describe("authoritative durable job machine", () => {
       notice: { marker: "<!-- marker -->", windowID: "window", attempts: 1, misses: 0, outcome: "Ready", commentID: 42 } }, 12)
     expect(job.reviewNotice?.status).toBe("sent")
     expect(JSON.parse(JSON.stringify(job)).context.reviewNotice).not.toHaveProperty("status")
+  })
+
+  it("projects phase, outcome, delivery, dispatch and cancellation from every persisted state", () => {
+    const cases: Array<{ value: JobStateValue; phase: string; outcome?: string; delivery?: string;
+      dispatched: boolean; cancellation: boolean }> = [
+      { value: { queued: "ready" }, phase: "queued", dispatched: true, cancellation: false },
+      { value: { queued: "cancelling" }, phase: "queued", dispatched: true, cancellation: true },
+      { value: { executing: { admission: "pending", cancellation: "idle" } }, phase: "executing", dispatched: false, cancellation: false },
+      { value: { executing: { admission: "dispatched", cancellation: "requested" } }, phase: "executing", dispatched: true, cancellation: true },
+      { value: { publishing: "active" }, phase: "publishing", dispatched: true, cancellation: false },
+      { value: { publishing: "cancelling" }, phase: "publishing", dispatched: true, cancellation: true },
+      { value: { review: { delivery: "awaiting", cancellation: "idle" } }, phase: "review", dispatched: true, cancellation: false },
+      { value: { review: { delivery: "ready", cancellation: "requested" } }, phase: "review", delivery: "ready", dispatched: true, cancellation: true },
+      { value: { review: { delivery: "uncertain", cancellation: "idle" } }, phase: "review", delivery: "uncertain", dispatched: true, cancellation: false },
+      { value: { review: { delivery: "accepted", cancellation: "idle" } }, phase: "review", delivery: "accepted", dispatched: true, cancellation: false },
+      { value: { done: "merged" }, phase: "done", outcome: "merged", dispatched: true, cancellation: false },
+      { value: { done: "local" }, phase: "done", outcome: "local", dispatched: true, cancellation: false },
+      { value: { done: "noChange" }, phase: "done", outcome: "no_change", dispatched: true, cancellation: false },
+      { value: { done: "failed" }, phase: "done", outcome: "failed", dispatched: true, cancellation: false },
+      { value: { done: "cancelled" }, phase: "done", outcome: "cancelled", dispatched: true, cancellation: false },
+      { value: { done: "closed" }, phase: "done", outcome: "closed", dispatched: true, cancellation: false },
+      { value: { done: "externalChange" }, phase: "done", outcome: "external_change", dispatched: true, cancellation: false },
+    ]
+    for (const row of cases) {
+      expect(selectPhase(row.value)).toBe(row.phase)
+      expect(selectOutcome(row.value)).toBe(row.outcome)
+      expect(selectPendingDeliveryStatus(row.value)).toBe(row.delivery)
+      expect(selectDispatched(row.value)).toBe(row.dispatched)
+      expect(selectCancellation(row.value)).toBe(row.cancellation)
+    }
+  })
+
+  it("table-drives valid and invalid domain event transitions across lifecycle states", () => {
+    const queued = base()
+    const blocked = apply(queued, { type: "WAIT", health: { kind: "blocked", code: "dependency", message: "waiting" } }, 2)
+    const pendingRun = apply(apply(queued, { type: "WORKSPACE_PREPARED", workspace }, 2),
+      { type: "RESERVE_EXECUTION", requestID: "pending-1", prompt: "Implement" }, 3)
+    const run = executing()
+    const publishing = apply(run, { type: "HANDLE_RECORDED", handle: { runID: "run-1" } }, 5)
+    const publishingJob = apply(publishing, { type: "EXECUTION_SUCCEEDED", summary: "Done" }, 6)
+    const manualReview = review(false)
+    const automaticReview = review(true)
+    const localBase = createJob(intake, { id: "job_local", project: "fixture", now: 1,
+      selection: { type: "agent", name: "build" }, publication: false })
+    const localRun = apply(apply(localBase, { type: "WORKSPACE_PREPARED", workspace }, 2),
+      { type: "RESERVE_EXECUTION", requestID: "local-1", prompt: "Implement" }, 3)
+    const failedDone = apply(run, { type: "EXECUTION_FAILED_EXHAUSTED", retryEligibleAt: 7,
+      health: { kind: "blocked", code: "execution_failed", message: "failed" } }, 7)
+    const mergedDone = apply(automaticReview, { type: "DELIVERY_ATTEMPTED" }, 9)
+    const mergedFinal = apply(mergedDone, { type: "PULL_MERGED", mergeCommit: mergedSha }, 10)
+    const conflictReview = fixtureChange(manualReview, 9, {
+      conflict: { deliveryID: "publication-1", agent: "build", automatic: true },
+    })
+    const failedConflictReview = fixtureChange(manualReview, 9, {
+      conflict: { deliveryID: "publication-1", agent: "build", automatic: true, failed: true },
+      health: { kind: "blocked", code: "conflict_failed", message: "failed" },
+    })
+    const conflictPublishing = fixtureChange(manualReview, 9, {
+      phase: "publishing", candidate: sha,
+      conflict: { deliveryID: "publication-1", agent: "build", automatic: true, counted: true },
+    })
+    const artifactRun = fixtureChange(run, 4, { artifact, candidate: sha })
+    const cases: Array<{ name: string; job: Job; event: JobEventInput; expect: (next: Job | undefined) => void }> = [
+      { name: "reserve ready execution", job: queued,
+        event: { type: "RESERVE_EXECUTION", requestID: "r", prompt: "p" },
+        expect: (next) => expect(next?.value).toEqual({ executing: { admission: "pending", cancellation: "idle" } }) },
+      { name: "blocked job cannot reserve capacity", job: blocked,
+        event: { type: "RESERVE_EXECUTION", requestID: "r", prompt: "p" },
+        expect: (next) => expect(next).toBeUndefined() },
+      { name: "dispatch admitted execution", job: pendingRun,
+        event: { type: "EXECUTION_DISPATCHED" },
+        expect: (next) => expect(next?.value).toEqual({ executing: { admission: "dispatched", cancellation: "idle" } }) },
+      { name: "duplicate dispatch ignored", job: run,
+        event: { type: "EXECUTION_DISPATCHED" },
+        expect: (next) => expect(next).toBeUndefined() },
+      { name: "successful publication-enabled execution", job: run,
+        event: { type: "EXECUTION_SUCCEEDED" },
+        expect: (next) => expect(next?.phase).toBe("publishing") },
+      { name: "successful local-only execution", job: localRun,
+        event: { type: "EXECUTION_SUCCEEDED" },
+        expect: (next) => expect(next?.outcome).toBe("local") },
+      { name: "exhausted execution fails without artifact", job: run,
+        event: { type: "EXECUTION_FAILED_EXHAUSTED", retryEligibleAt: 8,
+          health: { kind: "blocked", code: "execution_failed", message: "failed" } },
+        expect: (next) => expect(next?.outcome).toBe("failed") },
+      { name: "exhausted rework returns to review", job: artifactRun,
+        event: { type: "EXECUTION_FAILED_EXHAUSTED", retryEligibleAt: 8,
+          health: { kind: "blocked", code: "execution_failed", message: "failed" } },
+        expect: (next) => expect(next).toMatchObject({ phase: "review", outcome: undefined }) },
+      { name: "no-change publication", job: publishingJob,
+        event: { type: "PUBLICATION_NO_CHANGE" },
+        expect: (next) => expect(next?.outcome).toBe("no_change") },
+      { name: "publication conflict validation failure latches failed", job: conflictPublishing,
+        event: { type: "PUBLICATION_CONFLICT_FAILED", health: { kind: "blocked", code: "conflict_failed", message: "bad" } },
+        expect: (next) => expect(next?.conflict?.failed).toBe(true) },
+      { name: "delivery attempt from awaiting review is invalid", job: manualReview,
+        event: { type: "DELIVERY_ATTEMPTED" },
+        expect: (next) => expect(next).toBeUndefined() },
+      { name: "delivery attempt from ready review", job: automaticReview,
+        event: { type: "DELIVERY_ATTEMPTED" },
+        expect: (next) => expect(selectPendingDeliveryStatus(next!.value)).toBe("uncertain") },
+      { name: "delivery accepted", job: apply(automaticReview, { type: "DELIVERY_ATTEMPTED" }, 9),
+        event: { type: "DELIVERY_ACCEPTED", health: { kind: "waiting", code: "merge_accepted_observing", message: "observing" } },
+        expect: (next) => expect(selectPendingDeliveryStatus(next!.value)).toBe("accepted") },
+      { name: "review completion authorization", job: manualReview,
+        event: { type: "REVIEW_COMPLETION_AUTHORIZED",
+          completion: { id: "pr-comment:30", actor: "reviewer", at: 9, sha } },
+        expect: (next) => expect(selectPendingDeliveryStatus(next!.value)).toBe("ready") },
+      { name: "review feedback accepted", job: manualReview,
+        event: { type: "REVIEW_FEEDBACK_ACCEPTED",
+          feedback: { id: "pr-comment:31", actor: "reviewer", at: 9, sha, text: "fix" } },
+        expect: (next) => expect(next?.phase).toBe("queued") },
+      { name: "confirmed conflict schedules dedicated execution", job: conflictReview,
+        event: { type: "REVIEW_CONFLICT_SCHEDULED" },
+        expect: (next) => expect(next?.phase).toBe("queued") },
+      { name: "failed conflict cannot auto-schedule", job: failedConflictReview,
+        event: { type: "REVIEW_CONFLICT_SCHEDULED" },
+        expect: (next) => expect(next).toBeUndefined() },
+      { name: "merged PR closes review", job: automaticReview,
+        event: { type: "PULL_MERGED", mergeCommit: mergedSha },
+        expect: (next) => expect(next?.outcome).toBe("merged") },
+      { name: "PULL_MERGED without artifact is invalid", job: publishingJob,
+        event: { type: "PULL_MERGED" },
+        expect: (next) => expect(next).toBeUndefined() },
+      { name: "eligible failed done job re-enqueues", job: failedDone,
+        event: { type: "RETRY_REENQUEUED", operationStartedAt: 20 },
+        expect: (next) => expect(next?.phase).toBe("queued") },
+      { name: "merged done job with artifact cannot re-enqueue", job: mergedFinal,
+        event: { type: "RETRY_REENQUEUED", operationStartedAt: 20 },
+        expect: (next) => expect(next).toBeUndefined() },
+      { name: "workspace cleanup is only valid in done", job: run,
+        event: { type: "WORKSPACE_CLEANED" },
+        expect: (next) => expect(next).toBeUndefined() },
+      { name: "done job can be archived", job: failedDone,
+        event: { type: "JOB_ARCHIVED" },
+        expect: (next) => expect(next?.archived).toBe(true) },
+    ]
+    for (const row of cases) {
+      const next = applyJobEvent(row.job, row.event, 30)
+      try { row.expect(next) } catch (error) {
+        throw new Error(`Case "${row.name}" failed: ${error instanceof Error ? error.message : String(error)}`)
+      }
+    }
+  })
+
+  it("keeps JobRecord compatibility parsing for both the durable snapshot and the flat projection", () => {
+    const job = base()
+    const flat = Object.fromEntries(Object.entries(job).filter(([key]) => key !== "version"))
+    const parsed = JobRecord.parse(flat) as Record<string, unknown>
+    expect(parsed).toMatchObject({ id: "job_1", phase: "queued", reserved: false, outcome: undefined })
+    expect(parsed).not.toHaveProperty("value")
+    expect(JobRecord.parse(job.document())).toMatchObject({
+      version: 1, value: { queued: "ready" }, context: { id: "job_1" },
+    })
+    expect(() => JobRecord.parse({ ...flat, reserved: true })).toThrow()
+  })
+
+  it("keeps conflict failure latched through transient health waits until an explicit retry", () => {
+    let job = fixtureChange(review(false), 9, {
+      conflict: { deliveryID: "publication-1", agent: "build", automatic: true, failed: true },
+      health: { kind: "blocked", code: "conflict_failed", message: "Conflict failed" },
+      retryEligibleAt: 9,
+    })
+    expect(job.conflict?.failed).toBe(true)
+    const waited = apply(job, { type: "WAIT", health: { kind: "waiting", code: "review_window_unavailable", message: "retry" } }, 10)
+    expect(waited.conflict?.failed).toBe(true)
+    expect(applyJobEvent(waited, { type: "REVIEW_CONFLICT_SCHEDULED" }, 11)).toBeUndefined()
+    const retried = apply(waited, { type: "RETRY_CLEARED", operationStartedAt: 12 }, 12)
+    expect(retried.conflict?.failed).toBe(false)
+    expect(apply(retried, { type: "REVIEW_CONFLICT_SCHEDULED" }, 13).phase).toBe("queued")
   })
 
   it("retries due work only after its persisted due time and reopens eligible failed or cancelled done jobs", () => {

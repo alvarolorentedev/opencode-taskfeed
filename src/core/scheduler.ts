@@ -1,9 +1,9 @@
 import { applyJobEvent, createJob, executionSelection, type Artifact, type CommandReceipt, type Intake, type Job, type JobEventInput, type Health } from "./job.js"
-import { ActionError, PreAdmissionError } from "./ports.js"
+import { ActionError, PreAdmissionError, SupersededClaimError } from "./ports.js"
 import type { Delivery, MergeResult } from "./ports.js"
 import { conflictPrompt, reviewJob, type PullObservation } from "./review.js"
 import { stableHash } from "../util/ids.js"
-export { ActionError } from "./ports.js"
+export { ActionError, SupersededClaimError } from "./ports.js"
 export type { Delivery, MergeResult }
 export type ExecutionStatus =
   | { kind: "unknown" | "active" | "waiting"; message?: string; handle?: Job["handle"]; deadlinePassed?: boolean }
@@ -422,11 +422,13 @@ export class Scheduler {
         const provider = this.options.execution(selected)
         const prompt = current.conflict ? conflictPrompt(current) : await source.requirements(current)
         const attempt = current.attempt + 1
-        const requestID = provider.requestID(current, attempt)
+        // Keep the provider contract: requestID sees the incremented attempt as job.attempt.
+        const requestID = provider.requestID({ ...current, attempt })
         const reserved = this.emit(current, { type: "RESERVE_EXECUTION", requestID, prompt }, this.options.policy().concurrency)
         if (reserved) await this.execute(reserved)
       }
     } catch (error) {
+      if (error instanceof SupersededClaimError) return
       const current = store.get(job.id)
       if (current?.phase === job.phase) this.failure(current, error)
     }
@@ -624,7 +626,7 @@ export class Scheduler {
     return false
   }
 
-  private lost(): never { throw new Error("Taskfeed claim was superseded") }
+  private lost(): never { throw new SupersededClaimError() }
 }
 
 export class AdmissionRejected extends ActionError {}
