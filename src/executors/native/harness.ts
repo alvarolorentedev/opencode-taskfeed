@@ -190,7 +190,11 @@ function agentProblem(agent: HarnessAgentDescriptor | undefined): string | undef
 function backgroundSettled(
   snapshot: HarnessExecutionSnapshot,
   adapter: NativeHarnessAdapter,
+  recorded: readonly string[] | undefined,
 ): { ok: true } | { ok: false; message: string } {
+  if (recorded && recorded.length > 0) {
+    return { ok: false, message: `Native background work (${recorded.length}) recorded by the host has not confirmed cleanup` }
+  }
   const work = snapshot.backgroundWork
   if (!work || work.state === "none") return { ok: true }
   if (work.state === "pending" && work.cleanupConfirmed) return { ok: true }
@@ -245,7 +249,15 @@ export class HarnessExecutor implements NativeAgentExecutor {
   readonly mode = "agent" as const
   private readonly adapters = new Map<string, Promise<NativeHarnessAdapter>>()
 
-  constructor(private readonly source: NativeHarnessSource) {}
+  constructor(
+    private readonly source: NativeHarnessSource,
+    private readonly idleBackground?: (sessionID: string) => readonly string[] | undefined,
+  ) {}
+
+  private hasIdleBackground(sessionID: string): boolean {
+    const background = this.idleBackground?.(sessionID)
+    return Boolean(background && background.length > 0)
+  }
 
   private async adapter(directory?: string): Promise<NativeHarnessAdapter> {
     if (typeof this.source !== "function") return this.source
@@ -484,7 +496,6 @@ export class HarnessExecutor implements NativeAgentExecutor {
         error: { code: "permission_unknown", message: "Native permission state cannot be proven; waiting without approval" },
       }
     }
-
     let snapshot: HarnessExecutionSnapshot
     try { snapshot = await adapter.inspect(sessionID) }
     catch (error) {
@@ -518,7 +529,7 @@ export class HarnessExecutor implements NativeAgentExecutor {
         error: { code: "outcome_unknown", message: "Native session outcome cannot be proven" },
       }
     }
-    const cleanup = backgroundSettled(snapshot, adapter)
+    const cleanup = backgroundSettled(snapshot, adapter, this.idleBackground?.(sessionID))
     if (!cleanup.ok) {
       return { state: "blocked", ...ref, error: { code: "native_cleanup_unconfirmed", message: cleanup.message } }
     }
@@ -563,7 +574,8 @@ export class HarnessExecutor implements NativeAgentExecutor {
       const snapshot = await adapter.inspect(sessionID)
       const stopped = snapshot.sessionRef === sessionID &&
         ["succeeded", "failed", "interrupted", "cancelled"].includes(snapshot.state) &&
-        backgroundSettled(snapshot, adapter).ok
+        !this.hasIdleBackground(sessionID) &&
+        backgroundSettled(snapshot, adapter, this.idleBackground?.(sessionID)).ok
       return { confirmed: stopped }
     } catch {
       return { confirmed: false }
@@ -659,6 +671,13 @@ export class HarnessExecutor implements NativeAgentExecutor {
     if (permissions.state === "unknown") {
       return { kind: "refused_unavailable", message: `Native permissions for ${sessionID} could not be proven absent.` }
     }
+    if (this.hasIdleBackground(sessionID)) {
+      return {
+        kind: "refused_active",
+        message: `Native session ${sessionID} still has idle background work. Wait for it to settle before orphan recovery.`,
+        evidence: `session ${sessionID} idle background work recorded in ${directory}`,
+      }
+    }
     let snapshot: HarnessExecutionSnapshot
     try { snapshot = await adapter.inspect(sessionID) }
     catch (error) {
@@ -702,7 +721,10 @@ export class HarnessExecutor implements NativeAgentExecutor {
 
 /** Explicit single-adapter executor used by hosts that already constructed a shared native adapter. */
 export class AdapterNativeExecutor extends HarnessExecutor {
-  constructor(adapter: NativeHarnessAdapter) {
-    super(adapter)
+  constructor(
+    adapter: NativeHarnessAdapter,
+    idleBackground?: (sessionID: string) => readonly string[] | undefined,
+  ) {
+    super(adapter, idleBackground)
   }
 }

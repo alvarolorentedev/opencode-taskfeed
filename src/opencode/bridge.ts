@@ -1,6 +1,7 @@
 import { isSessionNotFoundError } from "@opencode/client/promise"
 import type { Plugin as PluginType } from "@opencode/plugin"
 import type { NativeBridge, NativeMessage, NativeSession, PendingPermission } from "../executors/native/bridge.js"
+import { readTaskfeedMetadata } from "../executors/native/metadata.js"
 import type { Logger } from "../util/logger.js"
 
 function errorText(error: unknown): string {
@@ -95,14 +96,12 @@ export class OpenCodeNativeBridge implements NativeBridge {
       const message = errorText(error)
       if (!/conflict|existing durable record|already exists/iu.test(message)) throw error
       const existing = (await this.messages(input.sessionID)).find((item) => item.id === input.requestID)
-      const metadata = existing?.metadata?.taskfeed
+      const metadata = readTaskfeedMetadata(existing?.metadata)
       if (
         existing &&
-        metadata !== null &&
-        typeof metadata === "object" &&
-        (metadata as Record<string, unknown>).jobID === input.jobID &&
-        (metadata as Record<string, unknown>).attempt === input.attempt &&
-        (metadata as Record<string, unknown>).kind === input.kind
+        metadata?.jobID === input.jobID &&
+        metadata.attempt === input.attempt &&
+        metadata.kind === input.kind
       ) {
         return { messageID: existing.id, recovered: true }
       }
@@ -164,14 +163,7 @@ export class OpenCodeNativeBridge implements NativeBridge {
         cursor?: { next?: string | null }
       }
       for (const session of result.data ?? []) {
-        const taskfeed = session.metadata?.taskfeed
-        if (
-          taskfeed !== null &&
-          typeof taskfeed === "object" &&
-          (taskfeed as Record<string, unknown>).jobID === jobID
-        ) {
-          matches.push(session)
-        }
+        if (readTaskfeedMetadata(session.metadata)?.jobID === jobID) matches.push(session)
       }
       const next = result.cursor?.next
       if (!next) return matches

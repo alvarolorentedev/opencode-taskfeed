@@ -7,6 +7,8 @@ import { ExecutionAdmissionError, PreAdmissionError } from "../../src/core/ports
 import type { Intake, Job } from "../../src/core/job.js"
 import type { Workspace } from "../../src/core/types.js"
 import { AdapterNativeExecutor, isNativeHarnessAdapter, type NativeHarnessAdapter } from "../../src/executors/native/harness.js"
+import { NativeExecutor } from "../../src/executors/native/executor.js"
+import { OpenCodeNativeBridge } from "../../src/opencode/bridge.js"
 import { loadOpenCodeHarnessAdapter } from "../../src/opencode/harness.js"
 import { TaskfeedService } from "../../src/runtime/service.js"
 import { MemoryLogger } from "../helpers/memory.js"
@@ -85,6 +87,11 @@ class FakeOpenCode {
       list: async () => ({ data: [{ providerID: "test", id: "model" }] }),
     },
     session: {
+      list: async (input?: { directory?: string }) => ({
+        data: [...this.sessions.values()].filter((session) =>
+          input?.directory === undefined || session.location.directory === input.directory),
+        cursor: { next: null },
+      }),
       create: async (input: {
         id?: string | null
         parentID?: string | null
@@ -404,6 +411,93 @@ describe("direct single-agent execution over the shared native harness adapter",
   })
 })
 
+describe("preservation across the shared adapter boundary", () => {
+  it("keeps OpenCode idle-background retention on the adapter path", async () => {
+    const fake = new FakeOpenCode(workspace.directory)
+    const adapter = await realAdapter(fake)
+    let background: readonly string[] = ["background-task"]
+    const executor = new AdapterNativeExecutor(adapter, () => background)
+    const handle = await executor.start(startInput("job_bg", "msg_bg", "Background task"))
+    expect(await executor.inspect({
+      jobID: "job_bg", sessionID: handle.sessionID, promptMessageID: "msg_bg",
+      workspaceDirectory: workspace.directory,
+    })).toMatchObject({ state: "blocked", error: { code: "native_cleanup_unconfirmed" } })
+    expect(await executor.assessOrphan({
+      jobID: "job_bg", attempt: 1, requestID: "msg_bg", promptMessageID: "msg_bg",
+      sessionID: handle.sessionID, workspaceDirectory: workspace.directory,
+    })).toMatchObject({ kind: "refused_active" })
+    background = []
+    expect(await executor.inspect({
+      jobID: "job_bg", sessionID: handle.sessionID, promptMessageID: "msg_bg",
+      workspaceDirectory: workspace.directory,
+    })).toMatchObject({ state: "completed", inactive: true })
+  })
+
+  it("adopts legacy nested-metadata sessions through the shared adapter path", async () => {
+    const fake = new FakeOpenCode(workspace.directory)
+    fake.sessions.set("ses_legacy", {
+      id: "ses_legacy",
+      location: { directory: workspace.directory },
+      metadata: { taskfeed: { managed: true, jobID: "job_legacy", attempt: 1, kind: "primary" } },
+      time: { idle: 10 },
+      outcome: "succeeded",
+      messages: [
+        {
+          id: "msg_legacy", type: "user",
+          metadata: { taskfeed: { jobID: "job_legacy", attempt: 1, kind: "primary" } },
+          content: [{ type: "text", text: "Initial" }],
+        },
+        { id: "msg_legacy_assistant", type: "assistant", content: [{ type: "text", text: "Legacy completed." }] },
+      ],
+      permissions: [],
+      agent: "build",
+    })
+    const adapter = await loadOpenCodeHarnessAdapter(fake.connection as never, new MemoryLogger())
+    expect(adapter).toBeDefined()
+    const executor = new AdapterNativeExecutor(adapter!)
+    const handle: ExecutionHandle = { sessionID: "ses_legacy", nativeID: "ses_legacy", promptMessageID: "msg_legacy" }
+    expect(await executor.inspect({
+      jobID: "job_legacy", attempt: 1, sessionID: "ses_legacy", nativeID: "ses_legacy",
+      promptMessageID: "msg_legacy", workspaceDirectory: workspace.directory,
+    })).toMatchObject({ state: "completed", summary: "Legacy completed." })
+    expect(await executor.recover({
+      jobID: "job_legacy", workspace, attempt: 1, requestID: "msg_legacy", handle,
+    })).toMatchObject({ kind: "found", handle: { sessionID: "ses_legacy" } })
+    const continued = await executor.continue({
+      jobID: "job_legacy", task: { number: 1, title: "Legacy" }, workspace,
+      sessionID: "ses_legacy", prompt: "Rework legacy", requestID: "msg_legacy_2",
+      attempt: 2, executionID: "exec_job_legacy_2",
+    })
+    expect(continued).toMatchObject({ sessionID: "ses_legacy", promptMessageID: "msg_legacy_2" })
+    expect(fake.prompts.at(-1)).toMatchObject({ sessionID: "ses_legacy", id: "msg_legacy_2" })
+  })
+
+  it("keeps flat-metadata adapter sessions usable through the legacy OpenCode bridge fallback", async () => {
+    const fake = new FakeOpenCode(workspace.directory)
+    const adapter = await realAdapter(fake)
+    const handle = await new AdapterNativeExecutor(adapter).start(startInput("job_flat", "msg_flat", "Flat session"))
+    const bridge = new OpenCodeNativeBridge(fake.connection as never, new MemoryLogger())
+    const legacy = new NativeExecutor(bridge)
+    expect(await bridge.findJobSessions(workspace.directory, "job_flat")).toHaveLength(1)
+    expect(await legacy.inspect({
+      jobID: "job_flat", attempt: 1, sessionID: handle.sessionID, nativeID: handle.nativeID,
+      promptMessageID: "msg_flat", workspaceDirectory: workspace.directory,
+    })).toMatchObject({ state: "completed", summary: "Adapter completed the task." })
+    expect(await legacy.recover({
+      jobID: "job_flat", workspace, attempt: 1, requestID: "msg_flat", handle,
+    })).toEqual({
+      kind: "found",
+      handle: { sessionID: handle.sessionID, nativeID: handle.sessionID, promptMessageID: "msg_flat" },
+    })
+    const continued = await legacy.continue({
+      jobID: "job_flat", task: { number: 1, title: "Flat" }, workspace,
+      sessionID: handle.sessionID, prompt: "Rework flat", requestID: "msg_flat_2",
+      attempt: 2, executionID: "exec_job_flat_2",
+    })
+    expect(continued).toMatchObject({ sessionID: handle.sessionID, promptMessageID: "msg_flat_2" })
+  })
+})
+
 describe("portable Taskfeed runtime with shared native adapter", () => {
   it("runs a task to completion through the injected host adapter without OpenCode workflow RPC", async () => {
     const root = await mkdtemp(path.join(os.tmpdir(), "taskfeed-adapter-runtime-"))
@@ -441,23 +535,36 @@ publication:
       authorization: { id: "comment:1", actor: "maintainer", at: 1 }, priority: 1,
     }
     const fake = new FakeOpenCode(canonical)
+    fake.behavior = "running"
     const adapter = await realAdapter(fake)
+    const logger = new MemoryLogger()
+    const bridge = new OpenCodeNativeBridge(fake.connection as never, logger)
     const backends = portableBackends({ workspace: worktree, intake })
     const service = await TaskfeedService.create({
       host: portableHost({ directory: canonical, canonical, projectID: "portable-adapter", harness: "opencode" }),
       agent: adapter,
+      sessions: bridge,
       backends: backends.factory,
-      logger: new MemoryLogger(),
+      logger,
     })
     services.push(service)
     await service.start()
     let snapshot = await service.snapshot()
+    for (let attempt = 0; attempt < 20 && fake.prompts.length === 0; attempt++) {
+      snapshot = await service.refreshNow()
+    }
+    expect(fake.prompts).toHaveLength(1)
+    expect(fake.prompts[0]?.text).toBe("Implement the portable runtime task")
+    const sessionID = fake.prompts[0]!.sessionID
+    bridge.recordIdle(sessionID, ["background-task"])
+    fake.complete(sessionID, "Adapter completed the task.")
+    for (let attempt = 0; attempt < 5; attempt++) snapshot = await service.refreshNow()
+    expect(snapshot.jobs[0]?.phase).not.toBe("done")
+    bridge.recordIdle(sessionID, [])
     for (let attempt = 0; attempt < 20 && snapshot.jobs[0]?.phase !== "done"; attempt++) {
       snapshot = await service.refreshNow()
     }
     expect(snapshot.jobs[0]).toMatchObject({ phase: "done", outcome: "local", summary: "Adapter completed the task." })
-    expect(fake.prompts).toHaveLength(1)
-    expect(fake.prompts[0]?.text).toBe("Implement the portable runtime task")
     const db = (service as unknown as { db: { get(id: string): Job | undefined } }).db
     expect(db.get(snapshot.jobs[0]!.jobID)?.ownership).toMatchObject({ harness: "opencode", adapter: "agent" })
   })

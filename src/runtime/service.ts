@@ -147,14 +147,17 @@ export class TaskfeedService {
         ? portableFlowgraphWorkflowFactory({ harness: options.workflowHarness })(workflowInput)
         : unavailableWorkflow)
     const supplied = options.harness
+    const idleBackground = this.bridge
+      ? (sessionID: string) => this.bridge?.idleBackground(sessionID)
+      : undefined
     const suppliedExecutor = supplied === undefined ? undefined
-      : typeof supplied === "function" ? new HarnessExecutor(supplied)
-      : isNativeHarnessAdapter(supplied) ? new AdapterNativeExecutor(supplied)
+      : typeof supplied === "function" ? new HarnessExecutor(supplied, idleBackground)
+      : isNativeHarnessAdapter(supplied) ? new AdapterNativeExecutor(supplied, idleBackground)
       : typeof (supplied as NativeAgentExecutor).start === "function" && typeof (supplied as NativeAgentExecutor).mode === "string"
         ? supplied as NativeAgentExecutor
         : undefined
     this.native = suppliedExecutor
-      ?? (this.adapter ? new AdapterNativeExecutor(this.adapter) : new NativeExecutor(this.bridge as NativeBridge))
+      ?? (this.adapter ? new AdapterNativeExecutor(this.adapter, idleBackground) : new NativeExecutor(this.bridge as NativeBridge))
     this.flowgraph = this.workflow.executor
   }
 

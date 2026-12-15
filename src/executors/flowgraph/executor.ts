@@ -1,6 +1,7 @@
 import { isRpcError } from "@opencode/client/promise"
 import type { RpcClient } from "@opencode/client/promise"
 import type { NativeBridge } from "../native/bridge.js"
+import { readTaskfeedMetadata } from "../native/metadata.js"
 import {
   ExecutionAdmissionError,
   PreAdmissionError,
@@ -440,7 +441,7 @@ export class FlowgraphExecutor implements Executor {
       try {
         const rows = await sessions.call(this.sessions, directory, input.jobID)
         matching = rows.filter((session) => {
-          const metadata = session.metadata?.taskfeed as { jobID?: string; attempt?: number } | undefined
+          const metadata = readTaskfeedMetadata(session.metadata)
           return session.location?.directory === directory && metadata?.jobID === input.jobID && metadata.attempt === input.attempt
         })
       } catch (error) {
