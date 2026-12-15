@@ -1,5 +1,5 @@
 import { realpath } from "node:fs/promises"
-import { executionSelection, type Job, JobId, Sha, change } from "../core/job.js"
+import { applyJobEvent, executionSelection, type Job, JobId, Sha } from "../core/job.js"
 import { ORPHAN_ATTESTATION_WARNING, canRecoverOrphan, retireOrphan } from "../core/controls.js"
 import type { OrphanAssessment } from "../core/ports.js"
 import { ActionError, Scheduler, type SchedulePolicy } from "../core/scheduler.js"
@@ -274,7 +274,8 @@ export class TaskfeedService {
       }
       if (!this.backend) throw new Error("Taskfeed workspace configuration is unavailable")
       await this.backend.cleanup(job)
-      accepted = this.db.save(job, change(job, Date.now(), { workspace: undefined }))
+      const cleaned = applyJobEvent(job, { type: "WORKSPACE_CLEANED" }, Date.now())
+      accepted = Boolean(cleaned && this.db.save(job, cleaned))
     }
     if (accepted) {
       const current = this.db.get(job.id)
@@ -300,7 +301,8 @@ export class TaskfeedService {
         (await this.backend.workspace.candidate(job)).sha !== candidate) {
       throw new Error("The replacement candidate does not match the recorded worktree")
     }
-    if (!this.db.save(job, change(job, Date.now(), { candidate, health: undefined, retry: undefined }))) {
+    const adopted = applyJobEvent(job, { type: "CANDIDATE_ADOPTED", candidate }, Date.now())
+    if (!adopted || !this.db.save(job, adopted)) {
       throw new Error("The job changed before recording the candidate")
     }
     await this.tick()
@@ -310,7 +312,8 @@ export class TaskfeedService {
   async archiveJob(id: string): Promise<TaskfeedOperation> {
     await this.requireCommandOwner()
     const job = this.requireJob(id)
-    const accepted = job.phase === "done" && this.db.save(job, change(job, Date.now(), { archived: true }))
+    const archived = job.phase === "done" ? applyJobEvent(job, { type: "JOB_ARCHIVED" }, Date.now()) : undefined
+    const accepted = Boolean(archived && this.db.save(job, archived))
     if (accepted) await this.tick()
     return { outcome: accepted ? "succeeded" : "refused", message: accepted ? "Job archived; local record and history were preserved" : "Only settled jobs can be archived", snapshot: await this.snapshot() }
   }

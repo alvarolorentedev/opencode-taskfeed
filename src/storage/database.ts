@@ -4,8 +4,10 @@ import path from "node:path"
 import { randomUUID } from "node:crypto"
 import { DatabaseSync } from "node:sqlite"
 import { z } from "zod"
-import { JobRecord, type Job } from "../core/job.js"
+import { type Job, JobDocumentSchema, StoredJob } from "../core/job.js"
+import { LegacyJobSchema, migrateLegacyJob } from "./legacy-job.js"
 import { canDeleteJob, consumedReceiptIDs } from "../core/controls.js"
+import { SupersededClaimError } from "../core/ports.js"
 import type { SchedulerStore } from "../core/scheduler.js"
 
 // Config owns scheduler.enabled; only runtime pause/resume and cutover are persisted here.
@@ -40,6 +42,15 @@ export function stateDirectory() {
   return path.join(home, "opencode-taskfeed")
 }
 
+function parseJob(body: string): Job {
+  const doc = JobDocumentSchema.parse(JSON.parse(body) as unknown)
+  return new StoredJob(doc.value, doc.context)
+}
+
+function serialize(job: Job): string {
+  return JSON.stringify(JobDocumentSchema.parse({ version: 1, value: job.value, context: job.context }))
+}
+
 export class ProjectDatabase implements SchedulerStore {
   readonly owner = randomUUID()
   private readonly db: DatabaseSync
@@ -53,7 +64,6 @@ export class ProjectDatabase implements SchedulerStore {
       PRAGMA synchronous=FULL;
       CREATE TABLE IF NOT EXISTS jobs (id TEXT PRIMARY KEY, project TEXT NOT NULL, issue TEXT UNIQUE NOT NULL, body TEXT NOT NULL);
       CREATE INDEX IF NOT EXISTS jobs_project ON jobs(project);
-      CREATE INDEX IF NOT EXISTS jobs_reservations ON jobs(project) WHERE json_extract(body, '$.reserved')=1;
       CREATE TABLE IF NOT EXISTS leases (project TEXT PRIMARY KEY, owner TEXT NOT NULL, expires INTEGER NOT NULL, global_limit INTEGER NOT NULL);
       CREATE TABLE IF NOT EXISTS remote_state (host TEXT PRIMARY KEY, body TEXT NOT NULL);
       CREATE TABLE IF NOT EXISTS settings (project TEXT PRIMARY KEY, body TEXT NOT NULL);
@@ -73,6 +83,7 @@ export class ProjectDatabase implements SchedulerStore {
     `)
     this.migrateJobs()
     this.migrateOperations()
+    this.migrateLifecycle()
   }
 
   private migrateJobs() {
@@ -80,6 +91,7 @@ export class ProjectDatabase implements SchedulerStore {
       if (this.db.prepare("SELECT 1 FROM schema_migrations WHERE version=6").get()) return
       for (const row of this.db.prepare("SELECT id, body FROM jobs").all()) {
         const body = JSON.parse(String(row.body)) as Record<string, unknown>
+        if (body.version === 1) continue
         let changed = false
         for (const key of ["iterations", "autonomous", "reviewers", "policy", "publicationIntent", "mergeIntent", "completionAfter"]) {
           if (key in body) { delete body[key]; changed = true }
@@ -108,7 +120,7 @@ export class ProjectDatabase implements SchedulerStore {
           if ("health" in body) { delete body.health; changed = true }
           if ("retry" in body) { delete body.retry; changed = true }
         }
-        const migrated = JobRecord.parse(body)
+        const migrated = LegacyJobSchema.parse(body)
         if (changed) this.db.prepare("UPDATE jobs SET body=? WHERE id=?").run(JSON.stringify(migrated), String(row.id))
       }
       this.db.prepare("INSERT INTO schema_migrations(version, applied_at) VALUES (6, ?)").run(Date.now())
@@ -121,6 +133,7 @@ export class ProjectDatabase implements SchedulerStore {
       const appliedAt = Date.now()
       for (const row of this.db.prepare("SELECT id, body FROM jobs").all()) {
         const body = JSON.parse(String(row.body)) as Record<string, unknown>
+        if (body.version === 1) continue
         let changed = false
         if (typeof body.operationGeneration !== "number" || body.operationGeneration < 1) {
           body.operationGeneration = 1
@@ -142,9 +155,28 @@ export class ProjectDatabase implements SchedulerStore {
           conflict.failed = health?.code === "conflict_failed"
           changed = true
         }
-        if (changed) this.db.prepare("UPDATE jobs SET body=? WHERE id=?").run(JSON.stringify(JobRecord.parse(body)), String(row.id))
+        if (changed) this.db.prepare("UPDATE jobs SET body=? WHERE id=?").run(JSON.stringify(LegacyJobSchema.parse(body)), String(row.id))
       }
       this.db.prepare("INSERT INTO schema_migrations(version, applied_at) VALUES (7, ?)").run(appliedAt)
+    })
+  }
+
+  private migrateLifecycle() {
+    this.tx(() => {
+      if (this.db.prepare("SELECT 1 FROM schema_migrations WHERE version=8").get()) return
+      for (const row of this.db.prepare("SELECT id, body FROM jobs").all()) {
+        const body = JSON.parse(String(row.body)) as unknown
+        if (typeof body === "object" && body !== null && (body as { version?: unknown }).version === 1) {
+          JobDocumentSchema.parse(body)
+          continue
+        }
+        const migrated = migrateLegacyJob(body)
+        this.db.prepare("UPDATE jobs SET body=? WHERE id=?").run(serialize(migrated), String(row.id))
+      }
+      this.db.exec(`DROP INDEX IF EXISTS jobs_reservations;
+        CREATE INDEX IF NOT EXISTS jobs_executing ON jobs(project)
+        WHERE json_extract(body, '$.value.executing') IS NOT NULL`)
+      this.db.prepare("INSERT INTO schema_migrations(version, applied_at) VALUES (8, ?)").run(Date.now())
     })
   }
 
@@ -182,12 +214,12 @@ export class ProjectDatabase implements SchedulerStore {
 
   jobs(): Job[] {
     return this.db.prepare("SELECT body FROM jobs WHERE project=?").all(this.project)
-      .map((row) => JobRecord.parse(JSON.parse(String(row.body))))
+      .map((row) => parseJob(String(row.body)))
   }
 
   get(id: string): Job | undefined {
     const row = this.db.prepare("SELECT body FROM jobs WHERE project=? AND id=?").get(this.project, id)
-    return row && JobRecord.parse(JSON.parse(String(row.body)))
+    return row && parseJob(String(row.body))
   }
 
   seen(issue: string): boolean {
@@ -195,7 +227,7 @@ export class ProjectDatabase implements SchedulerStore {
   }
 
   insert(job: Job): boolean {
-    const body = JSON.stringify(JobRecord.parse(job))
+    const body = serialize(job)
     return this.tx(() => {
       if (job.project !== this.project || !this.owns() || this.isTombstoned(job.id)) return false
       const consumed = this.consumedReceipts()
@@ -213,13 +245,15 @@ export class ProjectDatabase implements SchedulerStore {
         const used = this.capacity()
         if (limit === undefined || used.used >= used.limit || used.projects >= limit) return false
       }
-      return Number(this.db.prepare(`UPDATE jobs SET body=? WHERE project=? AND id=? AND json_extract(body,'$.revision')=?`)
-        .run(JSON.stringify(JobRecord.parse(after)), this.project, before.id, before.revision).changes) === 1
+      return Number(this.db.prepare(`UPDATE jobs SET body=? WHERE project=? AND id=? AND json_extract(body,'$.context.revision')=?`)
+        .run(serialize(after), this.project, before.id, before.revision).changes) === 1
     })
   }
 
   assertCurrent(job: Job): void {
-    if (!this.owns() || this.get(job.id)?.revision !== job.revision) throw new Error("Taskfeed action no longer owns its job")
+    if (!this.owns() || this.get(job.id)?.revision !== job.revision) {
+      throw new SupersededClaimError("Taskfeed action no longer owns its job")
+    }
   }
 
   isTombstoned(jobID: string): boolean {
@@ -250,7 +284,7 @@ export class ProjectDatabase implements SchedulerStore {
       if (!this.owns()) return { ok: false, code: "unavailable", message: "The canonical Taskfeed scheduler is unavailable" }
       const row = this.db.prepare("SELECT body FROM jobs WHERE project=? AND id=?").get(this.project, input.jobID)
       if (!row) return { ok: false, code: "not_found", message: "Taskfeed job was not found" }
-      const job = JobRecord.parse(JSON.parse(String(row.body)))
+      const job = parseJob(String(row.body))
       if (input.expectedRevision !== undefined && job.revision !== input.expectedRevision) {
         return { ok: false, code: "conflict", message: "The job changed; refresh before deleting it" }
       }
@@ -265,7 +299,7 @@ export class ProjectDatabase implements SchedulerStore {
       const receipts = consumedReceiptIDs(job)
       const tombstone = JSON.stringify({ jobID: job.id, project: this.project, issueKey: job.issue.key,
         revision: job.revision, deletedAt: input.now, consumed: receipts })
-      const removed = this.db.prepare("DELETE FROM jobs WHERE project=? AND id=? AND json_extract(body, '$.revision')=?")
+      const removed = this.db.prepare("DELETE FROM jobs WHERE project=? AND id=? AND json_extract(body, '$.context.revision')=?")
         .run(this.project, job.id, job.revision)
       if (Number(removed.changes) !== 1) {
         return { ok: false, code: "conflict", message: "The job changed before deletion was applied" }
@@ -284,8 +318,8 @@ export class ProjectDatabase implements SchedulerStore {
   capacity() {
     const row = this.db.prepare(`SELECT count(*) AS used,
       count(*) FILTER (WHERE project=?) AS projects,
-      count(*) FILTER (WHERE json_extract(body, '$.health.kind')='unknown') AS ambiguous
-      FROM jobs WHERE json_extract(body, '$.reserved')=1`).get(this.project)!
+      count(*) FILTER (WHERE json_extract(body, '$.context.health.kind')='unknown') AS ambiguous
+      FROM jobs WHERE json_extract(body, '$.value.executing') IS NOT NULL`).get(this.project)!
     const active = this.db.prepare("SELECT min(global_limit) AS minimum FROM leases WHERE expires>?").get(Date.now())
     const limit = active?.minimum == null ? this.globalLimit : Math.min(this.globalLimit, Number(active.minimum))
     return { limit, used: Number(row.used), projects: Number(row.projects), ambiguous: Number(row.ambiguous) }

@@ -10,7 +10,65 @@ Taskfeed owns issue admission, scheduling, capacity, worktree allocation, public
 | Review | Receive authorized rework or delivery commands, coordinate automatic delivery intents, and observe the associated PR. |
 | Done | Retain the completed job and its operational history. |
 
-One SQLite job model, scheduler, reconciler, and bounded automatic retry policy coordinate the five phases. A job keeps its original provider selection, worktree, request identity, provider handle, candidate SHA, PR reference, and historical review and completion receipts. Optional pending delivery and conflict intent fields recover those operations in the same Review phase; they do not create another state machine or worker. Existing v4 records load without those optional fields.
+One typed XState v5 machine (`src/core/job.ts`) is the sole authority for the five lifecycle phases and their substates. It owns the transition vocabulary, guards, field clearing and outcome derivation; SQLite stores one versioned snapshot document (`{ version: 1, value, context }`) under the existing revision CAS and scheduler lease. A thin in-memory `Job` projection exposes the factual context and derived compatibility fields (`phase`, `outcome`, `reserved`, cancellation, request dispatch, pending delivery status and notice status) for adapters, RPC and UI; none of those mirrors is persisted. Conflict failure is an explicit context latch advanced only by machine events, never derived from transient health; explicit Retry clears it. Public `./core` `JobRecord` parsing accepts both the versioned snapshot and the flat projection; the generic `change()` patch was removed in favor of typed events.
+
+```mermaid
+stateDiagram-v2
+  [*] --> queued
+  state queued {
+    state ready
+    state cancelling
+  }
+  state executing {
+    state admission {
+      state pending
+      state dispatched
+    }
+    state cancellation {
+      state idle
+      state requested
+    }
+  }
+  state publishing {
+    state active
+    state cancelling
+  }
+  state review {
+    state delivery {
+      state awaiting
+      state ready
+      state uncertain
+      state accepted
+    }
+    state reviewCancellation {
+      state idle
+      state requested
+    }
+  }
+  state done {
+    state merged
+    state local
+    state noChange
+    state failed
+    state cancelled
+    state closed
+    state externalChange
+  }
+  queued --> executing: reserve request
+  executing --> publishing: execution succeeded
+  executing --> queued: retry or rejected start
+  executing --> review: rework/conflict failure or cancellation with PR
+  executing --> done: local success, failed or cancelled
+  publishing --> review: published or unchanged rework
+  publishing --> done: no change or local
+  review --> queued: rework, conflict or retry
+  review --> done: merged, closed or external change
+  done --> queued: eligible retry/re-enqueue
+```
+
+The scheduler and review driver only discover work, decide capacity/timing, perform authorized I/O and map observations/results back into typed domain events. They never apply partial job patches or maintain a second transition table. `pendingDelivery` facts exist only inside Review delivery states, cancellation is a substate, `done` stores its outcome as a substate and eligible retry is a transition out of appropriate `done` substates. Factual context—identity, authorization receipts, worktree, request ID/prompt, provider handle, candidate/PR SHA, timestamps and audit history—stays in `context`. Zod validates the persisted snapshot and external boundaries.
+
+A transition computes and persists the next snapshot before any effect that could cross an external boundary (`RESERVE_EXECUTION`, `EXECUTION_DISPATCHED`, `PUBLICATION_CANDIDATE_RECORDED`, `DELIVERY_ATTEMPTED`, etc.). After a restart Taskfeed observes the provider, associated PR, worktree and remote branch for the persisted identity before taking another action; it never blindly replays session start, push, PR creation, merge, cancellation or worktree mutation. Retry due times are persisted facts used by reconciliation, not in-memory timers. Automatic retries remain one bounded policy in `limits.max_attempts`.
 
 ## Execution and worktrees
 
@@ -52,7 +110,7 @@ Actionable PR comments include a hidden marker keyed to the internal review-wind
 
 ## Restart and migration
 
-The SQLite database remains at `v4.sqlite`; existing jobs and worktrees are retained. Migration v6 updates legacy completion and conflict receipts in place and defaults the automatic conflict counter without creating a new table. Command receipts, review windows, notification markers, manual or automatic delivery intents and conflict execution remain fields on the authoritative job row. Uncertain merge responses reconcile against the associated PR; completed execution awaiting publication is not restarted.
+The SQLite database remains at `v4.sqlite`; existing jobs and worktrees are retained. Migrations v6/v7 normalize older receipt/operation fields in place. Migration v8 converts each legacy row transactionally to the single `{ version: 1, value, context }` snapshot, drops redundant persisted mirrors, preserves identity, authorization/history, receipts, worktrees, provider handles, pending operations, candidate/PR SHA, conflict-failure latch and reserved capacity, and rebuilds the executing-capacity index from `$.value.executing`. A failure rolls the whole conversion transaction back so no store is partially converted. The snapshot format evolves through the explicit `version` field; unknown versions or keys are rejected at load. Uncertain merge responses reconcile against the associated PR; completed execution awaiting publication is not restarted.
 
 The project configuration schema remains version 4. Existing configurations without `delivery.mode` stay manual; legacy `autonomous` is normalized to `automatic`. Old `source.labels` and `source.ready_after` fields are ignored. Historical labels and comments do not become commands. Replace `agent-ready` automation with a top-level `/taskfeed start` issue comment. Existing admitted jobs, associations, worktrees, candidates, PRs and valid receipts continue in place.
 

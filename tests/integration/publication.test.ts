@@ -4,7 +4,8 @@ import os from "node:os"
 import path from "node:path"
 import { promisify } from "node:util"
 import { afterEach, describe, expect, it } from "vitest"
-import { JobRecord, type Job } from "../../src/core/job.js"
+import { createJob, type Job } from "../../src/core/job.js"
+import { fixtureChange } from "../helpers/job.js"
 import { GitHubPublisher } from "../../src/workspaces/publication.js"
 import { ExecaCommandRunner, type CommandRunner } from "../../src/util/process.js"
 import { MemoryLogger } from "../helpers/memory.js"
@@ -87,14 +88,14 @@ async function fixture() {
     logger: new MemoryLogger(), repository: "owner/repo", canonicalDirectory: repo,
     remote: "origin", branchPrefix: "taskfeed/" })
   ;(globalThis as { candidate?: string }).candidate = candidate
-  const job = JobRecord.parse({
-    id: "job-1", project: "owner/repo", issue: { key: "github:1#1", repository: "owner/repo", number: 1,
+  const base = createJob({
+    issue: { key: "github:1#1", repository: "owner/repo", number: 1,
       title: "Task", url: "https://github.com/owner/repo/issues/1" },
     authorization: { id: "ready", actor: "owner", at: 1 }, priority: 1,
-    phase: "publishing", revision: 1, created: 1, updated: 1, attempt: 1, reserved: false,
-    selection: { type: "agent", name: "build" }, publication: true, workspace,
-    candidate, summary: "Implementation summary", reviews: [], controls: [],
-  })
+  }, { id: "job-1", project: "owner/repo", now: 1,
+    selection: { type: "agent", name: "build" }, publication: true })
+  const job = fixtureChange(base, 2, { phase: "publishing", workspace,
+    candidate, summary: "Implementation summary" })
   return { root, repo, remote, tree, workspace, candidate, publisher, client, pushes, job }
 }
 
@@ -129,7 +130,7 @@ describe("GitHub publication", () => {
     const candidate = await git(f.tree, "rev-parse", "HEAD")
     await git(f.tree, "push", "-q", "origin", `${candidate}:refs/heads/${f.workspace.branch}`)
     f.client.pulls[0]!.head.sha = candidate
-    const interrupted = JobRecord.parse({ ...f.job, revision: 2, updated: 2, artifact, candidate })
+    const interrupted = fixtureChange(f.job, 2, { artifact, candidate })
     const recovered = await f.publisher.publish(interrupted, async () => {})
     expect(recovered).toEqual({ ...artifact, sha: candidate })
     expect(f.client.creates).toHaveLength(1)
@@ -152,8 +153,7 @@ describe("GitHub publication", () => {
     const f = await fixture()
     const artifact = await f.publisher.publish(f.job, async () => {})
     f.client.pulls[0]!.draft = true
-    const associated = JobRecord.parse({ ...f.job, phase: "publishing", revision: 2, updated: 2,
-      artifact, candidate: artifact.sha }) as Job
+    const associated = fixtureChange(f.job, 2, { phase: "publishing", artifact, candidate: artifact.sha }) as Job
     expect(await f.publisher.publish(associated, async () => {})).toEqual(artifact)
     expect(f.pushes).toHaveLength(1)
     expect(f.client.creates).toHaveLength(1)
@@ -178,7 +178,7 @@ describe("GitHub publication", () => {
 
   it("refuses a worktree whose recorded candidate is no longer its HEAD", async () => {
     const f = await fixture()
-    const altered = JobRecord.parse({ ...f.job, candidate: "a".repeat(40) })
+    const altered = fixtureChange(f.job, 2, { candidate: "a".repeat(40) })
     await expect(f.publisher.publish(altered, async () => {})).rejects.toThrow(/worktree, branch, or committed candidate changed/u)
   })
 })

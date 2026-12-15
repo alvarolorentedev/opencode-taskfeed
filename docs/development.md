@@ -22,6 +22,10 @@ RUN_REAL_GITHUB=1 TASKFEED_TEST_REPOSITORY=owner/disposable-repo \
 
 The live suite uses temporary refs, issue and PR artifacts, and branch protection scoped to the temporary base. Set `TASKFEED_GITHUB_REVIEW_TOKEN` to enable the positive protected-merge scenario with a separately authenticated reviewer that has write access to the playground. Keep release tags and deployment out of development runs.
 
+## Engineering rules
+
+Evaluate mature dependencies, native platform capabilities and existing SDKs before writing infrastructure. Adopt a dependency only when it removes a maintained responsibility; keep wrappers thin and delete replaced plumbing instead of keeping a parallel implementation. The durable job lifecycle is one authoritative XState v5 machine (`src/core/job.ts`); add or change lifecycle behavior through typed domain events, guards, assignments and selectors there, never by mutating stored job snapshots with ad-hoc patches. SQLite owns storage, revision CAS, leases, transactional capacity, settings and worker coordination, not independent lifecycle decisions. Keep Zod validation at untrusted and persisted boundaries.
+
 ## Releases
 
 Releases use [semantic-release](https://semantic-release.org/) with Conventional Commits and SemVer 2.0.0. There is one release model: commits on `main` decide the version, the notes and the publish. Do not bump `package.json`, hand-edit a changelog or choose a version manually.

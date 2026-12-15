@@ -1,7 +1,7 @@
 import { z } from "zod"
 import type { LoadedConfig } from "../../config/load.js"
 import { Artifact, CompletionReceipt, IntakeSchema, Sha, type CommandReceipt, type CompletionReceipt as CompletionReceiptValue, type Feedback, type Intake, type Job } from "../../core/job.js"
-import { ActionError, type Delivery, type MergeResult, type Observation, type TaskSource } from "../../core/scheduler.js"
+import { ActionError, SupersededClaimError, type Delivery, type MergeResult, type Observation, type TaskSource } from "../../core/scheduler.js"
 import { ORPHAN_RECOVERY_CODE } from "../../core/controls.js"
 import { parseDependencyDeclaration } from "./dependencies.js"
 import { parsePriority } from "./priority.js"
@@ -75,8 +75,8 @@ function reviewCommands(job: Job): string[] {
   return ["/taskfeed rework", "/taskfeed merge"]
 }
 
-export function githubFailure(error: unknown): ActionError {
-  if (error instanceof ActionError) return error
+export function githubFailure(error: unknown): ActionError | SupersededClaimError {
+  if (error instanceof ActionError || error instanceof SupersededClaimError) return error
   if (error instanceof GitHubError) return new ActionError(error.message, error.retryable, error.retryAt)
   return new ActionError(error instanceof Error ? error.message : String(error))
 }
@@ -841,6 +841,7 @@ export class GitHubRepository implements TaskSource, Delivery {
     }
     try { return Artifact.parse(await this.publisher().publish(job, guard)) }
     catch (error) {
+      if (error instanceof SupersededClaimError) throw error
       if (error instanceof GitHubError) throw githubFailure(error)
       if (error instanceof CommandFailure) throw new ActionError(error.message, isTransientCommandFailure(error))
       throw githubFailure(error)

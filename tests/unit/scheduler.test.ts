@@ -3,7 +3,8 @@ import { DatabaseSync } from "node:sqlite"
 import { mkdtempSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os"
 import path from "node:path"
-import { change, createJob, type Artifact, type CommandReceipt, type CompletionReceipt, type Intake, type Job } from "../../src/core/job.js"
+import { createJob, type Artifact, type CommandReceipt, type CompletionReceipt, type Intake, type Job } from "../../src/core/job.js"
+import { fixtureChange as change } from "../helpers/job.js"
 import { ORPHAN_RECOVERY_CODE, retireOrphan } from "../../src/core/controls.js"
 import { Provider } from "../../src/executors/provider.js"
 import { Scheduler, ActionError, type ExecutionStatus, type Observation, type SchedulePolicy } from "../../src/core/scheduler.js"
@@ -35,8 +36,12 @@ function fixture(database?: ProjectDatabase) {
   let publishCount = 0
   let publishRetryable = false
   let noticeFailure = false
+  let duringPublish: (() => void) | undefined
   let feedbackError: Error | undefined
   let feedbackCount = 0
+  let beforeFeedback: (() => void) | undefined
+  let conflictReplaceable = true
+  let duringMerge: (() => void) | undefined
   let requirementsCount = 0
   let observeCount = 0
   let observeError: Error | undefined
@@ -105,7 +110,7 @@ function fixture(database?: ProjectDatabase) {
       syncRevision: async (job) => { if (job.artifact) syncedRevisions.push(job.artifact.sha) },
       prepareConflict: async (_job, saveTarget) => { saveTarget("d".repeat(40)) },
       validateConflict: async () => {},
-      canReplaceConflict: async () => true,
+      canReplaceConflict: async () => conflictReplaceable,
       candidate: async () => {
         candidateCount++
         candidateCapacity = db.capacity().used
@@ -116,7 +121,7 @@ function fixture(database?: ProjectDatabase) {
     execution: (selection) => {
       executionSelections.push(selection)
       return ({
-      requestID: (job) => `start-${job.attempt}`,
+      requestID: (job, attempt = job.attempt) => `start-${attempt}`,
       admit: async (job, verify, save) => {
         const hook = beforeAdmit
         beforeAdmit = undefined
@@ -135,6 +140,9 @@ function fixture(database?: ProjectDatabase) {
     delivery: {
       publish: async (job, verify) => {
         publishCount++
+        const hook = duringPublish
+        duringPublish = undefined
+        hook?.()
         await verify()
         if (publishFails > 0) { publishFails--; throw new ActionError("GitHub PR creation failed", publishRetryable) }
         return { ...artifact, ...(job.artifact ? { number: job.artifact.number, url: job.artifact.url,
@@ -142,6 +150,9 @@ function fixture(database?: ProjectDatabase) {
       },
       feedback: async (job) => {
         feedbackCount++
+        const hook = beforeFeedback
+        beforeFeedback = undefined
+        hook?.()
         if (feedbackError) throw feedbackError
         const id = feedback.find((item) => !job.reviews.includes(item))
         return id ? { id, actor: "reviewer", at: now, sha: job.artifact!.sha, text: "Rework" } : undefined
@@ -149,7 +160,15 @@ function fixture(database?: ProjectDatabase) {
       authorizeFeedback: async (job) => { authorizeCount++; return authorized && Boolean(job.feedback) },
       completion: async (job) => completion && !job.completionReceipts?.some((item) => item.id === completion!.id) ? completion : undefined,
       authorizeCompletion: async (_job, receipt) => completionAuthorized && receipt.id === completion?.id,
-      merge: async (_job, sha, verify) => { await verify(); mergeCount++; mergeSHAs.push(sha); return mergeResult },
+      merge: async (_job, sha, verify) => {
+        await verify()
+        mergeCount++
+        mergeSHAs.push(sha)
+        const hook = duringMerge
+        duringMerge = undefined
+        hook?.()
+        return mergeResult
+      },
       openReviewWindow: async () => now,
       notifyReview: async (job, marker, outcome) => {
         if (noticeFailure) throw new Error("Comment API unavailable")
@@ -194,6 +213,10 @@ function fixture(database?: ProjectDatabase) {
     capacityAtCandidate: () => candidateCapacity,
     feedbackChecks: () => feedbackCount,
     feedbackFails: (error: Error) => { feedbackError = error },
+    beforeFeedback: (hook: () => void) => { beforeFeedback = hook },
+    conflictReplaceable: (value: boolean) => { conflictReplaceable = value },
+    duringPublish: (hook: () => void) => { duringPublish = hook },
+    duringMerge: (hook: () => void) => { duringMerge = hook },
     complete: (id = "pr-comment:complete-1", shaValue = sha) => { completion = { id, sha: shaValue, actor: "reviewer", at: now + 1 } },
     authorizeCompletion: (value: boolean) => { completionAuthorized = value },
     mergeResult: (value: import("../../src/core/scheduler.js").MergeResult) => { mergeResult = value },
@@ -838,92 +861,72 @@ describe("portable scheduling", () => {
     const root = mkdtempSync(path.join(tmpdir(), "taskfeed-migrate-"))
     open.push(() => rmSync(root, { force: true, recursive: true }))
     const filename = path.join(root, "jobs.sqlite")
-    const old = new ProjectDatabase("p", 1, filename)
-    old.lease()
-    const queued = createJob(intake, { id: "job", project: "p", now: 1,
-      selection: { type: "agent", name: "build" }, publication: true })
-    expect(old.insert(queued)).toBe(true)
-    const executing = change(queued, 2, { phase: "executing", attempt: 1, started: 2,
+    const setup = new ProjectDatabase("p", 1, filename)
+    setup.close(true)
+    const raw = new DatabaseSync(filename)
+    const issue = (id: string, number: number) => ({ key: `external:${id}`, repository: "fixture", number,
+      title: "Test", url: `https://example.test/issues/${number}` })
+    const legacyBase = (id: string, number: number) => ({
+      id, project: "p", issue: issue(id, number),
+      authorization: { id: "local", actor: "maintainer", at: 1 }, priority: 1,
+      revision: 1, created: 1, updated: 1, attempt: 0,
+      selection: { type: "agent", name: "build" }, publication: true, reserved: false,
+      reviews: [], controls: [],
+    })
+    const legacyRun = (id: string, number: number) => ({
+      ...legacyBase(id, number), phase: "executing", reserved: true, attempt: 1, started: 2,
+      workspace: { directory: `/legacy/${number}`, branch: `task/${number}`, baseBranch: "main",
+        baseSHA: "b".repeat(40), strategy: "git", createdAt: 1 },
+      request: { id: `request-${number}`, prompt: "preserve", dispatched: true },
+      handle: { sessionID: `session-${number}` },
+    })
+    const legacy = [
+      { id: "legacy-feedback", phase: "review", code: "feedback_limit", number: 2 },
+      { id: "legacy-merge", phase: "review", code: "merge_unconfirmed", number: 3 },
+      { id: "legacy-candidate", phase: "review", code: "candidate_changed", number: 4 },
+      { id: "legacy-queued", phase: "queued", code: "action_failed", number: 5 },
+      { id: "cancelled-publishing", phase: "publishing", code: "action_failed", number: 6, cancellation: true },
+    ]
+    const rows: Array<{ id: string; issue: string; body: Record<string, unknown> }> = []
+    const push = (id: string, number: number, body: Record<string, unknown>) =>
+      rows.push({ id, issue: issue(id, number).key, body })
+    push("job", 1, {
+      ...legacyBase("job", 1), phase: "publishing", attempt: 1, started: 2, revision: 3, updated: 3,
       workspace: { directory: "/existing-worktree", branch: artifact.branch, baseBranch: "main",
         baseSHA: "b".repeat(40), strategy: "git", createdAt: 1 },
-      request: { id: "native-request", prompt: "already completed", dispatched: true }, handle: { sessionID: "session" } })
-    expect(old.save(queued, executing, 1)).toBe(true)
-    const blocked = change(executing, 3, { phase: "publishing", candidate: sha,
+      request: { id: "native-request", prompt: "already completed", dispatched: true },
+      handle: { sessionID: "session" }, candidate: sha,
       health: { kind: "blocked", code: "action_failed", message: "Legacy scanner blocked this committed candidate" },
-      retry: { failures: 2, due: 99_999 } })
-    expect(old.save(executing, blocked)).toBe(true)
-
-    const legacy = [
-      { id: "legacy-feedback", phase: "review" as const, code: "feedback_limit", number: 2 },
-      { id: "legacy-merge", phase: "review" as const, code: "merge_unconfirmed", number: 3 },
-      { id: "legacy-candidate", phase: "review" as const, code: "candidate_changed", number: 4 },
-      { id: "legacy-queued", phase: "queued" as const, code: "action_failed", number: 5 },
-      { id: "cancelled-publishing", phase: "publishing" as const, code: "action_failed", number: 6, cancellation: true },
-    ]
+      retry: { failures: 2, due: 99_999 },
+      iterations: 2, autonomous: false, reviewers: ["reviewer"], policy: { configHash: "legacy" },
+      publicationIntent: 3, mergeIntent: 3,
+    })
     for (const item of legacy) {
-      const base = createJob({ ...intake, issue: { ...intake.issue, key: `external:issue-${item.number}`, number: item.number } },
-        { id: item.id, project: "p", now: 1, selection: { type: "agent", name: "build" }, publication: true })
-      expect(old.insert(base)).toBe(true)
-      const health = { kind: "blocked" as const, code: item.code, message: "Legacy blocker" }
+      const health = { kind: "blocked", code: item.code, message: "Legacy blocker" }
       const retry = { failures: 2, due: 99_999 }
-      let record: Job
       if (item.phase === "review") {
-        record = change(base, 2, { phase: "review", artifact: { ...artifact, number: item.number }, health, retry })
+        push(item.id, item.number, { ...legacyBase(item.id, item.number), phase: "review",
+          revision: 2, updated: 2, artifact: { ...artifact, number: item.number }, health, retry })
       } else if (item.phase === "queued") {
-        record = change(base, 2, { health, retry })
+        push(item.id, item.number, { ...legacyBase(item.id, item.number), phase: "queued",
+          revision: 2, updated: 2, health, retry })
       } else {
-        const running = change(base, 2, { phase: "executing", attempt: 1, started: 2,
-          workspace: { directory: `/legacy/${item.number}`, branch: `task/${item.number}`, baseBranch: "main",
-            baseSHA: "b".repeat(40), strategy: "git", createdAt: 1 },
-          request: { id: `request-${item.number}`, prompt: "preserve", dispatched: true }, handle: { sessionID: `session-${item.number}` } })
-        record = change(running, 3, { phase: "publishing", candidate: sha, cancellation: item.cancellation, health, retry })
-        expect(old.save(base, running, 1)).toBe(true)
-        expect(old.save(running, record)).toBe(true)
-        continue
+        push(item.id, item.number, { ...legacyRun(item.id, item.number), phase: "publishing",
+          reserved: false, revision: 3, updated: 3, candidate: sha, cancellation: item.cancellation, health, retry })
       }
-      expect(old.save(base, record)).toBe(true)
     }
     const receipt: CompletionReceipt = { id: "legacy-merge-command", sha, actor: "reviewer", at: 4 }
-    const pendingBase = createJob({ ...intake, issue: { ...intake.issue, key: "external:legacy-pending", number: 7 } },
-      { id: "legacy-pending", project: "p", now: 1, selection: { type: "agent", name: "build" }, publication: true })
-    expect(old.insert(pendingBase)).toBe(true)
-    const pendingReview = change(pendingBase, 2, { phase: "review", artifact: { ...artifact, number: 7 }, completionReceipts: [receipt],
+    push("legacy-pending", 7, { ...legacyBase("legacy-pending", 7), phase: "review",
+      revision: 2, updated: 2, artifact: { ...artifact, number: 7 }, completionReceipts: [receipt],
       pendingDelivery: { receiptID: receipt.id, status: "ready" } })
-    expect(old.save(pendingBase, pendingReview)).toBe(true)
-    const conflictBase = createJob({ ...intake, issue: { ...intake.issue, key: "external:legacy-conflict", number: 8 } },
-      { id: "legacy-conflict", project: "p", now: 1, selection: { type: "agent", name: "build" }, publication: true })
-    expect(old.insert(conflictBase)).toBe(true)
-    const conflictReview = change(conflictBase, 2, { phase: "review", artifact: { ...artifact, number: 8 }, completionReceipts: [receipt],
-      conflict: { deliveryID: receipt.id, agent: "build" } })
-    expect(old.save(conflictBase, conflictReview)).toBe(true)
-    old.close(true)
-
-    const raw = new DatabaseSync(filename)
-    const body = JSON.parse(String(raw.prepare("SELECT body FROM jobs WHERE id='job'").get()!.body)) as Record<string, unknown>
-    body.iterations = 2
-    body.autonomous = false
-    body.reviewers = ["reviewer"]
-    body.policy = { configHash: "legacy" }
-    body.publicationIntent = 3
-    body.mergeIntent = 3
-    raw.prepare("UPDATE jobs SET body=? WHERE id='job'").run(JSON.stringify(body))
-    const legacyPendingBody = JSON.parse(String(raw.prepare("SELECT body FROM jobs WHERE id='legacy-pending'").get()!.body)) as Record<string, unknown>
-    legacyPendingBody.pendingDelivery = { receiptID: receipt.id, status: "ready" }
-    delete legacyPendingBody.automaticConflicts
-    raw.prepare("UPDATE jobs SET body=? WHERE id='legacy-pending'").run(JSON.stringify(legacyPendingBody))
-    const legacyConflictBody = JSON.parse(String(raw.prepare("SELECT body FROM jobs WHERE id='legacy-conflict'").get()!.body)) as Record<string, unknown>
-    legacyConflictBody.conflict = { completionID: receipt.id, agent: "build" }
-    delete legacyConflictBody.automaticConflicts
-    raw.prepare("UPDATE jobs SET body=? WHERE id='legacy-conflict'").run(JSON.stringify(legacyConflictBody))
-    for (const row of raw.prepare("SELECT id, body FROM jobs").all()) {
-      const oldRecord = JSON.parse(String(row.body)) as Record<string, unknown>
-      delete oldRecord.operationGeneration
-      delete oldRecord.operationStartedAt
-      delete oldRecord.retryEligibleAt
-      raw.prepare("UPDATE jobs SET body=? WHERE id=?").run(JSON.stringify(oldRecord), String(row.id))
+    push("legacy-conflict", 8, { ...legacyBase("legacy-conflict", 8), phase: "review",
+      revision: 2, updated: 2, artifact: { ...artifact, number: 8 }, completionReceipts: [receipt],
+      conflict: { completionID: receipt.id, agent: "build" } })
+    for (const row of rows) {
+      raw.prepare("INSERT INTO jobs(id, project, issue, body) VALUES (?, 'p', ?, ?)")
+        .run(row.id, row.issue, JSON.stringify(row.body))
     }
-    raw.prepare("DELETE FROM schema_migrations WHERE version=6").run()
-    raw.prepare("DELETE FROM schema_migrations WHERE version=7").run()
+    raw.prepare("DELETE FROM schema_migrations WHERE version IN (6, 7, 8)").run()
     raw.close()
 
     const current = new ProjectDatabase("p", 1, filename)
@@ -2234,6 +2237,103 @@ describe("event-driven scheduler wakeups", () => {
     expect(f.job()).toMatchObject({ phase: "review", artifact: { sha: nextSha } })
     await f.tick(1_000)
     expect(f.observeCount()).toBe(3)
+  })
+
+  it("does not auto-restart failed conflict resolution after a transient health wait or bypass canReplaceConflict", async () => {
+    const f = fixture()
+    await f.tick()
+    f.status({ kind: "success" })
+    await f.tick()
+    const current = f.job()
+    const failed = change(current, f.now(), {
+      conflict: { deliveryID: "pr-comment:30", agent: "build", automatic: true, failed: true },
+      health: { kind: "blocked", code: "conflict_failed", message: "Conflict resolution failed" },
+      retryEligibleAt: f.now(),
+    })
+    expect(f.db.save(current, failed)).toBe(true)
+    const waited = change(failed, f.now() + 1, {
+      health: { kind: "waiting", code: "review_window_unavailable", message: "Temporary review window outage" },
+    })
+    expect(f.db.save(failed, waited)).toBe(true)
+    expect(f.job().conflict?.failed).toBe(true)
+
+    f.conflictReplaceable(false)
+    f.feedback("conflict-rework-not-safe")
+    const admitted = f.admitted()
+    await f.tick()
+    await f.tick()
+    expect(f.job()).toMatchObject({
+      phase: "review", conflict: { failed: true },
+      health: { kind: "blocked", code: "conflict_unresolved" },
+    })
+    expect(f.admitted()).toBe(admitted)
+  })
+
+  it("ignores a stale review feedback claim instead of recording action_failed", async () => {
+    const f = fixture()
+    await f.tick()
+    f.status({ kind: "success" })
+    await f.tick()
+    const review = f.job()
+    expect(review.phase).toBe("review")
+    f.feedback("stale-review-feedback")
+    f.beforeFeedback(() => {
+      const current = f.db.get("job")!
+      const concurrent = change(current, f.now(), {
+        health: { kind: "waiting", code: "concurrent_review_update", message: "newer review state" },
+      })
+      expect(f.db.save(current, concurrent)).toBe(true)
+    })
+    await f.tick()
+    expect(f.job()).toMatchObject({
+      phase: "review", health: { kind: "waiting", code: "concurrent_review_update" },
+    })
+    expect(f.job().feedback).toBeUndefined()
+    expect(f.admitted()).toBe(1)
+  })
+
+  it("ignores a stale publication claim instead of recording action_failed on concurrent state", async () => {
+    const f = fixture()
+    await f.tick()
+    f.status({ kind: "success" })
+    f.duringPublish(() => {
+      const current = f.db.get("job")!
+      expect(current.phase).toBe("publishing")
+      const concurrent = change(current, f.now(), {
+        health: { kind: "waiting", code: "concurrent_publication_claim", message: "newer publishing state" },
+      })
+      expect(f.db.save(current, concurrent)).toBe(true)
+    })
+    await f.tick()
+    expect(f.job()).toMatchObject({
+      phase: "publishing", health: { kind: "waiting", code: "concurrent_publication_claim" },
+    })
+    expect(f.job().health?.code).not.toBe("action_failed")
+    expect(f.published()).toBe(1)
+  })
+
+  it("ignores a stale merge result claim instead of overwriting the concurrent job state", async () => {
+    const f = fixture()
+    await f.tick()
+    f.status({ kind: "success" })
+    await f.tick()
+    expect(f.job().phase).toBe("review")
+    f.complete("stale-merge-completion", sha)
+    f.mergeResult({ kind: "merged" })
+    f.duringMerge(() => {
+      const current = f.db.get("job")!
+      expect(current.pendingDelivery?.status).toBe("uncertain")
+      const concurrent = change(current, f.now(), {
+        health: { kind: "waiting", code: "concurrent_merge_observation", message: "newer merge state" },
+      })
+      expect(f.db.save(current, concurrent)).toBe(true)
+    })
+    await f.tick()
+    expect(f.job()).toMatchObject({
+      phase: "review", health: { kind: "waiting", code: "concurrent_merge_observation" },
+      pendingDelivery: { status: "uncertain" },
+    })
+    expect(f.merges()).toBe(1)
   })
 })
 

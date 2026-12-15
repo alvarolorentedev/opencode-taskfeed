@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest"
 import { TaskfeedConfigSchema } from "../../src/config/schema.js"
-import { change, CommandReceipt, createJob, type Job } from "../../src/core/job.js"
+import { CommandReceipt, createJob, type Job } from "../../src/core/job.js"
+import { fixtureChange as change } from "../helpers/job.js"
 import { Scheduler } from "../../src/core/scheduler.js"
 import { GitHubClient } from "../../src/sources/github/client.js"
 import { GitHubRepository } from "../../src/sources/github/repository.js"
@@ -199,8 +200,8 @@ function job(phase: Job["phase"] = "review", repository = "example/fixture"): Jo
     authorization: { id: "local", actor: "owner", at: 1 }, priority: 1 }
   const base = createJob(intake, { id: "job-1", project: "fixture", now: 1,
     selection: { type: "agent", name: "build" }, publication: true })
-  return { ...base, phase, artifact: { number: 1, url: `https://github.com/${repository}/pull/1`, sha,
-    branch: "task/1", base: "main" } }
+  return change(base, 2, { phase, artifact: { number: 1, url: `https://github.com/${repository}/pull/1`, sha,
+    branch: "task/1", base: "main" } }) as Job
 }
 
 describe("GitHub command protocol and review context", () => {
@@ -366,8 +367,9 @@ describe("GitHub command protocol and review context", () => {
     database.lease()
     try {
       const f = fixture(database)
-      const original = { ...job(), project: "p", issue: { ...job().issue, key: "github:700#3", number: 3 },
-        operationStartedAt: f.clock() - 60_000, retryEligibleAt: f.clock() - 30_000 }
+      const original = change(job(), f.clock(), { project: "p",
+        issue: { ...job().issue, key: "github:700#3", number: 3 },
+        operationStartedAt: f.clock() - 60_000, retryEligibleAt: f.clock() - 30_000 })
       expect(database.insert(original)).toBe(true)
       f.comment(70, "/taskfeed start\n\nImplement the requested fix.", "owner", 10, 2)
       f.comment(71, "/taskfeed retry")

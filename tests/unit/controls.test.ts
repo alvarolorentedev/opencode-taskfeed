@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest"
-import { change, createJob, type Artifact, type Intake, type Job } from "../../src/core/job.js"
+import { createJob, type Artifact, type Intake, type Job } from "../../src/core/job.js"
+import { fixtureChange as change } from "../helpers/job.js"
 import { canDeleteJob, canRecoverOrphan, consumedReceiptIDs, ORPHAN_RECOVERY_CODE, retireOrphan } from "../../src/core/controls.js"
 
 const sha = "a".repeat(40)
@@ -102,7 +103,7 @@ describe("operator recovery controls", () => {
       completionReceipts: [{ id: "pr-comment:30", actor: "reviewer", at: 6, sha }],
       controls: ["comment:11"],
       reviews: ["pr-comment:21"],
-      conflict: { deliveryID: "pr-comment:30", agent: "build" },
+      conflict: { deliveryID: "pr-comment:30", agent: "build", failed: false },
     }
     expect(consumedReceiptIDs(withReceipts).sort()).toEqual([
       "comment:10", "comment:11", "pr-comment:20", "pr-comment:21", "pr-comment:30",

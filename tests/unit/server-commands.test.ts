@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest"
-import { change, createJob, type Job } from "../../src/core/job.js"
+import { createJob, type Job } from "../../src/core/job.js"
+import { fixtureChange as change } from "../helpers/job.js"
 import { projectJob } from "../../src/runtime/projection.js"
 import { executeServerCommand } from "../../src/runtime/server-commands.js"
 import type { TaskfeedService } from "../../src/runtime/service.js"
