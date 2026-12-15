@@ -31,6 +31,7 @@ describe("version identity", () => {
       mkdirSync(path.join(directory, "src"))
       writeFileSync(path.join(directory, "package.json"), `${JSON.stringify({ name: "probe", version: "1.0.0" }, null, 2)}\n`)
       writeFileSync(path.join(directory, "src", "version.ts"), 'export const PLUGIN_VERSION = "1.0.0"\n')
+      writeFileSync(path.join(directory, "plugin.json"), `${JSON.stringify({ name: "probe", version: "1.0.0" }, null, 2)}\n`)
       const source = "0123456789abcdef0123456789abcdef01234567"
       syncVersion("1.0.1", source, directory)
       expect(assertConsistentVersions(directory)).toBe("1.0.1")
@@ -38,6 +39,7 @@ describe("version identity", () => {
       expect(manifest.version).toBe("1.0.1")
       expect(manifest.gitHead).toBe(source)
       expect(readFileSync(path.join(directory, "src", "version.ts"), "utf8")).toContain('PLUGIN_VERSION = "1.0.1"')
+      expect(JSON.parse(readFileSync(path.join(directory, "plugin.json"), "utf8"))).toMatchObject({ name: "probe", version: "1.0.1" })
     } finally {
       rmSync(directory, { recursive: true, force: true })
     }
@@ -50,6 +52,19 @@ describe("version identity", () => {
       writeFileSync(path.join(directory, "package.json"), `${JSON.stringify({ version: "1.0.0" }, null, 2)}\n`)
       writeFileSync(path.join(directory, "src", "version.ts"), 'export const PLUGIN_VERSION = "1.0.1"\n')
       expect(() => assertConsistentVersions(directory)).toThrow(/does not match/u)
+    } finally {
+      rmSync(directory, { recursive: true, force: true })
+    }
+  })
+
+  it("rejects a mismatched plugin manifest version", () => {
+    const directory = mkdtempSync(path.join(os.tmpdir(), "taskfeed-release-"))
+    try {
+      mkdirSync(path.join(directory, "src"))
+      writeFileSync(path.join(directory, "package.json"), `${JSON.stringify({ version: "1.0.0" }, null, 2)}\n`)
+      writeFileSync(path.join(directory, "src", "version.ts"), 'export const PLUGIN_VERSION = "1.0.0"\n')
+      writeFileSync(path.join(directory, "plugin.json"), `${JSON.stringify({ version: "1.0.1" }, null, 2)}\n`)
+      expect(() => assertConsistentVersions(directory)).toThrow(/plugin\.json version/u)
     } finally {
       rmSync(directory, { recursive: true, force: true })
     }

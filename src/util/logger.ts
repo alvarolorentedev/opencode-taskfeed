@@ -10,13 +10,13 @@ export interface Logger {
 }
 
 export class ConsoleLogger implements Logger {
-  constructor(private readonly prefix = "taskfeed") {}
+  constructor(private readonly prefix = "taskfeed", private readonly stderr = false) {}
 
   private write(level: LogLevel, message: string, fields: Record<string, unknown> = {}): void {
     const safe = redactRecord(fields)
     const suffix = typeof safe !== "object" || safe === null || Object.keys(safe).length === 0 ? "" : ` ${JSON.stringify(safe)}`
     const line = `${this.prefix}: ${level}: ${message}${suffix}`
-    if (level === "error") console.error(line)
+    if (this.stderr || level === "error") console.error(line)
     else if (level === "warn") console.warn(line)
     else console.log(line)
   }

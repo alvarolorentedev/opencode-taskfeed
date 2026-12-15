@@ -114,7 +114,7 @@ describe("architecture boundaries", () => {
     expect(closure.external.filter((specifier) => specifier.startsWith("@opencode/"))).toEqual([])
     for (const file of closure.files) {
       expect(file, `${file} is in the portable closure`).not.toMatch(
-        /^src\/(?:tui(?:\.|\/)|gui(?:\.|\/)|client\/|opencode\/|rpc\.ts$|index\.ts$)/u,
+        /^src\/(?:tui(?:\.|\/)|gui(?:\.|\/)|client\/|opencode\/|codex\/|rpc\.ts$|index\.ts$)/u,
       )
     }
 

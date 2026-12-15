@@ -45,7 +45,7 @@ export interface InMemoryAgent {
   readonly prompts: Array<{ sessionID: string; jobID: string; attempt: number; kind: string; requestID: string; text: string }>
 }
 
-export function inMemoryAgent(options: { summary?: string; fail?: boolean } = {}): InMemoryAgent {
+export function inMemoryAgent(options: { summary?: string; fail?: boolean; agents?: string[] } = {}): InMemoryAgent {
   const sessions = new Map<string, MutableSession>()
   const messages = new Map<string, NativeMessage[]>()
   const prompts: InMemoryAgent["prompts"] = []
@@ -76,7 +76,7 @@ export function inMemoryAgent(options: { summary?: string; fail?: boolean } = {}
     },
     async ensureLocation() {},
     async agents() {
-      return [{ id: "build", name: "build" }, { id: "conflict", name: "conflict" }]
+      return (options.agents ?? ["build", "conflict"]).map((id) => ({ id, name: id }))
     },
     async prompt(input) {
       prompts.push({
@@ -132,6 +132,8 @@ export function inMemoryAgent(options: { summary?: string; fail?: boolean } = {}
 export interface PortableBackendsOptions {
   readonly workspace: Workspace
   readonly intake?: Intake
+  readonly intakes?: readonly Intake[]
+  readonly workspaceFor?: (job: Job) => Workspace
   readonly candidate?: { sha: string; unchanged: boolean; dirty: boolean }
 }
 
@@ -145,21 +147,21 @@ export function portableBackends(options: PortableBackendsOptions): {
     number: 1, sha, url: "https://example.test/pull/1",
     branch: options.workspace.branch, base: options.workspace.baseBranch ?? "main",
   }
+  const intakes = options.intakes ?? (options.intake ? [options.intake] : [])
   const source: TaskfeedSource = {
     async observe(jobs) {
-      const ready = options.intake && !jobs.some((job) => job.issue.key === options.intake!.issue.key)
-        ? [options.intake]
-        : []
+      const ready = intakes.filter((intake) => !jobs.some((job) => job.issue.key === intake.issue.key))
       const issues = new Map<string, "open" | "closed">()
       for (const job of jobs) issues.set(job.issue.key, "open")
-      if (options.intake) issues.set(options.intake.issue.key, "open")
+      for (const intake of intakes) issues.set(intake.issue.key, "open")
       return { ready, issues, pulls: new Map(), waiting: new Map(), controls: [] }
     },
     async authorize(intake) { return intake },
     async authorizeStart() { return true },
     async requirements() { return "Implement the portable runtime task" },
     async candidate(issueNumber) {
-      if (options.intake && options.intake.issue.number === issueNumber) return options.intake
+      const intake = intakes.find((item) => item.issue.number === issueNumber)
+      if (intake) return intake
       throw new Error(`No portable issue fixture for #${issueNumber}`)
     },
   }
@@ -179,7 +181,7 @@ export function portableBackends(options: PortableBackendsOptions): {
   const workspace: WorkspacePort = {
     async prepare(job) {
       prepared.push(job)
-      return options.workspace
+      return options.workspaceFor ? options.workspaceFor(job) : options.workspace
     },
     async candidate() {
       return options.candidate ?? { sha: artifact.sha, unchanged: false, dirty: false }

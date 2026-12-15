@@ -1,0 +1,32 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "taskfeed",
+  "version": "2.2.0",
+  "description": "Schedule authorized GitHub issues into native Codex agent or FlowGraph workflow jobs and reviewed pull requests.",
+  "author": {
+    "name": "Alvaro Lorente",
+    "url": "https://github.com/alvarolorentedev"
+  },
+  "homepage": "https://github.com/alvarolorentedev/opencode-taskfeed",
+  "repository": "https://github.com/alvarolorentedev/opencode-taskfeed",
+  "license": "Apache-2.0",
+  "keywords": ["taskfeed", "github", "issues", "codex", "agents", "workflow", "pull-requests"],
+  "extensions": {
+    "com.openai": {
+      "onboardingSkill": "./skills/taskfeed-setup/SKILL.md",
+      "interface": {
+        "displayName": "Taskfeed",
+        "shortDescription": "Coordinate authorized GitHub issue work with Codex.",
+        "longDescription": "Turn authorized GitHub issues into native Codex agent or FlowGraph workflow jobs in Git worktrees, track status, and supervise publication and review.",
+        "developerName": "Alvaro Lorente",
+        "category": "Productivity",
+        "defaultPrompt": [
+          "Use Taskfeed to show the project status.",
+          "Use Taskfeed to supervise queued GitHub issues.",
+          "Use Taskfeed to pause or resume this project's scheduler."
+        ],
+        "brandColor": "#355CFF"
+      }
+    }
+  }
+}

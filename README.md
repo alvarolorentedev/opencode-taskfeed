@@ -27,7 +27,18 @@ Choose an existing primary OpenCode agent. Set `execution.type: workflow` and na
 
 Flowgraph remains optional. When `@alvarolorentedev/opencode-flowgraph` `>=3.1.0 <4` is installed, the OpenCode host automatically uses its shared native harness adapter (contract version 1) for direct agent execution and its existing location-scoped RPC for workflow execution. A missing or older package falls back to Taskfeed's built-in OpenCode bridge without breaking agent mode. Portable hosts can supply the same workflow adapter through `workflowHarness`; workflow state stays outside the worktree under `$XDG_STATE_HOME/opencode-taskfeed/flowgraph/<project>/<workspace>/` unless the host injects storage.
 
-Set `publication.enabled: true` to push committed changes and open a PR after execution. `delivery.mode` defaults to `manual`: reviewers listed in `delivery.reviewers` use `/taskfeed rework` or `/taskfeed merge` as the exact first line of a PR comment. Set `delivery.mode: automatic` to authorize delivery of each successfully published Taskfeed commit automatically. Both modes use the same exact-SHA GitHub merge request; GitHub enforces repository rules. Native reviews provide rework context but do not trigger work. Confirmed merge conflicts use a dedicated OpenCode agent and publish a new revision. OpenCode owns execution permissions. Worktrees isolate Git checkouts, not the operating system.
+## Codex
+
+Taskfeed is also a native Codex plugin (Codex CLI `0.172.0` or later, Node `22.13` or later, signed in and running in a trusted project). Register the repository marketplace, then install Taskfeed from **Plugins Directory**, or run:
+
+```sh
+codex plugin marketplace add alvarolorentedev/opencode-taskfeed --ref main
+codex plugin add taskfeed@taskfeed-alpha
+```
+
+The catalog follows npm `next`; `@latest` is promoted separately. Codex supplies the `codex` harness identity automatically, uses the same `.taskfeed.yaml` v4 configuration and GitHub commands, and exposes read-only `taskfeed_status` plus authorized local control tools and a Taskfeed skill. Commit Codex profiles at `.codex/agents/<name>.toml` and optional workflow definitions under `.flowgraph/` in the base checkout so worktrees inherit them. Taskfeed runs only while the Codex MCP process is alive, shares one SQLite database/capacity/worktrees with OpenCode hosts, never auto-approves Codex permissions, and recovers existing sessions and runs after restart. See [Native Codex integration](docs/codex.md).
+
+Set `publication.enabled: true` to push committed changes and open a PR after execution. `delivery.mode` defaults to `manual`: reviewers listed in `delivery.reviewers` use `/taskfeed rework` or `/taskfeed merge` as the exact first line of a PR comment. Set `delivery.mode: automatic` to authorize delivery of each successfully published Taskfeed commit automatically. Both modes use the same exact-SHA GitHub merge request; GitHub enforces repository rules. Native reviews provide rework context but do not trigger work. Confirmed merge conflicts use a dedicated native agent in the owning harness and publish a new revision. Each harness owns execution permissions. Worktrees isolate Git checkouts, not the operating system.
 
 The remote commands are `/taskfeed start` on an issue and `/taskfeed rework`, `/taskfeed merge`, `/taskfeed retry`, or `/taskfeed cancel` on its PR. Commands need no identifiers. Start and rework comments may contain optional instructions after the command line.
 
@@ -36,6 +47,7 @@ Open Taskfeed from the OpenCode command palette or use `/taskfeed` in the TUI. A
 Local operator controls never require a GitHub comment: `/taskfeed-recover-orphan <issue-number>` inspects an ambiguous orphaned execution and prints `/taskfeed-recover-orphan --confirm <job-id>` or `/taskfeed-recover-orphan --attest <job-id> <reason>`; `/taskfeed-delete <issue-number>` inspects a settled job and prints `/taskfeed-delete --confirm <job-id>`. The same **Recover orphan** and **Delete job** controls appear in Desktop/Mobile job details and in the TUI (`o` recover orphan, `d` delete, `z` archive). Recover orphan retires only the selected attempt, releases only its capacity reservation, preserves the worktree, branch, commits, candidate, PR and authorized rework, and leaves **Retry** available to start a fresh attempt. Delete permanently removes only the settled local job and its disposable records; it never deletes or closes GitHub issues/PRs, removes branches, cleans worktrees, discards commits or resets the database. Archive and Clean worktree remain separate controls. No manual SQLite edits are required.
 
 - [Configuration](docs/configuration.md)
+- [Native Codex integration](docs/codex.md)
 - [User guide](docs/user-guide.md)
 - [Operations and command migration](docs/operations.md)
 - [Integrations and external supervisor discovery](docs/integrations.md)

@@ -92,6 +92,7 @@ export interface PortableFlowgraphHarness {
   completionInstruction?(input: { nodeID: string; allowedOutcomes: string[] }): string
   submissionState?(session: string, submission: string): Promise<"admitted" | "not_admitted" | "unknown">
   observeSessionChanges?(listener: (session: string) => void): () => void
+  close?(): Promise<void> | void
 }
 
 interface PortableFlowgraphSummary {
@@ -121,9 +122,16 @@ interface PortableFlowgraphService {
 
 interface PortableRuntime {
   readonly service: PortableFlowgraphService
+  readonly harness?: { close?(): Promise<void> | void }
   start(): Promise<void>
   recover(): Promise<void>
   shutdown(): Promise<void>
+}
+
+async function closeHarness(harness: { close?(): Promise<void> | void } | undefined): Promise<void> {
+  if (harness && typeof harness.close === "function") {
+    await Promise.resolve(harness.close.call(harness)).catch(() => undefined)
+  }
 }
 
 interface PortableFlowgraphModule {
@@ -226,6 +234,7 @@ class PortableFlowgraphExecutor implements Executor {
       const storage = this.options.storage
         ? await this.options.storage({ canonicalDirectory: this.input.canonicalDirectory, directory, projectKey: projectID })
         : new module.FileSystemStoragePort({ directory: storageDirectory })
+      let created: PortableFlowgraphHarness | undefined
       const runtime = await module.createFlowgraphRuntime({
         project: { id: projectID, canonical: this.input.canonicalDirectory, directory },
         harness: async (context: PortableFlowgraphHarnessContext) => {
@@ -238,6 +247,7 @@ class PortableFlowgraphExecutor implements Executor {
           if (harness.capabilities?.results?.mechanism === "none") {
             throw new Error("A direct native harness adapter with results:none cannot run FlowGraph workflow nodes; provide a workflow-capable harness adapter")
           }
+          created = harness
           return harness
         },
         storage,
@@ -247,17 +257,22 @@ class PortableFlowgraphExecutor implements Executor {
           recoverOnStart: false,
         },
       })
-      if (typeof runtime.service.findRun !== "function") {
-        await runtime.shutdown().catch(() => undefined)
-        throw new Error("FlowGraph portable runtime does not support request-scoped findRun; upgrade to FlowGraph 3.1.0 or later")
-      }
-      await runtime.start()
       try {
-        await runtime.recover()
+        if (typeof runtime.service.findRun !== "function") {
+          throw new Error("FlowGraph portable runtime does not support request-scoped findRun; upgrade to FlowGraph 3.1.0 or later")
+        }
+        await runtime.start()
+        try {
+          await runtime.recover()
+        } catch (error) {
+          this.input.logger.warn("FlowGraph portable runtime recovery was incomplete", { directory, error: errorText(error) })
+        }
+        return runtime
       } catch (error) {
-        this.input.logger.warn("FlowGraph portable runtime recovery was incomplete", { directory, error: errorText(error) })
+        await runtime.shutdown().catch(() => undefined)
+        await closeHarness(created)
+        throw error
       }
-      return runtime
     })()
     this.runtimes.set(key, pending)
     pending.catch(() => { if (this.runtimes.get(key) === pending) this.runtimes.delete(key) })
@@ -519,7 +534,11 @@ class PortableFlowgraphExecutor implements Executor {
     this.runtimes.clear()
     await Promise.allSettled(runtimes.map(async (pending) => {
       const runtime = await pending
-      await runtime.shutdown()
+      try {
+        await runtime.shutdown()
+      } finally {
+        await closeHarness(runtime.harness)
+      }
     }))
   }
 }
