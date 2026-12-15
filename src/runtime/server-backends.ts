@@ -35,8 +35,9 @@ export async function serverBackends(state: LoadedConfig, ctx: OpenCodePluginCon
   const client = new GitHubClient({ runner, cwd: canonicalDirectory, repository, logger, rateLimit })
   const source = new GitHubSource({ client, repository, logger })
   const git = new NativeWorkspaceProvider({
-    worktree: ctx.worktree, runner, logger, projectID: ctx.location.project.id, canonicalDirectory,
-    branchPrefix: config.workspace.branch_prefix, remote: config.workspace.remote, localOnly: config.workspace.local_only,
+    worktree: ctx.worktree, runner, logger, projectID: ctx.location.project.id, projectKey: database.project,
+    canonicalDirectory, branchPrefix: config.workspace.branch_prefix, remote: config.workspace.remote,
+    localOnly: config.workspace.local_only,
   })
   const repositoryAdapter = new GitHubRepository(state, client, source, () => new GitHubPublisher({
     runner, client, logger, repository, canonicalDirectory,

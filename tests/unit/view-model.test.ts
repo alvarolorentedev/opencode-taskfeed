@@ -104,8 +104,8 @@ describe("dashboard view model", () => {
     const model = dashboardModel({
       entries: [first, second],
       overviews: new Map([
-        ["a\u0000/repo/a", a],
-        ["b\u0000/repo/b", b],
+        ["/repo/a", a],
+        ["/repo/b", b],
       ]),
       capacity: { limit: 2, used: 1, ambiguous: 0 },
     })
@@ -143,8 +143,8 @@ describe("dashboard view model", () => {
     const model = dashboardModel({
       entries: [first, second],
       overviews: new Map([
-        ["a\u0000/repo/a", a],
-        ["b\u0000/repo/b", b],
+        ["/repo/a", a],
+        ["/repo/b", b],
       ]),
     })
     expect(model.jobs).toHaveLength(2)
@@ -163,8 +163,8 @@ describe("dashboard view model", () => {
     a.jobs.push(job(a.project, "queued", { status: "queued" }))
     const model = dashboardModel({
       entries: [missing, readable],
-      overviews: new Map([["a\u0000/repo/a", a]]),
-      errors: new Map([["missing\u0000/repo/missing", "checkout_unavailable"]]),
+      overviews: new Map([["/repo/a", a]]),
+      errors: new Map([["/repo/missing", "checkout_unavailable"]]),
     })
     expect(model.queued).toBeNull()
     expect(model.running).toBeNull()
@@ -200,8 +200,8 @@ describe("dashboard view model", () => {
     const model = dashboardModel({
       entries: [entry("a", "/repo/a"), entry("b", "/repo/b")],
       overviews: new Map([
-        ["a\u0000/repo/a", first],
-        ["b\u0000/repo/b", second],
+        ["/repo/a", first],
+        ["/repo/b", second],
       ]),
       capacity: { limit: 2, used: 1, ambiguous: 0 },
     })

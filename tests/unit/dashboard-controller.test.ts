@@ -213,11 +213,11 @@ describe("Taskfeed dashboard data controller", () => {
     test.controller.dispose()
   })
 
-  it("rejects an overview that reports a different project identity", async () => {
+  it("rejects an overview that reports a different canonical project and treats the native id as metadata", async () => {
     const test = setup()
     test.getOverview.mockImplementation(async (_input: unknown, options: { location: { directory: string } }) => {
       const project = test.projects.find((item) => item.canonical === options.location.directory)!
-      return overview(project.id === "a" ? "wrong" : project.id, project.canonical)
+      return overview(project.id === "a" ? "renamed-host-id" : project.id, project.id === "a" ? "/repo/wrong" : project.canonical)
     })
     await test.controller.refresh()
     const model = test.states.at(-1)?.model
@@ -225,6 +225,15 @@ describe("Taskfeed dashboard data controller", () => {
     expect(first?.overview).toBeNull()
     expect(first?.error).toBe("Taskfeed returned a different project overview")
     expect(model?.jobs).toHaveLength(1)
+
+    test.getOverview.mockImplementation(async (_input: unknown, options: { location: { directory: string } }) => {
+      const project = test.projects.find((item) => item.canonical === options.location.directory)!
+      return overview("renamed-host-id", project.canonical)
+    })
+    await test.controller.refresh()
+    const next = test.states.at(-1)?.model
+    expect(next?.jobs).toHaveLength(2)
+    expect(next?.projects.every((item) => item.overview !== null)).toBe(true)
     test.controller.dispose()
   })
 

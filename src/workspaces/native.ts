@@ -22,6 +22,8 @@ export interface NativeWorkspaceProviderOptions {
   readonly runner: CommandRunner
   readonly logger: Logger
   readonly projectID: string
+  /** Harness-independent project identity used for branch and worktree name hashing. */
+  readonly projectKey?: string
   readonly canonicalDirectory: string
   readonly branchPrefix: string
   readonly remote?: string
@@ -50,7 +52,7 @@ export class NativeWorkspaceProvider implements WorkspaceProvider {
     plan?: WorkspacePlan
     onPlan?: (plan: WorkspacePlan) => Promise<void>
   }): Promise<Workspace> {
-    const short = stableHash(`${this.options.projectID}:${input.jobID}`, 8)
+    const short = stableHash(`${this.options.projectKey ?? this.options.projectID}:${input.jobID}`, 8)
     const branch = `${this.options.branchPrefix}issue-${input.issueNumber}-${short}`
     const name = `taskfeed-${input.issueNumber}-${slug(input.title, 20)}-${short}`
     if (input.plan) return await this.recover(input.plan, branch, name)

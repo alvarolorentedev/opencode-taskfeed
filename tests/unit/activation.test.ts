@@ -77,9 +77,10 @@ describe("Taskfeed activation", () => {
         })),
       },
       rpc: vi.fn(() => ({
-        inspectProject: vi.fn(async (ref: { id: string; canonical: string }) =>
-          inspection(ref.id, ref.canonical, ref.id === "enabled"),
-        ),
+        inspectProject: vi.fn(async (ref: { id: string; canonical: string }) => {
+          if (ref.id === "missing") throw new Error("checkout unavailable")
+          return inspection(ref.id, ref.canonical, ref.id === "enabled")
+        }),
       })),
     } as unknown as OpenCodeClient
 
