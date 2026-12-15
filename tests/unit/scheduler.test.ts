@@ -36,6 +36,7 @@ function fixture(database?: ProjectDatabase) {
   let publishCount = 0
   let publishRetryable = false
   let noticeFailure = false
+  let duringPublish: (() => void) | undefined
   let feedbackError: Error | undefined
   let feedbackCount = 0
   let beforeFeedback: (() => void) | undefined
@@ -139,6 +140,9 @@ function fixture(database?: ProjectDatabase) {
     delivery: {
       publish: async (job, verify) => {
         publishCount++
+        const hook = duringPublish
+        duringPublish = undefined
+        hook?.()
         await verify()
         if (publishFails > 0) { publishFails--; throw new ActionError("GitHub PR creation failed", publishRetryable) }
         return { ...artifact, ...(job.artifact ? { number: job.artifact.number, url: job.artifact.url,
@@ -211,6 +215,7 @@ function fixture(database?: ProjectDatabase) {
     feedbackFails: (error: Error) => { feedbackError = error },
     beforeFeedback: (hook: () => void) => { beforeFeedback = hook },
     conflictReplaceable: (value: boolean) => { conflictReplaceable = value },
+    duringPublish: (hook: () => void) => { duringPublish = hook },
     duringMerge: (hook: () => void) => { duringMerge = hook },
     complete: (id = "pr-comment:complete-1", shaValue = sha) => { completion = { id, sha: shaValue, actor: "reviewer", at: now + 1 } },
     authorizeCompletion: (value: boolean) => { completionAuthorized = value },
@@ -2285,6 +2290,26 @@ describe("event-driven scheduler wakeups", () => {
     })
     expect(f.job().feedback).toBeUndefined()
     expect(f.admitted()).toBe(1)
+  })
+
+  it("ignores a stale publication claim instead of recording action_failed on concurrent state", async () => {
+    const f = fixture()
+    await f.tick()
+    f.status({ kind: "success" })
+    f.duringPublish(() => {
+      const current = f.db.get("job")!
+      expect(current.phase).toBe("publishing")
+      const concurrent = change(current, f.now(), {
+        health: { kind: "waiting", code: "concurrent_publication_claim", message: "newer publishing state" },
+      })
+      expect(f.db.save(current, concurrent)).toBe(true)
+    })
+    await f.tick()
+    expect(f.job()).toMatchObject({
+      phase: "publishing", health: { kind: "waiting", code: "concurrent_publication_claim" },
+    })
+    expect(f.job().health?.code).not.toBe("action_failed")
+    expect(f.published()).toBe(1)
   })
 
   it("ignores a stale merge result claim instead of overwriting the concurrent job state", async () => {
