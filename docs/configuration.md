@@ -1,6 +1,6 @@
 # Configuration v4
 
-Taskfeed reads YAML from the canonical checkout. This is the minimal project configuration:
+Taskfeed reads YAML from the canonical main checkout (shared by its symlink aliases and linked worktrees). This is the minimal project configuration:
 
 ```yaml
 version: 4

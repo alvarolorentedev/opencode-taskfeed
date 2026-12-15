@@ -21,6 +21,46 @@ export type WorkerCall = z.infer<typeof WorkerCall>
 export type WorkerResult = { output: unknown } | { error: string; rejected: boolean; transient?: boolean }
 const leaseMs = 20_000
 
+export const PROJECT_TABLES = [
+  "jobs", "leases", "settings", "worker_calls", "job_tombstones", "consumed_receipts",
+] as const
+export type ProjectKeyTableCounts = Record<(typeof PROJECT_TABLES)[number], number>
+export interface ProjectKeyMigration {
+  readonly checkout: string
+  readonly legacyKeys: readonly string[]
+}
+export interface ProjectKeyConflictDetails {
+  readonly checkout: string
+  readonly targetKey: string
+  readonly target: ProjectKeyTableCounts
+  readonly legacy: readonly { readonly key: string; readonly counts: ProjectKeyTableCounts }[]
+  readonly filename: string
+}
+export class ProjectKeyMigrationError extends Error {
+  readonly code = "project_key_conflict" as const
+  constructor(message: string, readonly details: ProjectKeyConflictDetails) {
+    super(message)
+    this.name = "ProjectKeyMigrationError"
+  }
+}
+
+function formatCounts(counts: ProjectKeyTableCounts) {
+  return PROJECT_TABLES.map((table) => `${table}=${counts[table]}`).join(", ")
+}
+
+function parseProjectDocument(body: unknown, label: string): Record<string, unknown> {
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(String(body))
+  } catch {
+    throw new Error(`Taskfeed could not parse ${label} while migrating its project key`)
+  }
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+    throw new Error(`Taskfeed found an invalid ${label} while migrating its project key`)
+  }
+  return parsed as Record<string, unknown>
+}
+
 function secureFile(filename: string) {
   const parent = path.dirname(filename)
   mkdirSync(parent, { recursive: true, mode: 0o700 })
@@ -55,7 +95,12 @@ export class ProjectDatabase implements SchedulerStore {
   readonly owner = randomUUID()
   private readonly db: DatabaseSync
 
-  constructor(readonly project: string, readonly globalLimit: number, filename = path.join(stateDirectory(), "v4.sqlite")) {
+  constructor(
+    readonly project: string,
+    readonly globalLimit: number,
+    filename = path.join(stateDirectory(), "v4.sqlite"),
+    migration?: ProjectKeyMigration,
+  ) {
     if (filename !== ":memory:") secureFile(filename)
     this.db = new DatabaseSync(filename)
     this.db.exec(`
@@ -81,9 +126,114 @@ export class ProjectDatabase implements SchedulerStore {
         PRIMARY KEY(project, receipt_id)
       );
     `)
-    this.migrateJobs()
-    this.migrateOperations()
-    this.migrateLifecycle()
+    try {
+      const legacyKeys = (migration?.legacyKeys ?? []).filter((key, index, all) =>
+        key.length > 0 && key !== this.project && all.indexOf(key) === index)
+      if (migration && legacyKeys.length > 0) {
+        this.assertProjectKeyMigration(this.inspectProjectKey(legacyKeys), migration, filename)
+      }
+      this.migrateJobs()
+      this.migrateOperations()
+      this.migrateLifecycle()
+      if (migration && legacyKeys.length > 0) {
+        this.migrateProjectKey(legacyKeys, migration, filename)
+      }
+    } catch (error) {
+      this.db.close()
+      throw error
+    }
+  }
+
+  private tableCounts(project: string): ProjectKeyTableCounts {
+    const counts = {} as ProjectKeyTableCounts
+    for (const table of PROJECT_TABLES) {
+      const row = this.db.prepare(`SELECT count(*) AS count FROM ${table} WHERE project=?`).get(project)!
+      counts[table] = Number(row.count)
+    }
+    return counts
+  }
+
+  private inspectProjectKey(legacyKeys: readonly string[]) {
+    return {
+      target: this.tableCounts(this.project),
+      legacy: legacyKeys.map((key) => ({ key, counts: this.tableCounts(key) }))
+        .filter((entry) => Object.values(entry.counts).some((count) => count > 0)),
+    }
+  }
+
+  private assertProjectKeyMigration(
+    state: { target: ProjectKeyTableCounts; legacy: readonly { key: string; counts: ProjectKeyTableCounts }[] },
+    migration: ProjectKeyMigration,
+    filename: string,
+  ) {
+    const targetHasRows = Object.values(state.target).some((count) => count > 0)
+    if (!(targetHasRows && state.legacy.length > 0) && state.legacy.length <= 1) return
+    const legacy = state.legacy.map((entry) => `${entry.key} (${formatCounts(entry.counts)})`).join("; ")
+    throw new ProjectKeyMigrationError(
+      `Taskfeed refused to migrate project state for checkout ${migration.checkout}: duplicate state exists under ` +
+      `canonical key ${this.project} (${formatCounts(state.target)}) and legacy key(s) ${legacy}. ` +
+      `No project rows were changed. Back up ${filename === ":memory:" ? "the in-memory database" : filename}, ` +
+      "inspect the listed tables, and remove or reconcile the duplicate project state before reopening this checkout.",
+      {
+        checkout: migration.checkout,
+        targetKey: this.project,
+        target: state.target,
+        legacy: state.legacy,
+        filename,
+      },
+    )
+  }
+
+  private migrateProjectKey(legacyKeys: readonly string[], migration: ProjectKeyMigration, filename: string) {
+    this.tx(() => {
+      const state = this.inspectProjectKey(legacyKeys)
+      this.assertProjectKeyMigration(state, migration, filename)
+      if (state.legacy.length === 0) return
+      const old = state.legacy[0]!.key
+      const target = this.project
+
+      const jobs = this.db.prepare("SELECT id, body FROM jobs WHERE project=?").all(old)
+      const updateJob = this.db.prepare("UPDATE jobs SET project=?, body=? WHERE project=? AND id=?")
+      for (const row of jobs) {
+        const record = parseProjectDocument(row.body, `job ${String(row.id)}`)
+        const context = record.context
+        if (typeof context === "object" && context !== null && !Array.isArray(context)) {
+          record.context = { ...(context as Record<string, unknown>), project: target }
+        } else if (typeof record.project === "string") {
+          record.project = target
+        } else {
+          throw new Error(`Taskfeed could not locate the project field in job ${String(row.id)} while migrating its project key`)
+        }
+        updateJob.run(target, JSON.stringify(record), old, String(row.id))
+      }
+
+      const workerCalls = this.db.prepare("SELECT id, body FROM worker_calls WHERE project=?").all(old)
+      const updateWorker = this.db.prepare("UPDATE worker_calls SET project=?, body=? WHERE project=? AND id=?")
+      for (const row of workerCalls) {
+        const record = parseProjectDocument(row.body, `worker call ${String(row.id)}`)
+        record.project = target
+        updateWorker.run(target, JSON.stringify(record), old, String(row.id))
+      }
+
+      const tombstones = this.db.prepare("SELECT job_id, body FROM job_tombstones WHERE project=?").all(old)
+      const updateTombstone = this.db.prepare("UPDATE job_tombstones SET project=?, body=? WHERE project=? AND job_id=?")
+      for (const row of tombstones) {
+        const record = parseProjectDocument(row.body, `job tombstone ${String(row.job_id)}`)
+        record.project = target
+        updateTombstone.run(target, JSON.stringify(record), old, String(row.job_id))
+      }
+
+      this.db.prepare("UPDATE leases SET project=? WHERE project=?").run(target, old)
+      this.db.prepare("UPDATE settings SET project=? WHERE project=?").run(target, old)
+      this.db.prepare("UPDATE consumed_receipts SET project=? WHERE project=?").run(target, old)
+
+      for (const table of PROJECT_TABLES) {
+        const row = this.db.prepare(`SELECT count(*) AS count FROM ${table} WHERE project=?`).get(old)!
+        if (Number(row.count) !== 0) {
+          throw new Error(`Project key migration left rows in ${table} under ${old}`)
+        }
+      }
+    })
   }
 
   private migrateJobs() {

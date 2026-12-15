@@ -19,7 +19,8 @@ import { ExecaCommandRunner } from "../util/process.js"
 import { redact } from "../util/redact.js"
 import { PLUGIN_ID, PLUGIN_VERSION } from "../version.js"
 import { globalCapacity, projectOverview } from "./overview.js"
-import { ProjectCatalog, projectKeyFor } from "./project-catalog.js"
+import { ProjectCatalog } from "./project-catalog.js"
+import { legacyProjectKeyCandidates, resolveProjectIdentity, type ProjectIdentity } from "./project-identity.js"
 import { projectJob } from "./projection.js"
 import { serverBackends } from "./server-backends.js"
 
@@ -45,7 +46,6 @@ const disabledBackend = {
 export class TaskfeedService {
   readonly bridge: OpenCodeNativeBridge
   private readonly db: ProjectDatabase
-  private readonly runner = new ExecaCommandRunner()
   private readonly catalog: ProjectCatalog
   private readonly locations: FlowgraphLocation
   private readonly native: NativeExecutor
@@ -66,18 +66,34 @@ export class TaskfeedService {
   private nextConfig = 0
 
   static async create(options: TaskfeedServiceOptions) {
-    return new TaskfeedService(options, await isCanonicalDirectory(options.ctx.location.directory, options.ctx.location.project.canonical))
+    const runner = new ExecaCommandRunner()
+    const { ctx } = options
+    const identity = await resolveProjectIdentity({ directory: ctx.location.directory, runner })
+    const ownerLocation = await isCanonicalDirectory(ctx.location.directory, identity.canonical)
+    const legacyKeys = await legacyProjectKeyCandidates({
+      id: ctx.location.project.id,
+      paths: [ctx.location.project.canonical, ctx.location.directory, identity.canonical],
+      identity,
+      runner,
+    })
+    return new TaskfeedService(options, identity, legacyKeys, ownerLocation, runner)
   }
 
-  private constructor(private readonly options: TaskfeedServiceOptions, private readonly ownerLocation: boolean) {
+  private constructor(
+    private readonly options: TaskfeedServiceOptions,
+    identity: ProjectIdentity,
+    legacyKeys: readonly string[],
+    private readonly ownerLocation: boolean,
+    private readonly runner: ExecaCommandRunner,
+  ) {
     const { ctx, logger } = options
-    this.canonical = ctx.location.project.canonical
+    this.canonical = identity.canonical
     this.directory = ctx.location.directory
     this.id = ctx.location.project.id
     const cap = ctx.options.globalConcurrency
     const limit = typeof cap === "number" && Number.isInteger(cap) && cap >= 1 && cap <= 64 ? cap : 1
-    this.db = new ProjectDatabase(projectKeyFor(this.id, this.canonical), limit)
-    this.catalog = new ProjectCatalog({ listWorktrees: (input) => ctx.worktree.list(input), runner: this.runner, globalLimit: limit })
+    this.db = new ProjectDatabase(identity.key, limit, undefined, { checkout: this.canonical, legacyKeys })
+    this.catalog = new ProjectCatalog({ runner: this.runner, globalLimit: limit })
     this.bridge = new OpenCodeNativeBridge(ctx, logger)
     this.locations = new FlowgraphLocation(this.db, this.directory, ctx.rpc(FlowgraphRpc) as never, this.bridge)
     this.native = new NativeExecutor(this.bridge)

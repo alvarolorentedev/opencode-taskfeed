@@ -91,12 +91,12 @@ export async function resolveCurrentProject(input: {
   return { project, snapshot }
 }
 
-/** Two project references identify the same project only when both the server id and canonical path match. */
+/** Two project references identify the same project when their canonical checkout matches; the native id is metadata. */
 export function sameProject(
-  left?: Pick<ProjectRef, "id" | "canonical">,
-  right?: Pick<ProjectRef, "id" | "canonical">,
+  left?: Pick<ProjectRef, "canonical">,
+  right?: Pick<ProjectRef, "canonical">,
 ): boolean {
-  return Boolean(left && right && left.id === right.id && left.canonical === right.canonical)
+  return Boolean(left && right && left.canonical === right.canonical)
 }
 
 /** True when a native location response still describes the expected project (and directory). */
@@ -184,21 +184,6 @@ export async function discoverTaskfeedProjects(input: {
     const archived = project.archived === true
     if (archived) return row(project, true, ref, "available", null, null)
 
-    if (typeof input.client.worktree?.list === "function") {
-      let worktrees
-      try {
-        worktrees = await withRequestTimeout(input.signal, 12_000, (signal) =>
-          input.client.worktree!.list({ projectID: project.id }, { signal }),
-        )
-      } catch {
-        return row(project, false, ref, "unavailable", "checkout_unavailable", null)
-      }
-      const canonicalRows = worktrees.filter((item) => item.strategy === undefined)
-      if (canonicalRows.length !== 1 || canonicalRows[0]?.directory !== project.canonical) {
-        return row(project, false, ref, "unavailable", "stale_project", null)
-      }
-    }
-
     let inspection
     try {
       inspection = await withRequestTimeout(input.signal, 12_000, (signal) =>
@@ -207,12 +192,31 @@ export async function discoverTaskfeedProjects(input: {
     } catch {
       return row(project, false, ref, "unavailable", "state_unavailable", null)
     }
+    const normalized = inspection.project
     if (inspection.issue !== null && inspection.issue !== "invalid_config") {
-      return row(project, false, ref, "unavailable", inspection.issue, inspection)
+      return row(project, false, normalized, "unavailable", inspection.issue, inspection)
     }
-    return row(project, false, ref, "available", inspection.issue, inspection)
+    return row(project, false, normalized, "available", inspection.issue, inspection)
   })
-  return entries.filter((entry): entry is ProjectCatalogEntry => entry !== undefined)
+  // The server resolves symlinks, linked worktrees and host-specific ids to one canonical checkout.
+  const result: ProjectCatalogEntry[] = []
+  const index = new Map<string, number>()
+  for (const entry of entries) {
+    if (!entry) continue
+    const existing = index.get(entry.project.canonical)
+    if (existing === undefined) {
+      index.set(entry.project.canonical, result.length)
+      result.push(entry)
+      continue
+    }
+    const current = result[existing]!
+    if (entryRank(entry) > entryRank(current)) result[existing] = entry
+  }
+  return result
+}
+
+function entryRank(entry: ProjectCatalogEntry) {
+  return (entry.archived ? 0 : 4) + (entry.availability === "available" ? 2 : 0) + (entry.active ? 1 : 0)
 }
 
 export async function anchorForCurrentLocation(

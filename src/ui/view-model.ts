@@ -60,12 +60,12 @@ const EMPTY_COUNTS: ProjectCounts = {
 }
 
 export function projectKey(project: ProjectRef): string {
-  return `${project.id}\u0000${project.canonical}`
+  return project.canonical
 }
 
 /** A key safe for DOM option values, where a NUL separator is not valid. */
 export function projectFilterValue(project: ProjectRef): string {
-  return JSON.stringify([project.id, project.canonical])
+  return project.canonical
 }
 
 export function aggregateJobKey(job: ProjectJob): string {
@@ -182,7 +182,7 @@ export function dashboardModel(input: {
     (left, right) =>
       aggregateRank(left.status) - aggregateRank(right.status) ||
       left.projectName.localeCompare(right.projectName) ||
-      left.job.project.id.localeCompare(right.job.project.id) ||
+      left.job.project.canonical.localeCompare(right.job.project.canonical) ||
       right.job.updatedAt - left.job.updatedAt ||
       left.key.localeCompare(right.key),
   )

@@ -348,8 +348,7 @@ export function TaskfeedDashboardSurface(props: {
       }
       const currentProject = displayProject()
       if (
-        (currentProject !== undefined &&
-          (currentProject.id !== job.project.id || currentProject.canonical !== job.project.canonical)) ||
+        (currentProject !== undefined && currentProject.canonical !== job.project.canonical) ||
         !server.connected ||
         server.client !== currentServer()?.client
       ) {
@@ -376,7 +375,7 @@ export function TaskfeedDashboardSurface(props: {
   }
 
   const job = () => selectedJob()
-  const projectSummary = () => summary().projects.find((item) => item.entry.project.id === displayProject()?.id && item.entry.project.canonical === displayProject()?.canonical)
+  const projectSummary = () => summary().projects.find((item) => item.entry.project.canonical === displayProject()?.canonical)
   let navigationController: AbortController | undefined
   onCleanup(() => navigationController?.abort())
 

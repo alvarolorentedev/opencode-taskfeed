@@ -5,7 +5,7 @@ import { DatabaseSync } from "node:sqlite"
 import { afterEach, describe, expect, it, vi } from "vitest"
 import type { OpenCodePluginContext } from "../../src/executors/native/bridge.js"
 import { loadConfig } from "../../src/config/load.js"
-import { projectKeyFor } from "../../src/runtime/project-catalog.js"
+import { resolveProjectIdentity } from "../../src/runtime/project-identity.js"
 import { TaskfeedService } from "../../src/runtime/service.js"
 import { ProjectDatabase, stateDirectory } from "../../src/storage/database.js"
 import { ExecaCommandRunner } from "../../src/util/process.js"
@@ -56,7 +56,8 @@ async function fixture(input: { enabled: boolean; paused?: boolean; legacyEnable
   const canonical = await realpath(await mkdtemp(path.join(root, "repo-")))
   const file = path.join(canonical, ".taskfeed.yaml")
   await writeFile(file, config(input.enabled))
-  const key = projectKeyFor("project-id", canonical)
+  const identity = await resolveProjectIdentity({ directory: canonical, runner: new ExecaCommandRunner() })
+  const key = identity.key
   const db = new ProjectDatabase(key, 1)
   db.lease()
   db.setSettings({ paused: input.paused ?? false })
