@@ -14,6 +14,9 @@ import { PRE_ADMISSION_START_ERRORS, type FlowgraphClient } from "./executor.js"
 type Method = WorkerCall["method"]
 type Local = Record<Method, (input: unknown) => Promise<unknown>>
 const mutations = new Set(["startRun", "cancelRun"])
+function normalize(directory: string) {
+  try { return realpathSync(directory) } catch { return directory }
+}
 function ownsWorkflowExecution(job: Job | undefined): boolean {
   return Boolean(job?.ownership && job.ownership.adapter === "workflow" &&
     job.ownership.requestID === job.request?.id && job.ownership.attempt === job.attempt)
@@ -23,9 +26,12 @@ export class FlowgraphLocation {
   private timer?: ReturnType<typeof setInterval>
   private running?: Promise<void>
   private readonly scope = new AsyncLocalStorage<Job>()
+  private readonly directory: string
 
-  constructor(private readonly db: ProjectDatabase, private readonly directory: string,
-    private readonly local: Local, private readonly bridge: OpenCodeNativeBridge) {}
+  constructor(private readonly db: ProjectDatabase, directory: string,
+    private readonly local: Local, private readonly bridge: OpenCodeNativeBridge) {
+    this.directory = normalize(directory)
+  }
 
   run<T>(job: Job, action: () => Promise<T>): Promise<T> {
     return this.scope.run(job, action)
@@ -39,19 +45,20 @@ export class FlowgraphLocation {
   }
 
   private async call(method: Method, input: unknown, directory: string) {
-    if (directory === this.directory) {
+    const target = normalize(directory)
+    if (target === this.directory) {
       if (mutations.has(method)) throw new PreAdmissionError("Flowgraph execution must use the assigned worktree")
       return await this.local[method](input)
     }
     const scopedJob = mutations.has(method) ? this.scope.getStore() : undefined
     if (mutations.has(method) && !scopedJob) throw new PreAdmissionError("Missing Flowgraph execution claim")
-    await this.bridge.ensureLocation(directory)
+    await this.bridge.ensureLocation(target)
     const job = scopedJob && this.db.get(scopedJob.id)
-    if (mutations.has(method) && (!job?.reserved || job.workspace?.directory !== directory || !ownsWorkflowExecution(job))) {
+    if (mutations.has(method) && (!job?.reserved || normalize(job.workspace?.directory ?? "") !== target || !ownsWorkflowExecution(job))) {
       throw new PreAdmissionError("The Flowgraph execution claim is no longer current")
     }
     const call = WorkerCall.parse({
-      id: randomUUID(), project: this.db.project, owner: this.db.owner, directory: realpathSync(directory),
+      id: randomUUID(), project: this.db.project, owner: this.db.owner, directory: target,
       expires: Date.now() + 15_000, method, input, job: job?.id, revision: job?.revision,
     })
     this.db.enqueue(call)
@@ -81,7 +88,7 @@ export class FlowgraphLocation {
   }
 
   private async tick() {
-    const call = this.db.claim(realpathSync(this.directory))
+    const call = this.db.claim(this.directory)
     if (!call) return
     let dispatched = false
     let result: WorkerResult

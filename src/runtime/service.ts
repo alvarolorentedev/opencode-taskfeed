@@ -108,7 +108,7 @@ export class TaskfeedService {
   async start() {
     this.db.heartbeatRuntime(this.host.harness, this.host.instance)
     if (this.ownerLocation) this.db.lease()
-    else this.locations.start()
+    this.locations.start()
     this.timer = setInterval(() => {
       if (this.stopping) return
       this.db.heartbeatRuntime(this.host.harness, this.host.instance)

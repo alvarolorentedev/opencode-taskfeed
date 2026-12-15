@@ -213,4 +213,42 @@ describe("Flowgraph objective capability limits", () => {
     expect(invalid).toBeInstanceOf(PreAdmissionError)
     expect((invalid as PreAdmissionError).transient).toBe(false)
   })
+
+  it("answers a non-owner runtime's workflow preflight through the canonical location worker", async () => {
+    const root = mkdtempSync(path.join(tmpdir(), "taskfeed-flowgraph-preflight-"))
+    const canonical = path.join(root, "canonical")
+    const worktree = path.join(root, "worktree")
+    mkdirSync(canonical)
+    mkdirSync(worktree)
+    const filename = path.join(root, "v4.sqlite")
+    const ownerDb = new ProjectDatabase("fixture", 1, filename)
+    const workerDb = new ProjectDatabase("fixture", 1, filename)
+    const workflows = [{ id: "development", valid: true, errors: [], warnings: [] }]
+    const bridge = { async ensureLocation() {} } as never
+    const owner = new FlowgraphLocation(ownerDb, canonical,
+      { async listWorkflows() { return { workflows, directory: canonical } } } as never, bridge)
+    const worker = new FlowgraphLocation(workerDb, worktree,
+      { async listWorkflows() { throw new Error("wrong location") } } as never, bridge)
+    try {
+      expect(ownerDb.lease()).toBe(true)
+      ownerDb.heartbeatRuntime("opencode", "owner")
+      workerDb.heartbeatRuntime("opencode", "worker")
+      owner.start()
+      const executor = new FlowgraphExecutor({
+        client: worker.client,
+        sessions: { async ensureLocation() {}, async getSession() { return undefined } },
+        logger: new MemoryLogger(),
+        canonicalDirectory: canonical,
+      })
+      await expect(executor.preflight("development")).resolves.toEqual({ ok: true })
+      await expect(executor.preflight("missing")).resolves.toMatchObject({
+        ok: false, message: expect.stringContaining("missing"),
+      })
+    } finally {
+      await owner.stop()
+      workerDb.close(true)
+      ownerDb.close(true)
+      rmSync(root, { recursive: true, force: true })
+    }
+  })
 })

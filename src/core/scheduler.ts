@@ -328,7 +328,7 @@ export class Scheduler {
   }
 
   private async runExecuting(job: Job, fresh: boolean) {
-    if (!(await this.compatible(job, !job.request?.dispatched))) return
+    if (!(await this.compatible(job, !job.request?.dispatched && !job.cancellation))) return
     await this.claimAndRun(job, fresh, false)
   }
 

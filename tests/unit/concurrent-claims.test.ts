@@ -193,6 +193,68 @@ describe("per-job claims and shared runtime coordination", () => {
     expect(admits).toBe(1)
     expect(db.capacity().used).toBe(1)
   })
+
+  it("cancels a reserved but undispatched execution without requiring host capability preflight", async () => {
+    const db = new ProjectDatabase("p", 1, ":memory:")
+    open.push(() => db.close(true))
+    expect(db.lease()).toBe(true)
+    const base = queued("p", "job")
+    expect(db.insert(base)).toBe(true)
+    const executing = change(base, 2, {
+      phase: "executing", attempt: 1, started: 2,
+      workspace: { directory: "/simulated/worktree/job", branch: "taskfeed/issue-1",
+        baseSHA: "b".repeat(40), strategy: "simulated", createdAt: 1 },
+      request: { id: "request-1", prompt: "Implement", dispatched: false },
+      ownership: { harness: "opencode", adapter: "agent", executionID: "exec_job_1",
+        requestID: "request-1", attempt: 1, at: 2 },
+      health: { kind: "waiting", code: "running", message: "running" },
+    })
+    expect(db.save(base, executing, 1)).toBe(true)
+    const cancelled = change(executing, 3, { cancellation: true })
+    expect(db.save(executing, cancelled)).toBe(true)
+    let preflights = 0
+    let admits = 0
+    let observes = 0
+    let cancels = 0
+    const policy: SchedulePolicy = {
+      enabled: true, concurrency: 1, publication: false, deliveryMode: "manual",
+      selection: { type: "agent", name: "build" }, conflictAgent: "build", attempts: 2, pollMs: 1,
+    }
+    const scheduler = new Scheduler({
+      store: db, project: "p", id: () => "unused", clock: () => 10, policy: () => policy,
+      report: (error) => error instanceof Error ? error.message : String(error),
+      ownership: () => ({ harness: "opencode" }),
+      source: {
+        observe: async () => ({ ready: [], issues: new Map(), pulls: new Map(), waiting: new Map(), controls: [] }),
+        authorize: async (candidate) => candidate, authorizeStart: async () => true, requirements: async () => "Implement",
+      },
+      workspace: {
+        prepare: async () => { throw new Error("must not prepare") },
+        candidate: async () => { throw new Error("must not inspect candidate") },
+      },
+      execution: () => ({
+        requestID: (current, attempt = current.attempt) => `request-${attempt}`,
+        preflight: async () => { preflights++; return { ok: false as const, message: "agent unavailable" } },
+        admit: async () => { admits++; throw new Error("must not admit") },
+        observe: async () => { observes++; return { kind: "unknown" as const } },
+        cancel: async () => { cancels++ },
+      }),
+      delivery: {
+        publish: async () => { throw new Error("unused") }, feedback: async () => undefined,
+        authorizeFeedback: async () => true, completion: async () => undefined,
+        authorizeCompletion: async () => false, merge: async () => ({ kind: "rejected" as const, message: "unused" }),
+        openReviewWindow: async () => 1, notifyReview: async () => 1, findReviewNotice: async () => undefined,
+      } as never,
+    })
+    await scheduler.tick()
+    expect(preflights).toBe(0)
+    expect(admits).toBe(0)
+    expect(observes).toBe(0)
+    expect(cancels).toBe(0)
+    expect(db.get("job")).toMatchObject({ phase: "done", outcome: "cancelled" })
+    expect(db.capacity().used).toBe(0)
+    expect(db.claimOwnedBy("job", db.owner)).toBe(false)
+  })
 })
 
 describe("host capability preflight", () => {
