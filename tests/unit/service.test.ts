@@ -3,8 +3,8 @@ import os from "node:os"
 import path from "node:path"
 import { afterEach, describe, expect, it, vi } from "vitest"
 import { isCanonicalDirectory, TaskfeedService } from "../../src/runtime/service.js"
-import { MemoryKV, MemoryLogger } from "../helpers/memory.js"
-import type { OpenCodePluginContext } from "../../src/executors/native/bridge.js"
+import { MemoryLogger } from "../helpers/memory.js"
+import { inMemoryAgent, portableHost } from "../fixtures/portable-host.js"
 
 const temporaryDirectories: string[] = []
 const previousRuntimeDirectory = process.env.XDG_STATE_HOME
@@ -36,7 +36,7 @@ describe("isCanonicalDirectory", () => {
 })
 
 describe("TaskfeedService lifecycle", () => {
-  it("clears both startup and recurring timers and makes stop idempotent", async () => {
+  it("clears the recurring timer and makes stop idempotent", async () => {
     const root = await mkdtemp(path.join(os.tmpdir(), "taskfeed-service-"))
     temporaryDirectories.push(root)
     const directory = path.join(root, "repo")
@@ -44,20 +44,14 @@ describe("TaskfeedService lifecycle", () => {
     process.env.XDG_STATE_HOME = root
     vi.useFakeTimers()
 
-    const ctx = {
-      rpc: () => ({}),
-      options: { globalConcurrency: 1 },
-      location: {
-        directory,
-        project: { id: "project-id", directory, canonical: directory },
-      },
-      storage: new MemoryKV(),
-      worktree: { list: async () => [{ directory }] },
-    } as unknown as OpenCodePluginContext
-    const service = await TaskfeedService.create({ ctx, logger: new MemoryLogger() })
+    const service = await TaskfeedService.create({
+      host: portableHost({ directory, projectID: "project-id", globalConcurrency: 1 }),
+      agent: inMemoryAgent().bridge,
+      logger: new MemoryLogger(),
+    })
 
     await service.start()
-    expect(vi.getTimerCount()).toBe(2)
+    expect(vi.getTimerCount()).toBe(1)
     await service.stop()
     expect(vi.getTimerCount()).toBe(0)
     await expect(service.stop()).resolves.toBeUndefined()

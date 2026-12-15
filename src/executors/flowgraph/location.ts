@@ -7,7 +7,7 @@ import type { Job } from "../../core/job.js"
 import { PreAdmissionError } from "../../core/ports.js"
 import { redact } from "../../util/redact.js"
 import { WorkerCall, type ProjectDatabase, type WorkerResult } from "../../storage/database.js"
-import type { OpenCodeNativeBridge } from "../native/bridge.js"
+import type { NativeBridge } from "../native/bridge.js"
 import { FlowgraphRpc } from "./rpc.js"
 import { PRE_ADMISSION_START_ERRORS, type FlowgraphClient } from "./executor.js"
 
@@ -29,7 +29,7 @@ export class FlowgraphLocation {
   private readonly directory: string
 
   constructor(private readonly db: ProjectDatabase, directory: string,
-    private readonly local: Local, private readonly bridge: OpenCodeNativeBridge) {
+    private readonly local: Local, private readonly bridge: NativeBridge) {
     this.directory = normalize(directory)
   }
 

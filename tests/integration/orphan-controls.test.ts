@@ -7,10 +7,10 @@ import { fixtureChange as change } from "../helpers/job.js"
 import { ORPHAN_RECOVERY_CODE } from "../../src/core/controls.js"
 import type { OrphanAssessment } from "../../src/core/ports.js"
 import type { Scheduler } from "../../src/core/scheduler.js"
-import type { OpenCodePluginContext } from "../../src/executors/native/bridge.js"
 import { TaskfeedService } from "../../src/runtime/service.js"
 import { ProjectDatabase } from "../../src/storage/database.js"
-import { MemoryKV, MemoryLogger } from "../helpers/memory.js"
+import { MemoryLogger } from "../helpers/memory.js"
+import { inMemoryAgent, portableHost } from "../fixtures/portable-host.js"
 
 const roots: string[] = []
 const services: TaskfeedService[] = []
@@ -55,14 +55,14 @@ async function fixture(options: { id?: string; canonical?: string; concurrency?:
   const worktree = path.join(root, "worktree")
   await mkdir(worktree, { recursive: true })
   process.env.XDG_STATE_HOME = root
-  const ctx = {
-    rpc: () => ({}),
-    options: { globalConcurrency: options.concurrency ?? 2 },
-    location: { directory: canonical, project: { id: options.id ?? "project-id", directory: canonical, canonical } },
-    storage: new MemoryKV(),
-    worktree: { list: async () => [{ directory: canonical }] },
-  } as unknown as OpenCodePluginContext
-  const service = await TaskfeedService.create({ ctx, logger: new MemoryLogger() })
+  const service = await TaskfeedService.create({
+    host: portableHost({
+      directory: canonical, canonical,
+      projectID: options.id ?? "project-id", globalConcurrency: options.concurrency ?? 2,
+    }),
+    agent: inMemoryAgent().bridge,
+    logger: new MemoryLogger(),
+  })
   services.push(service)
   const internals = service as unknown as Internals
   internals.db.lease()

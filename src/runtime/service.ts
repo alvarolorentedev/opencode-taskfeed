@@ -5,34 +5,45 @@ import type { OrphanAssessment } from "../core/ports.js"
 import { ActionError, Scheduler, type SchedulePolicy } from "../core/scheduler.js"
 import { TaskfeedSnapshotSchema, type MaintenanceReport, type OrphanAssessmentView, type TaskfeedOperation, type TaskfeedSnapshot } from "../ui/contracts.js"
 import { loadConfig, type ConfigState } from "../config/load.js"
-import { FlowgraphExecutor } from "../executors/flowgraph/executor.js"
-import { FlowgraphLocation } from "../executors/flowgraph/location.js"
-import { FlowgraphRpc } from "../executors/flowgraph/rpc.js"
-import { OpenCodeNativeBridge, type OpenCodePluginContext } from "../executors/native/bridge.js"
+import type { NativeBridge } from "../executors/native/bridge.js"
 import { NativeExecutor } from "../executors/native/executor.js"
 import { Provider, type ExecutionHost } from "../executors/provider.js"
 import type { ProjectRef } from "../project-contract.js"
 import { ProjectDatabase } from "../storage/database.js"
 import { uuid } from "../util/ids.js"
 import type { Logger } from "../util/logger.js"
-import { ExecaCommandRunner } from "../util/process.js"
+import { ExecaCommandRunner, type CommandRunner } from "../util/process.js"
 import { redact } from "../util/redact.js"
 import { PLUGIN_ID, PLUGIN_VERSION } from "../version.js"
+import { GitWorktreeApi } from "../workspaces/git.js"
+import {
+  createWorkspaceLifecycle,
+  type WorkspaceLifecycleFactory,
+} from "../workspaces/lifecycle.js"
+import type { NativeWorktreeApi } from "../workspaces/native.js"
 import { globalCapacity, projectOverview } from "./overview.js"
-import { hostExecutionIdentity } from "./host.js"
+import { hostExecutionIdentity, type TaskfeedHostContext } from "./host.js"
 import { ProjectCatalog } from "./project-catalog.js"
 import { legacyProjectKeyCandidates, resolveProjectIdentity, type ProjectIdentity } from "./project-identity.js"
 import { projectJob } from "./projection.js"
-import { serverBackends } from "./server-backends.js"
+import { serverBackends, type TaskfeedBackends, type TaskfeedBackendsFactory } from "./server-backends.js"
+import { unavailableWorkflow, type WorkflowProvider, type WorkflowProviderFactory } from "./workflow.js"
 
 export async function isCanonicalDirectory(directory: string, canonical: string) {
   return await realpath(directory) === await realpath(canonical)
 }
 
 export interface TaskfeedServiceOptions {
-  ctx: OpenCodePluginContext
-  logger: Logger
-  onChange?: (snapshot: TaskfeedSnapshot) => void | Promise<void>
+  readonly host: TaskfeedHostContext
+  readonly agent: NativeBridge
+  readonly logger: Logger
+  readonly runner?: CommandRunner
+  readonly worktree?: NativeWorktreeApi
+  readonly workspace?: WorkspaceLifecycleFactory
+  readonly workflow?: WorkflowProviderFactory
+  readonly backends?: TaskfeedBackendsFactory
+  readonly configLoader?: (input: { canonicalDirectory: string; runner: CommandRunner }) => Promise<ConfigState>
+  readonly onChange?: (snapshot: TaskfeedSnapshot) => void | Promise<void>
 }
 
 const unavailable = async (): Promise<never> => { throw new ActionError("Taskfeed configuration is unavailable") }
@@ -45,19 +56,24 @@ const disabledBackend = {
 }
 
 export class TaskfeedService {
-  readonly bridge: OpenCodeNativeBridge
+  readonly bridge: NativeBridge
   private readonly db: ProjectDatabase
   private readonly catalog: ProjectCatalog
-  private readonly locations: FlowgraphLocation
+  private readonly workflow: WorkflowProvider
   private readonly native: NativeExecutor
-  private readonly flowgraph: FlowgraphExecutor
+  private readonly flowgraph: WorkflowProvider["executor"]
   private readonly canonical: string
   private readonly directory: string
   private readonly id: string
   private readonly host: ExecutionHost
+  private readonly runner: CommandRunner
+  private readonly worktree: NativeWorktreeApi
+  private readonly workspaceFactory: WorkspaceLifecycleFactory
+  private readonly backendsFactory: TaskfeedBackendsFactory
+  private readonly configLoader: (input: { canonicalDirectory: string; runner: CommandRunner }) => Promise<ConfigState>
   private config?: ConfigState
   private configHash?: string
-  private backend?: Awaited<ReturnType<typeof serverBackends>>
+  private backend?: TaskfeedBackends
   private scheduler?: Scheduler
   private timer?: ReturnType<typeof setInterval>
   private running?: Promise<void>
@@ -68,13 +84,13 @@ export class TaskfeedService {
   private nextConfig = 0
 
   static async create(options: TaskfeedServiceOptions) {
-    const runner = new ExecaCommandRunner()
-    const { ctx } = options
-    const identity = await resolveProjectIdentity({ directory: ctx.location.directory, runner })
-    const ownerLocation = await isCanonicalDirectory(ctx.location.directory, identity.canonical)
+    const runner = options.runner ?? new ExecaCommandRunner()
+    const { host } = options
+    const identity = await resolveProjectIdentity({ directory: host.location.directory, runner })
+    const ownerLocation = await isCanonicalDirectory(host.location.directory, identity.canonical)
     const legacyKeys = await legacyProjectKeyCandidates({
-      id: ctx.location.project.id,
-      paths: [ctx.location.project.canonical, ctx.location.directory, identity.canonical],
+      id: host.location.project.id,
+      paths: [host.location.project.canonical, host.location.directory, identity.canonical],
       identity,
       runner,
     })
@@ -86,29 +102,35 @@ export class TaskfeedService {
     identity: ProjectIdentity,
     legacyKeys: readonly string[],
     private readonly ownerLocation: boolean,
-    private readonly runner: ExecaCommandRunner,
+    runner: CommandRunner,
   ) {
-    const { ctx, logger } = options
+    const { host, agent, logger } = options
+    this.runner = runner
     this.canonical = identity.canonical
-    this.directory = ctx.location.directory
-    this.id = ctx.location.project.id
-    this.host = hostExecutionIdentity(ctx)
-    const cap = ctx.options.globalConcurrency
+    this.directory = host.location.directory
+    this.id = host.location.project.id
+    this.host = hostExecutionIdentity(host)
+    const cap = host.globalConcurrency
     const limit = typeof cap === "number" && Number.isInteger(cap) && cap >= 1 && cap <= 64 ? cap : 1
     this.db = new ProjectDatabase(identity.key, limit, undefined, { checkout: this.canonical, legacyKeys })
     this.catalog = new ProjectCatalog({ runner: this.runner, globalLimit: limit })
-    this.bridge = new OpenCodeNativeBridge(ctx, logger)
-    this.locations = new FlowgraphLocation(this.db, this.directory, ctx.rpc(FlowgraphRpc) as never, this.bridge)
+    this.bridge = agent
+    this.worktree = options.worktree ?? new GitWorktreeApi({ canonicalDirectory: this.canonical, runner: this.runner })
+    this.workspaceFactory = options.workspace ?? createWorkspaceLifecycle
+    this.backendsFactory = options.backends ?? serverBackends
+    this.configLoader = options.configLoader ?? loadConfig
+    this.workflow = options.workflow?.({
+      canonicalDirectory: this.canonical, directory: this.directory,
+      database: this.db, sessions: this.bridge, logger,
+    }) ?? unavailableWorkflow
     this.native = new NativeExecutor(this.bridge)
-    this.flowgraph = new FlowgraphExecutor({
-      client: this.locations.client, sessions: this.bridge, logger, canonicalDirectory: this.canonical,
-    })
+    this.flowgraph = this.workflow.executor
   }
 
   async start() {
     this.db.heartbeatRuntime(this.host.harness, this.host.instance)
     if (this.ownerLocation) this.db.lease()
-    this.locations.start()
+    await this.workflow.start?.()
     this.timer = setInterval(() => {
       if (this.stopping) return
       this.db.heartbeatRuntime(this.host.harness, this.host.instance)
@@ -125,7 +147,7 @@ export class TaskfeedService {
     this.pending = false
     this.refreshPending = false
     await this.running?.catch(() => undefined)
-    await this.locations.stop()
+    await this.workflow.stop?.()
     this.db.close(true)
   }
 
@@ -149,11 +171,23 @@ export class TaskfeedService {
 
   private async configure() {
     if (this.scheduler && Date.now() < this.nextConfig) return
-    this.config = await loadConfig({ canonicalDirectory: this.canonical, runner: this.runner })
+    this.config = await this.configLoader({ canonicalDirectory: this.canonical, runner: this.runner })
     this.nextConfig = Date.now() + 3000
     const hash = this.config.status === "valid" ? this.config.contentHash : this.config.status
     if (this.scheduler && this.configHash === hash) return
-    this.backend = this.config.status === "valid" ? await serverBackends(this.config, this.options.ctx, this.runner, this.options.logger, this.db) : undefined
+    if (this.config.status === "valid") {
+      const state = this.config
+      const workspace = this.workspaceFactory({
+        state, projectID: this.id, runner: this.runner, logger: this.options.logger,
+        database: this.db, worktree: this.worktree,
+      })
+      this.backend = await this.backendsFactory({
+        state, host: this.options.host, runner: this.runner, logger: this.options.logger,
+        database: this.db, workspace,
+      })
+    } else {
+      this.backend = undefined
+    }
     this.configHash = hash
     this.scheduler = new Scheduler({
       ...(this.backend ?? disabledBackend), store: this.db, project: this.db.project,
@@ -179,7 +213,7 @@ export class TaskfeedService {
     const host = this.executionHost()
     if (type === "agent") return new Provider(this.native, this.native, undefined,
       (this.config?.status === "valid" ? this.config.config.limits.execution_timeout_seconds : 14400) * 1000, host, this.canonical)
-    if (type === "workflow") return new Provider(this.flowgraph, undefined, this.locations, 0, host, this.canonical)
+    if (type === "workflow") return new Provider(this.flowgraph, undefined, this.workflow, 0, host, this.canonical)
     throw new ActionError("The recorded execution provider is unavailable")
   }
 
@@ -237,7 +271,7 @@ export class TaskfeedService {
   }
 
   async snapshot(): Promise<TaskfeedSnapshot> {
-    const config = this.config ?? await loadConfig({ canonicalDirectory: this.canonical, runner: this.runner })
+    const config = this.config ?? await this.configLoader({ canonicalDirectory: this.canonical, runner: this.runner })
     const settings = this.db.settings()
     const { concurrency, pollMs, attempts } = this.policy(config)
     const capacity = this.db.capacity()

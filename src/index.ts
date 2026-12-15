@@ -1,6 +1,9 @@
 import { Plugin } from "@opencode/plugin"
 import { ConsoleLogger } from "./util/logger.js"
-import { registerServerCommands } from "./runtime/server-commands.js"
+import { OpenCodeNativeBridge } from "./opencode/bridge.js"
+import { registerServerCommands } from "./opencode/commands.js"
+import { opencodeHost } from "./opencode/host.js"
+import { flowgraphWorkflowFactory } from "./opencode/workflow.js"
 import { TaskfeedRpc } from "./rpc.js"
 import { TaskfeedService } from "./runtime/service.js"
 import { PLUGIN_ID, PLUGIN_NAME, PLUGIN_VERSION } from "./version.js"
@@ -14,7 +17,10 @@ export default Plugin.define({
     let disposeRpc: (() => Promise<void>) | undefined
 
     service = await TaskfeedService.create({
-      ctx,
+      host: opencodeHost(ctx),
+      agent: new OpenCodeNativeBridge(ctx, logger),
+      worktree: ctx.worktree,
+      workflow: flowgraphWorkflowFactory(ctx),
       logger,
       onChange: async () => {
         await emitChanged?.({ at: Date.now() })

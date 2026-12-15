@@ -4,7 +4,6 @@ import { executionOwnerOf } from "../core/ownership.js"
 import { ExecutionAdmissionError, PreAdmissionError, type Executor, type OrphanAssessment } from "../core/ports.js"
 import { stableHash } from "../util/ids.js"
 import type { NativeExecutor } from "./native/executor.js"
-import type { FlowgraphLocation } from "./flowgraph/location.js"
 
 export interface ExecutionHost {
   readonly harness: string
@@ -12,9 +11,13 @@ export interface ExecutionHost {
   readonly connection?: string
 }
 
+export interface WorkflowLocation {
+  run<T>(job: Job, action: () => Promise<T>): Promise<T>
+}
+
 export class Provider implements ExecutionProvider {
   constructor(private readonly executor: Executor, private readonly native?: NativeExecutor,
-    private readonly location?: FlowgraphLocation, private readonly deadlineMs = 0,
+    private readonly location?: WorkflowLocation, private readonly deadlineMs = 0,
     private readonly host?: ExecutionHost, private readonly projectDirectory?: string) {}
 
   requestID(job: Job, attempt = job.attempt) {

@@ -4,7 +4,6 @@ import path from "node:path"
 import { afterEach, describe, expect, it } from "vitest"
 import { createJob } from "../../src/core/job.js"
 import { fixtureChange as change } from "../helpers/job.js"
-import type { OpenCodePluginContext } from "../../src/executors/native/bridge.js"
 import {
   legacyProjectKeyCandidates,
   legacyProjectKeyFor,
@@ -14,7 +13,8 @@ import { TaskfeedService } from "../../src/runtime/service.js"
 import { ProjectDatabase } from "../../src/storage/database.js"
 import { ExecaCommandRunner } from "../../src/util/process.js"
 import { git, createGitCheckout } from "../helpers/git.js"
-import { MemoryKV, MemoryLogger } from "../helpers/memory.js"
+import { MemoryLogger } from "../helpers/memory.js"
+import { inMemoryAgent, portableHost } from "../fixtures/portable-host.js"
 
 const roots: string[] = []
 const services: TaskfeedService[] = []
@@ -55,21 +55,12 @@ scheduler:
 `)
 }
 
-function makeCtx(input: { directory: string; id: string; canonical: string }) {
-  return {
-    rpc: () => ({}),
-    options: { globalConcurrency: 2 },
-    location: {
-      directory: input.directory,
-      project: { id: input.id, directory: input.directory, canonical: input.canonical },
-    },
-    storage: new MemoryKV(),
-    worktree: { list: async () => [{ directory: input.canonical }] },
-  } as unknown as OpenCodePluginContext
-}
-
 async function createService(input: { directory: string; id: string; canonical: string }) {
-  const service = await TaskfeedService.create({ ctx: makeCtx(input), logger: new MemoryLogger() })
+  const service = await TaskfeedService.create({
+    host: portableHost({ directory: input.directory, canonical: input.canonical, projectID: input.id, globalConcurrency: 2 }),
+    agent: inMemoryAgent().bridge,
+    logger: new MemoryLogger(),
+  })
   services.push(service)
   return service
 }
