@@ -15,7 +15,7 @@ export interface ExecutionHost {
 export class Provider implements ExecutionProvider {
   constructor(private readonly executor: Executor, private readonly native?: NativeExecutor,
     private readonly location?: FlowgraphLocation, private readonly deadlineMs = 0,
-    private readonly host?: ExecutionHost) {}
+    private readonly host?: ExecutionHost, private readonly projectDirectory?: string) {}
 
   requestID(job: Job, attempt = job.attempt) {
     return this.native ? `msg_tf-${stableHash(`${job.id}:${attempt}`, 32)}` : `tf:${job.id}:${attempt}:run`
@@ -44,6 +44,19 @@ export class Provider implements ExecutionProvider {
       }
     }
     return { ok: true }
+  }
+
+  async preflight(job: Job): Promise<{ ok: true } | { ok: false; message: string }> {
+    const directory = this.projectDirectory ?? job.workspace?.directory
+    const name = executionSelection(job).name
+    try {
+      if (this.native) return await this.native.preflight(name, directory)
+      const preflight = (this.executor as { preflight?: (name: string, directory?: string) => Promise<{ ok: true } | { ok: false; message: string }> }).preflight
+      if (preflight) return await preflight.call(this.executor, name, directory)
+      return { ok: true }
+    } catch (error) {
+      return { ok: false, message: error instanceof Error ? error.message : String(error) }
+    }
   }
 
   async admit(job: Job, verify: () => Promise<void>, saveHandle: (handle: NonNullable<Job["handle"]>) => void) {

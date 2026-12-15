@@ -57,7 +57,7 @@ describe("TaskfeedService lifecycle", () => {
     const service = await TaskfeedService.create({ ctx, logger: new MemoryLogger() })
 
     await service.start()
-    expect(vi.getTimerCount()).toBe(1)
+    expect(vi.getTimerCount()).toBe(2)
     await service.stop()
     expect(vi.getTimerCount()).toBe(0)
     await expect(service.stop()).resolves.toBeUndefined()

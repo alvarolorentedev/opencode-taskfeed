@@ -8,7 +8,7 @@ import { type Job, JobContextSchema, JobDocumentSchema, StoredJob } from "../cor
 import { executionIDFor, legacyExecutionOwnership, legacyRequestID } from "../core/ownership.js"
 import { LegacyJobSchema, migrateLegacyJob } from "./legacy-job.js"
 import { canDeleteJob, consumedReceiptIDs } from "../core/controls.js"
-import { SupersededClaimError } from "../core/ports.js"
+import { SupersededClaimError, type JobClaim } from "../core/ports.js"
 import type { SchedulerStore } from "../core/scheduler.js"
 
 // Config owns scheduler.enabled; only runtime pause/resume and cutover are persisted here.
@@ -21,9 +21,11 @@ export const WorkerCall = z.object({
 export type WorkerCall = z.infer<typeof WorkerCall>
 export type WorkerResult = { output: unknown } | { error: string; rejected: boolean; transient?: boolean }
 const leaseMs = 20_000
+const runtimeMs = 5_000
+const claimMs = 20_000
 
 export const PROJECT_TABLES = [
-  "jobs", "leases", "settings", "worker_calls", "job_tombstones", "consumed_receipts",
+  "jobs", "leases", "settings", "worker_calls", "job_tombstones", "consumed_receipts", "job_claims",
 ] as const
 export type ProjectKeyTableCounts = Record<(typeof PROJECT_TABLES)[number], number>
 export interface ProjectKeyMigration {
@@ -125,6 +127,13 @@ export class ProjectDatabase implements SchedulerStore {
       CREATE TABLE IF NOT EXISTS consumed_receipts (
         project TEXT NOT NULL, receipt_id TEXT NOT NULL, deleted_at INTEGER NOT NULL,
         PRIMARY KEY(project, receipt_id)
+      );
+      CREATE TABLE IF NOT EXISTS runtimes (
+        owner TEXT PRIMARY KEY, harness TEXT NOT NULL, instance TEXT, expires INTEGER NOT NULL, global_limit INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS job_claims (
+        project TEXT NOT NULL, job_id TEXT NOT NULL, owner TEXT NOT NULL, token TEXT NOT NULL,
+        expires INTEGER NOT NULL, slot INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(project, job_id)
       );
     `)
     try {
@@ -228,6 +237,7 @@ export class ProjectDatabase implements SchedulerStore {
       this.db.prepare("UPDATE leases SET project=? WHERE project=?").run(target, old)
       this.db.prepare("UPDATE settings SET project=? WHERE project=?").run(target, old)
       this.db.prepare("UPDATE consumed_receipts SET project=? WHERE project=?").run(target, old)
+      this.db.prepare("UPDATE job_claims SET project=? WHERE project=?").run(target, old)
 
       for (const table of PROJECT_TABLES) {
         const row = this.db.prepare(`SELECT count(*) AS count FROM ${table} WHERE project=?`).get(old)!
@@ -376,13 +386,77 @@ export class ProjectDatabase implements SchedulerStore {
     return Boolean(this.db.prepare("SELECT 1 FROM leases WHERE project=? AND owner=? AND expires>?").get(this.project, owner, now))
   }
 
+  ownsLeader(now = Date.now()): boolean { return this.owns(this.owner, now) }
+
+  heartbeatRuntime(harness: string, instance?: string, now = Date.now()) {
+    this.db.prepare(`INSERT INTO runtimes(owner, harness, instance, expires, global_limit) VALUES (?, ?, ?, ?, ?)
+      ON CONFLICT(owner) DO UPDATE SET harness=excluded.harness, instance=excluded.instance,
+      expires=excluded.expires, global_limit=excluded.global_limit`)
+      .run(this.owner, harness, instance ?? null, now + runtimeMs, this.globalLimit)
+  }
+
+  runtimeActive(owner: string, now = Date.now()): boolean {
+    return Boolean(this.db.prepare("SELECT 1 FROM runtimes WHERE owner=? AND expires>?").get(owner, now))
+  }
+
   hasLeader(now = Date.now()): boolean {
     return Boolean(this.db.prepare("SELECT 1 FROM leases WHERE project=? AND expires>?").get(this.project, now))
   }
 
   close(release = false) {
-    if (release) this.db.prepare("DELETE FROM leases WHERE project=? AND owner=?").run(this.project, this.owner)
+    if (release) {
+      this.db.prepare("DELETE FROM leases WHERE project=? AND owner=?").run(this.project, this.owner)
+      this.db.prepare("DELETE FROM runtimes WHERE owner=?").run(this.owner)
+      this.db.prepare("DELETE FROM job_claims WHERE owner=?").run(this.owner)
+    }
     this.db.close()
+  }
+
+  claimJob(jobID: string, expectedRevision: number, options: {
+    ttlMs?: number; slot?: boolean; projectLimit?: number; now?: number
+  } = {}): JobClaim | undefined {
+    const now = options.now ?? Date.now()
+    return this.tx(() => {
+      if (!this.runtimeActive(this.owner, now) && !this.owns(this.owner, now)) return undefined
+      const row = this.db.prepare("SELECT body FROM jobs WHERE project=? AND id=?").get(this.project, jobID)
+      if (!row) return undefined
+      const job = parseJob(String(row.body))
+      if (job.revision !== expectedRevision) return undefined
+      const existing = this.db.prepare("SELECT expires FROM job_claims WHERE project=? AND job_id=?").get(this.project, jobID)
+      if (existing && Number(existing.expires) > now) return undefined
+      if (options.slot && job.phase !== "executing") {
+        const capacity = this.rawCapacity(now, jobID)
+        if (capacity.used >= capacity.limit ||
+            (options.projectLimit !== undefined && capacity.projects >= options.projectLimit)) return undefined
+      }
+      const token = randomUUID()
+      const expires = now + (options.ttlMs ?? claimMs)
+      this.db.prepare(`INSERT INTO job_claims(project, job_id, owner, token, expires, slot) VALUES (?, ?, ?, ?, ?, ?)
+        ON CONFLICT(project, job_id) DO UPDATE SET owner=excluded.owner, token=excluded.token,
+        expires=excluded.expires, slot=excluded.slot`).run(this.project, jobID, this.owner, token, expires, options.slot ? 1 : 0)
+      return { jobId: jobID, token, expires }
+    })
+  }
+
+  private validClaim(jobID: string, claim: JobClaim, now: number): boolean {
+    return Boolean(this.db.prepare(`SELECT 1 FROM job_claims WHERE project=? AND job_id=? AND owner=?
+      AND token=? AND expires>?`).get(this.project, jobID, this.owner, claim.token, now))
+  }
+
+  renewClaim(claim: JobClaim, ttlMs = claimMs, now = Date.now()): boolean {
+    const row = this.db.prepare(`UPDATE job_claims SET expires=? WHERE project=? AND job_id=? AND owner=?
+      AND token=? AND expires>?`).run(now + ttlMs, this.project, claim.jobId, this.owner, claim.token, now)
+    return Number(row.changes) === 1
+  }
+
+  releaseClaim(claim: JobClaim) {
+    this.db.prepare("DELETE FROM job_claims WHERE project=? AND job_id=? AND owner=? AND token=?")
+      .run(this.project, claim.jobId, this.owner, claim.token)
+  }
+
+  claimOwnedBy(jobID: string, owner: string, now = Date.now()): boolean {
+    return Boolean(this.db.prepare("SELECT 1 FROM job_claims WHERE project=? AND job_id=? AND owner=? AND expires>?")
+      .get(this.project, jobID, owner, now))
   }
 
   jobs(): Job[] {
@@ -410,12 +484,14 @@ export class ProjectDatabase implements SchedulerStore {
     })
   }
 
-  save(before: Job, after: Job, limit?: number): boolean {
+  save(before: Job, after: Job, limit?: number, claim?: JobClaim): boolean {
     return this.tx(() => {
-      if (!this.owns() || before.project !== this.project || after.project !== this.project ||
+      const now = Date.now()
+      const allowed = claim ? this.validClaim(before.id, claim, now) : this.owns(this.owner, now)
+      if (!allowed || before.project !== this.project || after.project !== this.project ||
           before.id !== after.id || before.issue.key !== after.issue.key || after.revision !== before.revision + 1) return false
       if (!before.reserved && after.reserved) {
-        const used = this.capacity()
+        const used = this.rawCapacity(now, before.id)
         if (limit === undefined || used.used >= used.limit || used.projects >= limit) return false
       }
       return Number(this.db.prepare(`UPDATE jobs SET body=? WHERE project=? AND id=? AND json_extract(body,'$.context.revision')=?`)
@@ -423,8 +499,8 @@ export class ProjectDatabase implements SchedulerStore {
     })
   }
 
-  assertCurrent(job: Job): void {
-    if (!this.owns() || this.get(job.id)?.revision !== job.revision) {
+  assertCurrent(job: Job, claim?: JobClaim): void {
+    if (!(claim ? this.validClaim(job.id, claim, Date.now()) : this.owns()) || this.get(job.id)?.revision !== job.revision) {
       throw new SupersededClaimError("Taskfeed action no longer owns its job")
     }
   }
@@ -478,6 +554,7 @@ export class ProjectDatabase implements SchedulerStore {
         return { ok: false, code: "conflict", message: "The job changed before deletion was applied" }
       }
       this.db.prepare("DELETE FROM worker_calls WHERE project=? AND json_extract(body, '$.job')=?").run(this.project, job.id)
+      this.db.prepare("DELETE FROM job_claims WHERE project=? AND job_id=?").run(this.project, job.id)
       this.db.prepare(`INSERT INTO job_tombstones(project, job_id, issue_key, revision, deleted_at, body)
         VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(project, job_id) DO UPDATE SET
         issue_key=excluded.issue_key, revision=excluded.revision, deleted_at=excluded.deleted_at, body=excluded.body`)
@@ -488,15 +565,24 @@ export class ProjectDatabase implements SchedulerStore {
     })
   }
 
-  capacity() {
+  private rawCapacity(now = Date.now(), excludeJobID?: string) {
     const row = this.db.prepare(`SELECT count(*) AS used,
-      count(*) FILTER (WHERE project=?) AS projects,
-      count(*) FILTER (WHERE json_extract(body, '$.context.health.kind')='unknown') AS ambiguous
-      FROM jobs WHERE json_extract(body, '$.value.executing') IS NOT NULL`).get(this.project)!
-    const active = this.db.prepare("SELECT min(global_limit) AS minimum FROM leases WHERE expires>?").get(Date.now())
+      count(*) FILTER (WHERE j.project=?) AS projects,
+      count(*) FILTER (WHERE json_extract(j.body, '$.value.executing') IS NOT NULL
+        AND json_extract(j.body, '$.context.health.kind')='unknown') AS ambiguous
+      FROM jobs j
+      WHERE (json_extract(j.body, '$.value.executing') IS NOT NULL OR (
+        json_extract(j.body, '$.value.queued') IS NOT NULL AND EXISTS (
+          SELECT 1 FROM job_claims c WHERE c.project=j.project AND c.job_id=j.id AND c.slot=1 AND c.expires>?)))
+        AND (? IS NULL OR j.id <> ?)`).get(this.project, now, excludeJobID ?? null, excludeJobID ?? null)!
+    const active = this.db.prepare(`SELECT min(global_limit) AS minimum FROM (
+      SELECT global_limit FROM leases WHERE expires>?
+      UNION ALL SELECT global_limit FROM runtimes WHERE expires>?)`).get(now, now)
     const limit = active?.minimum == null ? this.globalLimit : Math.min(this.globalLimit, Number(active.minimum))
     return { limit, used: Number(row.used), projects: Number(row.projects), ambiguous: Number(row.ambiguous) }
   }
+
+  capacity(now = Date.now()) { return this.rawCapacity(now) }
 
   available(projectLimit: number): number {
     const { projects, used, limit } = this.capacity()
@@ -530,9 +616,24 @@ export class ProjectDatabase implements SchedulerStore {
     })
   }
 
+  private observationKey() { return `taskfeed:observation:${this.project}` }
+
+  writeSharedObservation(body: string, now = Date.now()): boolean {
+    return this.tx(() => {
+      if (!this.owns(undefined, now)) return false
+      this.db.prepare("INSERT INTO remote_state VALUES (?, ?) ON CONFLICT(host) DO UPDATE SET body=excluded.body")
+        .run(this.observationKey(), body)
+      return true
+    })
+  }
+
+  readSharedObservation(): string | undefined {
+    return this.readRemoteState(this.observationKey())
+  }
+
   enqueue(call: WorkerCall) {
     this.tx(() => {
-      if (call.project !== this.project || call.owner !== this.owner || !this.owns()) throw new Error("The worker request is stale")
+      if (call.project !== this.project || call.owner !== this.owner) throw new Error("The worker request is stale")
       this.db.prepare("DELETE FROM worker_calls WHERE expires<?").run(Date.now() - 60_000)
       this.db.prepare("INSERT INTO worker_calls (id, project, directory, expires, body) VALUES (?, ?, ?, ?, ?)")
         .run(call.id, call.project, call.directory, call.expires, JSON.stringify(WorkerCall.parse(call)))
@@ -551,13 +652,15 @@ export class ProjectDatabase implements SchedulerStore {
   }
 
   verifyWorker(call: WorkerCall) {
+    const now = Date.now()
     const job = call.job ? this.get(call.job) : undefined
     const row = this.db.prepare("SELECT claimed, result FROM worker_calls WHERE id=? AND project=? AND directory=?")
       .get(call.id, this.project, call.directory)
-    if (!row || row.claimed !== 1 || row.result !== null || call.expires <= Date.now() || !this.owns(call.owner) ||
+    const live = this.runtimeActive(call.owner, now) || this.owns(call.owner, now)
+    if (!row || row.claimed !== 1 || row.result !== null || call.expires <= now || !live ||
         (call.job && (!job?.reserved || job.workspace?.directory !== call.directory || job.revision !== call.revision ||
          ((call.method === "startRun" || call.method === "cancelRun") &&
-          (!job.ownership || job.ownership.adapter !== "workflow" ||
+          (!this.claimOwnedBy(job.id, call.owner, now) || !job.ownership || job.ownership.adapter !== "workflow" ||
             job.ownership.requestID !== job.request?.id || job.ownership.attempt !== job.attempt)) ||
          (call.method === "startRun" && (job.cancellation || !job.request?.dispatched)) ||
          (call.method === "cancelRun" && !job.cancellation)))) {

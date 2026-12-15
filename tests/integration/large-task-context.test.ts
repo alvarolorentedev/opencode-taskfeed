@@ -138,6 +138,9 @@ async function flowgraphHarness(options: {
       return detail
     },
     async getRunStep(input: { stepID: string }) { return { stepID: input.stepID } },
+    async listWorkflows() {
+      return { workflows: [{ id: "development", valid: true, errors: [], warnings: [] }], directory: workspaceDirectory }
+    },
   }
   const executor = new FlowgraphExecutor({
     client: client as never, canonicalDirectory: canonical,

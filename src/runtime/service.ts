@@ -106,10 +106,14 @@ export class TaskfeedService {
   }
 
   async start() {
-    if (!this.ownerLocation) { this.locations.start(); return }
-    this.db.lease()
+    this.db.heartbeatRuntime(this.host.harness, this.host.instance)
+    if (this.ownerLocation) this.db.lease()
+    this.locations.start()
     this.timer = setInterval(() => {
-      if (!this.stopping && this.db.lease()) this.wakeQuietly()
+      if (this.stopping) return
+      this.db.heartbeatRuntime(this.host.harness, this.host.instance)
+      if (this.ownerLocation) this.db.lease()
+      this.wakeQuietly()
     }, 1000)
     this.timer.unref?.()
   }
@@ -122,7 +126,7 @@ export class TaskfeedService {
     this.refreshPending = false
     await this.running?.catch(() => undefined)
     await this.locations.stop()
-    this.db.close(this.ownerLocation)
+    this.db.close(true)
   }
 
   private message(error: unknown) {
@@ -157,6 +161,7 @@ export class TaskfeedService {
       execution: (selection, job) => this.executionProvider(selection, job),
       ownership: () => this.executionHost(),
       wake: () => this.wakeQuietly(),
+      role: this.ownerLocation ? "both" : "worker",
     })
   }
 
@@ -173,8 +178,8 @@ export class TaskfeedService {
     const type = recorded ?? selection.type
     const host = this.executionHost()
     if (type === "agent") return new Provider(this.native, this.native, undefined,
-      (this.config?.status === "valid" ? this.config.config.limits.execution_timeout_seconds : 14400) * 1000, host)
-    if (type === "workflow") return new Provider(this.flowgraph, undefined, this.locations, 0, host)
+      (this.config?.status === "valid" ? this.config.config.limits.execution_timeout_seconds : 14400) * 1000, host, this.canonical)
+    if (type === "workflow") return new Provider(this.flowgraph, undefined, this.locations, 0, host, this.canonical)
     throw new ActionError("The recorded execution provider is unavailable")
   }
 

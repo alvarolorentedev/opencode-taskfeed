@@ -58,6 +58,7 @@ export interface NativeBridge {
     executionID?: string
   }): Promise<NativeSession>
   ensureLocation(directory: string): Promise<void>
+  agents?(directory: string): Promise<readonly { id?: string; name?: string; mode?: string; hidden?: boolean }[]>
   prompt(input: {
     sessionID: string
     text: string
@@ -113,6 +114,21 @@ export class OpenCodeNativeBridge implements NativeBridge {
     // is read-only and boots the location graph (and its plugins) without
     // creating a session or consuming a model call.
     await this.ctx.agent.list({ location: { directory } })
+  }
+
+  async agents(directory: string): Promise<readonly { id?: string; name?: string; mode?: string; hidden?: boolean }[]> {
+    const result = await this.ctx.agent.list({ location: { directory } }) as unknown
+    const data = Array.isArray(result) ? result : (result as { data?: unknown } | null)?.data
+    if (!Array.isArray(data)) throw new Error("OpenCode returned an incompatible agent list")
+    return data.map((item) => {
+      const agent = item as { id?: unknown; name?: unknown; mode?: unknown; hidden?: unknown }
+      return {
+        ...(typeof agent.id === "string" ? { id: agent.id } : {}),
+        ...(typeof agent.name === "string" ? { name: agent.name } : {}),
+        ...(typeof agent.mode === "string" ? { mode: agent.mode } : {}),
+        ...(typeof agent.hidden === "boolean" ? { hidden: agent.hidden } : {}),
+      }
+    })
   }
 
   async prompt(input: {

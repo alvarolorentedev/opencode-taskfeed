@@ -182,7 +182,7 @@ describe("event-driven service wakeups", () => {
     })
     const current = installScheduler(service, scheduler)
     await service.start()
-    expect(vi.getTimerCount()).toBe(1)
+    expect(vi.getTimerCount()).toBe(2)
 
     const first = current.tick()
     await firstStarted
