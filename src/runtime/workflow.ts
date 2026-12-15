@@ -9,6 +9,7 @@ import {
 } from "../core/ports.js"
 import type { ExecutionObservation } from "../core/types.js"
 import type { NativeBridge } from "../executors/native/bridge.js"
+import type { NativeHarnessAdapter } from "../executors/native/harness.js"
 import type { ProjectDatabase } from "../storage/database.js"
 import type { Logger } from "../util/logger.js"
 
@@ -23,7 +24,8 @@ export interface WorkflowProviderInput {
   readonly canonicalDirectory: string
   readonly directory: string
   readonly database: ProjectDatabase
-  readonly sessions: NativeBridge
+  readonly sessions?: NativeBridge
+  readonly adapter?: NativeHarnessAdapter
   readonly logger: Logger
 }
 

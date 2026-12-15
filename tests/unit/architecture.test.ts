@@ -88,6 +88,19 @@ describe("architecture boundaries", () => {
     expect(scheduler.split("\n").length).toBeLessThanOrEqual(675)
   })
 
+  it("keeps the FlowGraph shared adapter optional and pinned for verification", async () => {
+    const pkg = JSON.parse(await readFile(path.join(root, "package.json"), "utf8")) as {
+      dependencies?: Record<string, string>
+      devDependencies?: Record<string, string>
+      peerDependencies?: Record<string, string>
+      peerDependenciesMeta?: Record<string, { optional?: boolean }>
+    }
+    expect(pkg.dependencies?.["@alvarolorentedev/opencode-flowgraph"]).toBeUndefined()
+    expect(pkg.devDependencies?.["@alvarolorentedev/opencode-flowgraph"]).toBe("3.1.0")
+    expect(pkg.peerDependencies?.["@alvarolorentedev/opencode-flowgraph"]).toBe(">=3.1.0 <4")
+    expect(pkg.peerDependenciesMeta?.["@alvarolorentedev/opencode-flowgraph"]?.optional).toBe(true)
+  })
+
   it("keeps the portable runtime and workspace exports independent of OpenCode-only UI and SDK modules", async () => {
     const pkg = JSON.parse(await readFile(path.join(root, "package.json"), "utf8")) as {
       exports: Record<string, string>

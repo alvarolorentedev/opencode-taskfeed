@@ -2,6 +2,7 @@ import { Plugin } from "@opencode/plugin"
 import { ConsoleLogger } from "./util/logger.js"
 import { OpenCodeNativeBridge } from "./opencode/bridge.js"
 import { registerServerCommands } from "./opencode/commands.js"
+import { loadOpenCodeHarnessAdapter } from "./opencode/harness.js"
 import { opencodeHost } from "./opencode/host.js"
 import { flowgraphWorkflowFactory } from "./opencode/workflow.js"
 import { TaskfeedRpc } from "./rpc.js"
@@ -16,11 +17,14 @@ export default Plugin.define({
     let service: TaskfeedService | undefined
     let disposeRpc: (() => Promise<void>) | undefined
 
+    const bridge = new OpenCodeNativeBridge(ctx, logger)
+    const harness = await loadOpenCodeHarnessAdapter(ctx, logger)
     service = await TaskfeedService.create({
       host: opencodeHost(ctx),
-      agent: new OpenCodeNativeBridge(ctx, logger),
+      agent: harness ?? bridge,
+      sessions: bridge,
       worktree: ctx.worktree,
-      workflow: flowgraphWorkflowFactory(ctx),
+      workflow: flowgraphWorkflowFactory(ctx, bridge),
       logger,
       onChange: async () => {
         await emitChanged?.({ at: Date.now() })
@@ -69,7 +73,7 @@ export default Plugin.define({
 
     await ctx.session.hook("experimental.idle", async (event) => {
       try {
-        current.bridge.recordIdle(
+        current.bridge?.recordIdle(
           event.sessionID,
           event.background.map((item) => item.kind),
         )

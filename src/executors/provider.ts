@@ -3,7 +3,7 @@ import { executionSelection, type Job } from "../core/job.js"
 import { executionOwnerOf } from "../core/ownership.js"
 import { ExecutionAdmissionError, PreAdmissionError, type Executor, type OrphanAssessment } from "../core/ports.js"
 import { stableHash } from "../util/ids.js"
-import type { NativeExecutor } from "./native/executor.js"
+import type { NativeAgentExecutor } from "./native/harness.js"
 
 export interface ExecutionHost {
   readonly harness: string
@@ -16,7 +16,7 @@ export interface WorkflowLocation {
 }
 
 export class Provider implements ExecutionProvider {
-  constructor(private readonly executor: Executor, private readonly native?: NativeExecutor,
+  constructor(private readonly executor: Executor, private readonly native?: NativeAgentExecutor,
     private readonly location?: WorkflowLocation, private readonly deadlineMs = 0,
     private readonly host?: ExecutionHost, private readonly projectDirectory?: string) {}
 
@@ -98,10 +98,14 @@ export class Provider implements ExecutionProvider {
     if (!compatibility.ok) return { kind: "unknown", message: compatibility.message, handle: job.handle }
     let handle = job.handle
     const recover = async (): Promise<ExecutionStatus | undefined> => {
+      const persisted = handle ? (() => { const { operation: _operation, ...rest } = handle; return rest })() : undefined
       const recovered = await this.executor.recover({
         jobID: job.id, requestID: job.request!.id, attempt: job.attempt, workspace: job.workspace!,
         objective: job.conflict ? "conflict" : undefined,
+        ...(job.selection.type === "workflow" ? { workflowID: job.selection.name } : {}),
         ...(job.ownership?.executionID ? { executionID: job.ownership.executionID } : {}),
+        hadHandle: Boolean(handle?.sessionID || handle?.runID || handle?.nativeID),
+        ...(persisted ? { handle: persisted } : {}),
       })
       if (recovered.kind === "not_admitted") return { kind: "not_admitted", message: recovered.message }
       if (recovered.kind === "unknown") return { kind: "unknown", message: recovered.message }

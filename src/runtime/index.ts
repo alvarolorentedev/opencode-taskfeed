@@ -15,6 +15,14 @@ export {
   type WorkflowProviderFactory,
   type WorkflowProviderInput,
 } from "./workflow.js"
+export {
+  portableFlowgraphWorkflowFactory,
+  portableFlowgraphWorkflowFactory as portableWorkflowFactory,
+  type PortableFlowgraphHarness,
+  type PortableFlowgraphHarnessContext,
+  type PortableFlowgraphOptions,
+  type PortableFlowgraphStorage,
+} from "../executors/flowgraph/portable.js"
 export type { ExecutionHost } from "../executors/provider.js"
 export type {
   NativeBridge,
@@ -23,3 +31,17 @@ export type {
   NativeSession,
   PendingPermission,
 } from "../executors/native/bridge.js"
+export {
+  AdapterNativeExecutor,
+  HarnessExecutor,
+  SUPPORTED_NATIVE_HARNESS_CONTRACT_VERSION,
+  isNativeHarnessAdapter,
+  type HarnessAgentDescriptor,
+  type HarnessExecutionSnapshot,
+  type HarnessExecutionState,
+  type HarnessPendingPermissions,
+  type NativeAgentExecutor,
+  type NativeHarnessAdapter,
+  type NativeHarnessAdapterFactory,
+  type NativeHarnessSource,
+} from "../executors/native/harness.js"
