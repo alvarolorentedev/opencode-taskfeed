@@ -3,13 +3,13 @@ import os from "node:os"
 import path from "node:path"
 import { DatabaseSync } from "node:sqlite"
 import { afterEach, describe, expect, it, vi } from "vitest"
-import type { OpenCodePluginContext } from "../../src/executors/native/bridge.js"
 import { loadConfig } from "../../src/config/load.js"
 import { resolveProjectIdentity } from "../../src/runtime/project-identity.js"
 import { TaskfeedService } from "../../src/runtime/service.js"
 import { ProjectDatabase, stateDirectory } from "../../src/storage/database.js"
 import { ExecaCommandRunner } from "../../src/util/process.js"
-import { MemoryKV, MemoryLogger } from "../helpers/memory.js"
+import { MemoryLogger } from "../helpers/memory.js"
+import { inMemoryAgent, portableHost } from "../fixtures/portable-host.js"
 
 const roots: string[] = []
 const services: TaskfeedService[] = []
@@ -37,14 +37,11 @@ scheduler:
 }
 
 async function createService(canonical: string, projectID = "project-id", directory = canonical) {
-  const ctx = {
-    rpc: () => ({}),
-    options: { globalConcurrency: 1 },
-    location: { directory, project: { id: projectID, directory, canonical } },
-    storage: new MemoryKV(),
-    worktree: { list: async () => [{ directory: canonical }] },
-  } as unknown as OpenCodePluginContext
-  const service = await TaskfeedService.create({ ctx, logger: new MemoryLogger() })
+  const service = await TaskfeedService.create({
+    host: portableHost({ directory, canonical, projectID, globalConcurrency: 1 }),
+    agent: inMemoryAgent().bridge,
+    logger: new MemoryLogger(),
+  })
   services.push(service)
   return service
 }

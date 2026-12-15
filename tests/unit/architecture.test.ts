@@ -1,3 +1,4 @@
+import { existsSync } from "node:fs"
 import { readdir, readFile } from "node:fs/promises"
 import path from "node:path"
 import { fileURLToPath } from "node:url"
@@ -5,6 +6,48 @@ import { describe, expect, it } from "vitest"
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..")
 const core = path.join(root, "src/core")
+
+function specifiers(source: string): string[] {
+  const found = new Set<string>()
+  for (const pattern of [/\b(?:from|import)\s*["']([^"']+)["']/gu, /\bimport\s*\(\s*["']([^"']+)["']\s*\)/gu]) {
+    for (const match of source.matchAll(pattern)) {
+      if (match[1]) found.add(match[1])
+    }
+  }
+  return [...found]
+}
+
+function resolveRelative(from: string, specifier: string): string {
+  const target = path.resolve(path.dirname(from), specifier)
+  const candidates = [
+    target.replace(/\.js$/u, ".ts"),
+    target.replace(/\.js$/u, ".tsx"),
+    target,
+  ]
+  const resolved = candidates.find((candidate) => existsSync(candidate))
+  if (!resolved) throw new Error(`Could not resolve ${specifier} from ${path.relative(root, from)}`)
+  return resolved
+}
+
+async function moduleClosure(entries: readonly string[]): Promise<{ files: string[]; external: string[] }> {
+  const pending = entries.map((entry) => path.resolve(root, entry))
+  const seen = new Set<string>()
+  const external = new Set<string>()
+  while (pending.length > 0) {
+    const file = pending.pop()!
+    if (seen.has(file)) continue
+    seen.add(file)
+    const source = await readFile(file, "utf8")
+    for (const specifier of specifiers(source)) {
+      if (specifier.startsWith(".")) pending.push(resolveRelative(file, specifier))
+      else external.add(specifier)
+    }
+  }
+  return {
+    files: [...seen].map((file) => path.relative(root, file)).sort(),
+    external: [...external].sort(),
+  }
+}
 
 async function files(dir: string): Promise<string[]> {
   const entries = await readdir(dir, { withFileTypes: true })
@@ -43,6 +86,31 @@ describe("architecture boundaries", () => {
     const scheduler = await readFile(path.join(core, "scheduler.ts"), "utf8")
     expect(scheduler).not.toMatch(/github|flowgraph|opencode|kanban|dashboard/iu)
     expect(scheduler.split("\n").length).toBeLessThanOrEqual(675)
+  })
+
+  it("keeps the portable runtime and workspace exports independent of OpenCode-only UI and SDK modules", async () => {
+    const pkg = JSON.parse(await readFile(path.join(root, "package.json"), "utf8")) as {
+      exports: Record<string, string>
+    }
+    expect(pkg.exports["./runtime"]).toBe("./src/runtime/index.ts")
+    expect(pkg.exports["./workspaces"]).toBe("./src/workspaces/index.ts")
+
+    const entries = [pkg.exports["./runtime"]!, pkg.exports["./workspaces"]!]
+    const closure = await moduleClosure(entries)
+    expect(closure.files.length).toBeGreaterThan(2)
+    expect(closure.external.filter((specifier) => specifier.startsWith("@opencode/"))).toEqual([])
+    for (const file of closure.files) {
+      expect(file, `${file} is in the portable closure`).not.toMatch(
+        /^src\/(?:tui(?:\.|\/)|gui(?:\.|\/)|client\/|opencode\/|rpc\.ts$|index\.ts$)/u,
+      )
+    }
+
+    const runtime = await import("../../src/runtime/index.js")
+    const workspaces = await import("../../src/workspaces/index.js")
+    expect(typeof runtime.TaskfeedService).toBe("function")
+    expect(runtime.unavailableWorkflow.executor.mode).toBe("workflow")
+    expect(typeof workspaces.GitWorktreeApi).toBe("function")
+    expect(typeof workspaces.createWorkspaceLifecycle).toBe("function")
   })
 
 })

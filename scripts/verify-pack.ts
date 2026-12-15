@@ -240,10 +240,10 @@ try {
   }
   assert.equal(installedPackage.name, pkg.name)
   assert.equal(installedPackage.version, pkg.version)
-  for (const file of ["src/index.ts", "src/tui.tsx", "src/rpc.ts", "src/core/index.ts", "dist/gui-experimental.cjs", "LICENSE", "README.md"]) {
+  for (const file of ["src/index.ts", "src/tui.tsx", "src/rpc.ts", "src/core/index.ts", "src/runtime/index.ts", "src/workspaces/index.ts", "dist/gui-experimental.cjs", "LICENSE", "README.md"]) {
     assert.ok(existsSync(path.join(installed, file)), `${file} missing from the packed package`)
   }
-  for (const key of [".", "./tui", "./rpc", "./server", "./core", "./gui-experimental"]) {
+  for (const key of [".", "./tui", "./rpc", "./server", "./core", "./runtime", "./workspaces", "./gui-experimental"]) {
     assert.ok(key in installedPackage.exports, `export ${key} missing from the packed package`)
   }
   for (const dependency of Object.keys(installedPackage.dependencies)) {
@@ -260,10 +260,14 @@ try {
     `import taskfeed from ${JSON.stringify(pkg.name + "/server")}\n` +
       `import { TaskfeedRpc } from ${JSON.stringify(pkg.name + "/rpc")}\n` +
       `import { JobRecord, Scheduler } from ${JSON.stringify(pkg.name + "/core")}\n` +
+      `import { TaskfeedService, unavailableWorkflow } from ${JSON.stringify(pkg.name + "/runtime")}\n` +
+      `import { createWorkspaceLifecycle, GitWorktreeApi, NativeWorkspaceProvider, workspaceFailure } from ${JSON.stringify(pkg.name + "/workspaces")}\n` +
       `const schema = await import(${JSON.stringify(path.join(installed, "src/config/schema.ts"))})\n` +
       `if (TaskfeedRpc.id !== "taskfeed") throw new Error("RPC contract missing")\n` +
       `if (!JobRecord || !Scheduler) throw new Error("core exports missing")\n` +
       `if (typeof taskfeed !== "object" || taskfeed === null) throw new Error("server entry missing")\n` +
+      `if (typeof TaskfeedService !== "function" || unavailableWorkflow.executor.mode !== "workflow") throw new Error("runtime exports missing")\n` +
+      `if (!createWorkspaceLifecycle || typeof GitWorktreeApi !== "function" || !NativeWorkspaceProvider || typeof workspaceFailure !== "function") throw new Error("workspace exports missing")\n` +
       `const defaults = schema.TaskfeedConfigSchema.parse({ version: 4, source: { repository: "owner/repo", enqueue_users: ["alice"] }, execution: { type: "agent", name: "build" } })\n` +
       `if (defaults.scheduler.enabled !== false) throw new Error("automation is not disabled by default")\n` +
       `if (defaults.publication.enabled !== false) throw new Error("publication is not disabled by default")\n` +

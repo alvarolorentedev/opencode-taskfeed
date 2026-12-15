@@ -10,6 +10,8 @@
     "./rpc": "./src/rpc.ts",
     "./server": "./src/index.ts",
     "./core": "./src/core/index.ts",
+    "./runtime": "./src/runtime/index.ts",
+    "./workspaces": "./src/workspaces/index.ts",
     "./gui-experimental": "./dist/gui-experimental.cjs"
   },
   "files": [

@@ -5,10 +5,10 @@ import { afterEach, describe, expect, it, vi } from "vitest"
 import { createJob, type Artifact, type Job } from "../../src/core/job.js"
 import { fixtureChange as change } from "../helpers/job.js"
 import type { Scheduler } from "../../src/core/scheduler.js"
-import type { OpenCodePluginContext } from "../../src/executors/native/bridge.js"
 import { TaskfeedService } from "../../src/runtime/service.js"
 import { ProjectDatabase } from "../../src/storage/database.js"
-import { MemoryKV, MemoryLogger } from "../helpers/memory.js"
+import { MemoryLogger } from "../helpers/memory.js"
+import { inMemoryAgent, portableHost } from "../fixtures/portable-host.js"
 
 const roots: string[] = []
 const services: TaskfeedService[] = []
@@ -27,14 +27,11 @@ afterEach(async () => {
 })
 
 async function createService(root: string, canonical: string, directory: string, globalConcurrency = 1) {
-  const ctx = {
-    rpc: () => ({}),
-    options: { globalConcurrency },
-    location: { directory, project: { id: "project-id", directory, canonical } },
-    storage: new MemoryKV(),
-    worktree: { list: async () => [{ directory: canonical }] },
-  } as unknown as OpenCodePluginContext
-  const service = await TaskfeedService.create({ ctx, logger: new MemoryLogger() })
+  const service = await TaskfeedService.create({
+    host: portableHost({ directory, canonical, projectID: "project-id", globalConcurrency }),
+    agent: inMemoryAgent().bridge,
+    logger: new MemoryLogger(),
+  })
   services.push(service)
   return service
 }
@@ -182,7 +179,7 @@ describe("event-driven service wakeups", () => {
     })
     const current = installScheduler(service, scheduler)
     await service.start()
-    expect(vi.getTimerCount()).toBe(2)
+    expect(vi.getTimerCount()).toBe(1)
 
     const first = current.tick()
     await firstStarted

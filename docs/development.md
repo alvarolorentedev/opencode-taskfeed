@@ -22,6 +22,10 @@ RUN_REAL_GITHUB=1 TASKFEED_TEST_REPOSITORY=owner/disposable-repo \
 
 The live suite uses temporary refs, issue and PR artifacts, and branch protection scoped to the temporary base. Set `TASKFEED_GITHUB_REVIEW_TOKEN` to enable the positive protected-merge scenario with a separately authenticated reviewer that has write access to the playground. Keep release tags and deployment out of development runs.
 
+## Portable runtime tests
+
+`tests/fixtures/portable-host.ts` is a minimal injected host for runtime tests: a host context with a custom harness, an in-memory `NativeBridge` that completes prompts, and fake source/delivery/workspace backends. `tests/integration/portable-runtime.test.ts` runs a task to a settled local outcome through it without OpenCode. Real Git workspace tests use temporary repositories and cover standalone worktree creation/list/removal, recovery after restart and remote advances, conflict validation and safe cleanup. The architecture test checks that the transitive closure of the `./runtime` and `./workspaces` package exports contains no OpenCode SDK, RPC or UI modules. `bun run verify:pack` also imports both portable exports from the packed consumer.
+
 ## Engineering rules
 
 Evaluate mature dependencies, native platform capabilities and existing SDKs before writing infrastructure. Adopt a dependency only when it removes a maintained responsibility; keep wrappers thin and delete replaced plumbing instead of keeping a parallel implementation. The durable job lifecycle is one authoritative XState v5 machine (`src/core/job.ts`); add or change lifecycle behavior through typed domain events, guards, assignments and selectors there, never by mutating stored job snapshots with ad-hoc patches. SQLite owns storage, revision CAS, leases, transactional capacity, settings and worker coordination, not independent lifecycle decisions. Keep Zod validation at untrusted and persisted boundaries.
