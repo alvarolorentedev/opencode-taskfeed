@@ -129,7 +129,7 @@ describe("Flowgraph objective capability limits", () => {
     const prompt = `OBJECTIVE-${"需求🙂".repeat(14_000)}-END`
     expect(Buffer.byteLength(prompt, "utf8")).toBeGreaterThan(128 * 1024)
     const { executor, calls, objective } = fixture({ capability })
-    await expect(executor.start(input(prompt))).resolves.toMatchObject({ runID: "run_1" })
+    await expect(executor.start(input(prompt))).resolves.toMatchObject({ runID: "run_1", nativeID: "run_1" })
     expect(calls).toContain("startRun")
     expect(objective()).toBe(prompt)
   })
@@ -137,7 +137,7 @@ describe("Flowgraph objective capability limits", () => {
   it("lets startRun decide when capabilities are absent from the client", async () => {
     const { executor, calls, objective } = fixture({ noCapabilities: true })
     const prompt = `NO-CAPABILITIES-${"x".repeat(140_000)}-END`
-    await expect(executor.start(input(prompt))).resolves.toMatchObject({ runID: "run_1" })
+    await expect(executor.start(input(prompt))).resolves.toMatchObject({ runID: "run_1", nativeID: "run_1" })
     expect(objective()).toBe(prompt)
     expect(calls).toEqual(["startRun", "getRun"])
   })
@@ -184,6 +184,8 @@ describe("Flowgraph objective capability limits", () => {
           workspace: { directory: realpathSync(worktree), branch: "taskfeed/issue-1",
             baseSHA: "a".repeat(40), strategy: "git", createdAt: 1 },
           request: { id: "tf:job_1:1:run", prompt: "objective", dispatched: true },
+          ownership: { harness: "opencode", adapter: "workflow", executionID: "exec_job_1_1",
+            requestID: "tf:job_1:1:run", attempt: 1, at: 2 },
         })
         if (!database.save(base, executing, 1)) throw new Error("reserve failed")
         const bridge = { async ensureLocation() {} } as never

@@ -4,7 +4,8 @@ import path from "node:path"
 import { randomUUID } from "node:crypto"
 import { DatabaseSync } from "node:sqlite"
 import { z } from "zod"
-import { type Job, JobDocumentSchema, StoredJob } from "../core/job.js"
+import { type Job, JobContextSchema, JobDocumentSchema, StoredJob } from "../core/job.js"
+import { executionIDFor, legacyExecutionOwnership, legacyRequestID } from "../core/ownership.js"
 import { LegacyJobSchema, migrateLegacyJob } from "./legacy-job.js"
 import { canDeleteJob, consumedReceiptIDs } from "../core/controls.js"
 import { SupersededClaimError } from "../core/ports.js"
@@ -135,6 +136,7 @@ export class ProjectDatabase implements SchedulerStore {
       this.migrateJobs()
       this.migrateOperations()
       this.migrateLifecycle()
+      this.migrateOwnership()
       if (migration && legacyKeys.length > 0) {
         this.migrateProjectKey(legacyKeys, migration, filename)
       }
@@ -327,6 +329,27 @@ export class ProjectDatabase implements SchedulerStore {
         CREATE INDEX IF NOT EXISTS jobs_executing ON jobs(project)
         WHERE json_extract(body, '$.value.executing') IS NOT NULL`)
       this.db.prepare("INSERT INTO schema_migrations(version, applied_at) VALUES (8, ?)").run(Date.now())
+    })
+  }
+
+  private migrateOwnership() {
+    this.tx(() => {
+      if (this.db.prepare("SELECT 1 FROM schema_migrations WHERE version=9").get()) return
+      for (const row of this.db.prepare("SELECT id, body FROM jobs").all()) {
+        const job = parseJob(String(row.body))
+        if (job.ownership) continue
+        const legacy = legacyExecutionOwnership(job)
+        const requestID = legacyRequestID(job)
+        // Legacy rows with no recognizable native identity stay unowned; current config never guesses for them.
+        if (!legacy || !requestID) continue
+        const context = JobContextSchema.parse({
+          ...job.context, ownership: { ...legacy, executionID: executionIDFor(job.id, job.attempt), requestID,
+            attempt: job.attempt, at: job.started ?? job.operationStartedAt ?? job.updated },
+        })
+        const migrated = new StoredJob(job.value, context)
+        this.db.prepare("UPDATE jobs SET body=? WHERE id=?").run(serialize(migrated), String(row.id))
+      }
+      this.db.prepare("INSERT INTO schema_migrations(version, applied_at) VALUES (9, ?)").run(Date.now())
     })
   }
 
@@ -533,6 +556,9 @@ export class ProjectDatabase implements SchedulerStore {
       .get(call.id, this.project, call.directory)
     if (!row || row.claimed !== 1 || row.result !== null || call.expires <= Date.now() || !this.owns(call.owner) ||
         (call.job && (!job?.reserved || job.workspace?.directory !== call.directory || job.revision !== call.revision ||
+         ((call.method === "startRun" || call.method === "cancelRun") &&
+          (!job.ownership || job.ownership.adapter !== "workflow" ||
+            job.ownership.requestID !== job.request?.id || job.ownership.attempt !== job.attempt)) ||
          (call.method === "startRun" && (job.cancellation || !job.request?.dispatched)) ||
          (call.method === "cancelRun" && !job.cancellation)))) {
       throw new Error("The Flowgraph worker claim is stale")

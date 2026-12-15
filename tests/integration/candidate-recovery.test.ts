@@ -60,6 +60,7 @@ describe("candidate recovery in a real worktree", () => {
       selection: { type: "fixture", name: "work" }, attempts: 2, pollMs: 1 }
     const scheduler = new Scheduler({
       store: db, project: "fixture", id: () => "candidate-job", clock: Date.now, policy: () => policy,
+      ownership: () => ({ harness: "fixture", instance: "test-runtime" }),
       report: (error) => String(error),
       source: {
         observe: async (jobs) => ({ ready: jobs.length ? [] : [intake], issues: new Map([[intake.issue.key, "open"]]),

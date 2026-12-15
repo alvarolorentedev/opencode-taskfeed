@@ -80,6 +80,7 @@ async function fixture(options: { id?: string; canonical?: string; concurrency?:
   const seed = (options: {
     id?: string; number?: number; selection?: Job["selection"]; publication?: boolean; health?: Job["health"] | null;
     handle?: Job["handle"]; artifact?: Artifact; feedback?: Job["feedback"]; candidate?: string;
+    ownership?: Job["ownership"];
   } = {}) => {
     const id = options.id ?? "job-1"
     const base = createJob(intake(options.number ?? 1, `comment:${id}`), {
@@ -91,6 +92,7 @@ async function fixture(options: { id?: string; canonical?: string; concurrency?:
       phase: "executing", attempt: 1, started: 2, workspace,
       request: { id: `request-${id}`, prompt: "Implement", dispatched: true },
       handle: options.handle ?? { sessionID: `session-${id}` },
+      ...(options.ownership ? { ownership: options.ownership } : {}),
       health: options.health === null ? undefined : options.health ?? { kind: "unknown", code: "unknown", message: "waiting for provider" },
       ...(options.artifact ? { artifact: options.artifact, candidate: options.candidate ?? options.artifact.sha } : {}),
       ...(options.feedback ? { feedback: options.feedback } : {}),
@@ -157,7 +159,10 @@ describe("operator orphan recovery through the local service", () => {
 
   it("requires explicit attestation with a bounded reason and duplicate warning for unproven Flowgraph absence", async () => {
     const f = await fixture()
-    const job = f.seed({ id: "flow-orphan", number: 1, selection: { type: "workflow", name: "development" } })
+    const job = f.seed({ id: "flow-orphan", number: 1, selection: { type: "workflow", name: "development" },
+      handle: { runID: "run-flow-orphan", nativeID: "run-flow-orphan" },
+      ownership: { harness: "opencode", adapter: "workflow", executionID: "exec_flow-orphan_1",
+        requestID: "request-flow-orphan", attempt: 1, at: 2 } })
     f.internals.flowgraph = fakeExecutor("workflow", {
       kind: "attestation_required", message: "Flowgraph returned 0-run inventory",
       evidence: "0-run inventory; checked 0 associated harness session(s)",

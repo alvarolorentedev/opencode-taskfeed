@@ -52,7 +52,7 @@ describe("native recovery identity", () => {
     const recovered = await executor.recover({ jobID, workspace, attempt: 1, requestID: "msg_exact_request" })
     expect(recovered).toEqual({
       kind: "found",
-      handle: { sessionID: "session_1", promptMessageID: "msg_exact_request" },
+      handle: { sessionID: "session_1", nativeID: "session_1", promptMessageID: "msg_exact_request" },
     })
   })
 

@@ -77,6 +77,7 @@ async function harness(options: { publication?: boolean; candidateSHA?: string }
   const createScheduler = () => new Scheduler({
     store: db, project: "fixture", id: () => "job", clock: () => now, policy: () => policy,
     report: (error) => (error instanceof Error ? error.message : String(error)),
+    ownership: () => ({ harness: "opencode", instance: "test-runtime" }),
     source: {
       observe: async (): Promise<Observation> => ({ ready: [], issues: new Map([[intake.issue.key, "open"]]),
         pulls: new Map(), waiting: new Map(), controls: [], rejections: [] }),

@@ -22,6 +22,7 @@ const intake: Intake = {
   authorization: { id: "comment:10", actor: "maintainer", at: 1, command: { actorID: "10", bodyHash: "hash" } },
   priority: 1,
 }
+const ownership = { harness: "fixture" } as const
 const base = () => createJob(intake, { id: "job_1", project: "fixture", now: 1,
   selection: { type: "agent", name: "build" }, publication: true })
 
@@ -34,7 +35,7 @@ function apply(job: Job, event: JobEventInput, now = job.updated + 1): Job {
 function executing(): Job {
   let job: Job = base()
   job = apply(job, { type: "WORKSPACE_PREPARED", workspace }, 2)
-  job = apply(job, { type: "RESERVE_EXECUTION", requestID: "tf:job_1:1:run", prompt: "Implement" }, 3)
+  job = apply(job, { type: "RESERVE_EXECUTION", requestID: "tf:job_1:1:run", prompt: "Implement", ownership: ownership }, 3)
   job = apply(job, { type: "EXECUTION_DISPATCHED" }, 4)
   return job
 }
@@ -61,7 +62,7 @@ describe("authoritative durable job machine", () => {
     expect(applyJobEvent(queued, { type: "CANDIDATE_ADOPTED", candidate: sha }, 2)).toBeUndefined()
 
     const blocked = apply(queued, { type: "WAIT", health: { kind: "blocked", code: "dependency", message: "waiting" } }, 2)
-    expect(applyJobEvent(blocked, { type: "RESERVE_EXECUTION", requestID: "request", prompt: "p" }, 3)).toBeUndefined()
+    expect(applyJobEvent(blocked, { type: "RESERVE_EXECUTION", requestID: "request", prompt: "p", ownership: ownership }, 3)).toBeUndefined()
 
     const run = executing()
     expect(applyJobEvent(run, { type: "WORKSPACE_PLANNED", plan: { baseBranch: "main" } as never }, 5)).toBeUndefined()
@@ -177,7 +178,7 @@ describe("authoritative durable job machine", () => {
     const queued = base()
     const blocked = apply(queued, { type: "WAIT", health: { kind: "blocked", code: "dependency", message: "waiting" } }, 2)
     const pendingRun = apply(apply(queued, { type: "WORKSPACE_PREPARED", workspace }, 2),
-      { type: "RESERVE_EXECUTION", requestID: "pending-1", prompt: "Implement" }, 3)
+      { type: "RESERVE_EXECUTION", requestID: "pending-1", prompt: "Implement", ownership: ownership }, 3)
     const run = executing()
     const publishing = apply(run, { type: "HANDLE_RECORDED", handle: { runID: "run-1" } }, 5)
     const publishingJob = apply(publishing, { type: "EXECUTION_SUCCEEDED", summary: "Done" }, 6)
@@ -186,7 +187,7 @@ describe("authoritative durable job machine", () => {
     const localBase = createJob(intake, { id: "job_local", project: "fixture", now: 1,
       selection: { type: "agent", name: "build" }, publication: false })
     const localRun = apply(apply(localBase, { type: "WORKSPACE_PREPARED", workspace }, 2),
-      { type: "RESERVE_EXECUTION", requestID: "local-1", prompt: "Implement" }, 3)
+      { type: "RESERVE_EXECUTION", requestID: "local-1", prompt: "Implement", ownership: ownership }, 3)
     const failedDone = apply(run, { type: "EXECUTION_FAILED_EXHAUSTED", retryEligibleAt: 7,
       health: { kind: "blocked", code: "execution_failed", message: "failed" } }, 7)
     const mergedDone = apply(automaticReview, { type: "DELIVERY_ATTEMPTED" }, 9)
@@ -205,10 +206,10 @@ describe("authoritative durable job machine", () => {
     const artifactRun = fixtureChange(run, 4, { artifact, candidate: sha })
     const cases: Array<{ name: string; job: Job; event: JobEventInput; expect: (next: Job | undefined) => void }> = [
       { name: "reserve ready execution", job: queued,
-        event: { type: "RESERVE_EXECUTION", requestID: "r", prompt: "p" },
+        event: { type: "RESERVE_EXECUTION", requestID: "r", prompt: "p", ownership: ownership },
         expect: (next) => expect(next?.value).toEqual({ executing: { admission: "pending", cancellation: "idle" } }) },
       { name: "blocked job cannot reserve capacity", job: blocked,
-        event: { type: "RESERVE_EXECUTION", requestID: "r", prompt: "p" },
+        event: { type: "RESERVE_EXECUTION", requestID: "r", prompt: "p", ownership: ownership },
         expect: (next) => expect(next).toBeUndefined() },
       { name: "dispatch admitted execution", job: pendingRun,
         event: { type: "EXECUTION_DISPATCHED" },
@@ -319,8 +320,8 @@ describe("authoritative durable job machine", () => {
       health: { kind: "backoff", code: "retry_scheduled", message: "failed" },
       retry: { failures: 1, due: 1_000 }, retryEligibleAt: 100 }, 100)
     expect(job.phase).toBe("queued")
-    expect(applyJobEvent(job, { type: "RESERVE_EXECUTION", requestID: "r2", prompt: "p" }, 999)).toBeUndefined()
-    const retried = apply(job, { type: "RESERVE_EXECUTION", requestID: "r2", prompt: "p" }, 1_000)
+    expect(applyJobEvent(job, { type: "RESERVE_EXECUTION", requestID: "r2", prompt: "p", ownership: ownership }, 999)).toBeUndefined()
+    const retried = apply(job, { type: "RESERVE_EXECUTION", requestID: "r2", prompt: "p", ownership: ownership }, 1_000)
     expect(retried.phase).toBe("executing")
     expect(retried.attempt).toBe(2)
     expect(retried.retry).toEqual({ failures: 1, due: 1_000 })
@@ -380,8 +381,8 @@ describe("authoritative durable job machine", () => {
         { id: "b", project: "second", now: 1, selection: { type: "agent", name: "build" }, publication: true })
       expect(first.insert(jobA)).toBe(true)
       expect(second.insert(jobB)).toBe(true)
-      const runA = apply(jobA, { type: "RESERVE_EXECUTION", requestID: "a1", prompt: "x" }, 2)
-      const runB = apply(jobB, { type: "RESERVE_EXECUTION", requestID: "b1", prompt: "x" }, 2)
+      const runA = apply(jobA, { type: "RESERVE_EXECUTION", requestID: "a1", prompt: "x", ownership: ownership }, 2)
+      const runB = apply(jobB, { type: "RESERVE_EXECUTION", requestID: "b1", prompt: "x", ownership: ownership }, 2)
       expect(first.save(jobA, runA, 1)).toBe(true)
       expect(second.save(jobB, runB, 1)).toBe(false)
       expect(first.capacity()).toMatchObject({ used: 1, projects: 1, ambiguous: 0 })

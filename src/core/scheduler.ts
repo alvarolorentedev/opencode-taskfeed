@@ -1,4 +1,4 @@
-import { applyJobEvent, createJob, executionSelection, type Artifact, type CommandReceipt, type Intake, type Job, type JobEventInput, type Health } from "./job.js"
+import { applyJobEvent, createJob, executionSelection, type Artifact, type CommandReceipt, type ExecutionScope, type Intake, type Job, type JobEventInput, type Health } from "./job.js"
 import { ActionError, PreAdmissionError, SupersededClaimError } from "./ports.js"
 import type { Delivery, MergeResult } from "./ports.js"
 import { conflictPrompt, reviewJob, type PullObservation } from "./review.js"
@@ -40,6 +40,8 @@ export interface WorkspacePort {
 
 export interface ExecutionProvider {
   requestID(job: Job, attempt?: number): string
+  /** Returns false when this runtime must not observe, control or start this job's execution. */
+  accepts?(job: Job): { ok: true } | { ok: false; message: string; kind?: "unknown" | "blocked" }
   admit(job: Job, verify: () => Promise<void>, saveHandle: (handle: NonNullable<Job["handle"]>) => void): Promise<NonNullable<Job["handle"]>>
   observe(job: Job): Promise<ExecutionStatus>
   cancel(job: Job, verify: () => Promise<void>): Promise<void>
@@ -83,7 +85,8 @@ export class Scheduler {
 
   constructor(private readonly options: {
     store: SchedulerStore; project: string; source: TaskSource; workspace: WorkspacePort; delivery: Delivery;
-    execution: (selection: Job["selection"]) => ExecutionProvider; id: () => string; clock: () => number;
+    execution: (selection: Job["selection"], job?: Job) => ExecutionProvider; ownership: (job: Job) => ExecutionScope;
+    id: () => string; clock: () => number;
     policy: () => SchedulePolicy; report: (error: unknown) => string; wake?: () => void
   }) {}
 
@@ -398,6 +401,17 @@ export class Scheduler {
         const waiting = this.observation?.waiting.get(job.issue.key)
         if (waiting) { this.wait(job, "waiting", "dependency", waiting); return }
         let current = job
+        const selected = executionSelection(current)
+        const provider = this.options.execution(selected, current)
+        const hostScope = this.options.ownership(current)
+        const compatibility = provider.accepts?.(current)
+        const wrongHarness = current.ownership && current.ownership.harness !== hostScope.harness
+        if (wrongHarness || (compatibility && !compatibility.ok)) {
+          const message = compatibility && !compatibility.ok ? compatibility.message
+            : `This execution belongs to harness "${current.ownership!.harness}", not "${hostScope.harness}". Taskfeed will not fall back to another harness or reinterpret the job.`
+          this.wait(current, "unknown", "execution_owner_unavailable", message)
+          return
+        }
         if (!current.workspace) {
           const prepared = await workspace.prepare(current, (plan) => {
             current = this.emit(current, { type: "WORKSPACE_PLANNED", plan }) ?? this.lost()
@@ -412,19 +426,25 @@ export class Scheduler {
             return
           }
         }
-        const selected = executionSelection(current)
         if (current.conflict) {
           if (!workspace.prepareConflict) throw new ActionError("Conflict resolution is unavailable for this workspace")
           await workspace.prepareConflict(current, (targetSHA) => {
             current = this.emit(current, { type: "CONFLICT_TARGET_RECORDED", targetSHA }) ?? this.lost()
           })
         }
-        const provider = this.options.execution(selected)
         const prompt = current.conflict ? conflictPrompt(current) : await source.requirements(current)
         const attempt = current.attempt + 1
         // Keep the provider contract: requestID sees the incremented attempt as job.attempt.
         const requestID = provider.requestID({ ...current, attempt })
-        const reserved = this.emit(current, { type: "RESERVE_EXECUTION", requestID, prompt }, this.options.policy().concurrency)
+        const adapter: "agent" | "workflow" | undefined = selected.type === "agent" ? "agent"
+          : selected.type === "workflow" ? "workflow" : undefined
+        const ownership: ExecutionScope = {
+          harness: current.ownership?.harness ?? hostScope.harness,
+          ...(hostScope.instance ? { instance: hostScope.instance } : {}),
+          ...(hostScope.connection ? { connection: hostScope.connection } : {}),
+          ...(adapter ? { adapter } : {}),
+        }
+        const reserved = this.emit(current, { type: "RESERVE_EXECUTION", requestID, prompt, ownership }, this.options.policy().concurrency)
         if (reserved) await this.execute(reserved)
       }
     } catch (error) {
@@ -451,7 +471,15 @@ export class Scheduler {
     let feedbackRejected = false
     let schedulingPaused = false
     try {
-      const provider = this.options.execution(executionSelection(job))
+      const hostScope = this.options.ownership(job)
+      const provider = this.options.execution(executionSelection(job), job)
+      const compatibility = provider.accepts?.(job)
+      if ((job.ownership && job.ownership.harness !== hostScope.harness) || (compatibility && !compatibility.ok)) {
+        const message = compatibility && !compatibility.ok ? compatibility.message
+          : `This execution belongs to harness "${job.ownership!.harness}", not "${hostScope.harness}". Taskfeed will not fall back to another harness or reinterpret the job.`
+        this.wait(job, "unknown", "execution_owner_unavailable", message)
+        return
+      }
       if (!job.request?.dispatched) {
         if (job.cancellation) {
           const merged = this.observation?.pulls.get(job.id)

@@ -55,6 +55,7 @@ export interface NativeBridge {
     directory: string
     agent: string
     attempt: number
+    executionID?: string
   }): Promise<NativeSession>
   ensureLocation(directory: string): Promise<void>
   prompt(input: {
@@ -89,6 +90,7 @@ export class OpenCodeNativeBridge implements NativeBridge {
     directory: string
     agent: string
     attempt: number
+    executionID?: string
   }): Promise<NativeSession> {
     const session = await this.ctx.session.create({
       title: input.title.slice(0, 200),
@@ -99,6 +101,7 @@ export class OpenCodeNativeBridge implements NativeBridge {
           jobID: input.jobID,
           attempt: input.attempt,
           managed: true,
+          ...(input.executionID ? { executionID: input.executionID } : {}),
         },
       },
     })

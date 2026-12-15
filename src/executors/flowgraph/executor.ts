@@ -17,6 +17,7 @@ import type {
   Workspace,
 } from "../../core/types.js"
 import type { Logger } from "../../util/logger.js"
+import { executionIDFor } from "../../core/ownership.js"
 import { stableHash } from "../../util/ids.js"
 import { FlowgraphRpc, type FlowgraphRpcDefinition, type FlowgraphRunDetail, type FlowgraphStep } from "./rpc.js"
 
@@ -111,6 +112,8 @@ export class FlowgraphExecutor implements Executor {
     prompt: string
     attempt: number
     requestID: string
+    executionID?: string
+    saveHandle?: (handle: ExecutionHandle) => void
     verifyAdmission?: () => Promise<void>
   }): Promise<ExecutionHandle> {
     try {
@@ -154,7 +157,8 @@ export class FlowgraphExecutor implements Executor {
       throw new ExecutionAdmissionError(`Flowgraph start response is uncertain: ${errorText(error)}`, undefined, { cause: error })
     }
 
-    const handle: ExecutionHandle = { runID: started.runID, runRevision: started.revision }
+    const handle: ExecutionHandle = { runID: started.runID, nativeID: started.runID, runRevision: started.revision }
+    input.saveHandle?.(handle)
     try {
       const deadline = Date.now() + this.verificationTimeoutMs
       for (;;) {
@@ -254,6 +258,7 @@ export class FlowgraphExecutor implements Executor {
     workspace: Workspace
     attempt: number
     requestID: string
+    executionID?: string
     workflowID?: string
     objective?: string
   }): Promise<ExecutionRecovery> {
@@ -298,7 +303,10 @@ export class FlowgraphExecutor implements Executor {
         : `a ${result.runs.length}-run inventory`
       return { kind: "unknown", message: `Flowgraph returned ${inventory} without a run for ${context}. listRuns only scans its currently stored run records, so a missing entry proves neither that the request was never admitted nor that its harness execution stopped. Taskfeed keeps the execution reservation and re-observes; it will not launch a second execution until Flowgraph or the harness affirmatively settles this attempt.` }
     }
-    const verification = await this.verifyRun(detail, { jobID: input.jobID, attempt: input.attempt, workspaceDirectory: directory })
+    const verification = await this.verifyRun(detail, {
+      jobID: input.jobID, attempt: input.attempt, workspaceDirectory: directory,
+      ...(input.executionID ? { executionID: input.executionID } : {}),
+    })
     if (verification !== "verified") {
       return { kind: "unknown", message: `The Flowgraph run for ${context} has no verified sessions in the assigned worktree. Taskfeed keeps the execution reservation and re-observes; it will not launch a second execution.` }
     }
@@ -306,6 +314,7 @@ export class FlowgraphExecutor implements Executor {
       kind: "found",
       handle: {
         runID: detail.run.runID,
+        nativeID: detail.run.runID,
         runRevision: detail.run.revision,
         ...(detail.run.runSessionID ? { rootSessionID: detail.run.runSessionID } : {}),
       },
@@ -482,6 +491,10 @@ export class FlowgraphExecutor implements Executor {
     const { run } = detail
     if (run.project && (run.project.directory !== input.workspaceDirectory ||
         (this.options.canonicalDirectory && run.project.canonical !== this.options.canonicalDirectory))) return "mismatch"
+    if (input.nativeID && run.runID !== input.nativeID) return "mismatch"
+    if (input.executionID && input.attempt !== undefined && input.executionID !== executionIDFor(input.jobID, input.attempt)) {
+      return "mismatch"
+    }
     const identity = run.requestID && /^tf:([^:]+):(\d+)(?::|$)/u.exec(run.requestID)
     if (run.requestID && (!identity || identity[1] !== input.jobID ||
         (input.attempt !== undefined && Number(identity[2]) !== input.attempt))) return "mismatch"
