@@ -10,7 +10,7 @@ import { FlowgraphLocation } from "../executors/flowgraph/location.js"
 import { FlowgraphRpc } from "../executors/flowgraph/rpc.js"
 import { OpenCodeNativeBridge, type OpenCodePluginContext } from "../executors/native/bridge.js"
 import { NativeExecutor } from "../executors/native/executor.js"
-import { Provider } from "../executors/provider.js"
+import { Provider, type ExecutionHost } from "../executors/provider.js"
 import type { ProjectRef } from "../project-contract.js"
 import { ProjectDatabase } from "../storage/database.js"
 import { uuid } from "../util/ids.js"
@@ -19,6 +19,7 @@ import { ExecaCommandRunner } from "../util/process.js"
 import { redact } from "../util/redact.js"
 import { PLUGIN_ID, PLUGIN_VERSION } from "../version.js"
 import { globalCapacity, projectOverview } from "./overview.js"
+import { hostExecutionIdentity } from "./host.js"
 import { ProjectCatalog } from "./project-catalog.js"
 import { legacyProjectKeyCandidates, resolveProjectIdentity, type ProjectIdentity } from "./project-identity.js"
 import { projectJob } from "./projection.js"
@@ -53,6 +54,7 @@ export class TaskfeedService {
   private readonly canonical: string
   private readonly directory: string
   private readonly id: string
+  private readonly host: ExecutionHost
   private config?: ConfigState
   private configHash?: string
   private backend?: Awaited<ReturnType<typeof serverBackends>>
@@ -90,6 +92,7 @@ export class TaskfeedService {
     this.canonical = identity.canonical
     this.directory = ctx.location.directory
     this.id = ctx.location.project.id
+    this.host = hostExecutionIdentity(ctx)
     const cap = ctx.options.globalConcurrency
     const limit = typeof cap === "number" && Number.isInteger(cap) && cap >= 1 && cap <= 64 ? cap : 1
     this.db = new ProjectDatabase(identity.key, limit, undefined, { checkout: this.canonical, legacyKeys })
@@ -151,15 +154,27 @@ export class TaskfeedService {
     this.scheduler = new Scheduler({
       ...(this.backend ?? disabledBackend), store: this.db, project: this.db.project,
       id: uuid, clock: Date.now, policy: () => this.policy(), report: (error) => this.message(error),
-      execution: (selection) => this.executionProvider(selection),
+      execution: (selection, job) => this.executionProvider(selection, job),
+      ownership: () => this.executionHost(),
       wake: () => this.wakeQuietly(),
     })
   }
 
-  private executionProvider(selection: Job["selection"]) {
-    if (selection.type === "agent") return new Provider(this.native, this.native, undefined,
-      (this.config?.status === "valid" ? this.config.config.limits.execution_timeout_seconds : 14400) * 1000)
-    if (selection.type === "workflow") return new Provider(this.flowgraph, undefined, this.locations)
+  private executionHost(): ExecutionHost {
+    return {
+      harness: this.host.harness,
+      ...(this.host.instance ? { instance: this.host.instance } : {}),
+      ...(this.host.connection ? { connection: this.host.connection } : {}),
+    }
+  }
+
+  private executionProvider(selection: Job["selection"], job?: Job) {
+    const recorded = job?.phase === "executing" ? job.ownership?.adapter : undefined
+    const type = recorded ?? selection.type
+    const host = this.executionHost()
+    if (type === "agent") return new Provider(this.native, this.native, undefined,
+      (this.config?.status === "valid" ? this.config.config.limits.execution_timeout_seconds : 14400) * 1000, host)
+    if (type === "workflow") return new Provider(this.flowgraph, undefined, this.locations, 0, host)
     throw new ActionError("The recorded execution provider is unavailable")
   }
 
@@ -365,7 +380,7 @@ export class TaskfeedService {
       return { kind: "refused_unavailable", message: "Only executing jobs with an ambiguous or unresolved execution reservation can use orphan recovery." }
     }
     try {
-      return await this.executionProvider(executionSelection(job)).assessOrphan(job)
+      return await this.executionProvider(executionSelection(job), job).assessOrphan(job)
     } catch (error) {
       return { kind: "refused_unavailable", message: this.message(error) }
     }

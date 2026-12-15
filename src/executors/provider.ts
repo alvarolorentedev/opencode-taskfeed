@@ -1,33 +1,69 @@
 import { AdmissionRejected, type ExecutionProvider, type ExecutionStatus } from "../core/scheduler.js"
 import { executionSelection, type Job } from "../core/job.js"
+import { executionOwnerOf } from "../core/ownership.js"
 import { ExecutionAdmissionError, PreAdmissionError, type Executor, type OrphanAssessment } from "../core/ports.js"
 import { stableHash } from "../util/ids.js"
 import type { NativeExecutor } from "./native/executor.js"
 import type { FlowgraphLocation } from "./flowgraph/location.js"
 
+export interface ExecutionHost {
+  readonly harness: string
+  readonly instance?: string
+  readonly connection?: string
+}
+
 export class Provider implements ExecutionProvider {
   constructor(private readonly executor: Executor, private readonly native?: NativeExecutor,
-    private readonly location?: FlowgraphLocation, private readonly deadlineMs = 0) {}
+    private readonly location?: FlowgraphLocation, private readonly deadlineMs = 0,
+    private readonly host?: ExecutionHost) {}
 
   requestID(job: Job, attempt = job.attempt) {
     return this.native ? `msg_tf-${stableHash(`${job.id}:${attempt}`, 32)}` : `tf:${job.id}:${attempt}:run`
   }
 
+  accepts(job: Job): { ok: true } | { ok: false; message: string; kind: "unknown" | "blocked" } {
+    const owner = executionOwnerOf(job)
+    const active = job.phase === "executing"
+    if (!owner) {
+      if (job.phase === "queued" && !job.request && !job.handle && !job.previous) return { ok: true }
+      return {
+        ok: false, kind: active ? "unknown" : "blocked",
+        message: "The recorded execution has no harness ownership evidence. Taskfeed will not reinterpret it with the current host.",
+      }
+    }
+    if (this.host && owner.harness !== this.host.harness) {
+      return {
+        ok: false, kind: active ? "unknown" : "blocked",
+        message: `This execution belongs to harness "${owner.harness}", not "${this.host.harness}". Taskfeed will not fall back to another harness or reinterpret the job.`,
+      }
+    }
+    if (active && owner.adapter && owner.adapter !== this.executor.mode) {
+      return {
+        ok: false, kind: active ? "unknown" : "blocked",
+        message: `This execution belongs to the "${owner.adapter}" adapter, not "${this.executor.mode}". Taskfeed will not reinterpret the job with another adapter.`,
+      }
+    }
+    return { ok: true }
+  }
+
   async admit(job: Job, verify: () => Promise<void>, saveHandle: (handle: NonNullable<Job["handle"]>) => void) {
+    const compatibility = this.accepts(job)
+    if (!compatibility.ok) throw new AdmissionRejected(compatibility.message)
     const { issue } = job
     const task = { number: issue.number, title: issue.title }
     const input = {
       jobID: job.id, task, workspace: job.workspace!, execution: { type: this.executor.mode, name: executionSelection(job).name },
       prompt: job.request!.prompt, attempt: job.attempt, requestID: job.request!.id, verifyAdmission: verify,
+      ...(job.ownership?.executionID ? { executionID: job.ownership.executionID } : {}),
     }
     try {
       if (this.native && !job.conflict && job.feedback && job.previous?.operation !== "conflict" && job.previous?.sessionID) {
         const sessionID = job.previous.sessionID
-        saveHandle({ sessionID, promptMessageID: input.requestID })
+        saveHandle({ sessionID, nativeID: sessionID, promptMessageID: input.requestID })
         return await this.native.continue({ ...input, sessionID })
       }
       if (this.native) return await this.native.start({ ...input, kind: job.conflict ? "conflict" : "primary", saveHandle })
-      return await this.location!.run(job, () => this.executor.start(input))
+      return await this.location!.run(job, () => this.executor.start({ ...input, saveHandle }))
     } catch (error) {
       if (error instanceof PreAdmissionError) throw new AdmissionRejected(error.message, error.transient)
       if (error instanceof ExecutionAdmissionError && error.handle && !this.native) saveHandle(error.handle)
@@ -38,22 +74,25 @@ export class Provider implements ExecutionProvider {
   private inspection(job: Job, current: Job["handle"] = job.handle) {
     const { operation: _operation, ...handle } = current ?? {}
     return { jobID: job.id, workspaceDirectory: job.workspace?.directory,
-      attempt: job.attempt, ...handle }
+      attempt: job.attempt, ...(job.ownership?.executionID ? { executionID: job.ownership.executionID } : {}), ...handle }
   }
 
   async observe(job: Job): Promise<ExecutionStatus> {
+    const compatibility = this.accepts(job)
+    if (!compatibility.ok) return { kind: "unknown", message: compatibility.message, handle: job.handle }
     let handle = job.handle
     const recover = async (): Promise<ExecutionStatus | undefined> => {
       const recovered = await this.executor.recover({
         jobID: job.id, requestID: job.request!.id, attempt: job.attempt, workspace: job.workspace!,
         objective: job.conflict ? "conflict" : undefined,
+        ...(job.ownership?.executionID ? { executionID: job.ownership.executionID } : {}),
       })
       if (recovered.kind === "not_admitted") return { kind: "not_admitted", message: recovered.message }
       if (recovered.kind === "unknown") return { kind: "unknown", message: recovered.message }
       handle = recovered.handle
       return undefined
     }
-    if (!handle?.sessionID && !handle?.runID) {
+    if (!handle?.sessionID && !handle?.runID && !handle?.nativeID) {
       const status = await recover()
       if (status) return status
     }
@@ -81,7 +120,7 @@ export class Provider implements ExecutionProvider {
   }
 
   async cancel(job: Job, verify: () => Promise<void>) {
-    if (!job.handle?.sessionID && !job.handle?.runID) return
+    if (!this.accepts(job).ok || (!job.handle?.sessionID && !job.handle?.runID && !job.handle?.nativeID)) return
     await verify()
     const input = this.inspection(job)
     if (this.native) await this.native.cancel({ ...input, attempt: undefined })
@@ -89,6 +128,10 @@ export class Provider implements ExecutionProvider {
   }
 
   async assessOrphan(job: Job): Promise<OrphanAssessment> {
+    const compatibility = this.accepts(job)
+    if (!compatibility.ok) {
+      return { kind: "refused_unavailable", message: compatibility.message }
+    }
     if (!job.request?.id || !job.workspace) {
       return { kind: "refused_unavailable", message: "The recorded execution request or worktree is missing, so provider inspection cannot prove inactivity." }
     }
@@ -98,6 +141,7 @@ export class Provider implements ExecutionProvider {
     const { operation: _operation, ...handle } = job.handle ?? {}
     const input = {
       jobID: job.id, workspaceDirectory: job.workspace.directory, attempt: job.attempt,
+      ...(job.ownership?.executionID ? { executionID: job.ownership.executionID } : {}),
       requestID: job.request.id, promptMessageID: handle.promptMessageID, ...handle,
     }
     try {

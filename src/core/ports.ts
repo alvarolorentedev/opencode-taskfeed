@@ -64,6 +64,8 @@ export class ExecutionAdmissionError extends Error {
 export interface ExecutionHandle {
   readonly sessionID?: string
   readonly runID?: string
+  /** Harness-independent native identity: OpenCode session ID or Flowgraph run ID. */
+  readonly nativeID?: string
   readonly runRevision?: number
   readonly promptMessageID?: string
   readonly rootSessionID?: string
@@ -78,6 +80,8 @@ export type ExecutionRecovery =
 export interface ExecutionInspectionInput {
   readonly jobID: string
   readonly attempt?: number
+  readonly executionID?: string
+  readonly nativeID?: string
   readonly rootSessionID?: string
   readonly sessionID?: string
   readonly runID?: string
@@ -101,6 +105,8 @@ export interface Executor {
     prompt: string
     attempt: number
     requestID: string
+    executionID?: string
+    saveHandle?: (handle: ExecutionHandle) => void
     verifyAdmission?: () => Promise<void>
   }): Promise<ExecutionHandle>
   inspect(input: ExecutionInspectionInput & { promptMessageID?: string }): Promise<ExecutionObservation>
@@ -110,6 +116,7 @@ export interface Executor {
     workspace: Workspace
     attempt: number
     requestID: string
+    executionID?: string
     workflowID?: string
     objective?: string
   }): Promise<ExecutionRecovery>

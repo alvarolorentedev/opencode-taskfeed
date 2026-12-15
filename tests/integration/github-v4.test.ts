@@ -382,6 +382,7 @@ describe("GitHub command protocol and review context", () => {
           candidate: async () => ({ sha, unchanged: false, dirty: false }) },
         execution: () => ({ requestID: () => "unused", admit: async () => { throw new Error("poll must not execute") },
           observe: async () => ({ kind: "active" }), cancel: async () => {} }),
+        ownership: () => ({ harness: "opencode", instance: "test-runtime" }),
         id: () => "started", clock: f.clock, policy: () => policy, report: (error) => String(error) })
 
       expect(await scheduler.poll(policy)).toBe(false)
@@ -455,6 +456,7 @@ describe("GitHub command protocol and review context", () => {
           candidate: async () => ({ sha, unchanged: false, dirty: false }) },
         execution: () => ({ requestID: () => "unused", admit: async () => { throw new Error("poll must not execute") },
           observe: async () => ({ kind: "active" }), cancel: async () => {} }),
+        ownership: () => ({ harness: "opencode", instance: "test-runtime" }),
         id: () => "fresh-job", clock: f.clock, policy: () => policy, report: (error) => String(error) })
       expect(await scheduler.poll(policy)).toBe(true)
       const jobs = database.jobs()
@@ -547,6 +549,7 @@ describe("GitHub command protocol and review context", () => {
           candidate: async () => ({ sha, unchanged: false, dirty: false }) },
         execution: () => ({ requestID: () => "unused", admit: async () => { throw new Error("poll must not execute") },
           observe: async () => ({ kind: "active" }), cancel: async () => {} }),
+        ownership: () => ({ harness: "opencode", instance: "test-runtime" }),
         id: () => "started", clock: f.clock, policy: () => policy, report: (error) => String(error) })
 
       expect(await scheduler.poll(policy)).toBe(false)

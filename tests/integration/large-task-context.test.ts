@@ -84,6 +84,7 @@ async function setup(execution: { provider: () => ExecutionProvider; workspaceDi
   const createScheduler = () => new Scheduler({
     store: db, project: "fixture", id: () => "job", clock: () => now, policy: () => policy,
     report: (error) => (error instanceof Error ? error.message : String(error)),
+    ownership: () => ({ harness: "opencode", instance: "test-runtime" }),
     source: taskSource,
     workspace: {
       prepare: async () => workspace,

@@ -3,7 +3,8 @@ import { tmpdir } from "node:os"
 import path from "node:path"
 import { DatabaseSync } from "node:sqlite"
 import { describe, expect, it } from "vitest"
-import { applyJobEvent } from "../../src/core/job.js"
+import { applyJobEvent, createJob } from "../../src/core/job.js"
+import { fixtureChange as change } from "../helpers/job.js"
 import { ProjectDatabase } from "../../src/storage/database.js"
 
 const sha = "a".repeat(40)
@@ -112,7 +113,11 @@ describe("legacy store conversion to the authoritative machine snapshot", () => 
           workspace, request: { id: "tf:active:3:run", dispatched: true }, handle: { runID: "run-active", runRevision: 4 },
           previous: { sessionID: "ses-session" }, recoveries: [{ attempt: 1, requestID: "tf:active:1:run" }],
           feedback: { id: "pr-comment:29" }, health: { kind: "unknown", code: "execution_unconfirmed" },
+          ownership: { harness: "opencode", adapter: "workflow", executionID: "exec_active_3",
+            requestID: "tf:active:3:run", attempt: 3, at: 10 },
         })
+        expect(database.get("queued")?.ownership).toBeUndefined()
+        expect(database.get("review-manual")?.ownership).toBeUndefined()
         expect(database.get("queued")).toMatchObject({
           phase: "queued", retry: { failures: 1, due: 100 }, retryEligibleAt: 50,
           commandReceipts: [{ id: "comment:2", action: "start" }],
@@ -156,6 +161,7 @@ describe("legacy store conversion to the authoritative machine snapshot", () => 
         expect(body).not.toHaveProperty("phase")
         expect(body.context).not.toHaveProperty("phase")
         expect(raw.prepare("SELECT 1 FROM schema_migrations WHERE version=8").get()).toBeTruthy()
+        expect(raw.prepare("SELECT 1 FROM schema_migrations WHERE version=9").get()).toBeTruthy()
         expect(raw.prepare("SELECT 1 FROM sqlite_master WHERE type='index' AND name='jobs_executing'").get()).toBeTruthy()
         expect(raw.prepare("SELECT 1 FROM sqlite_master WHERE type='index' AND name='jobs_reservations'").get()).toBeUndefined()
       } finally { raw.close() }
@@ -191,6 +197,74 @@ describe("legacy store conversion to the authoritative machine snapshot", () => 
         expect(recovered.get("review-manual")?.pendingDelivery).toMatchObject({ status: "ready" })
         expect(recovered.get("active")?.reserved).toBe(true)
       } finally { recovered.close(true) }
+    } finally { rmSync(root, { recursive: true, force: true }) }
+  })
+})
+
+describe("migration v9 execution ownership", () => {
+  function v1Document(id: string, provenance: "proven" | "unproven") {
+    const base = createJob({
+      issue: { key: `fixture:issue#${id}`, repository: "fixture/repo", number: 1, title: "Legacy",
+        url: "https://example.test/issues/1" },
+      authorization: { id: `comment:${id}`, actor: "owner", at: 1 }, priority: 1,
+    }, { id, project: "p", now: 1, selection: { type: "workflow", name: "development" }, publication: false })
+    return change(base, 2, {
+      phase: "executing", attempt: 1, started: 2, workspace,
+      request: { id: provenance === "proven" ? "tf:v1-proven:1:run" : "custom-request", prompt: "Implement", dispatched: true },
+      ...(provenance === "proven" ? { handle: { runID: "run-v1", nativeID: "run-v1" } } : {}),
+      health: { kind: "unknown", code: "execution_unconfirmed", message: "waiting" },
+    })
+  }
+
+  it("stamps only rows with legacy provenance, preserves unproven active rows, and rolls back on invalid data", () => {
+    const root = mkdtempSync(path.join(tmpdir(), "taskfeed-ownership-migration-"))
+    try {
+      const filename = path.join(root, "v4.sqlite")
+      const setup = new ProjectDatabase("p", 2, filename)
+      setup.close(true)
+      const raw = new DatabaseSync(filename)
+      const proven = v1Document("v1-proven", "proven")
+      const unproven = v1Document("v1-unproven", "unproven")
+      const invalid = v1Document("v1-invalid", "proven")
+      const document = (job: ReturnType<typeof v1Document>) =>
+        ({ version: 1 as const, value: job.value, context: job.context as Record<string, unknown> })
+      const invalidDocument = document(invalid)
+      invalidDocument.context.ownership = { harness: "", executionID: "", requestID: "", attempt: -1, at: 0 }
+      raw.prepare("DELETE FROM schema_migrations WHERE version=9").run()
+      raw.prepare("INSERT INTO jobs(id, project, issue, body) VALUES (?, 'p', ?, ?)")
+        .run(proven.id, proven.issue.key, JSON.stringify(document(proven)))
+      raw.prepare("INSERT INTO jobs(id, project, issue, body) VALUES (?, 'p', ?, ?)")
+        .run(unproven.id, unproven.issue.key, JSON.stringify(document(unproven)))
+      raw.prepare("INSERT INTO jobs(id, project, issue, body) VALUES (?, 'p', ?, ?)")
+        .run(invalid.id, invalid.issue.key, JSON.stringify(invalidDocument))
+      const before = new Map(raw.prepare("SELECT id, body FROM jobs").all().map((row) =>
+        [String(row.id), String(row.body)]))
+      raw.close()
+
+      expect(() => new ProjectDatabase("p", 2, filename)).toThrow()
+      const check = new DatabaseSync(filename)
+      try {
+        expect(check.prepare("SELECT 1 FROM schema_migrations WHERE version=9").get()).toBeUndefined()
+        for (const row of check.prepare("SELECT id, body FROM jobs").all()) {
+          expect(String(row.body)).toBe(before.get(String(row.id)))
+        }
+        check.prepare("DELETE FROM jobs WHERE id='v1-invalid'").run()
+      } finally { check.close() }
+
+      const migrated = new ProjectDatabase("p", 2, filename)
+      try {
+        expect(migrated.get("v1-proven")).toMatchObject({
+          phase: "executing", reserved: true, attempt: 1, workspace,
+          request: { id: "tf:v1-proven:1:run" }, handle: { runID: "run-v1", nativeID: "run-v1" },
+          ownership: { harness: "opencode", adapter: "workflow", executionID: "exec_v1-proven_1",
+            requestID: "tf:v1-proven:1:run", attempt: 1, at: 2 },
+        })
+        // An active row without provenance is preserved but never reinterpreted or routed.
+        expect(migrated.get("v1-unproven")).toMatchObject({
+          phase: "executing", reserved: true, request: { id: "custom-request" }, handle: undefined,
+        })
+        expect(migrated.get("v1-unproven")?.ownership).toBeUndefined()
+      } finally { migrated.close(true) }
     } finally { rmSync(root, { recursive: true, force: true }) }
   })
 })

@@ -76,6 +76,7 @@ function fixture(database?: ProjectDatabase) {
     selection: { type: "fixture-engine", name: "work" }, conflictAgent: "build", attempts: 2, pollMs: 1 }
   const createScheduler = () => new Scheduler({
     store: db, project: "p", id: () => "job", clock: () => now, policy: () => policy, report: (error) => String(error),
+    ownership: () => ({ harness: "fixture", instance: "test-runtime" }),
     wake: () => { wakeCount++ },
     source: {
       observe: async (jobs) => {

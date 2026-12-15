@@ -19,6 +19,12 @@ function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
 }
 
+type TaskfeedMetadata = { jobID?: string; attempt?: number; executionID?: string }
+
+function metadataMatchesExecution(metadata: TaskfeedMetadata | undefined, executionID: string | undefined): boolean {
+  return !executionID || !metadata || metadata.executionID === undefined || metadata.executionID === executionID
+}
+
 export class NativeExecutor implements Executor {
   readonly mode = "agent" as const
 
@@ -34,6 +40,7 @@ export class NativeExecutor implements Executor {
     prompt: string
     attempt: number
     requestID: string
+    executionID?: string
     kind?: "primary" | "conflict"
     saveHandle?: (handle: ExecutionHandle) => void
     verifyAdmission?: () => Promise<void>
@@ -54,12 +61,13 @@ export class NativeExecutor implements Executor {
         directory: input.workspace.directory,
         agent: input.execution.name,
         attempt: input.attempt,
+        ...(input.executionID ? { executionID: input.executionID } : {}),
       })
     } catch (error) {
       throw new PreAdmissionError(errorText(error), { cause: error })
     }
 
-    const handle: ExecutionHandle = { sessionID: session.id, promptMessageID: input.requestID }
+    const handle: ExecutionHandle = { sessionID: session.id, nativeID: session.id, promptMessageID: input.requestID }
     input.saveHandle?.(handle)
     try {
       const admitted = await this.bridge.prompt({
@@ -69,6 +77,7 @@ export class NativeExecutor implements Executor {
         attempt: input.attempt,
         kind: input.kind ?? "primary",
         requestID: input.requestID,
+        ...(input.executionID ? { metadata: { executionID: input.executionID } } : {}),
       })
       return { ...handle, promptMessageID: admitted.messageID }
     } catch (error) {
@@ -97,9 +106,10 @@ export class NativeExecutor implements Executor {
     const allMessages = input.promptMessageID ? await this.bridge.messages(session.id) : undefined
     const promptObserved = input.promptMessageID
       ? allMessages?.some((message) => {
-          const metadata = message.metadata?.taskfeed as { jobID?: string; attempt?: number } | undefined
+          const metadata = message.metadata?.taskfeed as TaskfeedMetadata | undefined
           return message.id === input.promptMessageID && metadata?.jobID === input.jobID &&
-            (input.attempt === undefined || metadata.attempt === input.attempt)
+            (input.attempt === undefined || metadata.attempt === input.attempt) &&
+            metadataMatchesExecution(metadata, input.executionID)
         })
       : undefined
     const ref = {
@@ -198,6 +208,7 @@ export class NativeExecutor implements Executor {
     prompt: string
     requestID: string
     attempt: number
+    executionID?: string
     verifyAdmission?: () => Promise<void>
   }): Promise<ExecutionHandle> {
     if (!input.sessionID) throw new Error("native continuation requires an existing session")
@@ -206,7 +217,7 @@ export class NativeExecutor implements Executor {
     if (!session || session.location.directory !== input.workspace.directory) {
       throw new Error("The native session no longer matches the assigned worktree")
     }
-    const metadata = session.metadata?.taskfeed as { jobID?: string; attempt?: number } | undefined
+    const metadata = session.metadata?.taskfeed as TaskfeedMetadata | undefined
     if (metadata?.jobID !== input.jobID) {
       throw new Error("The native session belongs to a different Taskfeed job")
     }
@@ -224,10 +235,11 @@ export class NativeExecutor implements Executor {
         attempt: input.attempt,
         kind: "rework",
         requestID: input.requestID,
+        ...(input.executionID ? { metadata: { executionID: input.executionID } } : {}),
       })
-      return { sessionID: input.sessionID, promptMessageID: admitted.messageID }
+      return { sessionID: input.sessionID, nativeID: input.sessionID, promptMessageID: admitted.messageID }
     } catch (error) {
-      throw new ExecutionAdmissionError(errorText(error), { sessionID: input.sessionID }, { cause: error })
+      throw new ExecutionAdmissionError(errorText(error), { sessionID: input.sessionID, nativeID: input.sessionID }, { cause: error })
     }
   }
 
@@ -237,12 +249,15 @@ export class NativeExecutor implements Executor {
     return { confirmed: !!session && this.ownsSession(session, input) && await this.bridge.interrupt(input.sessionID) }
   }
 
-  private ownsSession(session: NativeSession, input: ExecutionInspectionInput): boolean {
-    const metadata = session.metadata?.taskfeed as { jobID?: string; attempt?: number } | undefined
+  private ownsSession(session: NativeSession, input: ExecutionInspectionInput & { promptMessageID?: string }): boolean {
+    const metadata = session.metadata?.taskfeed as TaskfeedMetadata | undefined
+    const executionID = input.promptMessageID ? undefined : input.executionID
     return session.id === input.sessionID &&
+      (!input.nativeID || session.id === input.nativeID) &&
       (!input.workspaceDirectory || session.location.directory === input.workspaceDirectory) &&
       metadata?.jobID === input.jobID &&
-      (input.attempt === undefined || metadata?.attempt === undefined || metadata.attempt === input.attempt)
+      (input.attempt === undefined || metadata?.attempt === undefined || metadata.attempt === input.attempt) &&
+      metadataMatchesExecution(metadata, executionID)
   }
 
   async recover(input: {
@@ -250,6 +265,7 @@ export class NativeExecutor implements Executor {
     workspace: Workspace
     attempt: number
     requestID: string
+    executionID?: string
     workflowID?: string
     objective?: string
   }): Promise<ExecutionRecovery> {
@@ -265,16 +281,17 @@ export class NativeExecutor implements Executor {
     }
     const messages = await this.bridge.messages(session.id)
     const admitted = messages.find((message) => message.id === input.requestID)
-    const metadata = admitted?.metadata?.taskfeed
+    const metadata = admitted?.metadata?.taskfeed as Record<string, unknown> | null | undefined
     if (!admitted || metadata === null || typeof metadata !== "object" ||
-        (metadata as Record<string, unknown>).jobID !== input.jobID ||
-        (metadata as Record<string, unknown>).attempt !== input.attempt ||
+        metadata.jobID !== input.jobID ||
+        metadata.attempt !== input.attempt ||
+        !metadataMatchesExecution(metadata as TaskfeedMetadata, input.executionID) ||
         (input.objective === "conflict"
-          ? (metadata as Record<string, unknown>).kind !== "conflict"
-          : !["primary", "rework"].includes(String((metadata as Record<string, unknown>).kind)))) {
+          ? metadata.kind !== "conflict"
+          : !["primary", "rework"].includes(String(metadata.kind)))) {
       return { kind: "unknown", message: "The exact admitted request was not found in the matching native session" }
     }
-    return { kind: "found", handle: { sessionID: session.id, promptMessageID: admitted.id } }
+    return { kind: "found", handle: { sessionID: session.id, nativeID: session.id, promptMessageID: admitted.id } }
   }
 
   async assessOrphan(input: ExecutionInspectionInput & { requestID: string; promptMessageID?: string }): Promise<OrphanAssessment> {
@@ -287,8 +304,9 @@ export class NativeExecutor implements Executor {
       return { kind: "refused_unavailable", message: `OpenCode session inventory could not be inspected: ${errorText(error)}` }
     }
     const matching = sessions.filter((session) => {
-      const metadata = session.metadata?.taskfeed as { jobID?: string; attempt?: number } | undefined
-      return session.location?.directory === directory && metadata?.jobID === input.jobID && metadata.attempt === input.attempt
+      const metadata = session.metadata?.taskfeed as TaskfeedMetadata | undefined
+      return session.location?.directory === directory && metadata?.jobID === input.jobID && metadata.attempt === input.attempt &&
+        metadataMatchesExecution(metadata, input.executionID)
     })
     let exact: NativeSession | undefined
     if (input.sessionID) {
@@ -363,7 +381,7 @@ export class NativeExecutor implements Executor {
 
   private matchingSessions(
     sessions: readonly NativeSession[],
-    input: { jobID: string; workspace: Workspace; attempt: number },
+    input: { jobID: string; workspace: Workspace; attempt: number; executionID?: string },
   ): NativeSession[] {
     return sessions.filter((session) => {
       const metadata = session.metadata?.taskfeed
@@ -373,7 +391,8 @@ export class NativeExecutor implements Executor {
         typeof metadata === "object" &&
         (metadata as Record<string, unknown>).managed === true &&
         (metadata as Record<string, unknown>).jobID === input.jobID &&
-        (metadata as Record<string, unknown>).attempt === input.attempt
+        (metadata as Record<string, unknown>).attempt === input.attempt &&
+        metadataMatchesExecution(metadata as TaskfeedMetadata, input.executionID)
       )
     })
   }

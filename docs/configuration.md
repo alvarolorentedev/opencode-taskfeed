@@ -37,7 +37,7 @@ Optional settings for repository selection, workspaces, branch naming, and nativ
 |---|---|
 | `source.repository` | `auto`. Resolves GitHub from the canonical Git remote. Set `owner/repo` when needed. |
 | `source.enqueue_users` | Required GitHub logins allowed to authorize `/taskfeed start` and issue-based retry or cancellation. |
-| `execution.type`, `execution.name` | Required. Choose `agent` or `workflow` and an existing OpenCode agent or Flowgraph workflow. |
+| `execution.type`, `execution.name` | Required. Choose `agent` or `workflow` and an existing OpenCode agent or Flowgraph workflow. The harness that owns admitted work comes from host registration, not from this file. |
 | `execution.conflict_agent` | Optional native OpenCode agent used only for confirmed PR merge conflicts. Defaults to `build`; it is not a Flowgraph workflow. If it is unavailable, the conflict execution reports a blocker and preserves the worktree for retry or inspection. |
 | `scheduler.enabled` | `false`. The authoritative configured enable state. When explicit `true`, automation starts on initialization or restart unless runtime scheduling is paused; invalid or missing configuration never enables it. |
 | `scheduler.poll_interval_seconds` | 60. Repository observation interval. |

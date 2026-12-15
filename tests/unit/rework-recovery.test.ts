@@ -112,7 +112,7 @@ describe("rework recovery after a pre-admission failure", () => {
     const recovery = await instance.recover(recoverInput(decisionRequestID))
     expect(recovery).toEqual({
       kind: "found",
-      handle: { runID: "run_rework", runRevision: 15, rootSessionID: "ses_root" },
+      handle: { runID: "run_rework", nativeID: "run_rework", runRevision: 15, rootSessionID: "ses_root" },
     })
     expect(calls).toEqual(["listRuns", "getRun"])
   })

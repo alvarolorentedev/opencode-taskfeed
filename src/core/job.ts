@@ -1,6 +1,8 @@
 import { and, assign, createMachine, initialTransition, stateIn, transition, type ActionFunction, type ProvidedActor, type StateValue } from "xstate"
 import { z } from "zod"
 import { WorkspacePlanSchema, WorkspaceSchema } from "./types.js"
+import { ExecutionAudit, ExecutionOwnership, ExecutionScope, Handle, executionIDFor } from "./ownership.js"
+export { ExecutionAudit, ExecutionOwnership, ExecutionScope, Handle } from "./ownership.js"
 
 export const Sha = z.string().regex(/^[0-9a-f]{40}$/u)
 export const JobId = z.string().regex(/^[A-Za-z0-9_-]{1,80}$/u)
@@ -18,12 +20,6 @@ export const IntakeSchema = z.object({
 })
 export type Intake = z.infer<typeof IntakeSchema>
 export const ProviderSelection = z.object({ type: z.string().min(1), name: z.string().min(1) })
-export const Handle = z.object({
-  sessionID: z.string().min(1).optional(), runID: z.string().min(1).optional(),
-  runRevision: Time.optional(), promptMessageID: z.string().min(1).optional(), rootSessionID: z.string().min(1).optional(),
-  operation: z.literal("conflict").optional(),
-})
-export type Handle = z.infer<typeof Handle>
 export const Artifact = z.object({
   number: z.number().int().positive(), url: z.string().url(), sha: Sha,
   branch: z.string().min(1), base: z.string().min(1),
@@ -52,6 +48,7 @@ export const Health = z.object({
 export type Health = z.infer<typeof Health>
 export const OrphanRecovery = z.object({
   attempt: Time, requestID: z.string().min(1).max(512), handle: Handle.optional(),
+  ownership: ExecutionOwnership.optional(),
   mode: z.enum(["confirmed", "attested"]), evidence: z.string().min(1).max(4000),
   reason: z.string().min(1).max(1000).optional(), at: Time,
 })
@@ -86,6 +83,7 @@ export const JobContextSchema = IntakeSchema.extend({
   selection: ProviderSelection, publication: z.boolean(),
   started: Time.optional(), plan: WorkspacePlanSchema.optional(), workspace: WorkspaceSchema.optional(),
   request: Request.optional(), handle: Handle.optional(), previous: Handle.optional(),
+  ownership: ExecutionOwnership.optional(), executions: z.array(ExecutionAudit).max(20).optional(),
   recoveries: z.array(OrphanRecovery).max(10).optional(), feedback: Feedback.optional(),
   reviews: z.array(z.string()), controls: z.array(z.string()),
   commandReceipts: z.array(CommandReceipt).optional(), completionReceipts: z.array(CompletionReceipt).optional(),
@@ -146,7 +144,9 @@ export const LegacyJobRecordSchema = IntakeSchema.extend({
   selection: ProviderSelection, publication: z.boolean(), reserved: z.boolean(), started: Time.optional(),
   cancellation: z.boolean().optional(), plan: WorkspacePlanSchema.optional(), workspace: WorkspaceSchema.optional(),
   request: z.object({ id: z.string(), prompt: z.string(), dispatched: z.boolean() }).optional(),
-  handle: Handle.optional(), previous: Handle.optional(), recoveries: z.array(OrphanRecovery).max(10).optional(),
+  handle: Handle.optional(), previous: Handle.optional(),
+  ownership: ExecutionOwnership.optional(), executions: z.array(ExecutionAudit).max(20).optional(),
+  recoveries: z.array(OrphanRecovery).max(10).optional(),
   feedback: Feedback.optional(), reviews: z.array(z.string()), controls: z.array(z.string()),
   commandReceipts: z.array(CommandReceipt).optional(), completionReceipts: z.array(CompletionReceipt).optional(),
   pendingDelivery: z.object({ origin: z.enum(["manual", "automatic"]).optional(), receiptID: z.string().min(1).optional(),
@@ -187,7 +187,7 @@ export type JobEventInput =
   | { type: "COMMAND_REJECTED"; message: string; receipt?: CommandReceipt; renewReview?: boolean }
   | { type: "CANCEL_REQUESTED"; control?: string; command?: CommandReceipt }
   | { type: "EXECUTION_DEADLINE"; health: Health }
-  | { type: "RESERVE_EXECUTION"; requestID: string; prompt: string }
+  | { type: "RESERVE_EXECUTION"; requestID: string; prompt: string; ownership: ExecutionScope }
   | { type: "WORKSPACE_PLANNED"; plan: NonNullable<JobContext["plan"]> }
   | { type: "WORKSPACE_PREPARED"; workspace: NonNullable<JobContext["workspace"]> }
   | { type: "CONFLICT_TARGET_RECORDED"; targetSHA: string }
@@ -302,6 +302,8 @@ export class StoredJob {
   declare readonly workspace: JobContext["workspace"]
   declare readonly handle: JobContext["handle"]
   declare readonly previous: JobContext["previous"]
+  declare readonly ownership: JobContext["ownership"]
+  declare readonly executions: JobContext["executions"]
   declare readonly recoveries: JobContext["recoveries"]
   declare readonly feedback: JobContext["feedback"]
   declare readonly reviews: string[]
@@ -345,6 +347,7 @@ export class StoredJob {
       operationStartedAt: context.operationStartedAt, retryEligibleAt: context.retryEligibleAt,
       selection: context.selection, publication: context.publication, started: context.started,
       plan: context.plan, workspace: context.workspace, handle: context.handle, previous: context.previous,
+      ownership: context.ownership, executions: context.executions,
       recoveries: context.recoveries, feedback: context.feedback, reviews: context.reviews, controls: context.controls,
       commandReceipts: context.commandReceipts, completionReceipts: context.completionReceipts,
       reviewWindow: context.reviewWindow, reviewContext: context.reviewContext,
@@ -400,6 +403,7 @@ function conflictFailurePatch(context: JobContext, event: Extract<JobEvent, { ty
   const audit: OrphanRecovery = {
     attempt: context.attempt, requestID: request.id,
     ...(context.handle ? { handle: context.handle } : {}),
+    ...(context.ownership ? { ownership: context.ownership } : {}),
     mode: event.mode, evidence: event.evidence,
     ...(event.mode === "attested" && event.reason ? { reason: event.reason } : {}),
     at: event.at,
@@ -602,8 +606,18 @@ export const jobMachine = createMachine({
               actions: advance((context, event) => {
                 const typed = event as Extract<JobEvent, { type: "RESERVE_EXECUTION" }>
                 const countConflict = context.conflict?.automatic === true && context.conflict.counted !== true
+                const priorHandle = context.handle ?? context.previous
+                const prior = context.ownership && context.ownership.requestID !== typed.requestID
+                  ? { ...context.ownership, ...(priorHandle ? { handle: priorHandle } : {}) }
+                  : undefined
+                const attempt = context.attempt + 1
                 return {
-                  attempt: context.attempt + 1, started: typed.at, request: { id: typed.requestID, prompt: typed.prompt },
+                  attempt, started: typed.at, request: { id: typed.requestID, prompt: typed.prompt },
+                  ownership: {
+                    ...typed.ownership, executionID: typed.ownership.executionID ?? executionIDFor(context.id, attempt),
+                    requestID: typed.requestID, attempt, at: typed.at,
+                  },
+                  ...(prior ? { executions: [...(context.executions ?? []), prior].slice(-20) } : {}),
                   health: undefined, retryEligibleAt: undefined,
                   ...(countConflict ? { conflict: { ...context.conflict!, counted: true },
                     automaticConflicts: (context.automaticConflicts ?? 0) + 1 } : {}),

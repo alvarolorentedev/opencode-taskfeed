@@ -14,6 +14,10 @@ import { PRE_ADMISSION_START_ERRORS, type FlowgraphClient } from "./executor.js"
 type Method = WorkerCall["method"]
 type Local = Record<Method, (input: unknown) => Promise<unknown>>
 const mutations = new Set(["startRun", "cancelRun"])
+function ownsWorkflowExecution(job: Job | undefined): boolean {
+  return Boolean(job?.ownership && job.ownership.adapter === "workflow" &&
+    job.ownership.requestID === job.request?.id && job.ownership.attempt === job.attempt)
+}
 
 export class FlowgraphLocation {
   private timer?: ReturnType<typeof setInterval>
@@ -43,7 +47,7 @@ export class FlowgraphLocation {
     if (mutations.has(method) && !scopedJob) throw new PreAdmissionError("Missing Flowgraph execution claim")
     await this.bridge.ensureLocation(directory)
     const job = scopedJob && this.db.get(scopedJob.id)
-    if (mutations.has(method) && (!job?.reserved || job.workspace?.directory !== directory)) {
+    if (mutations.has(method) && (!job?.reserved || job.workspace?.directory !== directory || !ownsWorkflowExecution(job))) {
       throw new PreAdmissionError("The Flowgraph execution claim is no longer current")
     }
     const call = WorkerCall.parse({
@@ -88,6 +92,7 @@ export class FlowgraphLocation {
       if (mutations.has(call.method)) {
         if (!job) throw new Error("Flowgraph action has no execution claim")
         const command = input as { requestID?: string; runID?: string; workflowID?: string; objective?: string }
+        if (!ownsWorkflowExecution(job)) throw new Error("Flowgraph action does not match the recorded execution owner")
         if (call.method === "startRun") {
           if (command.requestID !== job.request?.id || command.workflowID !== job.selection.name ||
               command.objective !== job.request?.prompt) throw new Error("Flowgraph start does not match the recorded intent")
