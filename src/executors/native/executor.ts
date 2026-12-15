@@ -85,6 +85,20 @@ export class NativeExecutor implements Executor {
     }
   }
 
+  async preflight(name: string, directory?: string): Promise<{ ok: true } | { ok: false; message: string }> {
+    if (!this.bridge.agents) return { ok: true }
+    if (!directory) return { ok: false, message: "The host cannot verify the configured agent without a project location" }
+    try {
+      const agents = await this.bridge.agents(directory)
+      if (!agents.some((agent) => agent.id === name || agent.name === name)) {
+        return { ok: false, message: `The configured agent "${name}" is not available at this location` }
+      }
+      return { ok: true }
+    } catch (error) {
+      return { ok: false, message: `Host agent capabilities are unavailable: ${errorText(error)}` }
+    }
+  }
+
   async inspect(input: ExecutionInspectionInput & { promptMessageID?: string }): Promise<ExecutionObservation> {
     if (!input.sessionID) {
       return { state: "blocked", error: { code: "session_missing", message: "Native session reference is missing" } }

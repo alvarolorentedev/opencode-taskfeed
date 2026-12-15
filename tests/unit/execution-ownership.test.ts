@@ -304,7 +304,7 @@ describe("durable execution ownership and routing", () => {
     expect(inspected).toBe(0)
     expect(stored).toMatchObject({
       phase: "executing", reserved: true, ownership: { harness: "opencode", instance: "runtime-a" },
-      health: { kind: "unknown", code: "execution_owner_unavailable" },
+      health: { kind: "unknown", code: "unknown", message: "waiting" }, cancellation: true,
     })
     expect(f.db.capacity().used).toBe(1)
   })
@@ -370,8 +370,8 @@ describe("durable execution ownership and routing", () => {
     expect(admits).toBe(0)
     expect(f.db.get("job-1")).toMatchObject({
       phase: "queued", ownership: { harness: "opencode", requestID: "msg_tf-old" },
-      health: { kind: "unknown", code: "execution_owner_unavailable" },
     })
+    expect(f.db.get("job-1")?.health).toBeUndefined()
 
     const sameHarness = f.restart("opencode", "runtime-b")
     await f.tick(sameHarness)

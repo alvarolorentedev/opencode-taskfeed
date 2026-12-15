@@ -188,6 +188,7 @@ describe("Flowgraph objective capability limits", () => {
             requestID: "tf:job_1:1:run", attempt: 1, at: 2 },
         })
         if (!database.save(base, executing, 1)) throw new Error("reserve failed")
+        if (!database.claimJob("job_1", executing.revision, { slot: false })) throw new Error("claim failed")
         const bridge = { async ensureLocation() {} } as never
         const location = new FlowgraphLocation(database, realpathSync(canonical),
           { async startRun() { throw new Error("wrong location") } } as never, bridge)

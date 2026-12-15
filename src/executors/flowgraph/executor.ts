@@ -187,6 +187,25 @@ export class FlowgraphExecutor implements Executor {
     }
   }
 
+  async preflight(name: string, directory?: string): Promise<{ ok: true } | { ok: false; message: string }> {
+    const location = directory ?? this.options.canonicalDirectory
+    if (!location) return { ok: false, message: "The host cannot verify the configured workflow without a project location" }
+    try {
+      const response = await this.client.listWorkflows({}, callOptions(location))
+      const parsed = FlowgraphRpc.methods.listWorkflows.output.safeParse(response)
+      if (!parsed.success) return { ok: false, message: "Flowgraph returned an incompatible workflow list" }
+      const workflow = parsed.data.workflows.find((item) => item.id === name || item.name === name)
+      if (!workflow) return { ok: false, message: `The configured workflow "${name}" is not available at this location` }
+      if (!workflow.valid) {
+        const detail = workflow.errors.map((item) => `${item.path}: ${item.message}`).join("; ")
+        return { ok: false, message: `The configured workflow "${name}" is invalid${detail ? `: ${detail}` : ""}` }
+      }
+      return { ok: true }
+    } catch (error) {
+      return { ok: false, message: `Flowgraph workflow capabilities are unavailable: ${errorText(error)}` }
+    }
+  }
+
   async inspect(input: ExecutionInspectionInput): Promise<ExecutionObservation> {
     const { runID, workspaceDirectory } = input
     const blocked = (code: string, message: string): ExecutionObservation =>

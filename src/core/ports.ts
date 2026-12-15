@@ -7,6 +7,12 @@ import type {
 } from "./types.js"
 import type { Artifact, CompletionReceipt, Feedback, Intake, Job } from "./job.js"
 
+export interface JobClaim {
+  readonly jobId: string
+  readonly token: string
+  readonly expires: number
+}
+
 export class ActionError extends Error {
   constructor(message: string, readonly retryable = false, readonly retryAt?: number) { super(message) }
 }
@@ -18,6 +24,8 @@ export class SupersededClaimError extends Error {
     this.name = "SupersededClaimError"
   }
 }
+
+export class AdmissionRejected extends ActionError {}
 
 export interface Delivery {
   publish(job: Job, verify: () => Promise<void>): Promise<Artifact>
