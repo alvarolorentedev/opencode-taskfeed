@@ -127,6 +127,9 @@ export interface Executor {
     executionID?: string
     workflowID?: string
     objective?: string
+    /** True when a prior provider handle or admission receipt was observed. */
+    hadHandle?: boolean
+    handle?: ExecutionHandle
   }): Promise<ExecutionRecovery>
   assessOrphan?(input: ExecutionInspectionInput & { requestID: string; promptMessageID?: string }): Promise<OrphanAssessment>
 }

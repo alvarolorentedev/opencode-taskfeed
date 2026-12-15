@@ -7,6 +7,15 @@ import { TaskfeedSnapshotSchema, type MaintenanceReport, type OrphanAssessmentVi
 import { loadConfig, type ConfigState } from "../config/load.js"
 import type { NativeBridge } from "../executors/native/bridge.js"
 import { NativeExecutor } from "../executors/native/executor.js"
+import {
+  AdapterNativeExecutor,
+  HarnessExecutor,
+  isNativeHarnessAdapter,
+  type NativeAgentExecutor,
+  type NativeHarnessAdapter,
+  type NativeHarnessSource,
+} from "../executors/native/harness.js"
+import { portableFlowgraphWorkflowFactory, type PortableFlowgraphOptions } from "../executors/flowgraph/portable.js"
 import { Provider, type ExecutionHost } from "../executors/provider.js"
 import type { ProjectRef } from "../project-contract.js"
 import { ProjectDatabase } from "../storage/database.js"
@@ -35,7 +44,13 @@ export async function isCanonicalDirectory(directory: string, canonical: string)
 
 export interface TaskfeedServiceOptions {
   readonly host: TaskfeedHostContext
-  readonly agent: NativeBridge
+  readonly agent: NativeBridge | NativeHarnessAdapter
+  /** Optional legacy bridge for OpenCode workflow session inspection/events. */
+  readonly sessions?: NativeBridge
+  /** Optional direct native executor or host adapter/factory overriding the OpenCode bridge path. */
+  readonly harness?: NativeAgentExecutor | NativeHarnessSource
+  /** Optional workflow-capable host adapter for the portable FlowGraph runtime. */
+  readonly workflowHarness?: PortableFlowgraphOptions["harness"]
   readonly logger: Logger
   readonly runner?: CommandRunner
   readonly worktree?: NativeWorktreeApi
@@ -56,11 +71,12 @@ const disabledBackend = {
 }
 
 export class TaskfeedService {
-  readonly bridge: NativeBridge
+  readonly bridge?: NativeBridge
+  private readonly adapter?: NativeHarnessAdapter
   private readonly db: ProjectDatabase
   private readonly catalog: ProjectCatalog
   private readonly workflow: WorkflowProvider
-  private readonly native: NativeExecutor
+  private readonly native: NativeAgentExecutor
   private readonly flowgraph: WorkflowProvider["executor"]
   private readonly canonical: string
   private readonly directory: string
@@ -114,16 +130,31 @@ export class TaskfeedService {
     const limit = typeof cap === "number" && Number.isInteger(cap) && cap >= 1 && cap <= 64 ? cap : 1
     this.db = new ProjectDatabase(identity.key, limit, undefined, { checkout: this.canonical, legacyKeys })
     this.catalog = new ProjectCatalog({ runner: this.runner, globalLimit: limit })
-    this.bridge = agent
+    this.adapter = isNativeHarnessAdapter(agent) ? agent : undefined
+    this.bridge = options.sessions ?? (this.adapter ? undefined : agent as NativeBridge)
     this.worktree = options.worktree ?? new GitWorktreeApi({ canonicalDirectory: this.canonical, runner: this.runner })
     this.workspaceFactory = options.workspace ?? createWorkspaceLifecycle
     this.backendsFactory = options.backends ?? serverBackends
     this.configLoader = options.configLoader ?? loadConfig
-    this.workflow = options.workflow?.({
+    const workflowInput = {
       canonicalDirectory: this.canonical, directory: this.directory,
-      database: this.db, sessions: this.bridge, logger,
-    }) ?? unavailableWorkflow
-    this.native = new NativeExecutor(this.bridge)
+      database: this.db, logger,
+      ...(this.bridge ? { sessions: this.bridge } : {}),
+      ...(this.adapter ? { adapter: this.adapter } : {}),
+    }
+    this.workflow = options.workflow?.(workflowInput)
+      ?? (options.workflowHarness
+        ? portableFlowgraphWorkflowFactory({ harness: options.workflowHarness })(workflowInput)
+        : unavailableWorkflow)
+    const supplied = options.harness
+    const suppliedExecutor = supplied === undefined ? undefined
+      : typeof supplied === "function" ? new HarnessExecutor(supplied)
+      : isNativeHarnessAdapter(supplied) ? new AdapterNativeExecutor(supplied)
+      : typeof (supplied as NativeAgentExecutor).start === "function" && typeof (supplied as NativeAgentExecutor).mode === "string"
+        ? supplied as NativeAgentExecutor
+        : undefined
+    this.native = suppliedExecutor
+      ?? (this.adapter ? new AdapterNativeExecutor(this.adapter) : new NativeExecutor(this.bridge as NativeBridge))
     this.flowgraph = this.workflow.executor
   }
 
@@ -148,6 +179,8 @@ export class TaskfeedService {
     this.refreshPending = false
     await this.running?.catch(() => undefined)
     await this.workflow.stop?.()
+    const closeNative = (this.native as { close?: () => Promise<void> | void }).close
+    if (typeof closeNative === "function") await Promise.resolve(closeNative.call(this.native)).catch(() => undefined)
     this.db.close(true)
   }
 

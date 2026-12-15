@@ -20,6 +20,12 @@ import type { Logger } from "../../util/logger.js"
 import { executionIDFor } from "../../core/ownership.js"
 import { stableHash } from "../../util/ids.js"
 import { FlowgraphRpc, type FlowgraphRpcDefinition, type FlowgraphRunDetail, type FlowgraphStep } from "./rpc.js"
+import {
+  flowgraphEvidenceStepID,
+  flowgraphObservation,
+  flowgraphRunInactive,
+  flowgraphRunQuiescent,
+} from "./status.js"
 
 export type FlowgraphClient = RpcClient<FlowgraphRpcDefinition>
 
@@ -51,6 +57,8 @@ export interface FlowgraphExecutorOptions {
   readonly canonicalDirectory?: string
   readonly verifyCancellation?: (input: ExecutionInspectionInput) => Promise<void>
   readonly verificationTimeoutMs?: number
+  /** True only when findRun reads the complete local workflow state in-process. */
+  readonly authoritativeFindRun?: boolean
 }
 
 export const PRE_ADMISSION_START_ERRORS = new Set([
@@ -61,6 +69,7 @@ export const PRE_ADMISSION_START_ERRORS = new Set([
   "unsafe_path",
   "too_many_runs",
   "project_busy",
+  "idempotency_conflict",
 ])
 
 function callOptions(directory: string) {
@@ -73,21 +82,6 @@ function errorText(error: unknown): string {
     return error.message
   }
   return String(error)
-}
-
-function runQuiescent(detail: FlowgraphRunDetail): boolean {
-  if (detail.currentStep || detail.run.activeStep) return false
-  if (Array.isArray(detail.currentSteps)) return detail.currentSteps.length === 0
-  return "activeStep" in detail.run && detail.run.activeStep === null
-}
-
-function runInactive(detail: FlowgraphRunDetail): boolean {
-  if (!runQuiescent(detail) || detail.pendingPermissions?.length) return false
-  if (!(["completed", "failed", "cancelled"] as string[]).includes(detail.run.status)) return false
-  if (detail.run.status !== "cancelled") return true
-  const cancellation = detail.run.cancel
-  return cancellation !== null && typeof cancellation === "object" &&
-    "nativeStopConfirmed" in cancellation && cancellation.nativeStopConfirmed === true
 }
 
 export class FlowgraphExecutor implements Executor {
@@ -170,7 +164,7 @@ export class FlowgraphExecutor implements Executor {
         if (detail.run.project && detail.run.project.directory !== input.workspace.directory) {
           throw new FlowgraphIsolationError("Flowgraph created the run outside the Taskfeed worktree")
         }
-        if (detail.run.project || runInactive(detail)) {
+        if (detail.run.project || flowgraphRunInactive(detail)) {
           return {
             ...handle,
             runRevision: detail.run.revision,
@@ -219,38 +213,12 @@ export class FlowgraphExecutor implements Executor {
     const identity = await this.verifyRun(detail, input)
     if (identity !== "verified") return blocked(identity === "mismatch" ? "workspace_isolation_failed" : "workspace_unverified",
       "The Flowgraph run and worktree ownership could not be verified")
-    const { run } = detail
-    const ref = { runID, runRevision: run.revision, rootSessionID: run.runSessionID ?? undefined }
-    const terminal = ["completed", "failed", "cancelled"].includes(run.status)
-    if (detail.readOnly && !terminal) return blocked("flowgraph_incompatible", "The Flowgraph run is read-only to this harness")
-    if (detail.pendingPermissions?.length) {
-      return { ...ref, state: "waiting", error: { code: "permission_pending", message: "Resolve the native permission in OpenCode" } }
-    }
-    if (run.status === "running" || run.status === "pausing") return { ...ref, state: "running" }
-    const routePause = run.status === "paused" && run.pause?.reason === "route"
-    if (!terminal && !routePause) {
-      if (run.status !== "paused" && run.status !== "blocked") return blocked("flowgraph_incompatible", "Unsupported Flowgraph run status")
-      const blocker = detail.blockers?.[0]
-      return { ...ref, state: "waiting", error: { code: blocker?.type ?? "flowgraph_waiting",
-        message: blocker?.message ?? "Flowgraph is waiting for provider-side input" } }
-    }
-    if (terminal ? !runInactive(detail) : !runQuiescent(detail)) {
-      return blocked("run_cleanup_unconfirmed", "Flowgraph has not confirmed that native work stopped")
-    }
-    const last = run.steps.at(-1)
-    const result = last && await this.lastStep(runID, last, workspaceDirectory)
-    const outcome = result?.result?.outcome ?? last?.outcome
-    const summary = (result?.result?.summary ?? result?.result?.feedback ?? run.failure?.message ??
-      `Flowgraph run ${runID} ${run.status}`).slice(0, 8000)
-    const settled = {
-      ...ref, inactive: true, summary,
-    }
-    if (run.status === "completed") return { ...settled, state: "completed" }
-    if (run.status === "cancelled") return { ...settled, state: "cancelled" }
-    if (routePause && outcome !== "failed" && outcome !== "retryable") {
-      return { ...settled, state: "blocked", error: { code: "workflow_blocked", message: summary } }
-    }
-    return { ...settled, state: "failed", error: { code: outcome === "retryable" ? "workflow_retryable" : "flowgraph_failed", message: summary } }
+    const evidenceID = flowgraphEvidenceStepID(detail)
+    const evidenceStep = evidenceID
+      ? detail.run.steps.find((step) => step.stepID === evidenceID) ?? { stepID: evidenceID, sessionID: "" }
+      : undefined
+    const result = evidenceStep && await this.lastStep(runID, evidenceStep, workspaceDirectory)
+    return flowgraphObservation(detail, result)
   }
 
   async cancel(input: ExecutionInspectionInput): Promise<{ confirmed: boolean; observation?: ExecutionObservation }> {
@@ -260,13 +228,13 @@ export class FlowgraphExecutor implements Executor {
       const detail = await this.detail(input.runID, input.workspaceDirectory)
       const ownership = await this.verifyRun(detail, input)
       if (ownership !== "verified") return { confirmed: false }
-      if (runInactive(detail)) return { confirmed: true }
+      if (flowgraphRunInactive(detail)) return { confirmed: true }
       if (detail.readOnly) return { confirmed: false }
       if (["completed", "failed", "cancelled"].includes(detail.run.status)) return { confirmed: false }
       await this.options.verifyCancellation?.(input)
       await this.cancelRun(input.runID, detail.run.revision, input.jobID, input.workspaceDirectory)
       const after = await this.detail(input.runID, input.workspaceDirectory)
-      return { confirmed: runInactive(after) && await this.verifyRun(after, input) === "verified" }
+      return { confirmed: flowgraphRunInactive(after) && await this.verifyRun(after, input) === "verified" }
     } catch {
       return { confirmed: false }
     }
@@ -280,9 +248,77 @@ export class FlowgraphExecutor implements Executor {
     executionID?: string
     workflowID?: string
     objective?: string
+    hadHandle?: boolean
+    handle?: ExecutionHandle
   }): Promise<ExecutionRecovery> {
     const directory = input.workspace.directory
     const context = `request ${input.requestID} (job ${input.jobID}, attempt ${input.attempt}) in ${directory}`
+    const persisted = input.hadHandle ?? Boolean(input.handle?.runID || input.handle?.nativeID || input.handle?.sessionID)
+    const findRun = (this.client as Partial<Pick<FlowgraphClient, "findRun">>).findRun
+    if (typeof findRun === "function") {
+      let parsed: ReturnType<typeof FlowgraphRpc.methods.findRun.output.safeParse> | undefined
+      try {
+        const response = await findRun.call(this.client, { requestID: input.requestID }, this.observationLocation(directory))
+        parsed = FlowgraphRpc.methods.findRun.output.safeParse(response)
+        if (!parsed.success) {
+          this.logger.debug("Flowgraph returned an incompatible request lookup; falling back to run inventory", {
+            requestID: input.requestID,
+          })
+        }
+      } catch (error) {
+        this.logger.debug("Flowgraph request lookup unavailable; falling back to run inventory", {
+          requestID: input.requestID,
+          error: errorText(error),
+        })
+      }
+      if (parsed?.success) {
+        if (parsed.data.state === "not_found") {
+          if (!persisted && this.options.authoritativeFindRun) {
+            return { kind: "not_admitted", message: `Flowgraph confirmed that request ${input.requestID} was not admitted in this workspace. Taskfeed will retire the stale attempt and retry through the normal authorized path.` }
+          }
+          return {
+            kind: "unknown",
+            message: persisted
+              ? `Flowgraph reported no run for ${context} after a run handle had already been observed. The stored run record may have been lost, so Taskfeed keeps the execution reservation and will not launch a second execution.`
+              : `Flowgraph reported no run for ${context}, but only an authoritative in-process lookup can retire an attempt without a persisted handle. Taskfeed keeps the execution reservation and re-observes.`,
+          }
+        }
+        if (parsed.data.run.requestID !== undefined && parsed.data.run.requestID !== input.requestID) {
+          return { kind: "unknown", message: `Flowgraph returned a different request for ${context}. Taskfeed keeps the execution reservation and re-observes.` }
+        }
+        if (input.workflowID !== undefined && parsed.data.run.workflowID !== input.workflowID) {
+          return { kind: "unknown", message: `Flowgraph returned a different workflow run for ${context}. Taskfeed keeps the execution reservation and re-observes.` }
+        }
+        if (parsed.data.run.readOnly) {
+          return { kind: "unknown", message: `The Flowgraph run for ${context} belongs to another harness and cannot be adopted by this host.` }
+        }
+        let detail: FlowgraphRunDetail
+        try { detail = await this.detail(parsed.data.run.runID, directory) }
+        catch (error) {
+          return { kind: "unknown", message: `Flowgraph could not verify its run for ${context}: ${errorText(error)}. Taskfeed keeps the execution reservation and re-observes instead of launching a second execution.` }
+        }
+        if ((detail.run.requestID !== undefined && detail.run.requestID !== input.requestID) ||
+            (input.workflowID !== undefined && detail.run.workflowID !== input.workflowID)) {
+          return { kind: "unknown", message: `The Flowgraph run for ${context} no longer matches the recorded request identity. Taskfeed keeps the execution reservation and re-observes.` }
+        }
+        const verification = await this.verifyRun(detail, {
+          jobID: input.jobID, attempt: input.attempt, workspaceDirectory: directory,
+          ...(input.executionID ? { executionID: input.executionID } : {}),
+        })
+        if (verification !== "verified") {
+          return { kind: "unknown", message: `The Flowgraph run for ${context} has no verified sessions in the assigned worktree. Taskfeed keeps the execution reservation and re-observes; it will not launch a second execution.` }
+        }
+        return {
+          kind: "found",
+          handle: {
+            runID: detail.run.runID,
+            nativeID: detail.run.runID,
+            runRevision: detail.run.revision,
+            ...(detail.run.runSessionID ? { rootSessionID: detail.run.runSessionID } : {}),
+          },
+        }
+      }
+    }
     let result: Awaited<ReturnType<FlowgraphClient["listRuns"]>>
     try {
       result = await this.client.listRuns({ limit: INVENTORY_LIMIT }, this.observationLocation(directory))
@@ -378,7 +414,7 @@ export class FlowgraphExecutor implements Executor {
     if (detail) {
       const active = ["running", "pausing", "paused", "blocked"].includes(detail.run.status) ||
         Boolean(detail.currentStep) || Boolean(detail.currentSteps?.length) || Boolean(detail.pendingPermissions?.length) ||
-        !runQuiescent(detail) || (["completed", "failed", "cancelled"].includes(detail.run.status) && !runInactive(detail))
+        !flowgraphRunQuiescent(detail) || (["completed", "failed", "cancelled"].includes(detail.run.status) && !flowgraphRunInactive(detail))
       if (active) {
         return { kind: "refused_active", message: `Flowgraph run ${detail.run.runID} for ${context} is still active, waiting or has not confirmed native cleanup.`,
           evidence: `run ${detail.run.runID} status ${detail.run.status}` }
@@ -519,7 +555,7 @@ export class FlowgraphExecutor implements Executor {
         (input.attempt !== undefined && Number(identity[2]) !== input.attempt))) return "mismatch"
     if (input.rootSessionID && run.runSessionID && input.rootSessionID !== run.runSessionID) return "mismatch"
     const durable = Boolean(run.project && identity)
-    if (durable || runInactive(detail)) return "verified"
+    if (durable || flowgraphRunInactive(detail)) return "verified"
 
     const active = detail.currentSteps ?? []
     const sessions = new Set(active.map((step) => step.sessionID))

@@ -282,6 +282,7 @@ export class NativeExecutor implements Executor {
     executionID?: string
     workflowID?: string
     objective?: string
+    handle?: ExecutionHandle
   }): Promise<ExecutionRecovery> {
     const sessions = await this.bridge.findJobSessions(input.workspace.directory, input.jobID)
     const matching = this.matchingSessions(sessions, input)

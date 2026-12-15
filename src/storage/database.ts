@@ -15,7 +15,7 @@ import type { SchedulerStore } from "../core/scheduler.js"
 const Settings = z.object({ paused: z.boolean().default(false), cutover: z.number().optional() })
 export const WorkerCall = z.object({
   id: z.string().uuid(), project: z.string(), owner: z.string().uuid(), directory: z.string(),
-  expires: z.number(), method: z.enum(["capabilities", "listWorkflows", "listRuns", "getRun", "getRunStep", "startRun", "cancelRun"]),
+  expires: z.number(), method: z.enum(["capabilities", "listWorkflows", "listRuns", "findRun", "getRun", "getRunStep", "startRun", "cancelRun"]),
   input: z.unknown().optional(), job: z.string().optional(), revision: z.number().optional(),
 })
 export type WorkerCall = z.infer<typeof WorkerCall>

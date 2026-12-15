@@ -31,6 +31,10 @@ const RunSummary = z
     }).nullable().optional(),
     blocker: z.any().nullable().optional(),
     failure: z.any().nullable().optional(),
+    cancel: z.any().nullable().optional(),
+    objective: z.string().optional(),
+    readOnly: z.literal(true).optional(),
+    harness: z.object({ id: z.string(), version: z.string().optional() }).passthrough().optional(),
   })
   .passthrough()
 
@@ -98,7 +102,14 @@ export const FlowgraphRpc = Rpc.define({
     },
     listRuns: {
       input: z.object({ limit: z.number().int().min(1).max(200) }).strict(),
-      output: z.object({ runs: z.array(RunSummary.extend({ objective: z.string() })) }).strict(),
+      output: z.object({ runs: z.array(RunSummary) }).strict(),
+    },
+    findRun: {
+      input: z.object({ requestID: z.string().min(1).max(128) }).strict(),
+      output: z.discriminatedUnion("state", [
+        z.object({ state: z.literal("found"), run: RunSummary }).passthrough(),
+        z.object({ state: z.literal("not_found") }).passthrough(),
+      ]),
     },
     getRun: {
       input: z.object({ runID: z.string() }).strict(),
