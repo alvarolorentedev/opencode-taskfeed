@@ -260,11 +260,12 @@ export class HarnessExecutor implements NativeAgentExecutor {
   }
 
   private async adapter(directory?: string): Promise<NativeHarnessAdapter> {
-    if (typeof this.source !== "function") return this.source
+    const source = this.source
+    if (typeof source !== "function") return source
     if (!directory) throw new Error("A workspace directory is required to create the host native harness adapter")
     const cached = this.adapters.get(directory)
     if (cached) return await cached
-    const pending = Promise.resolve(this.source(directory))
+    const pending = Promise.resolve().then(() => source(directory))
     this.adapters.set(directory, pending)
     try { return await pending }
     catch (error) {

@@ -46,6 +46,13 @@ export function assertConsistentVersions(directory = root): string {
   if (packageVersion !== runtimeVersion) {
     throw new Error(`package.json version ${packageVersion} does not match src/version.ts version ${runtimeVersion}`)
   }
+  const pluginPath = path.join(directory, "plugin.json")
+  if (existsSync(pluginPath)) {
+    const pluginVersion = (JSON.parse(readFileSync(pluginPath, "utf8")) as { version?: unknown }).version
+    if (pluginVersion !== packageVersion) {
+      throw new Error(`package.json version ${packageVersion} does not match plugin.json version ${String(pluginVersion)}`)
+    }
+  }
   return packageVersion
 }
 
@@ -61,6 +68,12 @@ export function syncVersion(version: string, source: string, directory = root): 
   const runtimePath = path.join(directory, "src", "version.ts")
   const runtime = readFileSync(runtimePath, "utf8")
   writeFileSync(runtimePath, runtime.replace(/export const PLUGIN_VERSION = "[^"]+"/u, `export const PLUGIN_VERSION = "${version}"`))
+  const pluginPath = path.join(directory, "plugin.json")
+  if (existsSync(pluginPath)) {
+    const plugin = JSON.parse(readFileSync(pluginPath, "utf8")) as Record<string, unknown>
+    plugin.version = version
+    writeFileSync(pluginPath, `${JSON.stringify(plugin, null, 2)}\n`)
+  }
 }
 
 export function tarballIntegrity(file: string): string {

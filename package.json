@@ -19,6 +19,9 @@
     "dist",
     "docs",
     "examples",
+    "skills",
+    "plugin.json",
+    "mcp.json",
     "README.md",
     "LICENSE",
     "package.json"
@@ -26,7 +29,8 @@
   "scripts": {
     "typecheck": "tsc --noEmit",
     "build:gui": "vite build --config vite.gui.config.ts",
-    "build": "bun run check:version && bun run typecheck && bun run build:gui",
+    "build:codex": "bun build src/codex/mcp-server.ts --outfile dist/codex-mcp.js --target node --format esm --packages bundle",
+    "build": "bun run check:version && bun run typecheck && bun run build:codex && bun run build:gui",
     "test": "vitest run",
     "test:watch": "vitest",
     "test:unit": "vitest run tests/unit",
@@ -79,6 +83,7 @@
     "@alvarolorentedev/opencode-flowgraph": "3.1.0",
     "@commitlint/cli": "21.3.0",
     "@commitlint/config-conventional": "21.3.0",
+    "@modelcontextprotocol/sdk": "1.32.2",
     "@opencode/theme": "2.3.2",
     "@opentui/core": "0.8.0",
     "@opentui/solid": "0.8.0",

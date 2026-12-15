@@ -1,0 +1,36 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/marketplace.schema.json",
+  "name": "taskfeed-alpha",
+  "interface": {
+    "displayName": "Taskfeed Alpha"
+  },
+  "plugins": [
+    {
+      "name": "taskfeed",
+      "source": {
+        "source": "npm",
+        "package": "@alvarolorentedev/opencode-taskfeed",
+        "version": "next",
+        "registry": "https://registry.npmjs.org"
+      },
+      "policy": {
+        "installation": "AVAILABLE",
+        "authentication": "ON_INSTALL"
+      },
+      "category": "Productivity",
+      "interface": {
+        "displayName": "Taskfeed",
+        "shortDescription": "Coordinate authorized GitHub issue work with Codex.",
+        "longDescription": "Turn authorized GitHub issues into native Codex agent or FlowGraph workflow jobs in Git worktrees, track status, and supervise publication and review.",
+        "developerName": "Alvaro Lorente",
+        "category": "Productivity",
+        "defaultPrompt": [
+          "Use Taskfeed to show the project status.",
+          "Use Taskfeed to supervise queued GitHub issues.",
+          "Use Taskfeed to pause or resume this project's scheduler."
+        ],
+        "brandColor": "#355CFF"
+      }
+    }
+  ]
+}

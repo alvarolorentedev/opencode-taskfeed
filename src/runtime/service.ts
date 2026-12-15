@@ -44,7 +44,8 @@ export async function isCanonicalDirectory(directory: string, canonical: string)
 
 export interface TaskfeedServiceOptions {
   readonly host: TaskfeedHostContext
-  readonly agent: NativeBridge | NativeHarnessAdapter
+  /** Host native agent bridge or direct shared adapter. Optional when harness is supplied. */
+  readonly agent?: NativeBridge | NativeHarnessAdapter
   /** Optional legacy bridge for OpenCode workflow session inspection/events. */
   readonly sessions?: NativeBridge
   /** Optional direct native executor or host adapter/factory overriding the OpenCode bridge path. */
@@ -130,8 +131,8 @@ export class TaskfeedService {
     const limit = typeof cap === "number" && Number.isInteger(cap) && cap >= 1 && cap <= 64 ? cap : 1
     this.db = new ProjectDatabase(identity.key, limit, undefined, { checkout: this.canonical, legacyKeys })
     this.catalog = new ProjectCatalog({ runner: this.runner, globalLimit: limit })
-    this.adapter = isNativeHarnessAdapter(agent) ? agent : undefined
-    this.bridge = options.sessions ?? (this.adapter ? undefined : agent as NativeBridge)
+    this.adapter = agent !== undefined && isNativeHarnessAdapter(agent) ? agent : undefined
+    this.bridge = options.sessions ?? (this.adapter || agent === undefined ? undefined : agent as NativeBridge)
     this.worktree = options.worktree ?? new GitWorktreeApi({ canonicalDirectory: this.canonical, runner: this.runner })
     this.workspaceFactory = options.workspace ?? createWorkspaceLifecycle
     this.backendsFactory = options.backends ?? serverBackends
@@ -156,8 +157,13 @@ export class TaskfeedService {
       : typeof (supplied as NativeAgentExecutor).start === "function" && typeof (supplied as NativeAgentExecutor).mode === "string"
         ? supplied as NativeAgentExecutor
         : undefined
+    const unavailableAgent = async () => { throw new Error("Native agent execution is unavailable in this host") }
     this.native = suppliedExecutor
-      ?? (this.adapter ? new AdapterNativeExecutor(this.adapter, idleBackground) : new NativeExecutor(this.bridge as NativeBridge))
+      ?? (this.adapter
+        ? new AdapterNativeExecutor(this.adapter, idleBackground)
+        : this.bridge
+          ? new NativeExecutor(this.bridge)
+          : new HarnessExecutor(unavailableAgent, idleBackground))
     this.flowgraph = this.workflow.executor
   }
 

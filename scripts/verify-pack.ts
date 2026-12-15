@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import { execFileSync, spawn } from "node:child_process"
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs"
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs"
 import net from "node:net"
 import os from "node:os"
 import path from "node:path"
@@ -53,6 +53,128 @@ async function freePort(): Promise<number> {
       server.close(() => resolve(address.port))
     })
   })
+}
+
+async function verifyCodexMcp(installed: string, stagingRoot: string): Promise<void> {
+  const clean = path.join(stagingRoot, "codex-clean")
+  mkdirSync(clean, { recursive: true })
+  copyFileSync(path.join(installed, "dist", "codex-mcp.js"), path.join(clean, "codex-mcp.js"))
+  const project = path.join(stagingRoot, "codex-project")
+  const codexHome = path.join(stagingRoot, "codex-home")
+  mkdirSync(project, { recursive: true })
+  mkdirSync(codexHome, { recursive: true })
+  writeFileSync(path.join(project, ".taskfeed.yaml"), `version: 4
+source:
+  repository: owner/repo
+  enqueue_users: [maintainer]
+execution:
+  type: agent
+  name: build
+scheduler:
+  enabled: false
+workspace:
+  base_branch: main
+  local_only: true
+publication:
+  enabled: false
+`)
+  const fakeCodex = path.join(stagingRoot, "fake-codex")
+  writeFileSync(fakeCodex, "#!/bin/sh\nexit 0\n")
+  chmodSync(fakeCodex, 0o755)
+
+  const child = spawn(process.env.NODE_BIN ?? "node", ["codex-mcp.js"], {
+    cwd: clean,
+    env: {
+      ...process.env,
+      NODE_PATH: "",
+      XDG_STATE_HOME: path.join(stagingRoot, "codex-xdg"),
+      CODEX_HOME: codexHome,
+    },
+    stdio: ["pipe", "pipe", "pipe"],
+  })
+  let stderr = ""
+  child.stderr.on("data", (chunk) => { stderr += chunk.toString() })
+  const pending = new Map<number, (message: any) => void>()
+  const buffered: any[] = []
+  let output = ""
+  child.stdout.on("data", (chunk) => {
+    output += chunk.toString()
+    const lines = output.split("\n")
+    output = lines.pop() ?? ""
+    for (const line of lines) {
+      if (!line.trim()) continue
+      let message: any
+      try { message = JSON.parse(line) } catch { throw new Error(`codex-mcp wrote non-JSON output: ${line.slice(0, 400)}`) }
+      if (message.id !== undefined && pending.has(message.id)) {
+        const resolve = pending.get(message.id)!
+        pending.delete(message.id)
+        resolve(message)
+      } else {
+        buffered.push(message)
+      }
+    }
+  })
+  const request = (id: number, method: string, params: Record<string, unknown> = {}): Promise<any> => {
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        pending.delete(id)
+        reject(new Error(`codex-mcp timed out waiting for ${method}:\n${stderr.slice(-4_000)}`))
+      }, 15_000)
+      pending.set(id, (message) => {
+        clearTimeout(timer)
+        resolve(message)
+      })
+      child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`)
+    })
+  }
+  const close = async () => {
+    if (child.exitCode !== null) return
+    child.stdin.end()
+    await new Promise<void>((resolve) => {
+      const timer = setTimeout(() => { child.kill("SIGKILL"); resolve() }, 5_000)
+      child.once("exit", () => { clearTimeout(timer); resolve() })
+    })
+  }
+  try {
+    const initialized = await request(1, "initialize", {
+      protocolVersion: "2025-06-18",
+      capabilities: {},
+      clientInfo: { name: "verify-pack", version: "1.0.0" },
+    })
+    assert.ok(!initialized.error, `codex-mcp initialize failed: ${JSON.stringify(initialized.error)}`)
+    child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized", params: {} })}\n`)
+    const listed = await request(2, "tools/list")
+    assert.ok(!listed.error, `codex-mcp tools/list failed: ${JSON.stringify(listed.error)}`)
+    const tools = listed.result?.tools ?? []
+    const names = tools.map((tool: any) => tool.name)
+    for (const expected of ["taskfeed_status", "taskfeed_pause", "taskfeed_delete", "taskfeed_recover_orphan"]) {
+      assert.ok(names.includes(expected), `codex-mcp is missing tool ${expected}`)
+    }
+    assert.equal(names.some((name: string) => /resource|prompt/iu.test(name)), false)
+    const capabilities = initialized.result?.capabilities ?? {}
+    assert.ok(capabilities.tools, "codex-mcp did not advertise tools")
+    assert.equal(capabilities.resources, undefined, "codex-mcp must not advertise resources")
+    assert.equal(capabilities.prompts, undefined, "codex-mcp must not advertise prompts")
+
+    const status = await request(3, "tools/call", {
+      name: "taskfeed_status",
+      arguments: {},
+      _meta: {
+        "codex/sandbox-state": { sandboxCwd: project },
+        "codex/sandbox-launcher": { codexExecutable: fakeCodex },
+      },
+    })
+    assert.ok(!status.error, `codex-mcp taskfeed_status failed: ${JSON.stringify(status.error)}`)
+    const statusPayload = JSON.parse(status.result?.content?.find((item: any) => item.type === "text")?.text ?? "{}")
+    assert.equal(statusPayload.ok, true, `taskfeed_status was not ok: ${JSON.stringify(statusPayload)}`)
+    assert.match(statusPayload.status, /Taskfeed/u)
+    assert.match(statusPayload.status, /owner\/repo/u)
+    await close()
+    assert.equal(child.exitCode, 0, `codex-mcp did not exit cleanly after stdin closed:\n${stderr.slice(-4_000)}`)
+    console.log("verify-pack: clean consumer ran the bundled Codex MCP server with tools-only status under Node")
+  } finally {
+    await close()
+  }
 }
 
 async function verifyOpenCodeLoad(installed: string): Promise<void> {
@@ -240,9 +362,21 @@ try {
   }
   assert.equal(installedPackage.name, pkg.name)
   assert.equal(installedPackage.version, pkg.version)
-  for (const file of ["src/index.ts", "src/tui.tsx", "src/rpc.ts", "src/core/index.ts", "src/runtime/index.ts", "src/workspaces/index.ts", "dist/gui-experimental.cjs", "LICENSE", "README.md"]) {
+  for (const file of ["src/index.ts", "src/tui.tsx", "src/rpc.ts", "src/core/index.ts", "src/runtime/index.ts", "src/workspaces/index.ts", "dist/gui-experimental.cjs", "dist/codex-mcp.js", "plugin.json", "mcp.json", "skills/taskfeed/SKILL.md", "skills/taskfeed-setup/SKILL.md", "LICENSE", "README.md"]) {
     assert.ok(existsSync(path.join(installed, file)), `${file} missing from the packed package`)
   }
+  const plugin = JSON.parse(readFileSync(path.join(installed, "plugin.json"), "utf8")) as { name?: string; version?: string }
+  assert.equal(plugin.name, "taskfeed")
+  assert.equal(plugin.version, pkg.version, "plugin.json version does not match the package version")
+  const mcp = JSON.parse(readFileSync(path.join(installed, "mcp.json"), "utf8")) as { mcpServers?: Record<string, any> }
+  assert.deepEqual(mcp.mcpServers?.taskfeed?.args, ["${PLUGIN_ROOT}/dist/codex-mcp.js"])
+  assert.equal(mcp.mcpServers?.taskfeed?.command, "node")
+  const marketplace = JSON.parse(readFileSync(path.join(root, ".agents", "plugins", "marketplace.json"), "utf8")) as {
+    plugins?: Array<{ name?: string; source?: { package?: string; version?: string } }>
+  }
+  const catalog = marketplace.plugins?.find((entry) => entry.name === "taskfeed")
+  assert.equal(catalog?.source?.package, pkg.name)
+  assert.equal(catalog?.source?.version, "next", "the Codex marketplace must follow npm next instead of a frozen version")
   for (const key of [".", "./tui", "./rpc", "./server", "./core", "./runtime", "./workspaces", "./gui-experimental"]) {
     assert.ok(key in installedPackage.exports, `export ${key} missing from the packed package`)
   }
@@ -276,6 +410,7 @@ try {
   const output = run(bun, [check], consumer, { NODE_PATH: "" })
   assert.match(output, /"ok":true/u)
 
+  await verifyCodexMcp(installed, staging)
   await verifyOpenCodeLoad(installed)
   console.log(`verify-pack: ${pkg.name}@${pkg.version} installed and verified from ${path.basename(tarball)}`)
 } finally {

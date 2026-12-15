@@ -1,6 +1,6 @@
 # User guide
 
-1. Add Taskfeed to OpenCode and create a canonical [v4 configuration](configuration.md).
+1. Add Taskfeed to OpenCode or install the native [Codex plugin](codex.md), and create a canonical [v4 configuration](configuration.md).
 2. Choose an existing agent or Flowgraph workflow. Configure `source.enqueue_users`, then enable scheduling.
 3. Post `/taskfeed start` as the exact first line of a comment on an open issue from an authorized account. Use `priority-high`, `priority-normal` or `priority-low` only to order work. Add `Depends on: #12, #14` for same-repository prerequisites.
 4. Open Taskfeed from the current session to see the project board and its job details. Open **All projects** for the cross-project dashboard and shared capacity. On reduced Mobile hosts the current project remains available when the global project catalog cannot be loaded.
@@ -39,3 +39,4 @@ Local orphan recovery and permanent deletion use OpenCode commands, job-detail b
 - **Archive** keeps the local record/history; **Delete job** removes it permanently; **Clean worktree** removes only a verified clean worktree. None of these delete or close GitHub issues/PRs, remove branches or discard commits, and none require manual SQLite edits.
 - In the TUI, `o` recovers an orphan, `d` permanently deletes, and `z` archives. Aggregate dashboard actions route to the owning project's canonical path and job ID.
 - Flowgraph's public inventory cannot prove a missing run was never admitted. For Flowgraph orphans, use attestation only after confirming the old execution stopped; the warning explains the duplicate-execution risk and the reason is recorded in job audit evidence.
+- In Codex, the same operations are available as native Taskfeed MCP tools (`taskfeed_status`, `taskfeed_pause`, `taskfeed_refresh`, `taskfeed_retry`, `taskfeed_cancel`, `taskfeed_recover_orphan`, `taskfeed_delete`, and related controls) plus the Taskfeed skill. They preserve the same preflight, confirmation, owner and redaction rules; Codex has no fabricated slash commands. Taskfeed runs only while the Codex MCP process is alive, never auto-approves permissions, and shares the same SQLite state, capacity and worktrees with OpenCode. See [Native Codex integration](codex.md).
