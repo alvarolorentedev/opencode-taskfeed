@@ -17,9 +17,17 @@ import { safeGitHubUrl } from "../ui/links.js"
 import { filterAggregateJobs, projectFilterValue, type AggregateJob } from "../ui/view-model.js"
 import { TaskfeedDesktopActions, type TaskfeedActionUI } from "./actions.js"
 import { createAggregateJobActions, createProjectBoardActions } from "./project-actions.js"
-import { TASKFEED_LANES, groupJobsByLane, jobCardSummary, laneForJob, resolveKanbanSelection, type TaskfeedLaneID } from "../ui/kanban.js"
+import { LANE_HUES, TASKFEED_LANES, groupJobsByLane, jobCardSummary, laneForJob, resolveKanbanSelection, type TaskfeedLaneID } from "../ui/kanban.js"
 
 export const GUI_CSS = `
+:root {
+${TASKFEED_LANES.map((lane) => `  --tf-lane-${lane.id}: ${LANE_HUES[lane.id].light};`).join("\n")}
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+${TASKFEED_LANES.map((lane) => `    --tf-lane-${lane.id}: ${LANE_HUES[lane.id].dark};`).join("\n")}
+  }
+}
 .tf-surface { display:flex; flex-direction:column; height:100%; min-height:0; container-type:inline-size; overflow:hidden; }
 .tf-surface.tf-docked { height:min(45vh, 480px); min-height:220px; border-top:1px solid var(--border-weak-base); background:var(--background-base); }
 .tf-surface-header { display:flex; align-items:center; justify-content:space-between; gap:12px; padding:8px 12px; border-bottom:1px solid var(--border-weak-base); }
@@ -39,6 +47,8 @@ export const GUI_CSS = `
 .tf-lane { display:flex; min-width:0; flex-direction:column; gap:8px; overflow:auto; border:1px solid var(--border-weak-base); border-radius:6px; padding:8px; }
 .tf-lane[data-active="true"] { border-color:currentColor; }
 .tf-lane-heading { display:flex; align-items:center; justify-content:space-between; gap:4px; font-weight:600; }
+${TASKFEED_LANES.map((lane) => `.tf-lane[data-lane="${lane.id}"] { border-top:2px solid var(--tf-lane-${lane.id}); }
+.tf-lane[data-lane="${lane.id}"] .tf-lane-heading, .tf-lane-nav button[data-active="true"][data-lane="${lane.id}"] { color:var(--tf-lane-${lane.id}); }`).join("\n")}
 .tf-lane-nav { display:none; }
 .tf-lane-card { display:flex; width:100%; flex-direction:column; gap:4px; align-items:flex-start; text-align:left; color:inherit; background:transparent; border:1px solid var(--border-weak-base); border-radius:6px; padding:8px; cursor:pointer; }
 .tf-lane-card:hover { border-color:currentColor; }
@@ -426,14 +436,14 @@ export function TaskfeedDashboardSurface(props: {
                 <Show when={state().jobs.length === 0}><div class="tf-muted">No Taskfeed jobs yet. Label an issue ready from an authorized account.</div></Show>
                 <div class="tf-lane-nav" role="tablist" aria-label="Taskfeed lanes">
                     {TASKFEED_LANES.map((lane) => (
-                      <button type="button" role="tab" aria-selected={activeLane() === lane.id} data-active={activeLane() === lane.id} onClick={() => selectLane(lane.id)}>
+                      <button type="button" role="tab" aria-selected={activeLane() === lane.id} data-active={activeLane() === lane.id} data-lane={lane.id} onClick={() => selectLane(lane.id)}>
                         {lane.label} {board()[lane.id].length}
                       </button>
                     ))}
                   </div>
                   <div class="tf-board" aria-label="Taskfeed Kanban board">
                     {TASKFEED_LANES.map((lane) => (
-                      <section class="tf-lane" data-active={activeLane() === lane.id} aria-label={`${lane.label}, ${board()[lane.id].length} jobs`}>
+                      <section class="tf-lane" data-active={activeLane() === lane.id} data-lane={lane.id} aria-label={`${lane.label}, ${board()[lane.id].length} jobs`}>
                         <div class="tf-lane-heading"><span>{lane.label}</span><span>{board()[lane.id].length}</span></div>
                         <Show when={board()[lane.id].length > 0} fallback={<div class="tf-muted">No jobs</div>}>
                           {board()[lane.id].map((item) => (

@@ -8,7 +8,7 @@ import { TUI_DASHBOARD_PAGE, TUI_COMMAND } from "../commands.js"
 import type { ProjectCatalogEntry, ProjectJob } from "../project-contract.js"
 import { ProjectRefSchema } from "../project-contract.js"
 import { safeGitHubUrl } from "../ui/links.js"
-import { TASKFEED_LANES, groupJobsByLane, laneForStatus, terminalText, type TaskfeedLaneID } from "../ui/kanban.js"
+import { TASKFEED_LANES, groupJobsByLane, laneColor, laneForStatus, terminalText, type TaskfeedLaneID } from "../ui/kanban.js"
 import { filterAggregateJobs, projectFilterValue, projectKey, type AggregateJob, type ProjectSummary } from "../ui/view-model.js"
 import { deleteJobAction, recoverOrphanAction, type TuiActionUi, type TuiActionResult } from "./actions.js"
 import { TaskfeedRpc } from "../rpc.js"
@@ -329,12 +329,12 @@ export function TaskfeedDashboardPage() {
       <text fg={context.theme.text.faint}>Filter: {terminalText(filterLabel())} (f) · {jobs().length} ongoing jobs</text>
       <box flexDirection="row" flexWrap="wrap" gap={1}>
         {AGGREGATE_LANES.map((lane) => (
-          <text fg={activeLane() === lane.id ? context.theme.text.feedback.info.base : context.theme.text.muted}>
+          <text fg={activeLane() === lane.id ? laneColor(lane.id, context.themeMode === "dark") : context.theme.text.muted}>
             {activeLane() === lane.id ? "› " : "  "}{lane.label} · {lanes()[lane.id].length}
           </text>
         ))}
       </box>
-      <box flexDirection="column" flexGrow={1} flexBasis={0} minHeight={0} border borderColor={context.theme.text.feedback.info.base} title={`${laneLabel()} · ${laneJobs().length}`}>
+      <box flexDirection="column" flexGrow={1} flexBasis={0} minHeight={0} border borderColor={laneColor(activeLane(), context.themeMode === "dark")} title={`${laneLabel()} · ${laneJobs().length}`}>
         <scrollbox flexGrow={1} flexBasis={0} minHeight={0} scrollY>
           <Show when={laneJobs().length > 0} fallback={<text fg={context.theme.text.muted}>No ongoing jobs in this lane.</text>}>
             {laneJobs().map((entry) => {

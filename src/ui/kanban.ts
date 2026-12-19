@@ -13,6 +13,19 @@ export const TASKFEED_LANES = [
 }[]
 
 export type TaskfeedLaneID = (typeof TASKFEED_LANES)[number]["id"]
+
+/** Fixed lane hues shared by the GUI (CSS vars) and TUI (tones); theme tokens lack a purple. */
+export const LANE_HUES: Record<TaskfeedLaneID, { light: string; dark: string }> = {
+  queued: { light: "#64748b", dark: "#94a3b8" },
+  running: { light: "#2563eb", dark: "#60a5fa" },
+  review: { light: "#7c3aed", dark: "#a78bfa" },
+  attention: { light: "#d97706", dark: "#fbbf24" },
+  done: { light: "#16a34a", dark: "#4ade80" },
+}
+
+export function laneColor(laneId: TaskfeedLaneID, dark: boolean): string {
+  return dark ? LANE_HUES[laneId].dark : LANE_HUES[laneId].light
+}
 export type TaskfeedKanban = Record<TaskfeedLaneID, JobView[]>
 export interface KanbanSelection {
   readonly lane: TaskfeedLaneID

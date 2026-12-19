@@ -1,9 +1,11 @@
 import { describe, expect, it } from "vitest"
 import { JobViewSchema, type JobStatus, type JobView } from "../../src/ui/contracts.js"
 import {
+  LANE_HUES,
   TASKFEED_LANES,
   groupJobsByLane,
   jobCardSummary,
+  laneColor,
   laneForJob,
   resolveKanbanSelection,
   terminalText,
@@ -80,5 +82,15 @@ describe("Taskfeed Kanban", () => {
     expect(jobCardSummary(job("cancelled"))).toBe("Cancelled")
     expect(terminalText("bad\u001b[31m title\u0007")).toBe("bad title")
     expect(laneForJob(groupJobsByLane([job("running")]), "running")).toBe("running")
+  })
+
+  it("defines a light and dark hue for every lane and returns it from laneColor", () => {
+    for (const lane of TASKFEED_LANES) {
+      expect(LANE_HUES[lane.id]).toBeDefined()
+      expect(LANE_HUES[lane.id].light).toMatch(/^#[0-9a-f]{6}$/i)
+      expect(LANE_HUES[lane.id].dark).toMatch(/^#[0-9a-f]{6}$/i)
+      expect(laneColor(lane.id, false)).toBe(LANE_HUES[lane.id].light)
+      expect(laneColor(lane.id, true)).toBe(LANE_HUES[lane.id].dark)
+    }
   })
 })
