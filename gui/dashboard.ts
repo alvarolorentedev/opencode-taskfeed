@@ -8,7 +8,7 @@ import type {
   TaskfeedSnapshot,
 } from "./types.js"
 import { TaskfeedApi } from "./api.js"
-import { discoverTaskfeedProjects, listProjectEntries, mapLimit, verifyLocation, waitForTaskfeed } from "./discovery.js"
+import { discoverTaskfeedProjects, listProjectEntries, mapLimit, supervisedEntries, verifyLocation, waitForTaskfeed } from "./discovery.js"
 import { dashboardModel, projectKey, type TaskfeedDashboardModel } from "./view-model.js"
 import { errorMessage, sameProject } from "./validate.js"
 
@@ -23,6 +23,8 @@ export interface DashboardState {
 export function emptyDashboardState(): DashboardState {
   return {
     model: {
+      repositories: [],
+      conditions: [],
       projects: [],
       jobs: [],
       scope: "all",
@@ -177,6 +179,7 @@ export class TaskfeedDashboardController {
         }
       }
       if (this.disposed) return
+      entries = supervisedEntries(entries, this.entries)
       this.entries = entries
       this.overviews.clear()
       this.errors.clear()

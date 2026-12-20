@@ -176,6 +176,25 @@ function row(input: {
   }
 }
 
+export function isSupervisedEntry(entry: ProjectCatalogEntry): boolean {
+  const inspection = entry.inspection
+  if (!inspection) return false
+  if (entry.archived) return inspection.shouldActivate
+  if (entry.availability === "unavailable") return false
+  return inspection.shouldActivate || inspection.config === "valid" || inspection.config === "invalid"
+}
+
+export function supervisedEntries(
+  entries: readonly ProjectCatalogEntry[],
+  previous: readonly ProjectCatalogEntry[] = [],
+): ProjectCatalogEntry[] {
+  const known = new Set(previous.map((entry) => entry.project.canonical))
+  return entries.filter((entry) =>
+    isSupervisedEntry(entry) ||
+    (entry.availability === "unavailable" && known.has(entry.project.canonical)),
+  )
+}
+
 function entryRank(entry: ProjectCatalogEntry): number {
   return (entry.archived ? 0 : 4) + (entry.availability === "available" ? 2 : 0) + (entry.active ? 1 : 0)
 }
@@ -193,18 +212,17 @@ export async function discoverTaskfeedProjects(input: {
     const ref = parseProjectRef(project)
     if (!ref) return undefined
     const archived = project.archived
-    if (archived) return row({ project, archived: true, ref, availability: "available", issue: null, inspection: null })
     let inspection: ProjectInspection
     try {
       inspection = await anchor.inspectProject(ref, input.anchorDirectory)
     } catch {
-      return row({ project, archived: false, ref, availability: "unavailable", issue: "state_unavailable", inspection: null })
+      return row({ project, archived, ref, availability: "unavailable", issue: "state_unavailable", inspection: null })
     }
     const normalized = inspection.project
     if (inspection.issue !== null && inspection.issue !== "invalid_config") {
-      return row({ project, archived: false, ref: normalized, availability: "unavailable", issue: inspection.issue, inspection })
+      return row({ project, archived, ref: normalized, availability: "unavailable", issue: inspection.issue, inspection })
     }
-    return row({ project, archived: false, ref: normalized, availability: "available", issue: inspection.issue, inspection })
+    return row({ project, archived, ref: normalized, availability: "available", issue: inspection.issue, inspection })
   })
   const result: ProjectCatalogEntry[] = []
   const index = new Map<string, number>()

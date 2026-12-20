@@ -182,21 +182,19 @@ export async function discoverTaskfeedProjects(input: {
       return undefined
     }
     const archived = project.archived === true
-    if (archived) return row(project, true, ref, "available", null, null)
-
     let inspection
     try {
       inspection = await withRequestTimeout(input.signal, 12_000, (signal) =>
         input.anchor.inspectProject(ref, { location: { directory: input.anchorDirectory }, signal }),
       )
     } catch {
-      return row(project, false, ref, "unavailable", "state_unavailable", null)
+      return row(project, archived, ref, "unavailable", "state_unavailable", null)
     }
     const normalized = inspection.project
     if (inspection.issue !== null && inspection.issue !== "invalid_config") {
-      return row(project, false, normalized, "unavailable", inspection.issue, inspection)
+      return row(project, archived, normalized, "unavailable", inspection.issue, inspection)
     }
-    return row(project, false, normalized, "available", inspection.issue, inspection)
+    return row(project, archived, normalized, "available", inspection.issue, inspection)
   })
   // The server resolves symlinks, linked worktrees and host-specific ids to one canonical checkout.
   const result: ProjectCatalogEntry[] = []
@@ -213,6 +211,29 @@ export async function discoverTaskfeedProjects(input: {
     if (entryRank(entry) > entryRank(current)) result[existing] = entry
   }
   return result
+}
+
+/**
+ * Whether a catalog row belongs in global supervision. Unconfigured OpenCode projects are absent;
+ * archived configuration stays only while it still carries work.
+ */
+export function isSupervisedEntry(entry: ProjectCatalogEntry): boolean {
+  const inspection = entry.inspection
+  if (!inspection) return false
+  if (entry.archived) return inspection.shouldActivate
+  if (entry.availability === "unavailable") return false
+  return inspection.shouldActivate || inspection.config === "valid" || inspection.config === "invalid"
+}
+
+export function supervisedEntries(
+  entries: readonly ProjectCatalogEntry[],
+  previous: readonly ProjectCatalogEntry[] = [],
+): ProjectCatalogEntry[] {
+  const known = new Set(previous.map((entry) => entry.project.canonical))
+  return entries.filter((entry) =>
+    isSupervisedEntry(entry) ||
+    (entry.availability === "unavailable" && known.has(entry.project.canonical)),
+  )
 }
 
 function entryRank(entry: ProjectCatalogEntry) {

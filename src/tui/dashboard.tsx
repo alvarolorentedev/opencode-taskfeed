@@ -55,9 +55,9 @@ export function TaskfeedDashboardPage() {
   const anchorDirectory = () => (context.location ?? context.data.location.default()).directory
   const [state, setState] = createSignal<DashboardState>({
     model: {
-      projects: [], jobs: [], scope: "all", capacity: null, capacityError: null, capacityInconsistent: false,
+      repositories: [], projects: [], jobs: [], scope: "all", capacity: null, capacityError: null, capacityInconsistent: false,
       configuredProjects: 0, availableProjects: 0, queued: null, running: null, reviews: null,
-      publishing: null, interventions: null,
+      publishing: null, interventions: null, conditions: [],
     },
     loading: true,
     error: null,
@@ -306,21 +306,34 @@ export function TaskfeedDashboardPage() {
       </Show>
       <text> </text>
       <text fg={context.theme.text.faint}>PROJECTS</text>
-      <Show when={model().projects.length > 0} fallback={<text fg={context.theme.text.muted}>No registered OpenCode projects found.</text>}>
-        {model().projects.map((summary) => {
-          const entry = summary.entry
-          const key = `project:${projectKey(entry.project)}`
-          const active = selected()?.key === key
-          return (
-            <text fg={active ? context.theme.text.feedback.success.base : context.theme.text.base} wrapMode="none" truncate>
-              {active ? "›" : " "} {terminalText(entry.name)} · {terminalText(summary.overview?.config.repository ?? entry.inspection?.repository ?? entry.project.canonical)} · {projectState(entry)}
-              {summary.overview ? ` · Q ${summary.counts.queued ?? 0} · R ${summary.counts.running ?? 0} · Review ${summary.counts.review ?? 0} · Attention ${summary.counts.intervention ?? 0}` : ""}
-              {summary.overview ? ` · Scheduler ${summary.overview.scheduler.leader ? "owner" : "standby"}` : ""}
-              {githubSummary(summary)}
-              {summary.error ? ` · ${terminalText(summary.error)}` : ""}
+      <Show when={model().repositories.length > 0} fallback={<text fg={context.theme.text.muted}>No supervised Taskfeed projects found.</text>}>
+        {model().repositories.map((repository) => (
+          <box flexDirection="column" marginBottom={1}>
+            <text fg={context.theme.text.base} wrapMode="none" truncate>
+              {terminalText(repository.name)} · {repository.state === "attention" ? "needs attention" : repository.state} · {terminalText(repository.repository)} · {repository.projects.length} checkout{repository.projects.length === 1 ? "" : "s"} · Q {repository.counts.queued ?? "?"} · R {repository.counts.running ?? "?"} · Review {repository.counts.review ?? "?"} · Blocked {repository.counts.intervention ?? "?"}
+              {repository.attention.length > 0 ? ` · ${repository.attention.length} needing action` : ""}
             </text>
-          )
-        })}
+            {repository.projects.map((summary) => {
+              const entry = summary.entry
+              const key = `project:${projectKey(entry.project)}`
+              const active = selected()?.key === key
+              return (
+                <text fg={active ? context.theme.text.feedback.success.base : context.theme.text.base} wrapMode="none" truncate>
+                  {active ? "›" : " "} {terminalText(entry.name)} · {terminalText(summary.overview?.config.repository ?? entry.inspection?.repository ?? entry.project.canonical)} · {projectState(entry)}
+                  {summary.overview ? ` · Q ${summary.counts.queued ?? 0} · R ${summary.counts.running ?? 0} · Review ${summary.counts.review ?? 0} · Attention ${summary.counts.intervention ?? 0}` : ""}
+                  {summary.overview ? ` · Scheduler ${summary.overview.scheduler.leader ? "owner" : "standby"}` : ""}
+                  {githubSummary(summary)}
+                  {summary.error ? ` · ${terminalText(summary.error)}` : ""}
+                </text>
+              )
+            })}
+            {repository.attention[0] ? (
+              <text fg={context.theme.text.feedback.warning.base} wrapMode="none" truncate>
+                {"  "}Needs action: {terminalText(repository.attention[0].reason)}
+              </text>
+            ) : null}
+          </box>
+        ))}
       </Show>
       <Show when={model().projects.some((summary) => !summary.overview && summary.error !== null)}>
         <text fg={context.theme.text.feedback.warning.base}>Partial data: unreadable projects are unknown, not zero.</text>

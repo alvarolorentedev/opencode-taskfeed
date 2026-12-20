@@ -129,65 +129,155 @@ function renderProjectList(
   surface: TaskfeedSurface,
 ): UiNode {
   const summary = surface.summary()
-  const projects = summary.projects
+  const repositories = summary.repositories.filter((repository) => !surface.hideIdleProjects || repository.state !== "idle")
   const children: UiNode[] = [
-    ui.text("Projects", { size: 12, weight: "semibold", color: "text-muted" }),
+    ui.row({ gap: 8, align: "center", justify: "between", w: "full" }, [
+      ui.text("Projects", { size: 12, weight: "semibold", color: "text-muted" }),
+      ui.button({
+        text: surface.hideIdleProjects ? "Show idle" : "Hide idle",
+        size: "small",
+        variant: "ghost",
+        onPress: view.Handler(() => surface.toggleIdleProjects()),
+      }),
+    ]),
   ]
-  if (projects.length === 0) {
+  if (repositories.length === 0) {
     const message = surface.dashboardState.loading
-      ? "Loading registered projects\u2026"
+      ? "Loading supervised projects\u2026"
       : surface.dashboardState.error
         ? "Project registry unavailable."
-        : "No registered OpenCode projects found."
+        : surface.hideIdleProjects
+          ? "No projects require attention or have active work."
+          : "No supervised Taskfeed projects found."
     children.push(ui.text(message, MUTED))
   } else {
-    children.push(ui.col({ gap: 6, w: "full" }, projects.map((item) => {
-      const entry = item.entry
-      const available = !entry.archived && entry.availability === "available"
-      const state = projectLabel(entry)
-      const counts = item.overview
-        ? `scheduler ${item.overview.scheduler.leader ? "owner" : "standby"} \u00b7 Q ${item.counts.queued ?? 0} \u00b7 R ${item.counts.running ?? 0} \u00b7 Review ${item.counts.review ?? 0} \u00b7 Attention ${item.counts.intervention ?? 0}`
-        : item.error ?? "No Taskfeed configuration"
+    children.push(ui.col({ gap: 6, w: "full" }, repositories.map((repository) => {
+      const collapsed = surface.collapsedRepositories.has(repository.key)
+      const attention = repository.attention[0]
+      const capacity = repository.capacity.map((owner) =>
+        `${owner.projectName}: ${owner.used}/${owner.limit}${owner.ambiguous ? ` (${owner.ambiguous} reserved)` : ""}${owner.leader ? "" : " standby"}`
+      ).join(" · ")
+      const counts = `Q ${repository.counts.queued ?? "?"} · R ${repository.counts.running ?? "?"} · Review ${repository.counts.review ?? "?"} · Blocked ${repository.counts.intervention ?? "?"}`
+      const state = repository.state === "attention"
+        ? "Needs attention"
+        : repository.state === "executing"
+          ? "Working"
+          : repository.state === "unavailable"
+            ? "Unavailable"
+            : "Idle"
+      const header: UiNode[] = [
+        ui.col({ grow: 1, shrink: true, minW: 0, gap: 3 }, [
+          ui.row({ gap: 6, align: "center", wrap: true }, [
+            ui.text(repository.name, { size: 13, weight: "semibold", color: "text-strong", truncate: true }),
+            ui.badge({
+              text: state,
+              variant: repository.state === "attention" ? "warning" : repository.state === "executing" ? "accent" : repository.state === "unavailable" ? "danger" : "subtle",
+            }),
+            ...(repository.attention.length > 0
+              ? [ui.badge({ text: `${repository.attention.length} needing action`, variant: "warning" as const })]
+              : []),
+          ]),
+          ui.text(`${repository.projects.length} checkout${repository.projects.length === 1 ? "" : "s"} · ${counts}${capacity ? ` · Capacity ${capacity}` : ""}`, {
+            size: 12,
+            color: "text-muted",
+            wrap: true,
+          }),
+          ...(attention
+            ? [ui.text(attention.issueNumber ? `#${attention.issueNumber} ${attention.taskTitle ?? ""} — ${attention.reason}` : attention.reason, WARNING)]
+            : []),
+        ]),
+        ui.button({
+          text: collapsed ? `Show (${repository.projects.length})` : "Hide",
+          size: "small",
+          variant: "ghost",
+          onPress: view.Handler(() => surface.toggleRepository(repository.key)),
+        }),
+      ]
+      const body: UiNode[] = []
+      if (!collapsed) {
+        body.push(ui.col({ gap: 4, w: "full" }, repository.projects.map((item) => {
+          const entry = item.entry
+          const available = !entry.archived && entry.availability === "available"
+          const label = projectLabel(entry)
+          const projectCounts = item.overview
+            ? `scheduler ${item.overview.scheduler.leader ? "owner" : "standby"} · Q ${item.counts.queued ?? 0} · R ${item.counts.running ?? 0} · Review ${item.counts.review ?? 0} · Blocked ${item.counts.intervention ?? 0}`
+            : item.error ?? "Taskfeed work without local configuration"
+          return ui.frame(
+            {
+              key: `project-${entry.project.canonical}`,
+              direction: "row",
+              w: "full",
+              pad: 8,
+              gap: 8,
+              align: "center",
+              justify: "between",
+              fill: "surface-2",
+              border: "border-weak",
+              borderWidth: 1,
+              radius: 6,
+            },
+            [
+              ui.col({ grow: 1, shrink: true, minW: 0, gap: 3 }, [
+                ui.text(`${entry.name}${entry.project.canonical !== repository.repository ? ` · ${entry.project.canonical}` : ""}`, {
+                  size: 12,
+                  weight: "semibold",
+                  color: "text-strong",
+                  truncate: true,
+                  shrink: true,
+                  minW: 0,
+                }),
+                ui.text(`${label} · ${projectCounts}`, { size: 12, color: "text-muted", wrap: true }),
+              ]),
+              ui.button({
+                text: "Open project",
+                size: "small",
+                variant: "neutral",
+                disabled: !available,
+                onPress: view.Handler(() => surface.openProject(entry)),
+              }),
+            ],
+          )
+        })))
+        if (repository.jobs.length > 0) {
+          body.push(ui.col({ gap: 4, w: "full" }, repository.jobs.map((item) => {
+            const job = item.job
+            const actions: UiNode[] = [
+              ui.button({
+                text: "Open session",
+                size: "small",
+                variant: "ghost",
+                disabled: !job.sessionID,
+                onPress: view.Handler(() => void surface.openSession(job)),
+              }),
+            ]
+            if (job.pullRequestURL) {
+              actions.push(ui.button({
+                text: job.pullRequestNumber ? `PR #${job.pullRequestNumber}` : "Pull request",
+                size: "small",
+                variant: "ghost",
+                onPress: view.Handler(() => surface.openGitHub(job.pullRequestURL!)),
+              }))
+            }
+            return ui.row({ key: `job-${item.key}`, gap: 6, align: "center", justify: "between", w: "full" }, [
+              ui.text(`#${job.task.issueNumber} ${job.task.title} · ${item.summary}`, { size: 12, color: "text-muted", grow: 1, shrink: true, minW: 0, truncate: true }),
+              ui.row({ gap: 4, align: "center", shrink: false }, actions),
+            ])
+          })))
+        }
+      }
       return ui.frame(
         {
-          key: `project-${item.entry.project.canonical}`,
-          direction: "row",
+          key: `repository-${repository.key}`,
+          direction: "col",
           w: "full",
           pad: 8,
-          gap: 8,
-          align: "center",
-          justify: "between",
+          gap: 6,
           fill: "surface-1",
           border: "border-weak",
           borderWidth: 1,
           radius: 6,
         },
-        [
-          ui.col({ grow: 1, shrink: true, minW: 0, gap: 3 }, [
-            ui.row({ gap: 6, align: "center", wrap: true }, [
-              ui.text(`${entry.name} \u00b7 ${item.overview?.config.repository ?? entry.inspection?.repository ?? entry.project.canonical}`, {
-                size: 13,
-                weight: "semibold",
-                color: "text-strong",
-                truncate: true,
-                shrink: true,
-                minW: 0,
-              }),
-              ui.badge({
-                text: entry.availability === "available" ? (entry.archived ? "archived" : "available") : "unavailable",
-                variant: entry.availability === "available" ? (entry.archived ? "subtle" : "success") : "warning",
-              }),
-            ]),
-            ui.text(`${state} \u00b7 ${counts}`, { size: 12, color: "text-muted", wrap: true }),
-          ]),
-          ui.button({
-            text: "Open project",
-            size: "small",
-            variant: "neutral",
-            disabled: !available,
-            onPress: view.Handler(() => surface.openProject(entry)),
-          }),
-        ],
+        [ui.row({ gap: 8, align: "center", justify: "between", w: "full" }, header), ...body],
       )
     })))
   }

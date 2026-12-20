@@ -11,6 +11,7 @@ import {
   matchesProjectLocation,
   nativeProjectCapabilities,
   sameProject,
+  supervisedEntries,
   taskfeedRpc,
   type ProjectListEntry,
 } from "./projects.js"
@@ -169,6 +170,7 @@ export class TaskfeedDashboardController {
         }
       }
       if (this.disposed || generation !== this.generation) return
+      entries = supervisedEntries(entries, this.entries)
       this.entries = entries
       this.overviews.clear()
       this.errors.clear()

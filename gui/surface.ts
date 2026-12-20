@@ -58,6 +58,8 @@ export class TaskfeedSurface {
   aggregateLane: TaskfeedLaneID = "queued"
   aggregateLaneChosen = false
   selectedAggregateKey?: string
+  readonly collapsedRepositories = new Set<string>()
+  hideIdleProjects = false
   disposed = false
   started = false
   readonly sessionId?: string
@@ -187,6 +189,17 @@ export class TaskfeedSurface {
     const selected = this.selectedAggregate()
     if (!selected) return this.aggregateLane
     return laneForJob(this.aggregateBoard(), selected.jobID) ?? this.aggregateLane
+  }
+
+  toggleRepository(key: string): void {
+    if (this.collapsedRepositories.has(key)) this.collapsedRepositories.delete(key)
+    else this.collapsedRepositories.add(key)
+    this.input.redraw()
+  }
+
+  toggleIdleProjects(): void {
+    this.hideIdleProjects = !this.hideIdleProjects
+    this.input.redraw()
   }
 
   unreadableProjects() {
