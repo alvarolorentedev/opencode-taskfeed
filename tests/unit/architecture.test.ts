@@ -96,8 +96,8 @@ describe("architecture boundaries", () => {
       peerDependenciesMeta?: Record<string, { optional?: boolean }>
     }
     expect(pkg.dependencies?.["@alvarolorentedev/opencode-flowgraph"]).toBeUndefined()
-    expect(pkg.devDependencies?.["@alvarolorentedev/opencode-flowgraph"]).toBe("3.1.0")
-    expect(pkg.peerDependencies?.["@alvarolorentedev/opencode-flowgraph"]).toBe(">=3.1.0 <4")
+    expect(pkg.devDependencies?.["@alvarolorentedev/opencode-flowgraph"]).toBe("3.6.0")
+    expect(pkg.peerDependencies?.["@alvarolorentedev/opencode-flowgraph"]).toBe(">=3.6.0 <4")
     expect(pkg.peerDependenciesMeta?.["@alvarolorentedev/opencode-flowgraph"]?.optional).toBe(true)
   })
 
@@ -114,7 +114,7 @@ describe("architecture boundaries", () => {
     expect(closure.external.filter((specifier) => specifier.startsWith("@opencode/"))).toEqual([])
     for (const file of closure.files) {
       expect(file, `${file} is in the portable closure`).not.toMatch(
-        /^src\/(?:tui(?:\.|\/)|gui(?:\.|\/)|client\/|opencode\/|codex\/|rpc\.ts$|index\.ts$)/u,
+        /^(?:src\/(?:tui(?:\.|\/)|gui(?:\.|\/)|client\/|opencode\/|codex\/|rpc\.ts$|index\.ts$)|gui\/)/u,
       )
     }
 

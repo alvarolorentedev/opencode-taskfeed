@@ -1,7 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest"
-import { TaskfeedDesktopActions } from "../../src/gui/actions.js"
-import { createAggregateJobActions } from "../../src/gui/project-actions.js"
-import type { TaskfeedRpcClient } from "../../src/client/projects.js"
+import { TaskfeedDesktopActions, type TaskfeedActionRpc } from "../../gui/actions.js"
+import { createAggregateJobActions } from "../../gui/project-actions.js"
 import type { JobView, OrphanAssessmentView, TaskfeedOperation, TaskfeedSnapshot } from "../../src/ui/contracts.js"
 
 const snapshot = { jobs: [] } as unknown as TaskfeedSnapshot
@@ -64,7 +63,7 @@ describe("Taskfeed Desktop actions", () => {
     }),
     reset: vi.fn(async () => { throw new Error("not used") }),
     getSnapshot: vi.fn(async () => snapshot),
-  } as unknown as TaskfeedRpcClient
+  } as unknown as TaskfeedActionRpc
   const confirm = vi.fn<(...args: never[]) => Promise<boolean>>()
   const toast = vi.fn()
   const alert = vi.fn(async () => undefined)

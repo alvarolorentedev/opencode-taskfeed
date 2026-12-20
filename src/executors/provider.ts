@@ -50,10 +50,12 @@ export class Provider implements ExecutionProvider {
   }
 
   async preflight(job: Job): Promise<{ ok: true } | { ok: false; message: string }> {
-    const directory = this.projectDirectory ?? job.workspace?.directory
+    const directory = job.workspace?.directory ?? this.projectDirectory
     const name = executionSelection(job).name
     try {
       if (this.native) return await this.native.preflight(name, directory)
+      // Workflow definitions are inherited from the fetched base when the worktree is prepared.
+      if (!job.workspace) return { ok: true }
       const preflight = (this.executor as { preflight?: (name: string, directory?: string) => Promise<{ ok: true } | { ok: false; message: string }> }).preflight
       if (preflight) return await preflight.call(this.executor, name, directory)
       return { ok: true }

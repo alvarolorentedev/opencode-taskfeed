@@ -46,7 +46,6 @@ env = {
 }
 if args.password:
     env["OPENCODE_SERVER_PASSWORD"] = args.password
-    env["OPENCODE_SERVER_USERNAME"] = "opencode"
 for key in ("VITEST", "VITE_", "NODE_OPTIONS"):
     for name in list(env):
         if name.startswith(key):

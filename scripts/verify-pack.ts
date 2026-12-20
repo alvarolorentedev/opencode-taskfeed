@@ -285,18 +285,17 @@ publication:
     assert.equal(value.plugin?.version, pkg.version, "runtime reports a different version than the package")
     assert.equal(value.config?.status, "valid", "packed plugin did not load a valid configuration")
     assert.equal(value.scheduler?.enabled, false, "automation must remain disabled by default")
-    const guiResponse = await fetch(`${base}/api/plugin/gui?id=taskfeed&location%5Bdirectory%5D=${location}`, {
+    const pluginResponse = await fetch(`${base}/api/plugin?location%5Bdirectory%5D=${location}`, {
       headers: { authorization },
     })
-    if (!guiResponse.ok) {
-      throw new Error(`OpenCode GUI bundle endpoint failed: ${guiResponse.status} ${await guiResponse.text()}`)
+    if (!pluginResponse.ok) {
+      throw new Error(`OpenCode plugin inventory failed: ${pluginResponse.status} ${await pluginResponse.text()}`)
     }
-    const guiResult = await guiResponse.json() as { output?: { data?: { code?: string } }; data?: { code?: string } }
-    const guiCode = guiResult.output?.data?.code ?? guiResult.data?.code
-    assert.equal(typeof guiCode, "string", "OpenCode did not return the packed Taskfeed GUI bundle")
-    assert.match(guiCode!, /Taskfeed Dashboard/u, "OpenCode returned a different or incomplete GUI bundle")
+    const inventory = await pluginResponse.json() as { data?: Array<{ id?: string; state?: { status?: string } }> }
+    const taskfeedPlugin = inventory.data?.find((item) => item.id === "taskfeed")
+    assert.equal(taskfeedPlugin?.state?.status, "active", "packed Taskfeed server plugin was not active")
     console.log(`verify-pack: OpenCode loaded ${pkg.name}@${pkg.version} with automation disabled and no Flowgraph`)
-    console.log("verify-pack: OpenCode returned the packed Taskfeed Desktop GUI bundle")
+    console.log("verify-pack: OpenCode kept the packed taskfeed plugin active")
   } finally {
     await close()
   }
@@ -340,6 +339,16 @@ try {
   for (const entry of entries) {
     for (const pattern of forbidden) assert.doesNotMatch(entry, pattern, `forbidden package content: ${entry}`)
   }
+  assert.equal(entries.some((entry) => entry.endsWith("/gui-experimental.cjs")), false, "legacy GUI bundle is still packed")
+  for (const entry of [
+    "package/gui/plugin.toml",
+    "package/gui/init.ts",
+    "package/gui/app.ts",
+    "package/gui/tsconfig.json",
+    "package/gui/window.ts",
+  ]) {
+    assert.ok(entries.includes(entry), `${entry} missing from the packed tarball`)
+  }
 
   const consumer = path.join(staging, "consumer")
   mkdirSync(consumer, { recursive: true })
@@ -362,9 +371,27 @@ try {
   }
   assert.equal(installedPackage.name, pkg.name)
   assert.equal(installedPackage.version, pkg.version)
-  for (const file of ["src/index.ts", "src/tui.tsx", "src/rpc.ts", "src/core/index.ts", "src/runtime/index.ts", "src/workspaces/index.ts", "dist/gui-experimental.cjs", "dist/codex-mcp.js", "plugin.json", "mcp.json", "skills/taskfeed/SKILL.md", "skills/taskfeed-setup/SKILL.md", "LICENSE", "README.md"]) {
+  for (const file of ["src/index.ts", "src/tui.tsx", "src/rpc.ts", "src/core/index.ts", "src/runtime/index.ts", "src/workspaces/index.ts", "gui/plugin.toml", "gui/init.ts", "gui/app.ts", "gui/tsconfig.json", "gui/window.ts", "dist/codex-mcp.js", "plugin.json", "mcp.json", "skills/taskfeed/SKILL.md", "skills/taskfeed-setup/SKILL.md", "LICENSE", "README.md"]) {
     assert.ok(existsSync(path.join(installed, file)), `${file} missing from the packed package`)
   }
+  assert.equal(existsSync(path.join(installed, "dist", "gui-experimental.cjs")), false, "legacy GUI bundle was packed")
+  const guiManifest = readFileSync(path.join(installed, "gui", "plugin.toml"), "utf8")
+  const manifestValue = (key: string) => new RegExp(`^${key}\\s*=\\s*\"([^\"]+)\"`, "mu").exec(guiManifest)?.[1]
+  assert.equal(manifestValue("id"), "taskfeed")
+  assert.equal(manifestValue("name"), "Taskfeed")
+  assert.equal(manifestValue("version"), pkg.version, "gui/plugin.toml version does not match the package version")
+  assert.equal(manifestValue("contract"), "1.22")
+  assert.equal(manifestValue("entry"), "init.ts")
+  assert.equal(manifestValue("app"), "app.ts")
+  assert.equal(/^capabilities\s*=\s*\[([^\]]*)\]/mu.exec(guiManifest)?.[1], '"server-rpc"')
+  assert.ok(existsSync(path.join(installed, "gui", manifestValue("entry")!)), "GUI entry module missing")
+  assert.ok(existsSync(path.join(installed, "gui", manifestValue("app")!)), "GUI app module missing")
+  assert.ok(existsSync(path.join(consumer, "node_modules", "@opencode", "plugin", "gui-experimental", "tsconfig.json")), "GUI authoring tsconfig dependency missing")
+  assert.ok(existsSync(path.join(consumer, "node_modules", "@opencode", "plugin", "gui-experimental", "plugin.schema.json")), "GUI manifest schema dependency missing")
+  const installedDev = (installedPackage as unknown as { devDependencies?: Record<string, string> }).devDependencies ?? {}
+  assert.equal(installedDev.vite, undefined, "legacy Vite GUI build dependency is still declared")
+  assert.equal(installedDev["vite-plugin-solid"], undefined, "legacy Solid Vite plugin dependency is still declared")
+  assert.equal(installedPackage.exports["./gui-experimental"], "./gui/plugin.toml")
   const plugin = JSON.parse(readFileSync(path.join(installed, "plugin.json"), "utf8")) as { name?: string; version?: string }
   assert.equal(plugin.name, "taskfeed")
   assert.equal(plugin.version, pkg.version, "plugin.json version does not match the package version")
@@ -409,6 +436,9 @@ try {
   )
   const output = run(bun, [check], consumer, { NODE_PATH: "" })
   assert.match(output, /"ok":true/u)
+  const tsc = path.join(root, "node_modules", "typescript", "bin", "tsc")
+  assert.ok(existsSync(tsc), "TypeScript compiler is unavailable")
+  run(process.execPath, [tsc, "--noEmit", "-p", path.join(installed, "gui", "tsconfig.json")], consumer)
 
   await verifyCodexMcp(installed, staging)
   await verifyOpenCodeLoad(installed)
