@@ -281,7 +281,7 @@ export function TaskfeedDashboardPage() {
   return (
     <box flexDirection="column" flexGrow={1} flexBasis={0} minHeight={0} padding={1}>
       <text fg={context.theme.text.base}>TASKFEED — {model().scope === "current" ? "Current project" : "All projects"}</text>
-      <text fg={context.theme.text.muted}>
+      <text fg={context.theme.text.muted} wrapMode="none" truncate>
         {model().scope === "current"
           ? "Current project"
           : `Projects: ${model().configuredProjects} configured · ${model().availableProjects} available`} · Global {capacityLabel()} · Running {model().running ?? "?"} · Queued {model().queued ?? "?"} · Review {model().reviews ?? "?"} · Publishing {model().publishing ?? "?"} · Attention {model().interventions ?? "?"}
@@ -312,7 +312,7 @@ export function TaskfeedDashboardPage() {
           const key = `project:${projectKey(entry.project)}`
           const active = selected()?.key === key
           return (
-            <text fg={active ? context.theme.text.feedback.success.base : context.theme.text.base}>
+            <text fg={active ? context.theme.text.feedback.success.base : context.theme.text.base} wrapMode="none" truncate>
               {active ? "›" : " "} {terminalText(entry.name)} · {terminalText(summary.overview?.config.repository ?? entry.inspection?.repository ?? entry.project.canonical)} · {projectState(entry)}
               {summary.overview ? ` · Q ${summary.counts.queued ?? 0} · R ${summary.counts.running ?? 0} · Review ${summary.counts.review ?? 0} · Attention ${summary.counts.intervention ?? 0}` : ""}
               {summary.overview ? ` · Scheduler ${summary.overview.scheduler.leader ? "owner" : "standby"}` : ""}
@@ -399,7 +399,7 @@ export function TaskfeedDashboardPage() {
       <Show when={working()}>
         <text fg={context.theme.text.feedback.info.base}>Taskfeed operation in progress…</text>
       </Show>
-      <text fg={context.theme.text.faint}>←/→ lane · ↑/↓ item · enter open project/session · o recover orphan · d delete · f filter · r refresh · b current project</text>
+      <text fg={context.theme.text.faint} wrapMode="none" truncate>←/→ lane · ↑/↓ item · enter open project/session · o recover orphan · d delete · f filter · r refresh · b current project</text>
     </box>
   )
 }

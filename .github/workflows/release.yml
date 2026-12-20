@@ -10,7 +10,7 @@ on:
       - "package.json"
       - "bun.lock"
       - "tsconfig.json"
-      - "vite.gui.config.ts"
+      - "gui/**"
       - "LICENSE"
       - "!**/*.md"
   workflow_dispatch:

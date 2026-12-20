@@ -12,10 +12,11 @@
     "./core": "./src/core/index.ts",
     "./runtime": "./src/runtime/index.ts",
     "./workspaces": "./src/workspaces/index.ts",
-    "./gui-experimental": "./dist/gui-experimental.cjs"
+    "./gui-experimental": "./gui/plugin.toml"
   },
   "files": [
     "src",
+    "gui",
     "dist",
     "docs",
     "examples",
@@ -27,10 +28,9 @@
     "package.json"
   ],
   "scripts": {
-    "typecheck": "tsc --noEmit",
-    "build:gui": "vite build --config vite.gui.config.ts",
+    "typecheck": "tsc --noEmit && tsc --noEmit -p gui/tsconfig.json",
     "build:codex": "bun build src/codex/mcp-server.ts --outfile dist/codex-mcp.js --target node --format esm --packages bundle",
-    "build": "bun run check:version && bun run typecheck && bun run build:codex && bun run build:gui",
+    "build": "bun run check:version && bun run typecheck && bun run build:codex",
     "test": "vitest run",
     "test:watch": "vitest",
     "test:unit": "vitest run tests/unit",
@@ -52,15 +52,15 @@
   },
   "dependencies": {
     "@octokit/rest": "^22.0.1",
-    "@opencode/client": "2.3.2",
-    "@opencode/plugin": "2.3.2",
+    "@opencode/client": "2.6.6",
+    "@opencode/plugin": "2.6.6",
     "execa": "^10.2.1",
     "xstate": "5.33.5",
     "yaml": "^2.8.1",
     "zod": "^4.1.12"
   },
   "peerDependencies": {
-    "@alvarolorentedev/opencode-flowgraph": ">=3.1.0 <4",
+    "@alvarolorentedev/opencode-flowgraph": ">=3.6.0 <4",
     "@opentui/core": ">=0.8.0",
     "@opentui/solid": ">=0.8.0",
     "solid-js": ">=1.9.0"
@@ -80,11 +80,11 @@
     }
   },
   "devDependencies": {
-    "@alvarolorentedev/opencode-flowgraph": "3.1.0",
+    "@alvarolorentedev/opencode-flowgraph": "3.6.0",
     "@commitlint/cli": "21.3.0",
     "@commitlint/config-conventional": "21.3.0",
     "@modelcontextprotocol/sdk": "1.32.2",
-    "@opencode/theme": "2.3.2",
+    "@opencode/theme": "2.6.6",
     "@opentui/core": "0.8.0",
     "@opentui/solid": "0.8.0",
     "@semantic-release/commit-analyzer": "13.0.1",
@@ -99,8 +99,6 @@
     "semver": "7.7.3",
     "solid-js": "1.9.17",
     "typescript": "^5.7.2",
-    "vite": "^7.0.0",
-    "vite-plugin-solid": "^2.11.0",
     "vitest": "^4.1.12"
   },
   "keywords": [

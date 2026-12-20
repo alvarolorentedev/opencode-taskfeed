@@ -1,0 +1,10 @@
+#:schema ../node_modules/@opencode/plugin/gui-experimental/plugin.schema.json
+id = "taskfeed"
+name = "Taskfeed"
+version = "2.2.0"
+contract = "1.22"
+description = "Schedule authorized GitHub issues into native agent or FlowGraph jobs and reviewed pull requests."
+entry = "init.ts"
+app = "app.ts"
+license = "Apache-2.0"
+capabilities = ["server-rpc"]

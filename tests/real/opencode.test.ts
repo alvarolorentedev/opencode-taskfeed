@@ -1,5 +1,6 @@
 import { execFile } from "node:child_process"
 import { randomUUID } from "node:crypto"
+import { existsSync } from "node:fs"
 import { createServer } from "node:http"
 import { chmod, cp, mkdtemp, mkdir, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises"
 import net from "node:net"
@@ -432,6 +433,9 @@ async function copyTrackedPluginFiles(source: string, destination: string): Prom
     filter: (file) => !path.basename(file).startsWith("._"),
   })
   await cp(path.join(source, "package.json"), path.join(destination, "package.json"))
+  if (existsSync(path.join(source, "gui"))) {
+    await cp(path.join(source, "gui"), path.join(destination, "gui"), { recursive: true })
+  }
 }
 
 async function copyPlugin(root: string, source: string, name: string): Promise<string> {

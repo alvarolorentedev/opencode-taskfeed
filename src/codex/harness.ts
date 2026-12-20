@@ -81,7 +81,7 @@ export async function loadCodexHarnessAdapter(options: LoadCodexHarnessOptions):
       NATIVE_HARNESS_CONTRACT_VERSION?: unknown
     }
   } catch (error) {
-    throw new Error(`Taskfeed Codex integration requires @alvarolorentedev/opencode-flowgraph >=3.1.0: ${error instanceof Error ? error.message : String(error)}`)
+    throw new Error(`Taskfeed Codex integration requires @alvarolorentedev/opencode-flowgraph >=3.6.0: ${error instanceof Error ? error.message : String(error)}`)
   }
   if (contract.NATIVE_HARNESS_CONTRACT_VERSION !== SUPPORTED_NATIVE_HARNESS_CONTRACT_VERSION) {
     throw new Error(

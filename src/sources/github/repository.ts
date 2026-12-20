@@ -254,15 +254,17 @@ export class GitHubRepository implements TaskSource, Delivery {
     }
   }
 
-  private activation(serverAt: number): number {
+  private storedActivation(): number | undefined {
     if (this.activationAt !== undefined) return this.activationAt
     const raw = this.database?.readRemoteState(this.activationKey())
-    if (raw !== undefined) {
-      const value = Number(raw)
-      if (!Number.isSafeInteger(value) || value < 0) throw new ActionError("The stored GitHub command activation timestamp is invalid")
-      return this.activationAt = value
-    }
-    return serverAt
+    if (raw === undefined) return undefined
+    const value = Number(raw)
+    if (!Number.isSafeInteger(value) || value < 0) throw new ActionError("The stored GitHub command activation timestamp is invalid")
+    return this.activationAt = value
+  }
+
+  private activation(serverAt: number): number {
+    return this.storedActivation() ?? serverAt
   }
 
   private activationKey() { return `taskfeed:github:command-activation:${this.repository.toLowerCase()}` }
@@ -277,7 +279,7 @@ export class GitHubRepository implements TaskSource, Delivery {
     } else this.activationAt ??= value
   }
 
-  private eligibleCommand(comment: Comment, activationAt = this.activationCandidate): boolean {
+  private eligibleCommand(comment: Comment, activationAt = this.activationCandidate ?? this.storedActivation()): boolean {
     return activationAt !== undefined && Date.parse(comment.created_at) > activationAt &&
       Date.parse(comment.created_at) >= Date.now() - CommandAge
   }
@@ -339,9 +341,9 @@ export class GitHubRepository implements TaskSource, Delivery {
     }
   }
 
-  async authorize(intake: Intake): Promise<Intake> {
+  async authorize(intake: Intake, allowConsumed = false): Promise<Intake> {
     try {
-      if (this.consumedReceipt(intake.authorization.id)) {
+      if (!allowConsumed && this.consumedReceipt(intake.authorization.id)) {
         throw new ActionError("This command was already consumed by a deleted Taskfeed job")
       }
       if (intake.authorization.command) {
@@ -364,7 +366,8 @@ export class GitHubRepository implements TaskSource, Delivery {
 
   async authorizeStart(job: Job): Promise<boolean> {
     if (!job.authorization.command) return true // Existing jobs and trusted local controls remain valid.
-    await this.authorize(IntakeSchema.parse({ issue: job.issue, authorization: job.authorization, priority: job.priority }))
+    // A live tracked job consumes its own start receipt in fenceSkippedStart; validating it is not replay.
+    await this.authorize(IntakeSchema.parse({ issue: job.issue, authorization: job.authorization, priority: job.priority }), true)
     return true
   }
 

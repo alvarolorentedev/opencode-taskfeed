@@ -53,6 +53,13 @@ export function assertConsistentVersions(directory = root): string {
       throw new Error(`package.json version ${packageVersion} does not match plugin.json version ${String(pluginVersion)}`)
     }
   }
+  const guiManifestPath = path.join(directory, "gui", "plugin.toml")
+  if (existsSync(guiManifestPath)) {
+    const guiVersion = /^version\s*=\s*"([^"]+)"/mu.exec(readFileSync(guiManifestPath, "utf8"))?.[1]
+    if (guiVersion !== packageVersion) {
+      throw new Error(`package.json version ${packageVersion} does not match gui/plugin.toml version ${String(guiVersion)}`)
+    }
+  }
   return packageVersion
 }
 
@@ -73,6 +80,11 @@ export function syncVersion(version: string, source: string, directory = root): 
     const plugin = JSON.parse(readFileSync(pluginPath, "utf8")) as Record<string, unknown>
     plugin.version = version
     writeFileSync(pluginPath, `${JSON.stringify(plugin, null, 2)}\n`)
+  }
+  const guiManifestPath = path.join(directory, "gui", "plugin.toml")
+  if (existsSync(guiManifestPath)) {
+    const manifest = readFileSync(guiManifestPath, "utf8")
+    writeFileSync(guiManifestPath, manifest.replace(/^version\s*=\s*"[^"]+"/mu, `version = "${version}"`))
   }
 }
 

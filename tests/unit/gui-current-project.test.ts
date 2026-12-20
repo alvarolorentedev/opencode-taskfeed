@@ -13,8 +13,9 @@ import {
   type ProjectBoardState,
 } from "../../src/client/project-board.js"
 import { TaskfeedDashboardController } from "../../src/client/dashboard.js"
-import type { TaskfeedActionUI } from "../../src/gui/actions.js"
-import { createProjectBoardActions } from "../../src/gui/project-actions.js"
+import type { TaskfeedActionUI } from "../../gui/actions.js"
+import { createProjectBoardActions } from "../../gui/project-actions.js"
+import { ProjectBoardController as HostProjectBoardController, type ProjectBoardState as HostProjectBoardState } from "../../gui/board.js"
 import { JobViewSchema, type JobView, type TaskfeedSnapshot } from "../../src/ui/contracts.js"
 import { projectOverview } from "../../src/runtime/overview.js"
 
@@ -456,14 +457,72 @@ describe("current project board freshness", () => {
   })
 })
 
-function actionHost() {
-  const rpc = {
-    events: { on: () => () => {}, subscribe: async function* empty() {} },
-    getSnapshot: vi.fn(async (): Promise<TaskfeedSnapshot> => { throw new Error("not scripted") }),
-    cancel: vi.fn(async (): Promise<TaskfeedSnapshot> => { throw new Error("not scripted") }),
-    retry: vi.fn(async (): Promise<TaskfeedSnapshot> => { throw new Error("not scripted") }),
+function hostBoardFixture() {
+  const rpcCalls: Array<{ method: string; input: any; options: any }> = []
+  const snapshotBox = { value: snapshot({ id: "project-1", canonical: "/repo", jobs: [jobView("job-a", 33)] }) }
+  let deferred: { method: string; resolve: (value: any) => void } | undefined
+  const transport = {
+    request: vi.fn(async (method: string, path: string, _body?: unknown, options?: { directory?: string; server?: string }) => {
+      if (method === "GET" && path === "/api/location") {
+        const directory = options?.directory ?? "/repo"
+        const project = directory === "/repo-b" ? { id: "project-2", canonical: "/repo-b" } : { id: "project-1", canonical: "/repo" }
+        return { ok: true, status: 200, json: { directory, project }, text: "" }
+      }
+      if (method === "GET" && path === "/api/plugin") {
+        return { ok: true, status: 200, json: { location: { directory: options?.directory }, data: [{ id: "taskfeed", state: { status: "active" } }] }, text: "" }
+      }
+      throw new Error(`unexpected request ${method} ${path}`)
+    }),
+    rpc: vi.fn(async (_rpcId: string, method: string, input: any, options?: any) => {
+      rpcCalls.push({ method, input, options })
+      if (method === "getSnapshot") return { ok: true, status: 200, json: { output: snapshotBox.value }, text: "" }
+      if (method === "cancel" || method === "retry") {
+        const operationFor = (value: TaskfeedSnapshot) => ({ outcome: "succeeded", message: null, snapshot: value })
+        if (deferred?.method === method) {
+          const active = deferred
+          deferred = undefined
+          return await new Promise((resolve) => {
+            active.resolve = (value) => resolve({ ok: true, status: 200, json: { output: value }, text: "" })
+          })
+        }
+        return { ok: true, status: 200, json: { output: operationFor(snapshotBox.value) }, text: "" }
+      }
+      throw new Error(`unexpected rpc ${method}`)
+    }),
   }
-  return { client: { rpc: () => rpc } as unknown as OpenCodeClient, rpc }
+  return {
+    transport,
+    rpcCalls,
+    snapshotBox,
+    defer(method: "retry" | "cancel") {
+      const entry = { method, resolve: (_value: any) => {} }
+      deferred = entry
+      return entry
+    },
+    callsTo(method: string) {
+      return rpcCalls.filter((call) => call.method === method)
+    },
+  }
+}
+
+function hostServer(connection: number, connected = true) {
+  return { connected, key: "local", connection }
+}
+
+function hostBoardController(input: {
+  transport: any
+  server: () => { connected: boolean; key: string; connection: number } | undefined
+  onState?: (state: HostProjectBoardState) => void
+  onSnapshot?: (snapshot: TaskfeedSnapshot) => void
+}) {
+  return new HostProjectBoardController({
+    transport: input.transport,
+    server: input.server,
+    anchorDirectory: () => "/repo/.worktrees/issue-33",
+    showAll: () => false,
+    onState: input.onState ?? (() => {}),
+    onSnapshot: input.onSnapshot ?? (() => {}),
+  })
 }
 
 function testUI(overrides: Partial<TaskfeedActionUI> = {}): TaskfeedActionUI {
@@ -481,14 +540,12 @@ describe("origin-bound project actions", () => {
   const projectA = { id: "project-1", canonical: "/repo" }
 
   it("does not send a cancel confirmed after the project validated on a replaced server", async () => {
-    const hostA = actionHost()
-    const hostB = actionHost()
-    hostA.rpc.getSnapshot.mockResolvedValue(snapshot({ ...projectA, jobs: [jobView("job-a", 33)] }))
-    hostB.rpc.getSnapshot.mockResolvedValue(snapshot({ ...projectA, jobs: [jobView("job-b", 44)] }))
-    let server: { connected: boolean; client: OpenCodeClient } | undefined = { connected: true, client: hostA.client }
-    const states: ProjectBoardState[] = []
+    const host = hostBoardFixture()
+    let server = hostServer(1)
+    const states: HostProjectBoardState[] = []
     const applied: TaskfeedSnapshot[] = []
-    const controller = boardController({
+    const controller = hostBoardController({
+      transport: host.transport,
       server: () => server,
       onState: (state) => states.push(state),
       onSnapshot: (next) => applied.push(next),
@@ -504,44 +561,42 @@ describe("origin-bound project actions", () => {
     })!
     const pending = actionsA.cancel(jobView("job-a", 33))
 
-    server = { connected: true, client: hostB.client }
+    host.snapshotBox.value = snapshot({ ...projectA, jobs: [jobView("job-b", 44)] })
+    server = hostServer(2)
     await controller.load(projectA)
     expect(states.at(-1)?.snapshot?.jobs.map((job) => job.jobID)).toEqual(["job-b"])
 
     answer(true)
     await pending
-    expect(hostA.rpc.cancel).not.toHaveBeenCalled()
-    expect(hostB.rpc.cancel).not.toHaveBeenCalled()
+    expect(host.callsTo("cancel")).toHaveLength(0)
     expect(states.at(-1)?.snapshot?.jobs.map((job) => job.jobID)).toEqual(["job-b"])
 
-    hostB.rpc.cancel.mockResolvedValue(snapshot({ ...projectA, jobs: [jobView("job-b", 44)] }))
     const actionsB = createProjectBoardActions({
       board: controller,
       ui: testUI(),
       onSnapshot: (next) => applied.push(next),
     })!
     await actionsB.cancel(jobView("job-b", 44))
-    expect(hostB.rpc.cancel).toHaveBeenCalledOnce()
+    expect(host.callsTo("cancel")).toHaveLength(1)
+    expect(host.callsTo("cancel")[0]?.options?.server).toBe("local")
+    expect(host.callsTo("cancel")[0]?.options?.directory).toBe("/repo")
     controller.dispose()
   })
 
   it("drops an in-flight action snapshot that resolves after the project validated on a replaced server", async () => {
-    const hostA = actionHost()
-    const hostB = actionHost()
-    hostA.rpc.getSnapshot.mockResolvedValue(snapshot({ ...projectA, jobs: [jobView("job-a", 33)] }))
-    hostB.rpc.getSnapshot.mockResolvedValue(snapshot({ ...projectA, jobs: [jobView("job-b", 44)] }))
-    let server: { connected: boolean; client: OpenCodeClient } | undefined = { connected: true, client: hostA.client }
-    const states: ProjectBoardState[] = []
+    const host = hostBoardFixture()
+    let server = hostServer(1)
+    const states: HostProjectBoardState[] = []
     const applied: TaskfeedSnapshot[] = []
-    const controller = boardController({
+    const controller = hostBoardController({
+      transport: host.transport,
       server: () => server,
       onState: (state) => states.push(state),
       onSnapshot: (next) => applied.push(next),
     })
     await controller.load(projectA)
 
-    let resolveRetry!: (value: TaskfeedSnapshot) => void
-    hostA.rpc.retry.mockImplementation(() => new Promise((resolve) => { resolveRetry = resolve }))
+    const pendingDeferred = host.defer("retry")
     const actionsA = createProjectBoardActions({
       board: controller,
       ui: testUI(),
@@ -549,38 +604,38 @@ describe("origin-bound project actions", () => {
     })!
     const pending = actionsA.retry(jobView("job-a", 33))
     await Promise.resolve()
-    expect(hostA.rpc.retry).toHaveBeenCalledOnce()
+    expect(host.callsTo("retry")).toHaveLength(1)
 
-    server = { connected: true, client: hostB.client }
+    host.snapshotBox.value = snapshot({ ...projectA, jobs: [jobView("job-b", 44)] })
+    server = hostServer(2)
     await controller.load(projectA)
     expect(states.at(-1)?.snapshot?.jobs.map((job) => job.jobID)).toEqual(["job-b"])
 
-    resolveRetry(snapshot({ ...projectA, jobs: [jobView("job-a", 33)] }))
+    pendingDeferred.resolve({ outcome: "succeeded", message: null, snapshot: snapshot({ ...projectA, jobs: [jobView("job-a", 33)] }) })
     await pending
     expect(states.at(-1)?.snapshot?.jobs.map((job) => job.jobID)).toEqual(["job-b"])
     expect(applied.at(-1)?.jobs.map((job) => job.jobID)).toEqual(["job-b"])
 
-    hostB.rpc.retry.mockResolvedValue(snapshot({ ...projectA, jobs: [jobView("job-b", 44), jobView("job-c", 55)] }))
+    host.snapshotBox.value = snapshot({ ...projectA, jobs: [jobView("job-b", 44), jobView("job-c", 55)] })
     const actionsB = createProjectBoardActions({
       board: controller,
       ui: testUI(),
       onSnapshot: (next) => applied.push(next),
     })!
     await actionsB.retry(jobView("job-b", 44))
-    expect(hostB.rpc.retry).toHaveBeenCalledOnce()
+    expect(host.callsTo("retry")).toHaveLength(2)
     expect(states.at(-1)?.snapshot?.jobs.map((job) => job.jobID)).toEqual(["job-b", "job-c"])
     controller.dispose()
   })
 
   it("does not send a cancel confirmed after its board was disposed", async () => {
-    const host = actionHost()
-    host.rpc.getSnapshot.mockResolvedValue(snapshot({ ...projectA, jobs: [jobView("job-a", 33)] }))
-    const server = { connected: true, client: host.client }
-    const states: ProjectBoardState[] = []
-    const controller = boardController({
+    const host = hostBoardFixture()
+    const server = hostServer(1)
+    const states: HostProjectBoardState[] = []
+    const controller = hostBoardController({
+      transport: host.transport,
       server: () => server,
       onState: (state) => states.push(state),
-      onSnapshot: () => {},
     })
     await controller.load(projectA)
 
@@ -596,18 +651,18 @@ describe("origin-bound project actions", () => {
     controller.dispose()
     answer(true)
     await pending
-    expect(host.rpc.cancel).not.toHaveBeenCalled()
+    expect(host.callsTo("cancel")).toHaveLength(0)
     expect(createProjectBoardActions({ board: controller, ui: testUI(), onSnapshot: () => {} })).toBeUndefined()
     expect(states.at(-1)?.snapshot?.jobs.map((job) => job.jobID)).toEqual(["job-a"])
   })
 
   it("does not send a cancel confirmed after leaving and returning to the same project", async () => {
-    const host = actionHost()
-    host.rpc.getSnapshot.mockResolvedValue(snapshot({ ...projectA, jobs: [jobView("job-a", 33)] }))
-    const server = { connected: true, client: host.client }
-    const states: ProjectBoardState[] = []
+    const host = hostBoardFixture()
+    const server = hostServer(1)
+    const states: HostProjectBoardState[] = []
     const applied: TaskfeedSnapshot[] = []
-    const controller = boardController({
+    const controller = hostBoardController({
+      transport: host.transport,
       server: () => server,
       onState: (state) => states.push(state),
       onSnapshot: (next) => applied.push(next),
@@ -629,10 +684,9 @@ describe("origin-bound project actions", () => {
 
     answer(true)
     await pending
-    expect(host.rpc.cancel).not.toHaveBeenCalled()
+    expect(host.callsTo("cancel")).toHaveLength(0)
     expect(states.at(-1)?.snapshot?.jobs.map((job) => job.jobID)).toEqual(["job-a"])
 
-    host.rpc.cancel.mockResolvedValue(snapshot({ ...projectA, jobs: [jobView("job-a", 33)] }))
     const actionsB = createProjectBoardActions({
       board: controller,
       ui: testUI(),
@@ -640,20 +694,18 @@ describe("origin-bound project actions", () => {
     })!
     expect(actionsB).toBeDefined()
     await actionsB.cancel(jobView("job-a", 33))
-    expect(host.rpc.cancel).toHaveBeenCalledOnce()
+    expect(host.callsTo("cancel")).toHaveLength(1)
     expect(applied.at(-1)?.project.id).toBe(projectA.id)
     controller.dispose()
   })
 
   it("keeps a current scope across a routine refresh but invalidates it across a project switch", async () => {
     const projectB = { id: "project-2", canonical: "/repo-b" }
-    const host = actionHost()
-    host.rpc.getSnapshot.mockResolvedValue(snapshot({ ...projectA, jobs: [jobView("job-a", 33)] }))
-    const server = { connected: true, client: host.client }
-    const controller = boardController({
+    const host = hostBoardFixture()
+    const server = hostServer(1)
+    const controller = hostBoardController({
+      transport: host.transport,
       server: () => server,
-      onState: () => {},
-      onSnapshot: () => {},
     })
     await controller.load(projectA)
     const scope = controller.scope()!
@@ -662,9 +714,9 @@ describe("origin-bound project actions", () => {
     await controller.load(projectA)
     expect(scope.actionable()).toBe(true)
 
-    host.rpc.getSnapshot.mockResolvedValue(snapshot({ ...projectB, jobs: [jobView("job-b", 44)] }))
+    host.snapshotBox.value = snapshot({ ...projectB, jobs: [jobView("job-b", 44)] })
     await controller.load(projectB)
-    host.rpc.getSnapshot.mockResolvedValue(snapshot({ ...projectA, jobs: [jobView("job-a", 33)] }))
+    host.snapshotBox.value = snapshot({ ...projectA, jobs: [jobView("job-a", 33)] })
     await controller.load(projectA)
     expect(scope.actionable()).toBe(false)
     expect(controller.scope()?.actionable()).toBe(true)

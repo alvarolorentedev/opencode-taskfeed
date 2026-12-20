@@ -54,19 +54,20 @@ export function projectOverview(snapshot: TaskfeedSnapshot): ProjectOverview {
       }),
     )
   }
-  return ProjectOverviewSchema.parse({
+  // OpenCode 2.6.6 rejects undefined members in RPC JSON outputs; Zod keeps explicit undefined keys.
+  return ProjectOverviewSchema.parse(JSON.parse(JSON.stringify({
     project,
     config: snapshot.config,
     scheduler: snapshot.scheduler,
     counts,
     jobs,
-  })
+  })))
 }
 
 export function globalCapacity(snapshot: GlobalCapacity): GlobalCapacity {
-  return GlobalCapacitySchema.parse({
+  return GlobalCapacitySchema.parse(JSON.parse(JSON.stringify({
     limit: snapshot.limit,
     used: snapshot.used,
     ambiguous: snapshot.ambiguous,
-  })
+  })))
 }

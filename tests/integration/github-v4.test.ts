@@ -466,6 +466,26 @@ describe("GitHub command protocol and review context", () => {
     } finally { database.close(true) }
   })
 
+  it("validates a live queued job's own consumed start receipt after restart", async () => {
+    const database = new ProjectDatabase("p", 1, ":memory:")
+    database.lease()
+    try {
+      const f = fixture(database)
+      const now = f.clock()
+      f.comment(150, "/taskfeed start\n\nLive start.", "owner", 10, 2)
+      const ready = await f.adapter.observe([], true)
+      expect(ready.ready).toHaveLength(1)
+      const intake = await f.adapter.authorize(ready.ready[0]!)
+      const job = createJob(intake, { id: "live-job", project: "p", now, selection: { type: "agent", name: "build" }, publication: true })
+      expect(database.insert(job)).toBe(true)
+      await f.adapter.observe(database.jobs(), true)
+      expect(database.consumedReceipts().has("comment:150")).toBe(true)
+      f.restart()
+      await expect(f.adapter.authorizeStart(job)).resolves.toBe(true)
+      await expect(f.adapter.authorize(intake)).rejects.toThrow(/already consumed/u)
+    } finally { database.close(true) }
+  })
+
   it("fences a start comment skipped while a job existed so deletion cannot replay it", async () => {
     const database = new ProjectDatabase("p", 1, ":memory:")
     database.lease()

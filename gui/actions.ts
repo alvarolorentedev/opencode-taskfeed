@@ -1,20 +1,51 @@
 import type {
-  AlertOptions,
-  ConfirmOptions,
-  PromptOptions,
-  SelectOptions,
-  ToastOptions,
-} from "@opencode/plugin/gui"
-import type { OrphanAssessmentView, TaskfeedOperation, TaskfeedSnapshot } from "../ui/contracts.js"
-import type { TaskfeedRpcClient } from "../client/projects.js"
-import type { JobView } from "../ui/contracts.js"
+  JobView,
+  MaintenanceReport,
+  OrphanAssessmentView,
+  TaskfeedOperation,
+  TaskfeedSnapshot,
+} from "./types.js"
 
 export interface TaskfeedActionUI {
-  confirm(options: ConfirmOptions): Promise<boolean>
-  alert(options: AlertOptions): Promise<void>
-  prompt(options: PromptOptions): Promise<string | undefined>
-  select<T>(options: SelectOptions<T>): Promise<T | undefined>
-  toast(options: ToastOptions): void
+  confirm(options: {
+    title: string
+    description?: string
+    confirm: string
+    danger?: boolean
+  }): Promise<boolean>
+  alert(options: { title: string; description: string }): Promise<void>
+  prompt(options: {
+    title: string
+    description?: string
+    placeholder?: string
+    submit?: string
+  }): Promise<string | undefined>
+  select<T>(options: unknown): Promise<T | undefined>
+  toast(options: {
+    title: string
+    description?: string
+    variant?: "default" | "success" | "error"
+  }): void
+}
+
+export interface TaskfeedActionRpc {
+  setPaused(input: { paused: boolean }, options?: { location: { directory: string } }): Promise<TaskfeedSnapshot>
+  refresh(input: Record<string, never>, options?: { location: { directory: string } }): Promise<TaskfeedSnapshot>
+  cancel(input: { jobID: string }, options?: { location: { directory: string } }): Promise<TaskfeedOperation>
+  retry(input: { jobID: string }, options?: { location: { directory: string } }): Promise<TaskfeedOperation>
+  cleanupWorkspace(input: { jobID: string }, options?: { location: { directory: string } }): Promise<TaskfeedOperation>
+  archiveJob(input: { jobID: string }, options?: { location: { directory: string } }): Promise<TaskfeedOperation>
+  deleteJob(
+    input: { jobID: string; expectedRevision: number; confirm: true },
+    options?: { location: { directory: string } },
+  ): Promise<TaskfeedOperation>
+  assessOrphan(input: { jobID: string }, options?: { location: { directory: string } }): Promise<OrphanAssessmentView>
+  recoverOrphan(
+    input: { jobID: string; expectedRevision: number; mode: "confirm" | "attest"; reason?: string },
+    options?: { location: { directory: string } },
+  ): Promise<TaskfeedOperation>
+  maintenance(input: Record<string, never>, options?: { location: { directory: string } }): Promise<MaintenanceReport>
+  reEnqueue(input: { issueNumber: number }, options?: { location: { directory: string } }): Promise<TaskfeedSnapshot>
 }
 
 function errorMessage(error: unknown): string {
@@ -26,14 +57,14 @@ function errorMessage(error: unknown): string {
 }
 
 export class TaskfeedDesktopActions {
-  private readonly rpc: () => TaskfeedRpcClient
+  private readonly rpc: () => TaskfeedActionRpc
   private readonly directory: string
   private readonly ui: TaskfeedActionUI
   private readonly onSnapshot: (snapshot: TaskfeedSnapshot) => void
   private readonly scopeCurrent: () => boolean
 
   constructor(input: {
-    rpc: () => TaskfeedRpcClient
+    rpc: () => TaskfeedActionRpc
     directory: string
     ui: TaskfeedActionUI
     onSnapshot: (snapshot: TaskfeedSnapshot) => void
@@ -62,7 +93,7 @@ export class TaskfeedDesktopActions {
       const message = "message" in result ? result.message : null
       this.ui.toast({
         title: label,
-        description: outcome === "succeeded" ? message ?? undefined : `${outcome}${message ? ` · ${message}` : ""}`,
+        description: outcome === "succeeded" ? message ?? undefined : `${outcome}${message ? ` \u00b7 ${message}` : ""}`,
         variant: outcome === "succeeded" ? "success" : outcome === "pending" ? "default" : "error",
       })
     } catch (error) {
@@ -241,8 +272,7 @@ export class TaskfeedDesktopActions {
     const report = await this.rpc().maintenance({}, this.location())
     await this.ui.alert({
       title: "Taskfeed maintenance",
-      description: report.findings.map((item) => `${item.title}
-${item.detail}`).join("\n\n") ||
+      description: report.findings.map((item) => `${item.title}\n${item.detail}`).join("\n\n") ||
         "All execution reservations have a known state.",
     })
   }
