@@ -1,7 +1,7 @@
 ---
 description: Implements, verifies and commits scoped changes
 mode: primary
-model: opencode-go/deepseek-v4.1-flash#high
+model: lmstudio/qwen4-35b-a3b
 permissions:
   - action: shell
     resource: "*"
